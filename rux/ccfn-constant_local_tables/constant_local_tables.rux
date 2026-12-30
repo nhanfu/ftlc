@@ -1,0 +1,650 @@
+# rux/ccfn-constant_local_tables/constant_local_tables.rux: FTLC's pass constant_local_tables(const Module&,
+# Function&) (src/ir/constants.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints.
+#
+#   constant_local_tables < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-constant_local_tables/constant_local_tables.rux OUT
+#
+# A local alloca (entry block, size 1..4096) whose uses are only constant-indexed Add/Load/Store constant fills is
+# replaced by a GlobalAddr of the folded image bytes; the Add/Store graph is checked like the pass (bad or variable
+# offsets), fill stores are killed and every use of the alloca is rewritten to the new GlobalAddr.  The pool
+# constant is an existing global with the same data, an earlier plan's local constant, or a new local constant
+# (GlobalAddr #-1, #-2, ...), matching pool_constant().
+#
+# Not ported (exit 3, no output): an input with lifetime stores, floating/vector constant fills, or pre-existing
+# local constants (their bytes are not in the text).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a case the port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena root: i64 slot 0 len 262144
+arena off: i64 slot 1 len 262144
+arena bad: i64 slot 2 len 262144
+arena vload: i64 slot 3 len 262144
+arena pimg: i64 slot 4 len 524288
+arena marks: i64 slot 5 len 4096
+arena fill_idx: i64 slot 6 len 131072
+arena fill_at: i64 slot 7 len 131072
+arena kill_idx: i64 slot 8 len 131072
+arena plan_id: i64 slot 9 len 1024
+arena plan_off: i64 slot 10 len 1024
+arena plan_sz: i64 slot 11 len 1024
+arena plan_pool: i64 slot 12 len 1024
+arena created_off: i64 slot 13 len 1024
+arena created_sz: i64 slot 14 len 1024
+arena st: i64 slot 15 len 64
+arena al_id: i64 slot 16 len 1024
+arena al_sz: i64 slot 17 len 1024
+
+const NVAL = 262144
+const NINST = 131072
+const PIMGMAX = 524288
+const NFUNC = 4096
+const NBLK = 32768
+const MAXPLAN = 1024
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_FCONST = 1
+const O_ALLOCA = 3
+const O_GLOBALADDR = 4
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const TY_V128 = 8
+const VAR = 0 - 9223372036854775807 - 1
+
+const S_NAL = 0
+const S_NFILL = 1
+const S_NKILL = 2
+const S_NPLAN = 3
+const S_NCREATED = 4
+const S_PIMG = 5
+const S_ANYVAR = 6
+
+data d0 {
+  L_LIFETIME = "lifetime=1"
+  L_LOCALCONST = "local_consts="
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn line_has(s: i64, e: i64, lo: i64, ll: i64) -> i64 {
+  var k = s
+  while k + ll <= e {
+    var same = 1
+    var j = 0
+    while j < ll {
+      if ir::inb(k + j) != dch(lo + j) {
+        same = 0
+      }
+      j = j + 1
+    }
+    if same == 1 {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn scan_unsupported() -> i64 {
+  let n = ir::gl_get(ir::G_N)
+  var p = 0
+  while p < n {
+    let s = p
+    var e = p
+    while e < n && ir::inb(e) != 10 {
+      e = e + 1
+    }
+    if line_has(s, e, "L_LIFETIME.off", 10) == 1 || line_has(s, e, "L_LOCALCONST.off", 13) == 1 {
+      fail(3)
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+fn iop(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_OP)
+}
+
+fn ity(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_TY)
+}
+
+fn iob(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_OP_BEGIN)
+}
+
+fn inops(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_NOPS)
+}
+
+fn op_at(i: i64, k: i64) -> i64 {
+  return iob(i) + k
+}
+
+fn op_value(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  return 0 - 1
+}
+
+fn is_ivec(t: i64) -> i64 {
+  if t >= TY_V128 && t <= 10 {
+    return 1
+  }
+  return 0
+}
+
+fn ty_size(t: i64) -> i64 {
+  if t == TY_I8 {
+    return 1
+  }
+  if t == TY_I16 {
+    return 2
+  }
+  if t == TY_I32 {
+    return 4
+  }
+  if t == TY_I64 {
+    return 8
+  }
+  if t == TY_F64 {
+    return 8
+  }
+  if t == 6 {
+    return 16
+  }
+  if t == TY_F32 {
+    return 4
+  }
+  if t == TY_V128 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+fn within(o: i64, w: i64, n: i64) -> i64 {
+  if w <= 0 || n < w || o < 0 {
+    return 0
+  }
+  if o > n - w {
+    return 0
+  }
+  return 1
+}
+
+fn rt_of(oi: i64) -> i64 {
+  let v = op_value(oi)
+  if 0 <= v && v < NVAL {
+    return root[(v) & 262143]
+  }
+  return 0 - 1
+}
+
+fn def_op_of(oi: i64) -> i64 {
+  let d = ir::op_get(oi, ir::OP_DEF)
+  if 0 <= d && d < NINST {
+    return iop(d)
+  }
+  return 0 - 1
+}
+
+fn def_imm_of(oi: i64) -> i64 {
+  let d = ir::op_get(oi, ir::OP_DEF)
+  if 0 <= d && d < NINST {
+    if iop(d) == O_CONST {
+      return ir::inst_get(d, ir::IN_IMM)
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn val_is_const(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 0 {
+      return 1
+    }
+    let o = def_op_of(oi)
+    if o == O_CONST || o == O_FCONST {
+      return 1
+    }
+    return 0
+  }
+  if kind == K_REF {
+    let o = def_op_of(oi)
+    if o == O_CONST || o == O_FCONST {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn pimg_get(i: i64) -> i64 {
+  if 0 <= i && i < PIMGMAX {
+    return pimg[(i) & 524287]
+  }
+  fail(4)
+  return 0
+}
+
+fn pimg_put(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < PIMGMAX {
+    pimg[(i) & 524287] = v
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn hexdig(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  return 0 - 1
+}
+
+fn glob_matches(gi: i64, img: i64, sz: i64) -> i64 {
+  if ir::glob_get(gi, ir::GB_SIZE) != sz || ir::glob_get(gi, ir::GB_HAS_DATA) != 1 {
+    return 0
+  }
+  let hex = ir::glob_get(gi, ir::GB_DATA_HEX_OFF)
+  let hn = ir::glob_get(gi, ir::GB_DATA_HEX_LEN)
+  if hn < sz * 2 {
+    return 0
+  }
+  var k = 0
+  while k < sz {
+    let a = hexdig(ir::inb(hex + k * 2))
+    let b = hexdig(ir::inb(hex + k * 2 + 1))
+    if a < 0 || b < 0 {
+      return 0
+    }
+    if a * 16 + b != pimg_get(img + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn bytes_equal(o1: i64, o2: i64, sz: i64) -> i64 {
+  var k = 0
+  while k < sz {
+    if pimg_get(o1 + k) != pimg_get(o2 + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn pool_code(img: i64, sz: i64) -> i64 {
+  var gi = 0
+  while gi < ir::gl_get(ir::G_NGLOB) {
+    if glob_matches(gi, img, sz) == 1 {
+      return gi
+    }
+    gi = gi + 1
+  }
+  let nc = st[S_NCREATED]
+  var k = 0
+  while k < nc && k < MAXPLAN {
+    if created_sz[(k & 1023) & 1023] == sz && bytes_equal(created_off[(k & 1023) & 1023], img, sz) == 1 {
+      return 0 - 1 - k
+    }
+    k = k + 1
+  }
+  if nc >= MAXPLAN {
+    fail(4)
+  }
+  created_off[(nc & 1023) & 1023] = img
+  created_sz[(nc & 1023) & 1023] = sz
+  st[S_NCREATED] = nc + 1
+  return 0 - 1 - nc
+}
+
+fn entry_pos(fi: i64, bi: i64, id: i64) -> i64 {
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    if ity(ii) >= 0 && ir::inst_get(ii, ir::IN_ID) == id {
+      return j
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+fn size_of_al(a: i64) -> i64 {
+  var ai = 0
+  while ai < MAXPLAN && ai < st[S_NAL] {
+    if al_id[(ai) & 1023] == a {
+      return al_sz[(ai) & 1023]
+    }
+    ai = ai + 1
+  }
+  fail(3)
+  return 0
+}
+
+# value bits of a constant fill operand
+fn fill_bits(oi: i64) -> i64 {
+  let dop = def_op_of(oi)
+  if dop == O_FCONST {
+    fail(3)
+  }
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 0 {
+    return ir::span_int(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+  }
+  if dop != O_CONST {
+    fail(3)
+  }
+  return def_imm_of(oi)
+}
+
+fn pass_fn(fi: i64) -> i64 {
+  let entry = ir::fn_block(fi, 0)
+  let n = ir::fn_get(fi, ir::FN_NEXT_ID)
+  if n <= 0 || n > NVAL {
+    fail(3)
+  }
+  var i = 0
+  while i < n {
+    root[(i) & 262143] = 0 - 1
+    off[(i) & 262143] = 0
+    bad[(i) & 262143] = 0
+    vload[(i) & 262143] = 0
+    i = i + 1
+  }
+  st[S_NAL] = 0
+  st[S_NFILL] = 0
+  st[S_NKILL] = 0
+  st[S_NPLAN] = 0
+  st[S_NCREATED] = 0
+  st[S_PIMG] = 0
+  st[S_ANYVAR] = 0
+  var j = 0
+  while j < ir::blk_get(entry, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(entry, j)
+    if iop(ii) == O_ALLOCA && ity(ii) >= 0 {
+      let imm = ir::inst_get(ii, ir::IN_IMM)
+      if imm > 0 && imm <= 4096 {
+        let cnt = st[S_NAL]
+        if cnt >= MAXPLAN {
+          fail(4)
+        }
+        let id = ir::inst_get(ii, ir::IN_ID)
+        al_id[(cnt) & 1023] = id
+        al_sz[(cnt) & 1023] = imm
+        root[(id) & 262143] = id
+        st[S_NAL] = cnt + 1
+      }
+    }
+    j = j + 1
+  }
+  if st[S_NAL] == 0 {
+    return 0
+  }
+  # propagate Add(base, const) roots and offsets
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, b)
+    var k = 0
+    while k < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, k)
+      if iop(ii) == O_ADD && ity(ii) == TY_I64 && inops(ii) == 2 {
+        let o0 = op_at(ii, 0)
+        let o1 = op_at(ii, 1)
+        let a = rt_of(o0)
+        let c = rt_of(o1)
+        if a >= 0 && c >= 0 {
+          bad[(a) & 262143] = 1
+          bad[(c) & 262143] = 1
+        }
+        if a >= 0 || c >= 0 {
+          var base_oi = o0
+          if a < 0 {
+            base_oi = o1
+          }
+          var koi = o1
+          if a < 0 {
+            koi = o0
+          }
+          let base_id = op_value(base_oi)
+          let id = ir::inst_get(ii, ir::IN_ID)
+          if a < 0 {
+            root[(id) & 262143] = c
+          } else {
+            root[(id) & 262143] = a
+          }
+          var o = VAR
+          if 0 <= base_id && base_id < NVAL {
+            if off[(base_id) & 262143] != VAR && ir::op_get(koi, ir::OP_KIND) == K_NUM && def_op_of(koi) == O_CONST {
+              let kv = def_imm_of(koi)
+              let sum = off[(base_id) & 262143] + kv
+              if (kv > 0 && sum < off[(base_id) & 262143]) || (kv < 0 && sum > off[(base_id) & 262143]) {
+                o = VAR
+              } else {
+                o = sum
+              }
+            }
+          }
+          off[(id) & 262143] = o
+          if o == VAR {
+            st[S_ANYVAR] = 1
+          }
+        }
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  if st[S_ANYVAR] == 0 {
+    return 0
+  }
+  # classify uses and collect constant fills
+  b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, b)
+    var k = 0
+    while k < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, k)
+      var m = 0
+      while m < inops(ii) {
+        let oi = op_at(ii, m)
+        let a = rt_of(oi)
+        if a >= 0 {
+          if a >= NVAL {
+            fail(4)
+          }
+          if iop(ii) == O_ADD && ity(ii) == TY_I64 {
+            let iid = ir::inst_get(ii, ir::IN_ID)
+            if root[(iid) & 262143] < 0 {
+              bad[(a) & 262143] = 1
+            }
+          } else {
+            let vid = op_value(oi)
+            if vid < 0 || vid >= NVAL {
+              fail(3)
+            }
+            let o = off[(vid) & 262143]
+            let sz = size_of_al(a)
+            if iop(ii) == O_LOAD && is_ivec(ity(ii)) == 0 {
+              if o == VAR {
+                vload[(a) & 262143] = 1
+              } else if within(o, ty_size(ir::inst_get(ii, ir::IN_MEM_TY)), sz) == 0 {
+                bad[(a) & 262143] = 1
+              }
+            } else if iop(ii) == O_STORE && m == 0 && rt_of(op_at(ii, 1)) < 0
+              && is_ivec(ir::inst_get(ii, ir::IN_MEM_TY)) == 0
+              && within(o, ty_size(ir::inst_get(ii, ir::IN_MEM_TY)), sz) == 1
+              && val_is_const(op_at(ii, 1)) == 1 {
+              let fc = st[S_NFILL]
+              if fc >= NINST {
+                fail(4)
+              }
+              fill_idx[(fc) & 131071] = ii
+              fill_at[(fc) & 131071] = o
+              st[S_NFILL] = fc + 1
+            } else {
+              bad[(a) & 262143] = 1
+            }
+          }
+        }
+        m = m + 1
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  # plans
+  var ai = 0
+  while ai < MAXPLAN && ai < st[S_NAL] {
+    let a = al_id[(ai) & 1023]
+    let sz = al_sz[(ai) & 1023]
+    if bad[(a) & 262143] == 0 && vload[(a) & 262143] == 1 {
+      let img = st[S_PIMG]
+      if img + sz > PIMGMAX {
+        fail(4)
+      }
+      var z = 0
+      while z < sz {
+        pimg_put(img + z, 0)
+        marks[(z) & 4095] = 0
+        z = z + 1
+      }
+      var any = 0
+      var ok = 1
+      var fl = 0
+      while fl < st[S_NFILL] && ok == 1 {
+        let stii = fill_idx[(fl) & 131071]
+        if rt_of(op_at(stii, 0)) == a {
+          let at = fill_at[(fl) & 131071]
+          let bits = fill_bits(op_at(stii, 1))
+          let w = ty_size(ir::inst_get(stii, ir::IN_MEM_TY))
+          if w <= 0 || at < 0 || at + w > sz {
+            ok = 0
+          } else {
+            var q = 0
+            while q < w && ok == 1 {
+              let by = (bits >> (8 * q)) & 255
+              if marks[(at + q) & 4095] == 1 {
+                if pimg_get(img + at + q) != by {
+                  ok = 0
+                }
+              } else {
+                marks[(at + q) & 4095] = 1
+                pimg_put(img + at + q, by)
+              }
+              q = q + 1
+            }
+            any = 1
+          }
+        }
+        fl = fl + 1
+      }
+      if ok == 1 && any == 1 {
+        # record this plan's fill stores to kill
+        var fl2 = 0
+        while fl2 < st[S_NFILL] {
+          let stii = fill_idx[(fl2) & 131071]
+          if rt_of(op_at(stii, 0)) == a {
+            let kc = st[S_NKILL]
+            if kc >= NINST {
+              fail(4)
+            }
+            kill_idx[(kc) & 131071] = stii
+            st[S_NKILL] = kc + 1
+          }
+          fl2 = fl2 + 1
+        }
+        let pc = pool_code(img, sz)
+        let np = st[S_NPLAN]
+        if np >= MAXPLAN {
+          fail(4)
+        }
+        plan_id[(np) & 1023] = a
+        plan_off[(np) & 1023] = img
+        plan_sz[(np) & 1023] = sz
+        plan_pool[(np) & 1023] = pc
+        st[S_NPLAN] = np + 1
+        st[S_PIMG] = img + sz
+      }
+    }
+    ai = ai + 1
+  }
+  var kk = 0
+  while kk < st[S_NKILL] {
+    ir::kill_inst(kill_idx[(kk) & 131071])
+    kk = kk + 1
+  }
+  var pl = 0
+  while pl < st[S_NPLAN] {
+    let a = plan_id[(pl) & 1023]
+    let pos = entry_pos(fi, entry, a)
+    if pos < 0 {
+      fail(3)
+    }
+    let ga = ir::insert_inst(fi, entry, pos + 1, O_GLOBALADDR)
+    ir::inst_set(ga, ir::IN_TY, TY_I64)
+    ir::inst_set(ga, ir::IN_IMM, plan_pool[(pl) & 1023])
+    ir::inst_set(ga, ir::IN_HAS_IMM, 1)
+    let gaid = ir::inst_get(ga, ir::IN_ID)
+    ir::replace_uses(fi, a, gaid)
+    pl = pl + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  scan_unsupported()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    pass_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
