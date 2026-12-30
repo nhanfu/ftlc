@@ -58,3 +58,55 @@ int main(int argc, char **argv) { printf("%d\n", argc); return 0; }
 ```
 
 FTLC prints 1; Rux prints an arbitrary large number.
+
+## Function pointer in a static or global initializer (`meta.rux`)
+
+The front end lowers these programs, and FTLC runs them, but
+`rux/ccdriver/meta.rux` exits 3 while parsing the initializer: its local
+declaration parser does not set the static-initializer context before calling
+`ccast.decl::parse_initializer_typed`, so the compound literal becomes a local
+temp instead of an anonymous global.
+
+```c
+int f(void) { static int *p = &(int){7}; return *p; }
+int main(void) { return f(); }
+```
+
+FTLC exits 7; Rux `lower` emits IR, but `meta` and the driver exit 3.
+
+## Function pointer callback across translation units
+
+A function pointer converted to an FTLC function id in one object is not
+resolved by the callee object's dispatcher, so a callback passed across files
+runs the wrong function or returns 0.  `ccemit` only emits dispatch arms for the
+functions defined in the same translation unit:
+
+```c
+/* a.c */
+int apply(int (*f)(int, int), int a, int b) { return f(a, b); }
+
+/* b.c */
+int add(int a, int b) { return a + b; }
+int apply(int (*)(int, int), int, int);
+int main(void) { return apply(add, 2, 3); }
+```
+
+FTLC exits 5; Rux exits 0 (the dispatcher has no matching arm in `a.o`).
+
+## Function pointer callback passed to libc
+
+An integer function id (FTLC's representation of a function address) is passed
+directly to a libc function expecting a machine address, so the call crashes:
+
+```c
+#include <stdlib.h>
+int cmp(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+int main(void) {
+  int a[2] = {2, 1};
+  qsort(a, 2, sizeof(int), cmp);
+  return a[0];
+}
+```
+
+FTLC exits 1; Rux exits with a segmentation fault (139).  The lowering matches
+FTLC's id representation; the external call boundary needs an address/thunk.
