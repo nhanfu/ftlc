@@ -161,6 +161,7 @@ ccfn-merge_duplicate_phis
 ccfn-expand_ovf
 ccfn-test_remainders_by_mask
 ccfn-sink_into_arms
+ccfn-narrow_floats
 ccfn-drop_stores_of_loaded_values
 ccfn-sink_single_uses
 ccir-switch

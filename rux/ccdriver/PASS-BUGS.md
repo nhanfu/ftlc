@@ -7,21 +7,6 @@ when they are left out of the pipeline.
 
 ## Wrong passes (left out)
 
-## Full-format passes that refuse the lowered IR (left out)
-
-The Rux lowering prints plain IR (bare numeric operands, no `Const`
-instructions, no `; next_id`/callee keys). These passes exit 3 on plain or
-`meta.rux`-prefixed lowered IR:
-
-- `ccfn-forward_stores_through_joins`: `rux/ccdriver/tests/01_return.c`
-  (pass exit 3).
-- `ccfn-fold_dominated_branches`: `rux/ccdriver/tests/01_return.c` (pass exit 3).
-- `ccfn-narrow_floats`: `rux/ccdriver/tests/01_return.c` (pass exit 3).
-- `ccfn-promote_loop_loads`: `rux/ccdriver/tests/01_return.c` (pass exit 3).
-- `ccfn-reassociate_loop_chains`: `rux/ccdriver/tests/01_return.c` (pass exit 3).
-- `ccfn-widen_sign_extensions`: `rux/ccdriver/tests/04_arith.c` (and
-  `01_return.c`), pass exit 3 (`next_id`/plain-constant checks).
-
 ## Backend incompatibility (left out)
 
 - `ccir-mem2reg` (`rux/ccir-mem2reg/ccir-mem2reg.rux`, `promote_allocas`):

@@ -1934,8 +1934,294 @@ fn narrow_fn(fi: i64) -> i64 {
   return 1
 }
 
+
+# ---- plain-format constants: materialize inline numeric operands as Const/FConst instructions
+const PN_O_CONST = 0
+const PN_O_FCONST = 1
+const PN_O_LOAD = 6
+const PN_O_STORE = 7
+const PN_O_SEXT = 59
+const PN_O_ZEXT = 60
+const PN_O_TRUNC = 61
+const PN_O_SITOF = 66
+const PN_O_FTOSI = 68
+const PN_O_SELECT = 73
+const PN_O_CALL = 74
+const PN_O_PHI = 76
+const PN_O_RET = 92
+const PN_K_REF = 0
+const PN_K_NUM = 1
+
+fn pn_is_float(off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < len {
+    let c = ir::inb(off + i)
+    if c == 46 || c == 101 || c == 69 || c == 110 || c == 105 || c == 78 || c == 73 {
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn pn_parse_int(off: i64, len: i64) -> i64 {
+  var p = off
+  let e = off + len
+  var neg = 0
+  if p < e {
+    if ir::inb(p) == 45 {
+      neg = 1
+      p = p + 1
+    }
+  }
+  var v = 0
+  while p < e {
+    let c = ir::inb(p)
+    if c >= 48 && c <= 57 {
+      v = v * 10 + (c - 48)
+    }
+    p = p + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+fn pn_wrap(ty: i64, v: i64) -> i64 {
+  if ty == 3 {
+    let m = v & 4294967295
+    if m >= 2147483648 {
+      return m - 4294967296
+    }
+    return m
+  }
+  return v
+}
+
+fn pn_find_ty(fi: i64, id: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = bb + b
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        if ir::inst_get(ii, ir::IN_ID) == id {
+          return ir::inst_get(ii, ir::IN_TY)
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0 - 1
+}
+
+fn pn_infer_ty(fi: i64, ii: i64, k: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if op == PN_O_STORE {
+    if k == 1 {
+      return ir::inst_get(ii, ir::IN_MEM_TY)
+    }
+    return 4
+  }
+  if op == PN_O_LOAD {
+    return 4
+  }
+  if op == PN_O_RET {
+    return ir::fn_get(fi, ir::FN_RET_TY)
+  }
+  if op == PN_O_PHI {
+    return ty
+  }
+  if op == PN_O_SELECT {
+    if k == 0 {
+      return 3
+    }
+    return ty
+  }
+  if op == PN_O_SEXT || op == PN_O_ZEXT {
+    if ty == 4 {
+      return 3
+    }
+    if ty == 3 {
+      return 2
+    }
+    return ty
+  }
+  if op == PN_O_TRUNC {
+    if ty == 3 {
+      return 4
+    }
+    return ty
+  }
+  if op == PN_O_SITOF {
+    return 3
+  }
+  if op == PN_O_FTOSI {
+    return 5
+  }
+  let no = ir::inst_get(ii, ir::IN_NOPS)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var j = 0
+  while j < no {
+    if j != k {
+      let oi = ob + j
+      if ir::op_get(oi, ir::OP_KIND) == PN_K_REF {
+        let st = pn_find_ty(fi, ir::op_get(oi, ir::OP_VAL))
+        if st >= 0 {
+          return st
+        }
+      }
+    }
+    j = j + 1
+  }
+  if op >= 31 && op <= 40 {
+    return 3
+  }
+  if op >= 53 && op <= 58 {
+    return 5
+  }
+  if op == PN_O_CALL {
+    return 4
+  }
+  if ty >= 0 {
+    return ty
+  }
+  return 4
+}
+
+fn pn_phi_count(bi: i64) -> i64 {
+  var n = 0
+  while n < ir::blk_get(bi, ir::BK_NINSTS) {
+    if ir::inst_get(ir::blk_inst(bi, n), ir::IN_OP) != PN_O_PHI {
+      return n
+    }
+    n = n + 1
+  }
+  return n
+}
+
+fn pn_fix_operand(fi: i64, pos0: i64, ii: i64, k: i64) -> i64 {
+  let entry = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + k
+  if ir::op_get(oi, ir::OP_KIND) != PN_K_NUM {
+    return 0
+  }
+  if ir::op_get(oi, ir::OP_CST) != 0 {
+    return 0
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let len = ir::op_get(oi, ir::OP_LEN)
+  let isf = pn_is_float(off, len)
+  var ty = pn_infer_ty(fi, ii, k)
+  if isf == 1 {
+    if ty != 7 {
+      ty = 5
+    }
+  } else if ty == 5 || ty == 7 {
+    ty = 4
+  }
+  var opc = PN_O_CONST
+  if isf == 1 {
+    opc = PN_O_FCONST
+  }
+  let ci = ir::insert_inst(fi, entry, pos0, opc)
+  ir::inst_set(ci, ir::IN_TY, ty)
+  ir::inst_set(ci, ir::IN_CVAL_OFF, off)
+  ir::inst_set(ci, ir::IN_CVAL_LEN, len)
+  if isf == 0 {
+    ir::inst_set(ci, ir::IN_IMM, pn_wrap(ty, pn_parse_int(off, len)))
+    ir::inst_set(ci, ir::IN_HAS_IMM, 1)
+  }
+  let cid = ir::inst_get(ci, ir::IN_ID)
+  ir::op_set(oi, ir::OP_CST, 1)
+  ir::op_set(oi, ir::OP_VAL, cid)
+  ir::op_set(oi, ir::OP_DEF, ci)
+  return 1
+}
+
+fn pn_normalize_fn(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  if ir::fn_get(fi, ir::FN_NEXT_ID) < 0 {
+    var mx = 0
+    var b0 = 0
+    while b0 < nb {
+      let bi0 = bb + b0
+      var p0 = 0
+      while p0 < ir::blk_get(bi0, ir::BK_NINSTS) {
+        let ii0 = ir::blk_inst(bi0, p0)
+        if ir::inst_get(ii0, ir::IN_TY) >= 0 {
+          let x0 = ir::inst_get(ii0, ir::IN_ID) + 1
+          if x0 > mx {
+            mx = x0
+          }
+        }
+        p0 = p0 + 1
+      }
+      b0 = b0 + 1
+    }
+    ir::fn_set(fi, ir::FN_NEXT_ID, mx)
+  }
+  let entry = bb
+  let pc = pn_phi_count(entry)
+  let n0 = ir::blk_get(entry, ir::BK_NINSTS)
+  var inserted = 0
+  var j = 0
+  while j < n0 {
+    var pos = j
+    if j >= pc {
+      pos = j + inserted
+    }
+    let ii = ir::blk_inst(entry, pos)
+    let no = ir::inst_get(ii, ir::IN_NOPS)
+    var k = 0
+    while k < no {
+      inserted = inserted + pn_fix_operand(fi, pc, ii, k)
+      k = k + 1
+    }
+    j = j + 1
+  }
+  var b = 1
+  while b < nb {
+    let bi = bb + b
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var jb = 0
+    while jb < n {
+      let ii = ir::blk_inst(bi, jb)
+      let no = ir::inst_get(ii, ir::IN_NOPS)
+      var k = 0
+      while k < no {
+        pn_fix_operand(fi, pc, ii, k)
+        k = k + 1
+      }
+      jb = jb + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+fn pn_normalize_all() -> i64 {
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    pn_normalize_fn(fi)
+    fi = fi + 1
+  }
+  return 0
+}
+
 entry fn main() -> i64 {
   ir::read_all()
+  pn_normalize_all()
   var f = 0
   while f < ir::gl_get(ir::G_NFUNC) {
     narrow_fn(f)
