@@ -1,0 +1,789 @@
+# rux/ccfn-merge_narrow_stores/merge_narrow_stores.rux: FTLC's pass merge_narrow_stores(Function&)
+# (src/ir/storemerge.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   merge_narrow_stores < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-merge_narrow_stores/merge_narrow_stores.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a shape the
+# port does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays: value id -> instruction index (with a per-function stamp), the state, the digit buffer
+arena vmap: i64 slot 0 len 262144
+arena vstamp: i64 slot 1 len 262144
+arena g: i64 slot 2 len 64
+arena dbuf: i64 slot 3 len 32
+
+const NVAL = 262144
+const MV = 262143
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const O_CONST = 0
+const O_FCONST = 1
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_AND = 16
+const O_OR = 17
+const O_SHL = 19
+const O_ZEXT = 60
+const O_ZEXT8 = 63
+const O_ZEXT16 = 65
+const O_FTRUNC = 71
+const O_BITCAST = 72
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+const MAXI = 9223372036854775807
+const MINI = 0 - 9223372036854775807 - 1
+
+# g fields
+const G_FI = 0
+const G_BI = 1
+const G_CUR = 2
+const G_PV = 3
+const G_GEN = 4
+const G_BK = 5
+const G_BV = 6
+const G_OFF = 7
+const G_NPEND = 8
+const G_CH = 9
+const P_POS = 16
+const P_BK = 20
+const P_BV = 24
+const P_OFF = 28
+const P_ZERO = 32
+
+fn iop(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP)
+}
+
+fn ity(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn iob(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn okind(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_KIND)
+}
+
+fn oval(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_VAL)
+}
+
+fn side_effects(op: i64) -> i64 {
+  if op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM {
+    return 1
+  }
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn ty_size(t: i64) -> i64 {
+  if t == 1 { return 1 }
+  if t == 2 { return 2 }
+  if t == 3 { return 4 }
+  if t == 4 { return 8 }
+  if t == 5 { return 8 }
+  if t == 6 { return 16 }
+  if t == 7 { return 4 }
+  if t == 8 { return 16 }
+  if t == 9 { return 32 }
+  if t == 10 { return 64 }
+  return 0
+}
+
+# ---- value id map with a per-function stamp
+
+fn map_clear() -> i64 {
+  g[G_GEN] = g[G_GEN] + 1
+  return 0
+}
+
+fn map_set(id: i64, ii: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    vmap[id & MV] = ii
+    vstamp[id & MV] = g[G_GEN]
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn map_get(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if vstamp[id & MV] == g[G_GEN] {
+      return vmap[id & MV]
+    }
+  }
+  return 0 - 1
+}
+
+fn find_id(id: i64) -> i64 {
+  let ii = map_get(id)
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+# refresh the value map of block bi after insert_inst moved its records
+fn refresh_block(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  while j < n {
+    let ii = ir::blk_inst(bi, j)
+    if ity(ii) >= 0 {
+      map_set(ir::inst_get(ii, ir::IN_ID), ii)
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# ---- integer tokens and decimal text
+
+# parse a signed decimal or 0x hex token into g[G_PV]; returns 0 when it is not an integer token
+fn parse_int_tok(off: i64, len: i64) -> i64 {
+  if len <= 0 {
+    return 0
+  }
+  var i = 0
+  var neg = 0
+  if ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  } else if ir::inb(off) == 43 {
+    i = 1
+  }
+  if i >= len {
+    return 0
+  }
+  var base = 10
+  if i + 1 < len && ir::inb(off + i) == 48 && ir::inb(off + i + 1) == 120 {
+    base = 16
+    i = i + 2
+  }
+  if i >= len {
+    return 0
+  }
+  var v = 0
+  while i < len {
+    let c = ir::inb(off + i)
+    var d = 0 - 1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    }
+    if base == 16 {
+      if 97 <= c && c <= 102 {
+        d = c - 87
+      }
+      if 65 <= c && c <= 70 {
+        d = c - 55
+      }
+    }
+    if d < 0 || d >= base {
+      return 0
+    }
+    if neg == 1 {
+      if v < (MINI + d) / base {
+        ir::fail(3)
+      }
+      v = v * base - d
+    } else {
+      if v > (MAXI - d) / base {
+        ir::fail(3)
+      }
+      v = v * base + d
+    }
+    i = i + 1
+  }
+  if neg == 0 && v < 0 {
+    ir::fail(3)
+  }
+  g[G_PV] = v
+  return 1
+}
+
+# write signed decimal text of v into the text area; returns its offset (length with text_len)
+fn emit_num(v: i64) -> i64 {
+  var x = v
+  var i = 0
+  if x == MINI {
+    let off = ir::text_begin()
+    ir::text_put(45)
+    ir::text_put(57)
+    ir::text_put(50)
+    ir::text_put(50)
+    ir::text_put(51)
+    ir::text_put(51)
+    ir::text_put(55)
+    ir::text_put(50)
+    ir::text_put(48)
+    ir::text_put(51)
+    ir::text_put(54)
+    ir::text_put(56)
+    ir::text_put(53)
+    ir::text_put(52)
+    ir::text_put(55)
+    ir::text_put(55)
+    ir::text_put(53)
+    ir::text_put(56)
+    ir::text_put(48)
+    ir::text_put(56)
+    return off
+  }
+  var neg = 0
+  if x < 0 {
+    neg = 1
+    x = 0 - x
+  }
+  if x == 0 {
+    dbuf[0] = 48
+    i = 1
+  } else {
+    while x > 0 {
+      if i < 0 || i >= 32 {
+        ir::fail(4)
+      }
+      dbuf[i & 31] = 48 + (x % 10)
+      x = x / 10
+      i = i + 1
+    }
+  }
+  let off = ir::text_begin()
+  if neg == 1 {
+    ir::text_put(45)
+  }
+  while i > 0 {
+    i = i - 1
+    if i < 0 || i >= 32 {
+      ir::fail(4)
+    }
+    ir::text_put(dbuf[i & 31])
+  }
+  return off
+}
+
+# ---- operand helpers
+
+# class of an operand's constant: 1 integer Const, 2 FConst / float literal, 0 not a constant
+fn op_const_class(oi: i64) -> i64 {
+  if okind(oi) == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 1 {
+      let cid = oval(oi)
+      let ii = map_get(cid)
+      if ii < 0 {
+        ir::fail(3)
+      }
+      let op = iop(ii)
+      if op == O_CONST {
+        return 1
+      }
+      if op == O_FCONST {
+        return 2
+      }
+      ir::fail(3)
+    }
+    if parse_int_tok(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN)) == 1 {
+      return 1
+    }
+    return 2
+  }
+  return 0
+}
+
+fn op_int_value(oi: i64) -> i64 {
+  if okind(oi) != K_NUM {
+    ir::fail(3)
+  }
+  if ir::op_get(oi, ir::OP_CST) == 1 {
+    let cid = oval(oi)
+    let ii = map_get(cid)
+    if ii < 0 {
+      ir::fail(3)
+    }
+    if iop(ii) != O_CONST {
+      ir::fail(3)
+    }
+    return ir::inst_get(ii, ir::IN_IMM)
+  }
+  if parse_int_tok(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN)) == 0 {
+    ir::fail(3)
+  }
+  return g[G_PV]
+}
+
+# type of an operand: from its defining instruction; a plain integer literal is taken as i64
+fn op_ty(oi: i64) -> i64 {
+  if okind(oi) == K_REF {
+    let ii = find_id(oval(oi))
+    return ity(ii)
+  }
+  if okind(oi) == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 1 {
+      let ii = find_id(oval(oi))
+      return ity(ii)
+    }
+    if parse_int_tok(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN)) == 1 {
+      return TY_I64
+    }
+    return TY_F32
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn copy_op(dst: i64, src: i64) -> i64 {
+  ir::op_set(dst, ir::OP_KIND, ir::op_get(src, ir::OP_KIND))
+  ir::op_set(dst, ir::OP_VAL, ir::op_get(src, ir::OP_VAL))
+  ir::op_set(dst, ir::OP_OFF, ir::op_get(src, ir::OP_OFF))
+  ir::op_set(dst, ir::OP_LEN, ir::op_get(src, ir::OP_LEN))
+  ir::op_set(dst, ir::OP_PRED, ir::op_get(src, ir::OP_PRED))
+  ir::op_set(dst, ir::OP_CST, ir::op_get(src, ir::OP_CST))
+  ir::op_set(dst, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn set_ref_op(oi: i64, id: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_REF)
+  ir::op_set(oi, ir::OP_VAL, id)
+  ir::op_set(oi, ir::OP_OFF, 0)
+  ir::op_set(oi, ir::OP_LEN, 0)
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn set_num_op(oi: i64, v: i64) -> i64 {
+  let off = emit_num(v)
+  ir::op_set(oi, ir::OP_KIND, K_NUM)
+  ir::op_set(oi, ir::OP_VAL, 0)
+  ir::op_set(oi, ir::OP_OFF, off)
+  ir::op_set(oi, ir::OP_LEN, ir::text_len(off))
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn add_copy_op(ii: i64, src: i64) -> i64 {
+  if okind(src) == K_REF {
+    ir::op_add_ref(ii, oval(src))
+  } else if okind(src) == K_NUM {
+    ir::op_add_num(ii, ir::op_get(src, ir::OP_OFF), ir::op_get(src, ir::OP_LEN))
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+fn add_num_v(ii: i64, v: i64) -> i64 {
+  let off = emit_num(v)
+  ir::op_add_num(ii, off, ir::text_len(off))
+  return 0
+}
+
+fn mk_inst(op: i64, ty: i64) -> i64 {
+  let ii = ir::insert_inst(g[G_FI], g[G_BI], g[G_CUR], op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  g[G_CUR] = g[G_CUR] + 1
+  return ii
+}
+
+fn new_inst_id(op: i64, ty: i64) -> i64 {
+  let ii = mk_inst(op, ty)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+# ---- address base and pending stores
+
+# the base of an address operand with one Add(., const) peeled: g[G_BK], g[G_BV], g[G_OFF]
+fn base_off(oi: i64) -> i64 {
+  var base_oi = oi
+  g[G_OFF] = 0
+  if okind(oi) == K_REF {
+    let ai = find_id(oval(oi))
+    if iop(ai) == O_ADD && ir::inst_get(ai, ir::IN_NOPS) >= 2 {
+      let ob = iob(ai)
+      let c1 = op_const_class(ob + 1)
+      if c1 == 1 {
+        g[G_OFF] = op_int_value(ob + 1)
+        base_oi = ob
+      }
+    }
+  }
+  let k = okind(base_oi)
+  if k == K_REF {
+    g[G_BK] = 0
+    g[G_BV] = oval(base_oi)
+  } else if k == K_NUM {
+    if ir::op_get(base_oi, ir::OP_CST) == 1 {
+      g[G_BK] = 2
+      g[G_BV] = oval(base_oi)
+    } else {
+      if parse_int_tok(ir::op_get(base_oi, ir::OP_OFF), ir::op_get(base_oi, ir::OP_LEN)) == 0 {
+        ir::fail(3)
+      }
+      g[G_BK] = 1
+      g[G_BV] = g[G_PV]
+    }
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+fn base_is_alloca(k: i64, v: i64) -> i64 {
+  if k == 0 {
+    let ii = map_get(v)
+    if ii >= 0 {
+      if iop(ii) == O_ALLOCA {
+        return 1
+      }
+    }
+  }
+  return 0
+}
+
+fn pend_erase(j: i64) -> i64 {
+  let n = g[G_NPEND]
+  var q = j
+  while q + 1 < n {
+    g[(P_POS + q) & 63] = g[(P_POS + q + 1) & 63]
+    g[(P_BK + q) & 63] = g[(P_BK + q + 1) & 63]
+    g[(P_BV + q) & 63] = g[(P_BV + q + 1) & 63]
+    g[(P_OFF + q) & 63] = g[(P_OFF + q + 1) & 63]
+    g[(P_ZERO + q) & 63] = g[(P_ZERO + q + 1) & 63]
+    q = q + 1
+  }
+  g[G_NPEND] = n - 1
+  return 0
+}
+
+fn pend_push(pos: i64, zero: i64) -> i64 {
+  if g[G_NPEND] == 4 {
+    pend_erase(0)
+  }
+  let n = g[G_NPEND]
+  g[(P_POS + n) & 63] = pos
+  g[(P_BK + n) & 63] = g[G_BK]
+  g[(P_BV + n) & 63] = g[G_BV]
+  g[(P_OFF + n) & 63] = g[G_OFF]
+  g[(P_ZERO + n) & 63] = zero
+  g[G_NPEND] = n + 1
+  return 0
+}
+
+# ---- the pass on one block
+
+fn merge_block(fi: i64, bi: i64) -> i64 {
+  g[G_FI] = fi
+  g[G_BI] = bi
+  g[G_NPEND] = 0
+  var changed = 0
+  var k = 0
+  while k < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, k)
+    let op = iop(ii)
+    if op == O_LOAD || (side_effects(op) == 1 && op != O_STORE) {
+      g[G_NPEND] = 0
+      k = k + 1
+    } else if op != O_STORE {
+      k = k + 1
+    } else {
+      # a store that carries a key (lifetime in the full format) is refused
+      if ir::inst_get(ii, ir::IN_NKEYS) > 0 {
+        ir::fail(3)
+      }
+      if ir::inst_get(ii, ir::IN_NOPS) < 2 {
+        ir::fail(3)
+      }
+      let cur_ob = iob(ii)
+      let addr_oi = cur_ob
+      let x_oi = cur_ob + 1
+      base_off(addr_oi)
+      let base_k = g[G_BK]
+      let base_v = g[G_BV]
+      let off = g[G_OFF]
+      let mem = ir::inst_get(ii, ir::IN_MEM_TY)
+      let w = ty_size(mem)
+      if g[G_NPEND] > 0 {
+        let p0k = g[P_BK]
+        let p0v = g[P_BV]
+        if base_k != p0k || base_v != p0v {
+          if base_is_alloca(base_k, base_v) == 0 || base_is_alloca(p0k, p0v) == 0 {
+            g[G_NPEND] = 0
+          }
+        }
+      }
+      let x_cls = op_const_class(x_oi)
+      let x_ty = op_ty(x_oi)
+      var x_op_const = 0
+      if x_cls == 1 {
+        x_op_const = 1
+      }
+      var x_imm = 0
+      if x_op_const == 1 {
+        x_imm = op_int_value(x_oi)
+      }
+      var hit = 0 - 1
+      var j = g[G_NPEND] - 1
+      while j >= 0 {
+        let pk = g[(P_BK + j) & 63]
+        let pv = g[(P_BV + j) & 63]
+        let poff = g[(P_OFF + j) & 63]
+        if pk != base_k || pv != base_v || off + w <= poff || poff + 8 <= off {
+          j = j - 1
+        } else {
+          var part = 0
+          if mem == TY_F32 {
+            if x_ty == TY_F32 || x_ty == TY_F64 {
+              part = 1
+            }
+          } else if mem == TY_I32 || mem == TY_I16 || mem == TY_I8 {
+            if x_ty == TY_I32 || x_cls != 0 {
+              part = 1
+            }
+          }
+          if part == 1 && off >= poff && off + w <= poff + 8 && hit < 0 {
+            hit = j
+          } else {
+            pend_erase(j)
+            hit = 0 - 1
+          }
+          j = j - 1
+        }
+      }
+      if hit >= 0 {
+        let hp = g[(P_POS + hit) & 63]
+        let hii = ir::blk_inst(bi, hp)
+        let hit_ob = iob(hii)
+        let old_oi = hit_ob + 1
+        let old_cls = op_const_class(old_oi)
+        var old_op_const = 0
+        if old_cls == 1 {
+          old_op_const = 1
+        }
+        var old_imm = 0
+        if old_op_const == 1 {
+          old_imm = op_int_value(old_oi)
+        }
+        let hit_off = g[(P_OFF + hit) & 63]
+        let hit_zero = g[(P_ZERO + hit) & 63]
+        let shift = 8 * (off - hit_off)
+        var wmask = 255
+        if w == 2 {
+          wmask = 65535
+        } else if w == 4 {
+          wmask = 4294967295
+        }
+        let mask = wmask << shift
+        let notmask = 0 - 1 - mask
+        # start the insertion cursor at the current store
+        g[G_CUR] = k
+        var x_gen = 0
+        var x_gen_id = 0
+        # float stores: convert the value to its i32 bit pattern first
+        if mem == TY_F32 {
+          if x_ty == TY_F64 {
+            let t = mk_inst(O_FTRUNC, TY_F32)
+            add_copy_op(t, x_oi)
+            x_gen_id = ir::inst_get(t, ir::IN_ID)
+            x_gen = 1
+            let b = mk_inst(O_BITCAST, TY_I32)
+            ir::op_add_ref(b, x_gen_id)
+            x_gen_id = ir::inst_get(b, ir::IN_ID)
+          } else {
+            let b = mk_inst(O_BITCAST, TY_I32)
+            ir::op_add_ref(b, x_gen_id)
+            x_gen_id = ir::inst_get(b, ir::IN_ID)
+          }
+        }
+        # v is a constant (v_const=1) or a value id (v_const=0)
+        var v_const = 0
+        var v_val = 0
+        if x_op_const == 1 && old_op_const == 1 {
+          let vv = (old_imm & notmask) | ((x_imm << shift) & mask)
+          let cid = ir::new_id(fi)
+          v_const = 1
+          v_val = vv
+        } else {
+          if x_op_const == 1 {
+            let vv = (x_imm << shift) & mask
+            let cid = ir::new_id(fi)
+            v_const = 1
+            v_val = vv
+          } else {
+            if w < 4 {
+              var xop = O_ZEXT8
+              if w == 2 {
+                xop = O_ZEXT16
+              }
+              let z = mk_inst(xop, TY_I32)
+              if x_gen == 1 {
+                ir::op_add_ref(z, x_gen_id)
+              } else {
+                add_copy_op(z, x_oi)
+              }
+              x_gen_id = ir::inst_get(z, ir::IN_ID)
+              x_gen = 1
+            }
+            let zv = mk_inst(O_ZEXT, TY_I64)
+            if x_gen == 1 {
+              ir::op_add_ref(zv, x_gen_id)
+            } else {
+              add_copy_op(zv, x_oi)
+            }
+            x_gen_id = ir::inst_get(zv, ir::IN_ID)
+            x_gen = 1
+            v_const = 0
+            v_val = x_gen_id
+            if shift != 0 {
+              let cid = ir::new_id(fi)
+              let sh = mk_inst(O_SHL, TY_I64)
+              ir::op_add_ref(sh, v_val)
+              add_num_v(sh, shift)
+              v_val = ir::inst_get(sh, ir::IN_ID)
+            }
+          }
+          if old_op_const == 0 {
+            let andcond = (0 - 1 - hit_zero) & mask
+            if andcond != 0 {
+              let cid = ir::new_id(fi)
+              let an = mk_inst(O_AND, TY_I64)
+              add_copy_op(an, old_oi)
+              add_num_v(an, notmask)
+              let anid = ir::inst_get(an, ir::IN_ID)
+              let ori = mk_inst(O_OR, TY_I64)
+              ir::op_add_ref(ori, anid)
+              if v_const == 1 {
+                add_num_v(ori, v_val)
+              } else {
+                ir::op_add_ref(ori, v_val)
+              }
+              v_const = 0
+              v_val = ir::inst_get(ori, ir::IN_ID)
+            } else {
+              let ori = mk_inst(O_OR, TY_I64)
+              add_copy_op(ori, old_oi)
+              if v_const == 1 {
+                add_num_v(ori, v_val)
+              } else {
+                ir::op_add_ref(ori, v_val)
+              }
+              v_const = 0
+              v_val = ir::inst_get(ori, ir::IN_ID)
+            }
+          } else {
+            let extra = old_imm & notmask
+            if extra != 0 {
+              let cid = ir::new_id(fi)
+              let ori = mk_inst(O_OR, TY_I64)
+              if v_const == 1 {
+                add_num_v(ori, v_val)
+              } else {
+                ir::op_add_ref(ori, v_val)
+              }
+              add_num_v(ori, extra)
+              v_const = 0
+              v_val = ir::inst_get(ori, ir::IN_ID)
+            }
+          }
+        }
+        let newpos = g[G_CUR]
+        # the new store uses the hit store's address operand and the new value
+        copy_op(cur_ob + 0, hit_ob + 0)
+        if v_const == 1 {
+          set_num_op(cur_ob + 1, v_val)
+        } else {
+          set_ref_op(cur_ob + 1, v_val)
+        }
+        let new_ii = ir::blk_inst(bi, newpos)
+        ir::inst_set(new_ii, ir::IN_MEM_TY, TY_I64)
+        ir::inst_set(new_ii, ir::IN_TBAA, 0)
+        let hnow = ir::blk_inst(bi, hp)
+        ir::kill_inst(hnow)
+        g[(P_POS + hit) & 63] = newpos
+        var x_still_const = 0
+        if x_op_const == 1 && mem != TY_F32 {
+          x_still_const = 1
+        }
+        var nz = hit_zero & notmask
+        if x_still_const == 1 {
+          let xs = x_imm << shift
+          nz = nz | (mask & (0 - 1 - xs))
+        }
+        g[(P_ZERO + hit) & 63] = nz
+        refresh_block(bi)
+        changed = 1
+        k = newpos + 1
+      } else {
+        if mem == TY_I64 && x_ty == TY_I64 {
+          var zero = 0
+          if x_op_const == 1 {
+            zero = 0 - 1 - x_imm
+          }
+          pend_push(k, zero)
+        }
+        k = k + 1
+      }
+    }
+  }
+  return changed
+}
+
+fn merge_fn(fi: i64) -> i64 {
+  map_clear()
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    refresh_block(bi)
+    b = b + 1
+  }
+  b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    merge_block(fi, bi)
+    b = b + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    merge_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

@@ -1,5 +1,15 @@
 # Pass problems found while wiring `-O1`
 
+## Disabled pass: `ccfn-hoist_loop_invariants` needs full-format facts
+
+The port reads the full-format memory/alias summary, callee attributes and
+block facts. The driver supplies only `meta.rux` module/global/string lines
+with plain lowering IR, so absent facts default to "readonly call" and
+"nothing written". The pass then hoists calls and loads out of loops, which
+miscompiled `rux/ccdriver/tests/interp` (`parse_args` hoisted `parse_expr` and
+loads out of its loop). The pass is omitted from `opt_passes` in
+`ftlc-rux.sh` until those full-format facts are available to the driver.
+
 Inputs here are compiled by `rux/ccdriver/ftlc-rux.sh FILE.c -o OUT -O1`;
 expected exit status is the `-O0`/FTLC result unless noted. All ported passes
 are now in the `-O1` list.

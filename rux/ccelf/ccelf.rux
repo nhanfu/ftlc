@@ -1,0 +1,2533 @@
+# rux/ccelf/ccelf.rux: a small ELF64 x86-64 linker for object files of the Rux pipeline.
+#
+#   ccelf [-static] [-dynamic-linker PATH] [-o OUT] [-lc] [-lm] OBJ...
+#
+# It reads ELF64 relocatable objects (the output of GNU as on the assembly from
+# rux/ccdriver) and writes an x86-64 Linux executable.  A program with no
+# undefined symbols becomes a static ET_EXEC at 0x400000.  Undefined symbols
+# are bound dynamically through the PLT/GOT, an interpreter and the dynamic
+# tables (stage 2); see README.md for what is not supported.
+
+cap STDIO|FS_READ|FS_WRITE|DIVERGE
+
+const ARGMAX = 65536
+const ARGSLOT = 512
+const NARGMAX = 64
+const OBJMAX = 4194304
+const TXTMAX = 4194304
+const RODMAX = 4194304
+const DATMAX = 4194304
+const NAMEMAX = 2097152
+const OBM = 65536
+const DSTRMAX = 131072
+const NSYMMAX = 8192
+const NRELMAX = 16384
+const NSECMAX = 1024
+const NGOTMAX = 4096
+const NPLTMAX = 1024
+const NDYNMAX = 4096
+const NIELF = 16384
+const CHUNK = 65536
+
+# arenas
+arena argb: u8 slot 0 len ARGMAX
+arena objb: u8 slot 1 len OBJMAX
+arena tb: u8 slot 2 len TXTMAX
+arena rob: u8 slot 3 len RODMAX
+arena dab: u8 slot 4 len DATMAX
+arena names: u8 slot 5 len NAMEMAX
+arena ob: u8 slot 6 len OBM
+arena eb: u8 slot 7 len 512
+arena dstrb: u8 slot 9 len DSTRMAX
+arena symf: i64 slot 10 len 131072
+arena relf: i64 slot 11 len 81920
+arena symmap: i64 slot 12 len 16384
+arena secmap: i64 slot 13 len 2048
+arena argoff: i64 slot 14 len 64
+arena arglen: i64 slot 15 len 64
+arena objoff: i64 slot 16 len 64
+arena objlen: i64 slot 17 len 64
+arena st: i64 slot 18 len 128
+arena gotsym: i64 slot 19 len 4096
+arena pltsym: i64 slot 20 len 1024
+arena dynlist: i64 slot 21 len 4096
+arena dysoff: i64 slot 22 len 4096
+arena drelf: i64 slot 23 len 24576
+arena shoff_a: i64 slot 24 len 64
+arena tmpf: i64 slot 25 len 32
+arena pathb: u8 slot 26 len 4096
+
+# data strings (all literals in one table, addressed by compile-time offsets)
+data tbl {
+  M_USAGE = "ccelf: usage: ccelf [-static] [-dynamic-linker PATH] [-o OUT] [-lc] [-lm] OBJ...\n"
+  M_READ = "ccelf: cannot read input\n"
+  M_WRITE = "ccelf: cannot write output\n"
+  M_BIG = "ccelf: file too big\n"
+  M_BADELF = "ccelf: not an ELF64 x86-64 relocatable object\n"
+  M_BADOBJ = "ccelf: malformed object\n"
+  M_BADREL = "ccelf: unsupported relocation\n"
+  M_UNDEF = "ccelf: undefined symbol "
+  M_DUP = "ccelf: duplicate symbol "
+  M_SPACE = "ccelf: out of space\n"
+  M_NOENTRY = "ccelf: entry symbol _start not found\n"
+  M_TLS = "ccelf: TLS is not supported\n"
+  M_TRUNC = "ccelf: output write failed\n"
+  O_O = "-o"
+  O_STATIC = "-static"
+  O_DL = "-dynamic-linker"
+  O_LC = "-lc"
+  O_LM = "-lm"
+  DEF_OUT = "a.out"
+  DEF_INTERP = "/lib64/ld-linux-x86-64.so.2"
+  S_START = "_start"
+  S_DYNSYM = ".dynsym"
+  S_DYNSTR = ".dynstr"
+  S_HASH = ".hash"
+  S_RELA = ".rela.dyn"
+  S_DYNAMIC = ".dynamic"
+  S_INTERP = ".interp"
+  S_PLT = ".plt"
+  S_GOT = ".got"
+  S_TEXT = ".text"
+  S_RODATA = ".rodata"
+  S_DATA = ".data"
+  S_BSS = ".bss"
+  S_SHSTR = ".shstrtab"
+  S_LIBC = "libc.so.6"
+  S_LIBM = "libm.so.6"
+  S_CCASM = "ccasm 1"
+  S_SECTION = "section "
+  S_BYTES = "bytes "
+  S_SYMBOL = "symbol "
+  S_RELOC = "reloc "
+  S_DOT_TEXT = ".text"
+  S_DOT_DATA = ".data"
+  S_LOCAL = "local"
+  S_GLOBAL = "global"
+  S_PC32 = "pc32"
+  S_ABS64 = "abs64"
+  S_ABS32 = "abs32"
+  DASH_L = "-L"
+  DASH_LIB = "-l"
+  NAMES = "\0.text\0.rodata\0.data\0.bss\0.plt\0.got\0.dynsym\0.dynstr\0.hash\0.rela.dyn\0.dynamic\0.interp\0.shstrtab\0"
+}
+
+# symbol table fields
+const SF_NOFF = 0
+const SF_NLEN = 1
+const SF_KIND = 2
+const SF_OFF = 3
+const SF_SIZE = 4
+const SF_GLOBAL = 5
+const SF_TYPE = 6
+const SF_WEAK = 7
+const SF_USED = 8
+const SF_DYN = 9
+const SF_PLTI = 10
+const SF_GOTI = 11
+const N_SF = 12
+
+# relocation fields
+const RF_KIND = 0
+const RF_OFF = 1
+const RF_TYPE = 2
+const RF_SYM = 3
+const RF_ADD = 4
+const N_RF = 5
+
+# section map fields (per input section index)
+const SC_KIND = 0
+const SC_OFF = 1
+const N_SC = 2
+
+const K_UNDEF = 0
+const K_TEXT = 1
+const K_RO = 2
+const K_DATA = 3
+const K_BSS = 4
+const K_ABS = 5
+
+# x86-64 relocations
+const R_NONE = 0
+const R_64 = 1
+const R_PC32 = 2
+const R_PLT32 = 4
+const R_COPY = 5
+const R_GLOB_DAT = 6
+const R_GOTPCREL = 9
+const R_32 = 10
+const R_32S = 11
+const R_PC64 = 24
+const R_GOTPCRELX = 41
+const R_REX_GOTPCRELX = 42
+
+# ELF constants
+const ELF_BASE = 4194304
+const ELF_PAGE = 4096
+const SHT_PROGBITS = 1
+const SHT_SYMTAB = 2
+const SHT_STRTAB = 3
+const SHT_RELA = 4
+const SHT_HASH = 5
+const SHT_DYNAMIC = 6
+const SHT_NOBITS = 8
+const SHT_DYNSYM = 11
+const SHF_WRITE = 1
+const SHF_ALLOC = 2
+const SHF_EXECINSTR = 4
+
+# state slots
+const ST_NSYM = 0
+const ST_NREL = 1
+const ST_TEXTN = 2
+const ST_RON = 3
+const ST_DATAN = 4
+const ST_BSSN = 5
+const ST_NOBJ = 6
+const ST_OUT_OFF = 7
+const ST_OUT_LEN = 8
+const ST_INTERP_OFF = 9
+const ST_INTERP_LEN = 10
+const ST_STATIC = 11
+const ST_NEEDLIBC = 12
+const ST_NEEDLIBM = 13
+const ST_DYNAMIC = 14
+const ST_ENTRY = 15
+const ST_TEXT_OFF = 16
+const ST_TEXT_ADDR = 17
+const ST_RO_OFF = 18
+const ST_RO_ADDR = 19
+const ST_DATA_OFF = 20
+const ST_DATA_ADDR = 21
+const ST_BSS_ADDR = 22
+const ST_DATA_MEMSZ = 23
+const ST_SHOFF = 24
+const ST_SHSTR_OFF = 25
+const ST_FD = 26
+const ST_OCNT = 27
+const ST_POS = 28
+const ST_ERR = 29
+const ST_NSH = 30
+const ST_NPHDR = 31
+const ST_PLTN = 32
+const ST_GOTN = 33
+const ST_PLT_OFF = 34
+const ST_PLT_ADDR = 35
+const ST_GOT_OFF = 36
+const ST_GOT_ADDR = 37
+const ST_DYNSTR_OFF = 38
+const ST_DYNSTR_ADDR = 39
+const ST_DYNSYM_OFF = 40
+const ST_DYNSYM_ADDR = 41
+const ST_HASH_OFF = 42
+const ST_HASH_ADDR = 43
+const ST_RELA_OFF = 44
+const ST_RELA_ADDR = 45
+const ST_DYNAMIC_OFF = 46
+const ST_DYNAMIC_ADDR = 47
+const ST_INTERP_FOFF = 48
+const ST_INTERP_ADDR = 49
+const ST_RO_END = 50
+const ST_DATA_FILE = 51
+const ST_NDYNSYM = 52
+const ST_DYNSTRN = 53
+const ST_NRELA = 54
+const ST_HASHN = 55
+const ST_DYNENT = 56
+const ST_FILE_END = 57
+const ST_BSS_OFF = 58
+const ST_NPHDR_FIX = 59
+const ST_SHSTRN = 60
+const ST_LIBC_STR = 61
+const ST_LIBM_STR = 62
+const ST_EXEC_END = 63
+const ST_INTERP_SIZE = 64
+
+# section header indices
+const SH_NULL = 0
+const SH_TEXT = 1
+const SH_RODATA = 2
+const SH_DATA = 3
+const SH_BSS = 4
+const SH_PLT = 5
+const SH_GOT = 6
+const SH_DYNSYM = 7
+const SH_DYNSTR = 8
+const SH_HASH = 9
+const SH_RELA = 10
+const SH_DYNAMIC = 11
+const SH_INTERP = 12
+const SH_SHSTRTAB = 13
+const N_SHDR = 14
+
+# ---- small helpers ----
+
+fn tbl_get(i: i64) -> i64 {
+  if 0 <= i && i < len(tbl) {
+    return i64(tbl[i])
+  }
+  return 0
+}
+
+fn ar_get(i: i64) -> i64 {
+  if 0 <= i && i < ARGMAX {
+    return i64(argb[i])
+  }
+  return 0
+}
+
+fn get8(a: arena u8, i: i64) -> i64 {
+  if 0 <= i && i < len(a) {
+    return i64(a[i])
+  }
+  return 0
+}
+
+fn put8(a: arena u8, i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(a) {
+    a[i] = u8(v & 255)
+  }
+  return 0
+}
+
+fn ld16(a: arena u8, off: i64) -> i64 {
+  if 0 <= off && off < len(a) - 1 {
+    return get8(a, off) | (get8(a, off + 1) << 8)
+  }
+  return 0
+}
+
+fn ld32(a: arena u8, off: i64) -> i64 {
+  if 0 <= off && off < len(a) - 3 {
+    return get8(a, off) | (get8(a, off + 1) << 8) | (get8(a, off + 2) << 16) | (get8(a, off + 3) << 24)
+  }
+  return 0
+}
+
+fn ld64(a: arena u8, off: i64) -> i64 {
+  if 0 <= off && off <= len(a) - 8 {
+    return load_le64(a, off)
+  }
+  return 0
+}
+
+fn sym_get(i: i64, f: i64) -> i64 {
+  let k = i * N_SF + f
+  if 0 <= i && i < NSYMMAX && 0 <= f && f < N_SF && 0 <= k && k < len(symf) {
+    return symf[k]
+  }
+  return 0
+}
+
+fn sym_set(i: i64, f: i64, v: i64) -> i64 {
+  let k = i * N_SF + f
+  if 0 <= i && i < NSYMMAX && 0 <= f && f < N_SF && 0 <= k && k < len(symf) {
+    symf[k] = v
+    return 0
+  }
+  die_t(0, 0, 4)
+  return 0
+}
+
+fn rel_get(i: i64, f: i64) -> i64 {
+  let k = i * N_RF + f
+  if 0 <= i && i < NRELMAX && 0 <= f && f < N_RF && 0 <= k && k < len(relf) {
+    return relf[k]
+  }
+  return 0
+}
+
+fn rel_set(i: i64, f: i64, v: i64) -> i64 {
+  let k = i * N_RF + f
+  if 0 <= i && i < NRELMAX && 0 <= f && f < N_RF && 0 <= k && k < len(relf) {
+    relf[k] = v
+    return 0
+  }
+  die_t(0, 0, 4)
+  return 0
+}
+
+fn sec_get(i: i64, f: i64) -> i64 {
+  let k = i * N_SC + f
+  if 0 <= i && i < NSECMAX && 0 <= f && f < N_SC && 0 <= k && k < len(secmap) {
+    return secmap[k]
+  }
+  return 0
+}
+
+fn sec_set(i: i64, f: i64, v: i64) -> i64 {
+  let k = i * N_SC + f
+  if 0 <= i && i < NSECMAX && 0 <= f && f < N_SC && 0 <= k && k < len(secmap) {
+    secmap[k] = v
+    return 0
+  }
+  die_t(0, 0, 4)
+  return 0
+}
+
+fn sm_get(i: i64) -> i64 {
+  if 0 <= i && i < len(symmap) {
+    return symmap[i]
+  }
+  return 0
+}
+
+fn sm_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(symmap) {
+    symmap[i] = v
+    return 0
+  }
+  die_t(0, 0, 4)
+  return 0
+}
+
+fn ag_get(i: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    return argoff[i]
+  }
+  return 0
+}
+
+fn al_get(i: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    return arglen[i]
+  }
+  return 0
+}
+
+fn ag_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    argoff[i] = v
+  }
+  return 0
+}
+
+fn al_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    arglen[i] = v
+  }
+  return 0
+}
+
+fn oo_get(i: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    return objoff[i]
+  }
+  return 0
+}
+
+fn ol_get(i: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    return objlen[i]
+  }
+  return 0
+}
+
+fn oo_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    objoff[i] = v
+  }
+  return 0
+}
+
+fn ol_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 64 {
+    objlen[i] = v
+  }
+  return 0
+}
+
+fn dl_get(i: i64) -> i64 {
+  if 0 <= i && i < len(dynlist) {
+    return dynlist[i]
+  }
+  return 0
+}
+
+fn dl_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(dynlist) {
+    dynlist[i] = v
+  }
+  return 0
+}
+
+fn dy_get(i: i64) -> i64 {
+  if 0 <= i && i < len(dysoff) {
+    return dysoff[i]
+  }
+  return 0
+}
+
+fn dy_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(dysoff) {
+    dysoff[i] = v
+  }
+  return 0
+}
+
+fn gt_get(i: i64) -> i64 {
+  if 0 <= i && i < len(gotsym) {
+    return gotsym[i]
+  }
+  return 0
+}
+
+fn gt_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(gotsym) {
+    gotsym[i] = v
+  }
+  return 0
+}
+
+fn pt_get(i: i64) -> i64 {
+  if 0 <= i && i < len(pltsym) {
+    return pltsym[i]
+  }
+  return 0
+}
+
+fn pt_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(pltsym) {
+    pltsym[i] = v
+  }
+  return 0
+}
+
+fn wchar(c: i64) -> i64 {
+  eb[0] = u8(c & 255)
+  let r = sys_write(2, eb, 0, 1)
+  return 0
+}
+
+fn die_bytes(off: i64, n: i64, code: i64) -> i64 {
+  var i = 0
+  while i < n {
+    wchar(tbl_get(off + i))
+    i += 1
+  }
+  sys_exit(code)
+  return 0
+}
+
+fn die_t(off: i64, n: i64, code: i64) -> i64 {
+  die_bytes(off, n, code)
+  return 0
+}
+
+fn die_name(sy: i64, code: i64) -> i64 {
+  die_bytes("M_UNDEF.off", "M_UNDEF.len", code)
+  var i = 0
+  let noff = sym_get(sy, SF_NOFF)
+  let nlen = sym_get(sy, SF_NLEN)
+  while i < nlen {
+    wchar(get8(names, noff + i))
+    i += 1
+  }
+  wchar(10)
+  sys_exit(code)
+  return 0
+}
+
+fn alloc_bytes_ok(n: i64, max: i64) -> i64 {
+  if 0 <= n && n <= max {
+    return 1
+  }
+  return 0
+}
+
+# copy bytes from objb at src into a kind buffer at dst
+fn copy_obj_to(kind: i64, dst: i64, src: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    let b = get8(objb, src + i)
+    if kind == K_TEXT {
+      put8(mut tb, dst + i, b)
+    } else if kind == K_RO {
+      put8(mut rob, dst + i, b)
+    } else if kind == K_DATA {
+      put8(mut dab, dst + i, b)
+    }
+    i += 1
+  }
+  return 0
+}
+
+# name of a symbol equals data string at doff dn
+fn sym_name_eq(sy: i64, doff: i64, dn: i64) -> i64 {
+  if sym_get(sy, SF_NLEN) != dn {
+    return 0
+  }
+  var i = 0
+  let noff = sym_get(sy, SF_NOFF)
+  while i < dn {
+    if get8(names, noff + i) != tbl_get(doff + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# compare argument bytes with a data string
+fn arg_eq(off: i64, n: i64, doff: i64, dn: i64) -> i64 {
+  if n != dn {
+    return 0
+  }
+  var i = 0
+  while i < dn {
+    if ar_get(off + i) != tbl_get(doff + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn starts_with(off: i64, n: i64, doff: i64, dn: i64) -> i64 {
+  if n < dn {
+    return 0
+  }
+  var i = 0
+  while i < dn {
+    if ar_get(off + i) != tbl_get(doff + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn copy_data_to_argb(doff: i64, dn: i64, dst: i64) -> i64 {
+  var i = 0
+  while i < dn {
+    put8(mut argb, dst + i, tbl_get(doff + i))
+    i += 1
+  }
+  return 0
+}
+
+fn arg_copy(src: i64, n: i64, dst: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put8(mut argb, dst + i, ar_get(src + i))
+    i += 1
+  }
+  return 0
+}
+
+fn path_from_arg(poff: i64, plen: i64) -> i64 {
+  if 0 <= poff {
+    if 0 <= plen {
+      if poff + plen <= len(argb) {
+        if plen <= len(pathb) {
+          var i = 0
+          while i < plen {
+            put8(mut pathb, i, ar_get(poff + i))
+            i += 1
+          }
+          return plen
+        }
+      }
+    }
+  }
+  return 0 - 1
+}
+
+# ---- ELF input ----
+
+# read path at argb[poff..poff+plen) into objb; returns length or -1
+fn read_input(poff: i64, plen: i64) -> i64 {
+  let pn = path_from_arg(poff, plen)
+  if 0 < pn && pn <= len(pathb) {
+    let fd = sys_open_at(-100, pathb, 0, pn, 0, 0)
+    if fd < 0 {
+      return 0 - 1
+    }
+    var pos = 0
+    var more = 1
+    while more == 1 {
+      if 0 <= pos && pos <= len(objb) - CHUNK {
+        let got = sys_read(fd, objb, pos, CHUNK)
+        if got < 0 || got > CHUNK {
+          sys_close(fd)
+          return 0 - 1
+        }
+        if got == 0 {
+          more = 0
+        } else {
+          pos += got
+        }
+      } else {
+        let extra = sys_read(fd, objb, 0, 1)
+        sys_close(fd)
+        if extra == 0 {
+          return pos
+        }
+        return 0 - 2
+      }
+    }
+    sys_close(fd)
+    return pos
+  }
+  return 0 - 1
+}
+
+fn align_up(v: i64, a: i64) -> i64 {
+  if a <= 1 {
+    return v
+  }
+  if a > 65536 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  let d = v % a
+  if d == 0 {
+    return v
+  }
+  return v + (a - d)
+}
+
+fn kind_len(kind: i64) -> i64 {
+  if kind == K_TEXT {
+    return st[ST_TEXTN]
+  }
+  if kind == K_RO {
+    return st[ST_RON]
+  }
+  if kind == K_DATA {
+    return st[ST_DATAN]
+  }
+  return st[ST_BSSN]
+}
+
+fn set_kind_len(kind: i64, v: i64) -> i64 {
+  if kind == K_TEXT {
+    st[ST_TEXTN] = v
+  } else if kind == K_RO {
+    st[ST_RON] = v
+  } else if kind == K_DATA {
+    st[ST_DATAN] = v
+  } else {
+    st[ST_BSSN] = v
+  }
+  return 0
+}
+
+fn kind_max(kind: i64) -> i64 {
+  if kind == K_TEXT {
+    return TXTMAX
+  }
+  if kind == K_RO {
+    return RODMAX
+  }
+  if kind == K_DATA {
+    return DATMAX
+  }
+  return 1073741824
+}
+
+# append one input section to the output kind buffers
+fn place_section(kind: i64, src_off: i64, size: i64, align: i64) -> i64 {
+  let cur = kind_len(kind)
+  var at = align_up(cur, align)
+  if at < 0 || size < 0 || at > kind_max(kind) - size {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  if kind != K_BSS && size > 0 {
+    if src_off < 0 || src_off > OBJMAX - size {
+      die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+    }
+    copy_obj_to(kind, at, src_off, size)
+  }
+  set_kind_len(kind, at + size)
+  return at
+}
+
+# create a new symbol record and return its index
+fn sym_new_tmp() -> i64 {
+  let idx = st[ST_NSYM]
+  if idx >= NSYMMAX {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  st[ST_NSYM] = idx + 1
+  sym_set(idx, SF_NOFF, tmpf[0])
+  sym_set(idx, SF_NLEN, tmpf[1])
+  sym_set(idx, SF_KIND, tmpf[2])
+  sym_set(idx, SF_OFF, tmpf[3])
+  sym_set(idx, SF_SIZE, tmpf[4])
+  sym_set(idx, SF_GLOBAL, tmpf[5])
+  sym_set(idx, SF_TYPE, tmpf[6])
+  sym_set(idx, SF_WEAK, tmpf[7])
+  sym_set(idx, SF_USED, 0)
+  sym_set(idx, SF_DYN, 0)
+  sym_set(idx, SF_PLTI, 0 - 1)
+  sym_set(idx, SF_GOTI, 0 - 1)
+  return idx
+}
+
+fn sym_make4(noff: i64, nlen: i64, kind: i64, off: i64) -> i64 {
+  tmpf[0] = noff
+  tmpf[1] = nlen
+  tmpf[2] = kind
+  tmpf[3] = off
+  return 0
+}
+
+fn sym_make4b(size: i64, glob: i64, typ: i64, weak: i64) -> i64 {
+  tmpf[4] = size
+  tmpf[5] = glob
+  tmpf[6] = typ
+  tmpf[7] = weak
+  return sym_new_tmp()
+}
+
+fn find_global(noff: i64, nlen: i64) -> i64 {
+  var i = 0
+  let n = st[ST_NSYM]
+  while i < n {
+    if sym_get(i, SF_GLOBAL) == 1 && sym_get(i, SF_NLEN) == nlen {
+      var k = 0
+      var same = 1
+      let o = sym_get(i, SF_NOFF)
+      while k < nlen {
+        if get8(names, o + k) != get8(names, noff + k) {
+          same = 0
+        }
+        k += 1
+      }
+      if same == 1 {
+        return i
+      }
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+# read a NUL terminated string from objb at off; copy into names at nstart; return length or -1
+fn copy_obj_name(off: i64, limit: i64, nstart: i64) -> i64 {
+  var i = 0
+  while i < limit {
+    let c = get8(objb, off + i)
+    if c == 0 {
+      return i
+    }
+    if nstart < 0 || nstart + i >= NAMEMAX {
+      die_t("M_SPACE.off", "M_SPACE.len", 4)
+    }
+    put8(mut names, nstart + i, c)
+    i += 1
+  }
+  return 0 - 1
+}
+
+# place alloc sections of current object, filling secmap
+fn place_object_sections(shoff: i64, shent: i64, shnum: i64) -> i64 {
+  var i = 0
+  while i < shnum {
+    sec_set(i, SC_KIND, 0)
+    sec_set(i, SC_OFF, 0)
+    i += 1
+  }
+  i = 1
+  while i < shnum {
+    let p = shoff + i * shent
+    if p < 0 || p > OBJMAX - 64 {
+      die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+    }
+    let sht = ld32(objb, p + 4)
+    let flags = ld64(objb, p + 8)
+    let soff = ld64(objb, p + 24)
+    let ssize = ld64(objb, p + 32)
+    let salign = ld64(objb, p + 48)
+    if (flags & SHF_ALLOC) != 0 && ssize > 0 {
+      var kind = K_RO
+      if (flags & SHF_EXECINSTR) != 0 {
+        kind = K_TEXT
+      } else if (flags & SHF_WRITE) != 0 {
+        if sht == SHT_NOBITS {
+          kind = K_BSS
+        } else {
+          kind = K_DATA
+        }
+      } else if sht == SHT_NOBITS {
+        kind = K_BSS
+      }
+      let al = align_up(salign, 1)
+      let at = place_section(kind, soff, ssize, al)
+      sec_set(i, SC_KIND, kind)
+      sec_set(i, SC_OFF, at)
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn find_symtab(shoff: i64, shent: i64, shnum: i64) -> i64 {
+  var i = 1
+  while i < shnum {
+    let p = shoff + i * shent
+    if p >= 0 && p <= OBJMAX - 64 {
+      if ld32(objb, p + 4) == SHT_SYMTAB {
+        return i
+      }
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+fn parse_symbols(shoff: i64, shent: i64, shnum: i64, symsec: i64) -> i64 {
+  let sp = shoff + symsec * shent
+  let ssize = ld64(objb, sp + 32)
+  let soff = ld64(objb, sp + 24)
+  let link = ld32(objb, sp + 40)
+  let stp = shoff + link * shent
+  let str_off = ld64(objb, stp + 24)
+  let str_size = ld64(objb, stp + 32)
+  let count = ssize / 24
+  if count > 8000 {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  var i = 0
+  while i < count {
+    let base = soff + i * 24
+    if base < 0 || base > OBJMAX - 24 {
+      die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+    }
+    let nm = ld32(objb, base + 0)
+    let info = get8(objb, base + 4)
+    let shndx = ld16(objb, base + 6)
+    let value = ld64(objb, base + 8)
+    let size = ld64(objb, base + 16)
+    if i == 0 {
+      sm_set(0, 0)
+      i += 1
+    } else {
+      var nlen = 0
+      if nm > 0 && nm < str_size {
+        var lim = str_size - nm
+        if lim > 4096 {
+          lim = 4096
+        }
+        let ns = st[ST_NSYM]
+        # store name temporarily at names end, then pass its offset
+        let nstart = names_used()
+        let got = copy_obj_name(str_off + nm, lim, nstart)
+        if got < 0 {
+          die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+        }
+        nlen = got
+        names_used_set(nstart + nlen)
+      }
+      let noff = names_used() - nlen
+      let bind = info >> 4
+      let typ = info & 15
+      var glob = 0
+      var weak = 0
+      if bind == 1 {
+        glob = 1
+      } else if bind == 2 {
+        glob = 1
+        weak = 1
+      }
+      var kind = K_UNDEF
+      var off = 0
+      if shndx == 0 {
+        kind = K_UNDEF
+      } else if shndx == 65521 {
+        kind = K_ABS
+        off = value
+      } else if shndx == 65522 {
+        kind = K_BSS
+        let cur = align_up(st[ST_BSSN], value)
+        if cur + size > kind_max(K_BSS) {
+          die_t("M_SPACE.off", "M_SPACE.len", 4)
+        }
+        off = cur
+        st[ST_BSSN] = cur + size
+      } else if shndx < shnum && sec_get(shndx, SC_KIND) != 0 {
+        kind = sec_get(shndx, SC_KIND)
+        off = sec_get(shndx, SC_OFF) + value
+      } else {
+        kind = K_UNDEF
+      }
+      var idx = 0 - 1
+      if glob == 1 && nlen > 0 && typ != 3 {
+        idx = find_global(noff, nlen)
+        if idx >= 0 && kind != K_UNDEF {
+          let oldk = sym_get(idx, SF_KIND)
+          if oldk == K_UNDEF {
+            sym_set(idx, SF_KIND, kind)
+            sym_set(idx, SF_OFF, off)
+            sym_set(idx, SF_SIZE, size)
+            if typ != 0 {
+              sym_set(idx, SF_TYPE, typ)
+            }
+            if weak == 0 {
+              sym_set(idx, SF_WEAK, 0)
+            }
+          } else if oldk != K_UNDEF {
+            let oldweak = sym_get(idx, SF_WEAK)
+            if oldweak == 1 && weak == 0 {
+              sym_set(idx, SF_KIND, kind)
+              sym_set(idx, SF_OFF, off)
+              sym_set(idx, SF_SIZE, size)
+              sym_set(idx, SF_TYPE, typ)
+              sym_set(idx, SF_WEAK, 0)
+            } else if oldweak == 0 && weak == 0 {
+              die_bytes("M_DUP.off", "M_DUP.len", 1)
+              var j = 0
+              while j < nlen {
+                wchar(get8(names, noff + j))
+                j += 1
+              }
+              wchar(10)
+              sys_exit(1)
+            }
+          }
+        }
+      }
+      if idx < 0 {
+        sym_make4(noff, nlen, kind, off)
+        idx = sym_make4b(size, glob, typ, weak)
+      } else if kind == K_UNDEF && glob == 0 {
+        sym_make4(noff, nlen, kind, off)
+        idx = sym_make4b(size, glob, typ, weak)
+      }
+      sm_set(i, idx)
+      i += 1
+    }
+  }
+  return 0
+}
+
+# names arena used length is kept in symf? use state extra slot via st[ST_SHSTRN]? no; dedicate st[ST_ERR] temp? use separate
+# We keep the names used count in st[ST_NSH] until layout (not used before).
+fn names_used() -> i64 {
+  return st[ST_NSH]
+}
+
+fn names_used_set(v: i64) -> i64 {
+  st[ST_NSH] = v
+  return 0
+}
+
+fn parse_relocs(shoff: i64, shent: i64, shnum: i64) -> i64 {
+  var i = 1
+  while i < shnum {
+    let p = shoff + i * shent
+    if p >= 0 && p <= OBJMAX - 64 && ld32(objb, p + 4) == SHT_RELA {
+      let roff = ld64(objb, p + 24)
+      let rsz = ld64(objb, p + 32)
+      let target = ld32(objb, p + 44)
+      var kind = 0
+      var base = 0
+      if target < shnum {
+        kind = sec_get(target, SC_KIND)
+        base = sec_get(target, SC_OFF)
+      }
+      let cnt = rsz / 24
+      var k = 0
+      while k < cnt {
+        let ep = roff + k * 24
+        if ep < 0 || ep > OBJMAX - 24 {
+          die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+        }
+        let r_offset = ld64(objb, ep + 0)
+        let r_info = ld64(objb, ep + 8)
+        let r_add = ld64(objb, ep + 16)
+        let symi = r_info >> 32
+        let rtype = r_info & 4294967295
+        if rtype != 0 && kind != 0 {
+          if symi < 0 || symi > 8000 {
+            die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+          }
+          let gs = sm_get(symi)
+          let n = st[ST_NREL]
+          if n >= NRELMAX {
+            die_t("M_SPACE.off", "M_SPACE.len", 4)
+          }
+          if rtype == 14 || rtype == 15 || rtype == 16 || rtype == 17 || rtype == 18 || rtype == 19 || rtype == 20 || rtype == 21 || rtype == 22 || rtype == 23 {
+            die_t("M_TLS.off", "M_TLS.len", 3)
+          }
+          rel_set(n, RF_KIND, kind)
+          rel_set(n, RF_OFF, base + r_offset)
+          rel_set(n, RF_TYPE, rtype)
+          rel_set(n, RF_SYM, gs)
+          rel_set(n, RF_ADD, r_add)
+          st[ST_NREL] = n + 1
+        }
+        k += 1
+      }
+    }
+    i += 1
+  }
+  return 0
+}
+
+
+fn line_eq(ls: i64, le: i64, doff: i64, dn: i64) -> i64 {
+  if le - ls != dn {
+    return 0
+  }
+  var i = 0
+  while i < dn {
+    if get8(objb, ls + i) != tbl_get(doff + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn find_sp(pos: i64, le: i64) -> i64 {
+  var p = pos
+  while p < le && get8(objb, p) != 32 {
+    p += 1
+  }
+  return p
+}
+
+fn tok_eq(ts: i64, te: i64, doff: i64, dn: i64) -> i64 {
+  if te - ts != dn {
+    return 0
+  }
+  var i = 0
+  while i < dn {
+    if get8(objb, ts + i) != tbl_get(doff + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn parse_dec(ts: i64, te: i64) -> i64 {
+  if ts >= te {
+    return 0 - 9223372036854775807
+  }
+  var p = ts
+  var neg = 0
+  if get8(objb, p) == 45 {
+    neg = 1
+    p += 1
+  }
+  if p >= te {
+    return 0 - 9223372036854775807
+  }
+  var v = 0
+  while p < te {
+    let c = get8(objb, p)
+    if c < 48 || c > 57 {
+      return 0 - 9223372036854775807
+    }
+    v = v * 10 + (c - 48)
+    p += 1
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+fn hex_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 0 - 1
+}
+
+fn ccasm_name_copy(src: i64, nlen: i64) -> i64 {
+  let ns = names_used()
+  if ns < 0 || nlen < 0 || ns + nlen > NAMEMAX {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  var i = 0
+  while i < nlen {
+    put8(mut names, ns + i, get8(objb, src + i))
+    i += 1
+  }
+  names_used_set(ns + nlen)
+  return ns
+}
+
+fn ccasm_find_name(noff: i64, nlen: i64) -> i64 {
+  var i = 0
+  let n = st[ST_NSYM]
+  while i < n {
+    if sym_get(i, SF_NLEN) == nlen {
+      var k = 0
+      var same = 1
+      let o = sym_get(i, SF_NOFF)
+      while k < nlen {
+        if get8(names, o + k) != get8(names, noff + k) {
+          same = 0
+        }
+        k += 1
+      }
+      if same == 1 {
+        return i
+      }
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+fn ccasm_find_defined_name(noff: i64, nlen: i64) -> i64 {
+  var i = 0
+  let n = st[ST_NSYM]
+  while i < n {
+    if sym_get(i, SF_NLEN) == nlen && sym_get(i, SF_KIND) != K_UNDEF {
+      var k = 0
+      var same = 1
+      let o = sym_get(i, SF_NOFF)
+      while k < nlen {
+        if get8(names, o + k) != get8(names, noff + k) {
+          same = 0
+        }
+        k += 1
+      }
+      if same == 1 {
+        return i
+      }
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+fn ccasm_symbol(ls: i64, le: i64) -> i64 {
+  var p = ls + 7
+  let ne = find_sp(p, le)
+  let nm_s = p
+  let nm_l = ne - nm_s
+  if nm_l <= 0 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = ne + 1
+  let se = find_sp(p, le)
+  var kind = 0
+  if tok_eq(p, se, "S_DOT_TEXT.off", "S_DOT_TEXT.len") == 1 {
+    kind = K_TEXT
+  } else if tok_eq(p, se, "S_DOT_DATA.off", "S_DOT_DATA.len") == 1 {
+    kind = K_DATA
+  } else {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = se + 1
+  let oe = find_sp(p, le)
+  let off = parse_dec(p, oe)
+  if off < 0 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = oe + 1
+  var glob = 0
+  if tok_eq(p, le, "S_GLOBAL.off", "S_GLOBAL.len") == 1 {
+    glob = 1
+  } else if tok_eq(p, le, "S_LOCAL.off", "S_LOCAL.len") != 1 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  let base = sec_get(kind, SC_OFF)
+  let noff = ccasm_name_copy(nm_s, nm_l)
+  var idx = 0 - 1
+  if glob == 1 {
+    idx = ccasm_find_name(noff, nm_l)
+    if idx >= 0 && sym_get(idx, SF_KIND) != K_UNDEF {
+      die_t("M_DUP.off", "M_DUP.len", 1)
+    }
+    if idx >= 0 {
+      sym_set(idx, SF_KIND, kind)
+      sym_set(idx, SF_OFF, base + off)
+      sym_set(idx, SF_GLOBAL, 1)
+    }
+  }
+  if idx < 0 {
+    sym_make4(noff, nm_l, kind, base + off)
+    idx = sym_make4b(0, glob, 0, 0)
+  }
+  return idx
+}
+
+fn ccasm_reloc(ls: i64, le: i64) -> i64 {
+  var p = ls + 6
+  let se = find_sp(p, le)
+  var kind = 0
+  if tok_eq(p, se, "S_DOT_TEXT.off", "S_DOT_TEXT.len") == 1 {
+    kind = K_TEXT
+  } else if tok_eq(p, se, "S_DOT_DATA.off", "S_DOT_DATA.len") == 1 {
+    kind = K_DATA
+  } else {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = se + 1
+  let oe = find_sp(p, le)
+  let off = parse_dec(p, oe)
+  if off < 0 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = oe + 1
+  let ne = find_sp(p, le)
+  let nm_s = p
+  let nm_l = ne - nm_s
+  if nm_l <= 0 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = ne + 1
+  let ke = find_sp(p, le)
+  var rtype = 0
+  var add = 0
+  if tok_eq(p, ke, "S_PC32.off", "S_PC32.len") == 1 {
+    rtype = R_PC32
+    # ccasm pc32 formula is S + addend - (P + 4); our PC32 formula is S + A - P
+    add = 0 - 4
+  } else if tok_eq(p, ke, "S_ABS64.off", "S_ABS64.len") == 1 {
+    rtype = R_64
+  } else if tok_eq(p, ke, "S_ABS32.off", "S_ABS32.len") == 1 {
+    rtype = R_32
+  } else {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  p = ke + 1
+  let ae = find_sp(p, le)
+  var a = parse_dec(p, ae)
+  if a == 0 - 9223372036854775807 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  if rtype == R_PC32 {
+    add = a - 4
+  } else {
+    add = a
+  }
+  let target = sec_get(kind, SC_OFF) + off
+  # a rel32 right after call/jmp is a function reference (PLT), others data
+  if rtype == R_PC32 && kind == K_TEXT && off > 0 {
+    let b = get8(tb, target - 1)
+    if b == 232 || b == 233 {
+      rtype = R_PLT32
+    }
+  }
+  let noff = ccasm_name_copy(nm_s, nm_l)
+  var sy = ccasm_find_name(noff, nm_l)
+  if sy < 0 {
+    sym_make4(noff, nm_l, K_UNDEF, 0)
+    sy = sym_make4b(0, 1, 0, 0)
+  }
+  let n = st[ST_NREL]
+  if n >= NRELMAX {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  rel_set(n, RF_KIND, kind)
+  rel_set(n, RF_OFF, target)
+  rel_set(n, RF_TYPE, rtype)
+  rel_set(n, RF_SYM, sy)
+  rel_set(n, RF_ADD, add)
+  st[ST_NREL] = n + 1
+  return 0
+}
+
+fn parse_ccasm(n: i64) -> i64 {
+  var p = 0
+  var line_no = 0
+  var pend_kind = 0
+  var pend_base = 0
+  while p < n {
+    var le = p
+    while le < n && get8(objb, le) != 10 {
+      le += 1
+    }
+    if line_no == 0 {
+      if line_eq(p, le, "S_CCASM.off", "S_CCASM.len") != 1 {
+        die_t("M_BADELF.off", "M_BADELF.len", 1)
+      }
+    } else if le - p >= 8 && tok_eq(p, p + 8, "S_SECTION.off", "S_SECTION.len") == 1 {
+      let st_pos = p + 8
+      let se = find_sp(st_pos, le)
+      var kind = 0
+      if tok_eq(st_pos, se, "S_DOT_TEXT.off", "S_DOT_TEXT.len") == 1 {
+        kind = K_TEXT
+      } else if tok_eq(st_pos, se, "S_DOT_DATA.off", "S_DOT_DATA.len") == 1 {
+        kind = K_DATA
+      } else {
+        die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+      }
+      let size = parse_dec(se + 1, le)
+      if size < 0 {
+        die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+      }
+      let at = align_up(kind_len(kind), 1)
+      if at < 0 || at > kind_max(kind) - size {
+        die_t("M_SPACE.off", "M_SPACE.len", 4)
+      }
+      set_kind_len(kind, at + size)
+      pend_kind = kind
+      pend_base = at
+      sec_set(kind, SC_OFF, at)
+    } else if le - p >= 6 && tok_eq(p, p + 6, "S_BYTES.off", "S_BYTES.len") == 1 {
+      # decode 2*size hex digits
+      let size = kind_len(pend_kind) - pend_base
+      var i = 0
+      let hx = p + 6
+      while i < size {
+        if hx + 2 * i + 1 >= le {
+          die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+        }
+        let hi = hex_digit(get8(objb, hx + 2 * i))
+        let lo = hex_digit(get8(objb, hx + 2 * i + 1))
+        if hi < 0 || lo < 0 {
+          die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+        }
+        let v = (hi << 4) | lo
+        if pend_kind == K_TEXT {
+          put8(mut tb, pend_base + i, v)
+        } else {
+          put8(mut dab, pend_base + i, v)
+        }
+        i += 1
+      }
+    } else if le - p >= 7 && tok_eq(p, p + 7, "S_SYMBOL.off", "S_SYMBOL.len") == 1 {
+      let _r = ccasm_symbol(p, le)
+    } else if le - p >= 6 && tok_eq(p, p + 6, "S_RELOC.off", "S_RELOC.len") == 1 {
+      let _r = ccasm_reloc(p, le)
+    } else if le > p {
+      die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+    }
+    p = le + 1
+    line_no += 1
+  }
+  return 0
+}
+
+fn parse_object(off: i64, n: i64) -> i64 {
+  if n < 64 {
+    die_t("M_BADELF.off", "M_BADELF.len", 1)
+    return 0
+  }
+  if get8(objb, 0) != 127 || get8(objb, 1) != 69 || get8(objb, 2) != 76 || get8(objb, 3) != 70 {
+    die_t("M_BADELF.off", "M_BADELF.len", 1)
+  }
+  if get8(objb, 4) != 2 || get8(objb, 5) != 1 {
+    die_t("M_BADELF.off", "M_BADELF.len", 1)
+  }
+  if ld16(objb, 16) != 1 || ld16(objb, 18) != 62 {
+    die_t("M_BADELF.off", "M_BADELF.len", 3)
+  }
+  let shoff = ld64(objb, 40)
+  let shent = ld16(objb, 58)
+  let shnum = ld16(objb, 60)
+  if shent != 64 || shnum < 1 || shnum > NSECMAX {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  if shoff < 0 || shoff > OBJMAX - shnum * 64 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  place_object_sections(shoff, shent, shnum)
+  let symsec = find_symtab(shoff, shent, shnum)
+  if symsec < 0 {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+  }
+  parse_symbols(shoff, shent, shnum, symsec)
+  parse_relocs(shoff, shent, shnum)
+  return 0
+}
+
+# ---- symbol addresses / relocations ----
+
+fn kind_base(kind: i64) -> i64 {
+  if kind == K_TEXT {
+    return st[ST_TEXT_ADDR]
+  }
+  if kind == K_RO {
+    return st[ST_RO_ADDR]
+  }
+  if kind == K_DATA {
+    return st[ST_DATA_ADDR]
+  }
+  if kind == K_BSS {
+    return st[ST_BSS_ADDR]
+  }
+  return 0
+}
+
+fn sym_value(sy: i64) -> i64 {
+  let kind = sym_get(sy, SF_KIND)
+  if kind == K_ABS {
+    return sym_get(sy, SF_OFF)
+  }
+  if kind == K_UNDEF {
+    die_name(sy, 1)
+  }
+  return kind_base(kind) + sym_get(sy, SF_OFF)
+}
+
+fn poke(kind: i64, off: i64, nbytes: i64, v: i64) -> i64 {
+  var i = 0
+  while i < nbytes {
+    let b = (v >> (8 * i)) & 255
+    if kind == K_TEXT {
+      put8(mut tb, off + i, b)
+    } else if kind == K_RO {
+      put8(mut rob, off + i, b)
+    } else if kind == K_DATA {
+      put8(mut dab, off + i, b)
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn apply_relocs() -> i64 {
+  var i = 0
+  let n = st[ST_NREL]
+  while i < n {
+    let kind = rel_get(i, RF_KIND)
+    let off = rel_get(i, RF_OFF)
+    let rtype = rel_get(i, RF_TYPE)
+    let sy = rel_get(i, RF_SYM)
+    let add = rel_get(i, RF_ADD)
+    let field = kind_base(kind) + off
+    let sk = sym_get(sy, SF_KIND)
+    if sk == K_UNDEF {
+      let used = sym_get(sy, SF_USED)
+      if rtype == R_PC32 || rtype == R_PLT32 {
+        if (used & 1) != 0 {
+          let pi = sym_get(sy, SF_PLTI)
+          let sv = st[ST_PLT_ADDR] + pi * 16
+          poke(kind, off, 4, sv + add - field)
+        } else {
+          die_name(sy, 1)
+        }
+      } else if rtype == R_GOTPCREL || rtype == R_GOTPCRELX || rtype == R_REX_GOTPCRELX {
+        let gi = sym_get(sy, SF_GOTI)
+        let gv = st[ST_GOT_ADDR] + gi * 8
+        poke(kind, off, 4, gv + add - field)
+      } else if rtype == R_64 {
+        poke(kind, off, 8, 0)
+      } else {
+        die_bytes("M_BADREL.off", "M_BADREL.len", 3)
+      }
+    } else {
+      let sv = sym_value(sy)
+      if rtype == R_64 {
+        poke(kind, off, 8, sv + add)
+      } else if rtype == R_PC32 || rtype == R_PLT32 {
+        poke(kind, off, 4, sv + add - field)
+      } else if rtype == R_GOTPCREL || rtype == R_GOTPCRELX || rtype == R_REX_GOTPCRELX {
+        let gi = sym_get(sy, SF_GOTI)
+        if gi < 0 {
+          die_bytes("M_BADREL.off", "M_BADREL.len", 3)
+        }
+        let gv = st[ST_GOT_ADDR] + gi * 8
+        poke(kind, off, 4, gv + add - field)
+      } else if rtype == R_32 || rtype == R_32S {
+        poke(kind, off, 4, sv + add)
+      } else if rtype == R_PC64 {
+        poke(kind, off, 8, sv + add - field)
+      } else {
+        die_bytes("M_BADREL.off", "M_BADREL.len", 3)
+      }
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn find_entry() -> i64 {
+  var i = 0
+  let n = st[ST_NSYM]
+  while i < n {
+    if sym_get(i, SF_KIND) != K_UNDEF && sym_name_eq(i, "S_START.off", "S_START.len") == 1 {
+      return sym_value(i)
+    }
+    i += 1
+  }
+  die_bytes("M_NOENTRY.off", "M_NOENTRY.len", 1)
+  return 0
+}
+
+
+fn alloc_got(sy: i64) -> i64 {
+  let g = st[ST_GOTN]
+  if g >= NGOTMAX {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  gt_set(g, sy)
+  st[ST_GOTN] = g + 1
+  sym_set(sy, SF_GOTI, g)
+  return g
+}
+
+fn alloc_plt(sy: i64) -> i64 {
+  let p = st[ST_PLTN]
+  if p >= NPLTMAX {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  pt_set(p, sy)
+  st[ST_PLTN] = p + 1
+  sym_set(sy, SF_PLTI, p)
+  return p
+}
+
+fn build_dynstr(nd: i64) -> i64 {
+  put8(mut dstrb, 0, 0)
+  var pos = 1
+  var k = 1
+  while k < nd {
+    let sy = dl_get(k)
+    dy_set(k, pos)
+    let noff = sym_get(sy, SF_NOFF)
+    let nlen = sym_get(sy, SF_NLEN)
+    var j = 0
+    while j < nlen {
+      if pos < 0 || pos >= len(dstrb) {
+        die_t("M_SPACE.off", "M_SPACE.len", 4)
+      }
+      put8(mut dstrb, pos, get8(names, noff + j))
+      pos += 1
+      j += 1
+    }
+    if pos < 0 || pos >= len(dstrb) {
+      die_t("M_SPACE.off", "M_SPACE.len", 4)
+    }
+    put8(mut dstrb, pos, 0)
+    pos += 1
+    k += 1
+  }
+  st[ST_LIBC_STR] = pos
+  var i = 0
+  let ln = "S_LIBC.len"
+  while i < ln {
+    if pos < 0 || pos >= len(dstrb) {
+      die_t("M_SPACE.off", "M_SPACE.len", 4)
+    }
+    put8(mut dstrb, pos, tbl_get("S_LIBC.off" + i))
+    pos += 1
+    i += 1
+  }
+  if pos < 0 || pos >= len(dstrb) {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+  }
+  put8(mut dstrb, pos, 0)
+  pos += 1
+  if st[ST_NEEDLIBM] == 1 {
+    st[ST_LIBM_STR] = pos
+    i = 0
+    let lm = "S_LIBM.len"
+    while i < lm {
+      if pos < 0 || pos >= len(dstrb) {
+        die_t("M_SPACE.off", "M_SPACE.len", 4)
+      }
+      put8(mut dstrb, pos, tbl_get("S_LIBM.off" + i))
+      pos += 1
+      i += 1
+    }
+    if pos < 0 || pos >= len(dstrb) {
+      die_t("M_SPACE.off", "M_SPACE.len", 4)
+    }
+    put8(mut dstrb, pos, 0)
+    pos += 1
+  } else {
+    st[ST_LIBM_STR] = 0
+  }
+  st[ST_DYNSTRN] = pos
+  return pos
+}
+
+fn plan_dynamic() -> i64 {
+  var i = 0
+  let nrel = st[ST_NREL]
+  while i < nrel {
+    let rtype = rel_get(i, RF_TYPE)
+    let sy = rel_get(i, RF_SYM)
+    let kind = sym_get(sy, SF_KIND)
+    var used = sym_get(sy, SF_USED)
+    if rtype == R_PLT32 {
+      if kind == K_UNDEF {
+        used = used | 1
+      }
+    } else if rtype == R_GOTPCREL || rtype == R_GOTPCRELX || rtype == R_REX_GOTPCRELX {
+      used = used | 4
+    } else if rtype == R_64 {
+      if kind == K_UNDEF {
+        used = used | 8
+      }
+    }
+    sym_set(sy, SF_USED, used)
+    i += 1
+  }
+  i = 0
+  while i < nrel {
+    let rtype = rel_get(i, RF_TYPE)
+    let sy = rel_get(i, RF_SYM)
+    if rtype == R_PC32 && sym_get(sy, SF_KIND) == K_UNDEF {
+      var used = sym_get(sy, SF_USED)
+      if (used & 1) == 0 {
+        use_copy(sy)
+      }
+    } else if rtype == R_32 || rtype == R_32S {
+      if sym_get(sy, SF_KIND) == K_UNDEF {
+        die_bytes("M_BADREL.off", "M_BADREL.len", 3)
+      }
+    }
+    i += 1
+  }
+  # a PLT function also needs a GOT slot
+  let n = st[ST_NSYM]
+  i = 0
+  while i < n {
+    let used = sym_get(i, SF_USED)
+    if (used & 1) != 0 {
+      sym_set(i, SF_USED, used | 4)
+    }
+    i += 1
+  }
+  # assign dynamic symbol indices to referenced undefined symbols
+  var nd = 1
+  i = 0
+  while i < n {
+    let used = sym_get(i, SF_USED)
+    if used != 0 && sym_get(i, SF_KIND) == K_UNDEF {
+      if nd >= NDYNMAX {
+        die_t("M_SPACE.off", "M_SPACE.len", 4)
+      }
+      sym_set(i, SF_DYN, nd)
+      dl_set(nd, i)
+      nd += 1
+    }
+    i += 1
+  }
+  st[ST_NDYNSYM] = nd
+  if st[ST_STATIC] == 1 && nd > 1 {
+    die_name(dl_get(1), 1)
+  }
+  # allocate PLT, GOT slots
+  i = 0
+  while i < n {
+    let used = sym_get(i, SF_USED)
+    if used != 0 {
+      if sym_get(i, SF_KIND) == K_UNDEF && (used & 1) != 0 {
+        alloc_plt(i)
+        if sym_get(i, SF_TYPE) == 0 {
+          sym_set(i, SF_TYPE, 2)
+        }
+      }
+      if (used & 4) != 0 {
+        alloc_got(i)
+      }
+    }
+    i += 1
+  }
+  # copy relocations: reserve local .bss storage and define the symbol
+  i = 0
+  while i < n {
+    let used = sym_get(i, SF_USED)
+    if used != 0 && sym_get(i, SF_KIND) == K_UNDEF && (used & 2) != 0 {
+      var sz = sym_get(i, SF_SIZE)
+      if sz < 1 {
+        sz = 8
+      }
+      if sz > 65536 {
+        sz = 8
+      }
+      let cur = align_up(st[ST_BSSN], 8)
+      if cur > kind_max(K_BSS) - sz {
+        die_t("M_SPACE.off", "M_SPACE.len", 4)
+      }
+      sym_set(i, SF_KIND, K_BSS)
+      sym_set(i, SF_OFF, cur)
+      sym_set(i, SF_SIZE, sz)
+      st[ST_BSSN] = cur + sz
+      if sym_get(i, SF_TYPE) == 0 {
+        sym_set(i, SF_TYPE, 1)
+      }
+    }
+    i += 1
+  }
+  if nd > 1 {
+    st[ST_DYNAMIC] = 1
+    st[ST_NEEDLIBC] = 1
+    build_dynstr(nd)
+    st[ST_HASHN] = 12 + 4 * nd
+    var nr = 0
+    var k = 0
+    let ng = st[ST_GOTN]
+    while k < ng {
+      let sy = gt_get(k)
+      if sym_get(sy, SF_KIND) == K_UNDEF {
+        nr += 1
+      }
+      k += 1
+    }
+    i = 0
+    while i < n {
+      if (sym_get(i, SF_USED) & 2) != 0 {
+        nr += 1
+      }
+      i += 1
+    }
+    i = 0
+    while i < nrel {
+      if rel_get(i, RF_TYPE) == R_64 && sym_get(rel_get(i, RF_SYM), SF_KIND) == K_UNDEF {
+        nr += 1
+      }
+      i += 1
+    }
+    st[ST_NRELA] = nr
+    var de = 14
+    if st[ST_NEEDLIBM] == 1 {
+      de = 15
+    }
+    st[ST_DYNENT] = de
+  } else {
+    st[ST_DYNAMIC] = 0
+    st[ST_DYNSTRN] = 0
+    st[ST_HASHN] = 0
+    st[ST_NRELA] = 0
+    st[ST_DYNENT] = 0
+    st[ST_LIBC_STR] = 0
+    st[ST_LIBM_STR] = 0
+  }
+  return 0
+}
+
+fn use_copy(sy: i64) -> i64 {
+  var used = sym_get(sy, SF_USED)
+  used = used | 2
+  sym_set(sy, SF_USED, used)
+  return 0
+}
+
+# ---- layout ----
+
+fn layout() -> i64 {
+  let toff = ELF_PAGE
+  let taddr = ELF_BASE + toff
+  let tn = st[ST_TEXTN]
+  let plt_off = align_up(toff + tn, 16)
+  let plt_len = st[ST_PLTN] * 16
+  var exec_end = toff + tn
+  if plt_len > 0 {
+    exec_end = plt_off + plt_len
+  }
+  let roff = align_up(exec_end, ELF_PAGE)
+  let raddr = ELF_BASE + roff
+  let rn = st[ST_RON]
+  let dyn = st[ST_DYNAMIC]
+  let dynstr_off = roff + rn
+  let dynsym_off = align_up(dynstr_off + st[ST_DYNSTRN], 8)
+  let hash_off = align_up(dynsym_off + st[ST_NDYNSYM] * 24, 8)
+  let rela_off = align_up(hash_off + st[ST_HASHN], 8)
+  let interp_off = align_up(rela_off + st[ST_NRELA] * 24, 1)
+  var ro_end = roff + rn
+  st[ST_INTERP_SIZE] = st[ST_INTERP_LEN] + 1
+  if dyn == 1 {
+    ro_end = interp_off + st[ST_INTERP_LEN] + 1
+  }
+  let doff = align_up(ro_end, ELF_PAGE)
+  let daddr = ELF_BASE + doff
+  let dn = st[ST_DATAN]
+  let got_off = align_up(doff + dn, 8)
+  let got_len = st[ST_GOTN] * 8
+  let dyn_off = align_up(got_off + got_len, 8)
+  let dyn_len = st[ST_DYNENT] * 16
+  var data_file = got_off + got_len - doff
+  if dyn == 1 {
+    data_file = dyn_off + dyn_len - doff
+  }
+  let bss_off = align_up(data_file, 16)
+  let baddr = ELF_BASE + doff + bss_off
+  let bn = st[ST_BSSN]
+  var memsz = bss_off + bn
+  if memsz < 1 {
+    memsz = 1
+  }
+  st[ST_TEXT_OFF] = toff
+  st[ST_TEXT_ADDR] = taddr
+  st[ST_EXEC_END] = exec_end
+  st[ST_PLT_OFF] = plt_off
+  st[ST_PLT_ADDR] = ELF_BASE + plt_off
+  st[ST_RO_OFF] = roff
+  st[ST_RO_ADDR] = raddr
+  st[ST_RO_END] = ro_end
+  st[ST_DYNSTR_OFF] = dynstr_off
+  st[ST_DYNSTR_ADDR] = ELF_BASE + dynstr_off
+  st[ST_DYNSYM_OFF] = dynsym_off
+  st[ST_DYNSYM_ADDR] = ELF_BASE + dynsym_off
+  st[ST_HASH_OFF] = hash_off
+  st[ST_HASH_ADDR] = ELF_BASE + hash_off
+  st[ST_RELA_OFF] = rela_off
+  st[ST_RELA_ADDR] = ELF_BASE + rela_off
+  st[ST_INTERP_FOFF] = interp_off
+  st[ST_INTERP_ADDR] = ELF_BASE + interp_off
+  st[ST_DATA_OFF] = doff
+  st[ST_DATA_ADDR] = daddr
+  st[ST_DATA_FILE] = data_file
+  st[ST_GOT_OFF] = got_off
+  st[ST_GOT_ADDR] = ELF_BASE + got_off
+  st[ST_DYNAMIC_OFF] = dyn_off
+  st[ST_DYNAMIC_ADDR] = ELF_BASE + dyn_off
+  st[ST_BSS_OFF] = bss_off
+  st[ST_BSS_ADDR] = baddr
+  st[ST_DATA_MEMSZ] = memsz
+  st[ST_FILE_END] = doff + data_file
+  st[ST_SHOFF] = align_up(st[ST_FILE_END], 8)
+  st[ST_SHSTR_OFF] = st[ST_SHOFF] + N_SHDR * 64
+  st[ST_NSH] = N_SHDR
+  st[ST_ENTRY] = find_entry()
+  return 0
+}
+
+# ---- output ----
+
+fn flush_ob() -> i64 {
+  let n = st[ST_OCNT]
+  if 0 <= n && n <= len(ob) {
+    var off = 0
+    while off < n {
+      if 0 <= off && off < n {
+        let w = sys_write(st[ST_FD], ob, off, n - off)
+        if w <= 0 || w > n - off {
+          st[ST_ERR] = 1
+          st[ST_OCNT] = 0
+          return 0
+        }
+        off += w
+      } else {
+        off = n
+      }
+    }
+  } else {
+    st[ST_ERR] = 1
+  }
+  st[ST_OCNT] = 0
+  return 0
+}
+
+fn emit8(c: i64) -> i64 {
+  if st[ST_OCNT] >= OBM {
+    flush_ob()
+  }
+  let k = st[ST_OCNT]
+  if 0 <= k && k < OBM {
+    ob[k] = u8(c & 255)
+    st[ST_OCNT] = k + 1
+    st[ST_POS] = st[ST_POS] + 1
+  } else {
+    st[ST_ERR] = 1
+  }
+  return 0
+}
+
+fn emit16(v: i64) -> i64 {
+  emit8(v)
+  emit8(v >> 8)
+  return 0
+}
+
+fn emit32(v: i64) -> i64 {
+  emit8(v)
+  emit8(v >> 8)
+  emit8(v >> 16)
+  emit8(v >> 24)
+  return 0
+}
+
+fn emit64(v: i64) -> i64 {
+  emit8(v)
+  emit8(v >> 8)
+  emit8(v >> 16)
+  emit8(v >> 24)
+  emit8(v >> 32)
+  emit8(v >> 40)
+  emit8(v >> 48)
+  emit8(v >> 56)
+  return 0
+}
+
+fn emit_pad_to(target: i64) -> i64 {
+  while st[ST_POS] < target {
+    emit8(0)
+  }
+  return 0
+}
+
+fn emit_arena(a: arena u8, from: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    emit8(get8(a, from + i))
+    i += 1
+  }
+  return 0
+}
+
+fn emit_data(doff: i64, dn: i64) -> i64 {
+  var i = 0
+  while i < dn {
+    emit8(tbl_get(doff + i))
+    i += 1
+  }
+  return 0
+}
+
+fn emit_plt() -> i64 {
+  var j = 0
+  let np = st[ST_PLTN]
+  while j < np {
+    let sy = pt_get(j)
+    let gi = sym_get(sy, SF_GOTI)
+    let at = st[ST_PLT_ADDR] + j * 16
+    let gv = st[ST_GOT_ADDR] + gi * 8
+    emit8(255)
+    emit8(37)
+    emit32(gv - (at + 6))
+    var k = 0
+    while k < 10 {
+      emit8(144)
+      k += 1
+    }
+    j += 1
+  }
+  return 0
+}
+
+fn emit_got() -> i64 {
+  var j = 0
+  let ng = st[ST_GOTN]
+  while j < ng {
+    let sy = gt_get(j)
+    if sym_get(sy, SF_KIND) == K_UNDEF {
+      emit64(0)
+    } else {
+      emit64(sym_value(sy))
+    }
+    j += 1
+  }
+  return 0
+}
+
+fn emit_dynsyms() -> i64 {
+  var k = 0
+  let nd = st[ST_NDYNSYM]
+  while k < nd {
+    if k == 0 {
+      emit32(0)
+      emit8(0)
+      emit8(0)
+      emit16(0)
+      emit64(0)
+      emit64(0)
+    } else {
+      let sy = dl_get(k)
+      let used = sym_get(sy, SF_USED)
+      var typ = sym_get(sy, SF_TYPE)
+      var shndx = 0
+      var value = 0
+      var size = 0
+      if (used & 2) != 0 {
+        typ = 1
+        shndx = SH_BSS
+        value = sym_value(sy)
+        size = sym_get(sy, SF_SIZE)
+      } else if (used & 1) != 0 {
+        typ = 2
+      }
+      emit32(dy_get(k))
+      emit8(16 | (typ & 15))
+      emit8(0)
+      emit16(shndx)
+      emit64(value)
+      emit64(size)
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn emit_hash() -> i64 {
+  let nd = st[ST_NDYNSYM]
+  emit32(1)
+  emit32(nd)
+  if nd > 1 {
+    emit32(nd - 1)
+  } else {
+    emit32(0)
+  }
+  var i = 0
+  while i < nd {
+    if i == 0 {
+      emit32(0)
+    } else {
+      emit32(i - 1)
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn emit_rela_entry(offset: i64, sy: i64, typ: i64, addend: i64) -> i64 {
+  let di = sym_get(sy, SF_DYN)
+  emit64(offset)
+  emit64((di << 32) | typ)
+  emit64(addend)
+  return 0
+}
+
+fn emit_rela() -> i64 {
+  var k = 0
+  let ng = st[ST_GOTN]
+  while k < ng {
+    let sy = gt_get(k)
+    if sym_get(sy, SF_KIND) == K_UNDEF {
+      emit_rela_entry(st[ST_GOT_ADDR] + k * 8, sy, R_GLOB_DAT, 0)
+    }
+    k += 1
+  }
+  var i = 0
+  let n = st[ST_NSYM]
+  while i < n {
+    if (sym_get(i, SF_USED) & 2) != 0 {
+      emit_rela_entry(sym_value(i), i, R_COPY, 0)
+    }
+    i += 1
+  }
+  i = 0
+  let nr = st[ST_NREL]
+  while i < nr {
+    if rel_get(i, RF_TYPE) == R_64 {
+      let sy = rel_get(i, RF_SYM)
+      if sym_get(sy, SF_KIND) == K_UNDEF {
+        let addr = kind_base(rel_get(i, RF_KIND)) + rel_get(i, RF_OFF)
+        emit_rela_entry(addr, sy, R_64, rel_get(i, RF_ADD))
+      }
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn dyn_pair(tag: i64, val: i64) -> i64 {
+  emit64(tag)
+  emit64(val)
+  return 0
+}
+
+fn emit_dynamic() -> i64 {
+  dyn_pair(1, st[ST_LIBC_STR])
+  if st[ST_NEEDLIBM] == 1 {
+    dyn_pair(1, st[ST_LIBM_STR])
+  }
+  dyn_pair(4, st[ST_HASH_ADDR])
+  dyn_pair(5, st[ST_DYNSTR_ADDR])
+  dyn_pair(6, st[ST_DYNSYM_ADDR])
+  dyn_pair(10, st[ST_DYNSTRN])
+  dyn_pair(11, 24)
+  dyn_pair(3, st[ST_GOT_ADDR])
+  dyn_pair(7, st[ST_RELA_ADDR])
+  dyn_pair(8, st[ST_NRELA] * 24)
+  dyn_pair(9, 24)
+  dyn_pair(24, 0)
+  dyn_pair(30, 8)
+  dyn_pair(1879048187, 1)
+  dyn_pair(0, 0)
+  return 0
+}
+
+fn emit_phdr0(ptype: i64, flags: i64, off: i64, vaddr: i64) -> i64 {
+  emit32(ptype)
+  emit32(flags)
+  emit64(off)
+  emit64(vaddr)
+  emit64(vaddr)
+  return 0
+}
+
+fn emit_phdr1(filesz: i64, memsz: i64, align: i64) -> i64 {
+  emit64(filesz)
+  emit64(memsz)
+  emit64(align)
+  return 0
+}
+
+fn emit_shdr_a(name: i64, typ: i64, flags: i64, addr: i64) -> i64 {
+  emit32(name)
+  emit32(typ)
+  emit64(flags)
+  emit64(addr)
+  return 0
+}
+
+fn emit_shdr_b(off: i64, size: i64, link: i64, info: i64) -> i64 {
+  emit64(off)
+  emit64(size)
+  emit32(link)
+  emit32(info)
+  return 0
+}
+
+fn emit_shdr_c(align: i64, entsize: i64) -> i64 {
+  emit64(align)
+  emit64(entsize)
+  return 0
+}
+
+fn write_header(nphdr: i64) -> i64 {
+  emit8(127)
+  emit8(69)
+  emit8(76)
+  emit8(70)
+  emit8(2)
+  emit8(1)
+  emit8(1)
+  emit8(0)
+  var i = 8
+  while i < 16 {
+    emit8(0)
+    i += 1
+  }
+  emit16(2)
+  emit16(62)
+  emit32(1)
+  emit64(st[ST_ENTRY])
+  emit64(64)
+  emit64(st[ST_SHOFF])
+  emit32(0)
+  emit16(64)
+  emit16(56)
+  emit16(nphdr)
+  emit16(64)
+  emit16(N_SHDR)
+  emit16(SH_SHSTRTAB)
+  return 0
+}
+
+fn write_elf() -> i64 {
+  let dynamic = st[ST_DYNAMIC]
+  let nph = 4 + 2 * dynamic
+  st[ST_POS] = 0
+  st[ST_OCNT] = 0
+  st[ST_ERR] = 0
+  write_header(nph)
+  let exec_end = st[ST_EXEC_END]
+  emit_phdr0(1, 5, 0, ELF_BASE)
+  emit_phdr1(exec_end, exec_end, ELF_PAGE)
+  emit_phdr0(1, 4, st[ST_RO_OFF], st[ST_RO_ADDR])
+  emit_phdr1(st[ST_RO_END] - st[ST_RO_OFF], st[ST_RO_END] - st[ST_RO_OFF], ELF_PAGE)
+  emit_phdr0(1, 6, st[ST_DATA_OFF], st[ST_DATA_ADDR])
+  emit_phdr1(st[ST_DATA_FILE], st[ST_DATA_MEMSZ], ELF_PAGE)
+  if dynamic == 1 {
+    emit_phdr0(3, 4, st[ST_INTERP_FOFF], st[ST_INTERP_ADDR])
+    emit_phdr1(st[ST_INTERP_LEN] + 1, st[ST_INTERP_LEN] + 1, 1)
+    emit_phdr0(2, 6, st[ST_DYNAMIC_OFF], st[ST_DYNAMIC_ADDR])
+    emit_phdr1(st[ST_DYNENT] * 16, st[ST_DYNENT] * 16, 8)
+  }
+  emit_phdr0(1685382481, 6, 0, 0)
+  emit_phdr1(0, 0, 16)
+  emit_pad_to(st[ST_TEXT_OFF])
+  emit_arena(tb, 0, st[ST_TEXTN])
+  if st[ST_PLTN] > 0 {
+    emit_pad_to(st[ST_PLT_OFF])
+    emit_plt()
+  }
+  emit_pad_to(st[ST_RO_OFF])
+  emit_arena(rob, 0, st[ST_RON])
+  if dynamic == 1 {
+    emit_pad_to(st[ST_DYNSTR_OFF])
+    emit_arena(dstrb, 0, st[ST_DYNSTRN])
+    emit_pad_to(st[ST_DYNSYM_OFF])
+    emit_dynsyms()
+    emit_pad_to(st[ST_HASH_OFF])
+    emit_hash()
+    emit_pad_to(st[ST_RELA_OFF])
+    emit_rela()
+    emit_pad_to(st[ST_INTERP_FOFF])
+    emit_arena(argb, st[ST_INTERP_OFF], st[ST_INTERP_LEN])
+    emit8(0)
+  }
+  emit_pad_to(st[ST_DATA_OFF])
+  emit_arena(dab, 0, st[ST_DATAN])
+  if st[ST_GOTN] > 0 {
+    emit_pad_to(st[ST_GOT_OFF])
+    emit_got()
+  }
+  if dynamic == 1 {
+    emit_pad_to(st[ST_DYNAMIC_OFF])
+    emit_dynamic()
+  }
+  emit_pad_to(st[ST_SHOFF])
+  write_shdrs()
+  emit_pad_to(st[ST_SHSTR_OFF])
+  emit_shstr()
+  flush_ob()
+  return st[ST_ERR]
+}
+
+fn write_shdrs() -> i64 {
+  let dyn = st[ST_DYNAMIC]
+  emit_shdr_a(0, 0, 0, 0)
+  emit_shdr_b(0, 0, 0, 0)
+  emit_shdr_c(0, 0)
+  emit_shdr_a(1, SHT_PROGBITS, 6, st[ST_TEXT_ADDR])
+  emit_shdr_b(st[ST_TEXT_OFF], st[ST_TEXTN], 0, 0)
+  emit_shdr_c(16, 0)
+  emit_shdr_a(7, SHT_PROGBITS, 2, st[ST_RO_ADDR])
+  emit_shdr_b(st[ST_RO_OFF], st[ST_RON], 0, 0)
+  emit_shdr_c(8, 0)
+  emit_shdr_a(15, SHT_PROGBITS, 3, st[ST_DATA_ADDR])
+  emit_shdr_b(st[ST_DATA_OFF], st[ST_DATAN], 0, 0)
+  emit_shdr_c(8, 0)
+  emit_shdr_a(21, SHT_NOBITS, 3, st[ST_BSS_ADDR])
+  emit_shdr_b(st[ST_DATA_OFF] + st[ST_DATA_FILE], st[ST_BSSN], 0, 0)
+  emit_shdr_c(8, 0)
+  let plt_size = st[ST_PLTN] * 16
+  emit_shdr_a(26, SHT_PROGBITS, 6, st[ST_PLT_ADDR])
+  emit_shdr_b(st[ST_PLT_OFF], plt_size, 0, 0)
+  emit_shdr_c(16, 0)
+  let got_size = st[ST_GOTN] * 8
+  emit_shdr_a(31, SHT_PROGBITS, 3, st[ST_GOT_ADDR])
+  emit_shdr_b(st[ST_GOT_OFF], got_size, 0, 0)
+  emit_shdr_c(8, 0)
+  var dsz = 0
+  var dsoff = 0
+  var dsaddr = 0
+  if dyn == 1 {
+    dsz = st[ST_NDYNSYM] * 24
+    dsoff = st[ST_DYNSYM_OFF]
+    dsaddr = st[ST_DYNSYM_ADDR]
+  }
+  emit_shdr_a(36, SHT_DYNSYM, 2, dsaddr)
+  emit_shdr_b(dsoff, dsz, 8, 1)
+  emit_shdr_c(8, 24)
+  var strsz = 0
+  var stroff = 0
+  var straddr = 0
+  if dyn == 1 {
+    strsz = st[ST_DYNSTRN]
+    stroff = st[ST_DYNSTR_OFF]
+    straddr = st[ST_DYNSTR_ADDR]
+  }
+  emit_shdr_a(44, SHT_STRTAB, 2, straddr)
+  emit_shdr_b(stroff, strsz, 0, 0)
+  emit_shdr_c(1, 0)
+  var hsz = 0
+  var hoff = 0
+  var haddr = 0
+  if dyn == 1 {
+    hsz = st[ST_HASHN]
+    hoff = st[ST_HASH_OFF]
+    haddr = st[ST_HASH_ADDR]
+  }
+  emit_shdr_a(52, SHT_HASH, 2, haddr)
+  emit_shdr_b(hoff, hsz, 7, 0)
+  emit_shdr_c(8, 4)
+  var rsz = 0
+  var roff = 0
+  var raddr = 0
+  if dyn == 1 {
+    rsz = st[ST_NRELA] * 24
+    roff = st[ST_RELA_OFF]
+    raddr = st[ST_RELA_ADDR]
+  }
+  emit_shdr_a(58, SHT_RELA, 2, raddr)
+  emit_shdr_b(roff, rsz, 7, 0)
+  emit_shdr_c(8, 24)
+  var dysz = 0
+  var dyoff = 0
+  var dyaddr = 0
+  if dyn == 1 {
+    dysz = st[ST_DYNENT] * 16
+    dyoff = st[ST_DYNAMIC_OFF]
+    dyaddr = st[ST_DYNAMIC_ADDR]
+  }
+  emit_shdr_a(68, SHT_DYNAMIC, 3, dyaddr)
+  emit_shdr_b(dyoff, dysz, 8, 0)
+  emit_shdr_c(8, 16)
+  var isz = 0
+  var ioff = 0
+  var iaddr = 0
+  if dyn == 1 {
+    isz = st[ST_INTERP_LEN] + 1
+    ioff = st[ST_INTERP_FOFF]
+    iaddr = st[ST_INTERP_ADDR]
+  }
+  emit_shdr_a(77, SHT_PROGBITS, 2, iaddr)
+  emit_shdr_b(ioff, isz, 0, 0)
+  emit_shdr_c(1, 0)
+  emit_shdr_a(85, SHT_STRTAB, 0, 0)
+  emit_shdr_b(st[ST_SHSTR_OFF], shstr_bytes(), 0, 0)
+  emit_shdr_c(1, 0)
+  return 0
+}
+
+fn shstr_bytes() -> i64 {
+  return "NAMES.len"
+}
+
+fn emit_shstr() -> i64 {
+  # emit the NAMES literal bytes
+  var i = 0
+  let off = "NAMES.off"
+  let n = "NAMES.len"
+  while i < n {
+    emit8(tbl_get(off + i))
+    i += 1
+  }
+  return 0
+}
+
+fn open_output() -> i64 {
+  let off = st[ST_OUT_OFF]
+  let n = st[ST_OUT_LEN]
+  let pn = path_from_arg(off, n)
+  if 0 < pn && pn <= len(pathb) {
+    let fd = sys_open_at(-100, pathb, 0, pn, 577, 511)
+    if fd < 0 {
+      die_t("M_WRITE.off", "M_WRITE.len", 1)
+    }
+    st[ST_FD] = fd
+    return fd
+  }
+  die_t("M_WRITE.off", "M_WRITE.len", 1)
+  return 0 - 1
+}
+
+# ---- argument parsing ----
+
+fn parse_args(argc: i64) -> i64 {
+  var i = 0
+  st[ST_OUT_OFF] = 0
+  st[ST_OUT_LEN] = 0
+  st[ST_INTERP_OFF] = 0
+  st[ST_INTERP_LEN] = 0
+  st[ST_STATIC] = 0
+  st[ST_NEEDLIBC] = 0
+  st[ST_NEEDLIBM] = 0
+  st[ST_NOBJ] = 0
+  while i < argc {
+    if 0 <= i && i < NARGMAX && i * ARGSLOT + ARGSLOT <= len(argb) {
+      let off = i * ARGSLOT
+      let n = sys_argv(i, argb, off, ARGSLOT)
+      if n <= 0 || n >= ARGSLOT {
+        die_t("M_USAGE.off", "M_USAGE.len", 2)
+      }
+      ag_set(i, off)
+      al_set(i, n)
+    } else {
+      die_t("M_USAGE.off", "M_USAGE.len", 2)
+    }
+    i += 1
+  }
+  i = 0
+  while i < argc {
+    let off = ag_get(i)
+    let n = al_get(i)
+    if arg_eq(off, n, "O_O.off", "O_O.len") == 1 {
+      i += 1
+      if i >= argc {
+        die_t("M_USAGE.off", "M_USAGE.len", 2)
+      }
+      st[ST_OUT_OFF] = ag_get(i)
+      st[ST_OUT_LEN] = al_get(i)
+    } else if n > 2 && ar_get(off) == 45 && ar_get(off + 1) == 111 {
+      st[ST_OUT_OFF] = off + 2
+      st[ST_OUT_LEN] = n - 2
+    } else if arg_eq(off, n, "O_STATIC.off", "O_STATIC.len") == 1 {
+      st[ST_STATIC] = 1
+    } else if arg_eq(off, n, "O_DL.off", "O_DL.len") == 1 {
+      i += 1
+      if i >= argc {
+        die_t("M_USAGE.off", "M_USAGE.len", 2)
+      }
+      st[ST_INTERP_OFF] = ag_get(i)
+      st[ST_INTERP_LEN] = al_get(i)
+    } else if arg_eq(off, n, "O_LC.off", "O_LC.len") == 1 {
+      st[ST_NEEDLIBC] = 1
+    } else if arg_eq(off, n, "O_LM.off", "O_LM.len") == 1 {
+      st[ST_NEEDLIBM] = 1
+    } else if starts_with(off, n, "DASH_L.off", "DASH_L.len") == 1 {
+      # library directory ignored: only libc/libm are linked dynamically
+    } else if starts_with(off, n, "DASH_LIB.off", "DASH_LIB.len") == 1 {
+      die_t("M_USAGE.off", "M_USAGE.len", 2)
+    } else if n > 0 && ar_get(off) == 45 {
+      die_t("M_USAGE.off", "M_USAGE.len", 2)
+    } else {
+      let k = st[ST_NOBJ]
+      if k >= NARGMAX {
+        die_t("M_USAGE.off", "M_USAGE.len", 4)
+      }
+      oo_set(k, off)
+      ol_set(k, n)
+      st[ST_NOBJ] = k + 1
+    }
+    i += 1
+  }
+  if st[ST_OUT_LEN] == 0 {
+    copy_data_to_argb("DEF_OUT.off", "DEF_OUT.len", 60000)
+    st[ST_OUT_OFF] = 60000
+    st[ST_OUT_LEN] = "DEF_OUT.len"
+  }
+  if st[ST_INTERP_LEN] == 0 {
+    copy_data_to_argb("DEF_INTERP.off", "DEF_INTERP.len", 61000)
+    st[ST_INTERP_OFF] = 61000
+    st[ST_INTERP_LEN] = "DEF_INTERP.len"
+  }
+  if st[ST_NOBJ] == 0 {
+    die_t("M_USAGE.off", "M_USAGE.len", 2)
+  }
+  return 0
+}
+
+fn init_state() -> i64 {
+  st[ST_NSYM] = 0
+  st[ST_NREL] = 0
+  st[ST_TEXTN] = 0
+  st[ST_RON] = 0
+  st[ST_DATAN] = 0
+  st[ST_BSSN] = 0
+  st[ST_NSH] = 0
+  st[ST_NPHDR] = 0
+  st[ST_ERR] = 0
+  st[ST_PLTN] = 0
+  st[ST_GOTN] = 0
+  return 0
+}
+
+entry fn main() -> i64 {
+  init_state()
+  parse_args(sys_argc())
+  var i = 0
+  let nobj = st[ST_NOBJ]
+  while i < nobj {
+    let off = oo_get(i)
+    let n = ol_get(i)
+    let got = read_input(off, n)
+    if got == 0 - 2 {
+      die_t("M_BIG.off", "M_BIG.len", 4)
+    }
+    if got < 0 {
+      die_t("M_READ.off", "M_READ.len", 1)
+    }
+    if got >= 4 && get8(objb, 0) == 127 && get8(objb, 1) == 69 && get8(objb, 2) == 76 && get8(objb, 3) == 70 {
+      parse_object(off, got)
+    } else {
+      parse_ccasm(got)
+    }
+    i += 1
+  }
+  plan_dynamic()
+  layout()
+  apply_relocs()
+  open_output()
+  let err = write_elf()
+  sys_close(st[ST_FD])
+  if err != 0 {
+    die_t("M_TRUNC.off", "M_TRUNC.len", 1)
+  }
+  sys_exit(0)
+  return 0
+}

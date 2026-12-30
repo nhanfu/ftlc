@@ -24,7 +24,7 @@ failed=0
 for f in rux/ccdriver/tests/*.c; do
   [ -e "$f" ] || continue
   base=$(basename "$f" .c)
-  for opt in -O0 -O1; do
+  for opt in -O0 -O1 -O2; do
     name="$base$opt"
     ok=1
     why=""
@@ -87,7 +87,7 @@ for dir in rux/ccdriver/tests/*/; do
     [ -e "$src" ] || continue
     set -- "$@" "$src"
   done
-  for opt in -O0 -O1; do
+  for opt in -O0 -O1 -O2; do
     name="${base}${opt}"
     ok=1
     why=""
@@ -176,7 +176,7 @@ for dir in rux/ccdriver/tests/*/; do
     if [ "$ok" -eq 1 ]; then
       sh "$DRIVER" -E -I "${dir}inc" "${dir}main.c" > "$WORK/$name.pp" 2> "$WORK/$name.pp.err"
       drc=$?
-      if [ "$drc" -ne 0 ] || ! grep -q 'struct Pair' "$WORK/$name.pp"; then
+      if [ "$drc" -ne 0 ] || ! grep -q 'int main' "$WORK/$name.pp" || grep -q '^#include "' "$WORK/$name.pp"; then
         ok=0
         why="-E preprocess failed"
       fi

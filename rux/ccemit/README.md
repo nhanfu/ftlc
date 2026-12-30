@@ -102,9 +102,10 @@ that same source.
   constants, and `%al` is set to the number of vector registers used.
 - External function declarations with floating-point parameters are supplied
   by the driver as `fsig=<hex name>:<type codes>` module metadata (codes
-  `d`=double, `s`=float, `i`=integer/pointer), so bare numeric literal
-  arguments to calls such as `sqrt(2.0)` or `pow(2.0, 3.0)` are passed in
-  `xmm` registers at the right width.
+  `d`=double, `s`=float, `i`=integer/pointer, and a leading `p` for the hidden
+  struct-return pointer), so bare numeric literal arguments to calls such as
+  `sqrt(2.0)` or `pow(2.0, 3.0)` are passed in `xmm` registers at the right
+  width.
 - Calls to the lowering's `__ftl_fnptr_call<sig>` names without a definition
   are dispatched by comparing the trailing function id against the
   `fnid=<id>:<hex name>:<hex key>` metadata tokens on the `; module` line and
@@ -143,6 +144,10 @@ that same source.
   32-bit value; `ZExt` of an untyped operand zero-extends the 32-bit value.
   This fixes folded 64-bit comparisons, `long` and unsigned conversions, and
   constant casts at `-O1`.
+- External functions returning a struct pass a hidden result pointer as the
+  first IR argument; the driver's `fsig` metadata now emits a leading `p`
+  code for it so the visible floating-point arguments line up with the
+  literal parameters (multi-file struct-return call in `tests/ray`).
 - `check.sh` supplies function-id metadata from `rux/pp` and
   `rux/ccdriver/meta.rux`, and the tests include larger programs for prefix
   function names, function-pointer tables and struct members, struct
