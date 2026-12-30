@@ -137,3 +137,18 @@ int main(void) { div_t q = div(17, 5); return q.quot * 10 + q.rem; }
 FTLC exits 32; Rux exits 0 (the returned struct is garbage).  `lower` emits
 exactly the same `Call @div %slot, 17, 5` IR as `lower-ref`; the backend call
 boundary needs to match the external ABI.
+
+## Block-scope function declarations are refused by `meta.rux`
+
+`ccast` and the lowering accept a function prototype inside a block (with or
+without `extern`), but the driver's local-declaration parser still fails on
+`DK_FUNC`:
+
+```c
+int twice(int x) { return x * 2; }
+int main(void) { int twice(int); return twice(5); }
+```
+
+FTLC and Rux `lower` both emit the call (`lower` matches `lower-ref`); Rux
+`meta` and the driver exit 3.  A multi-file test using `extern int puts(...)`
+inside a block hits the same driver failure.
