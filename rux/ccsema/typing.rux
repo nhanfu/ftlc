@@ -1,0 +1,568 @@
+# rux/ccsema/typing.rux: the module ccsema.typing. It gives every expression the type and value category that FTLC
+# gives it, inserts the implicit conversions as FTLC does, and prints the functions and their bodies in the format of the
+# typed symbol dump (rux/ccsema/ref/README.md, "Expression lines" and "Statement lines").
+#
+#   use ccsema.typing
+#   model::reset()
+#   model::src_read()        # a tree in the text format of rux/ccast/tu.rux (see below), on stdin
+#   typing::run()            # prints the functions; exits 3 when the tree has a construct this module does not type
+#
+# Input: the translation-unit tree of ccast (`tu`): `func NAME` at depth 0, then the body, two spaces per level; each
+# other line is `KIND`, `KIND WORD`, `KIND : TYPE` or `KIND WORD : TYPE`. WORD is a number for an Int and a name
+# otherwise. The type of a leaf (Var, Int, Call, Cast) is read from the `: TYPE` it carries; the types of the other
+# nodes are computed here, and a `: TYPE` on them is ignored. A function line may carry its return type (`func NAME
+# TYPE`); without one the return type is int.
+#
+# Output: per function, `func NAME` and the tree of its body (statements and expressions), in the dump's format; an
+# expression line is `KIND[ VALUE|NAME] : TYPE CATEGORY`, and an implicit conversion is a `Cast : TYPE prvalue` line
+# with the operand below it. The dump's parameter and local lines and its function type are not printed: the tree
+# does not carry them.
+#
+# Rules (FTLC, checked against the typed dump in rux/ccsema/ref):
+#   - integer promotion: bool, char, uchar, short, ushort become int;
+#   - usual arithmetic conversions: double, then float; otherwise the larger size, and for equal sizes the unsigned one.
+#     Each operand is converted directly to the common type (a char operand of a uint addition becomes uint, not int);
+#   - arithmetic and bitwise operators: result and both operands in the common type; shifts: the result is the promoted
+#     left operand, and both operands are converted to that type; comparisons: the common type of the operands, result int;
+#   - && and ||: result int, operands unchanged; ! is Eq with 0 (the tree already has it so);
+#   - unary - and ~: result and operand promoted;
+#   - assignment: result the type of the left side (prvalue); the right side converted to it; ++ and --: the operand's type;
+#   - ?: : the branches converted to their common type (the usual conversions, also for two equal char branches); the
+#     condition unchanged;
+#   - comma: the type of the right operand;
+#   - return: the value converted to the return type;
+#   - an Int that must be converted takes the target type, its value wrapped to that type (no Cast node);
+#   - categories: a Var is an lvalue, every other expression a prvalue.
+# Not done: floating types (no literal of that kind reaches here yet), calls whose arguments need the parameter types
+# (the arguments are printed unconverted), pointers, and the statements other than Block, Expr, Decl and Return (exit 3).
+
+use ccsema.model
+
+# the type of the function whose body is printed (word 0), and the stack of nodes by depth (up to 256 levels)
+arena tpw: i64 len 16
+arena tpst: i64 len 256
+
+# the data group: the kind and type names of the dump, and the keywords of the input (one group per module)
+data tp0 {
+  KINDS = "Int|Float|Str|Var|FuncRef|Neg|BitNot|LogNot|Deref|AddrOf|Add|Sub|Mul|Div|Rem|Shl|Shr|BitAnd|BitOr|BitXor|Eq|Ne|Lt|Le|Gt|Ge|LogAnd|LogOr|Assign|Cond|Call|Cast|Comma|Member|PreInc|PostInc|Syscall|Sqrt|Fma|FRound|InitList|Desig|StmtExpr|Ovf|Block|Expr|Decl|If|While|DoWhile|For|Return|Break|Continue|Switch|Case|Empty|Try|Goto|Label|func"
+  TYNAMES = "void|bool|char|uchar|short|ushort|int|uint|long|ulong|float|double"
+  FUNCW = "func "
+  COLON = " : "
+  CAT_LV = "lvalue"
+  CAT_RV = "prvalue"
+}
+
+fn tp_ch(i: i64) -> i64 {
+  if 0 <= i && i < len(tp0) {
+    return i64(tp0[i])
+  }
+  return 0
+}
+
+# writes the n bytes of the data group at doff
+fn tp_lit(doff: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    model::out_byte(tp_ch(doff + i))
+    i = i + 1
+  }
+  return 0
+}
+
+# writes item idx of the '|' separated list at loff (llen bytes) of the data group
+fn tp_item(loff: i64, llen: i64, idx: i64) -> i64 {
+  var p = 0
+  var k = 0
+  while p < llen && k < idx {
+    if tp_ch(loff + p) == 124 {
+      k = k + 1
+    }
+    p = p + 1
+  }
+  let s = p
+  while p < llen && tp_ch(loff + p) != 124 {
+    p = p + 1
+  }
+  return tp_lit(loff + s, p - s)
+}
+
+# the index of the item of the list that equals src[q..q+n), or -1
+fn tp_find(loff: i64, llen: i64, q: i64, n: i64) -> i64 {
+  var idx = 0
+  var found = -1
+  var p = 0
+  var start = 0
+  while p <= llen {
+    if p == llen || tp_ch(loff + p) == 124 {
+      if found < 0 && p - start == n && tp_same(loff + start, q, n) == 1 {
+        found = idx
+      }
+      idx = idx + 1
+      start = p + 1
+    }
+    p = p + 1
+  }
+  return found
+}
+
+# 1 when the data group at doff and the source at q are the same n bytes
+fn tp_same(doff: i64, q: i64, n: i64) -> i64 {
+  var i = 0
+  var ok = 1
+  while i < n {
+    if tp_ch(doff + i) != model::src_at(q + i) {
+      ok = 0
+    }
+    i = i + 1
+  }
+  return ok
+}
+
+# 1 when src[p..p+n) lies before e and equals the data group word at doff of n bytes
+fn tp_at(p: i64, e: i64, doff: i64, n: i64) -> i64 {
+  if e < p + n {
+    return 0
+  }
+  return tp_same(doff, p, n)
+}
+
+# the basic type named by src[q..q+n), or -1 (the types that are not basic are not typed here)
+fn tp_basic(q: i64, n: i64) -> i64 {
+  let t = tp_find("TYNAMES.off", "TYNAMES.len", q, n)
+  if t < 0 || model::TK_DOUBLE < t {
+    return -1
+  }
+  return t
+}
+
+# the number in src[q..e) (with a leading minus sign), or 0 when there is none
+fn tp_num(q: i64, e: i64) -> i64 {
+  var p = q
+  var neg = 0
+  if p < e && model::src_at(p) == 45 {
+    neg = 1
+    p = p + 1
+  }
+  var v = 0
+  while p < e && 48 <= model::src_at(p) && model::src_at(p) <= 57 {
+    v = v * 10 + model::src_at(p) - 48
+    p = p + 1
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+# reads the tree of stdin (the model's source) into nodes
+fn tp_read() -> i64 {
+  let total = model::gl_get(model::G_SRCN)
+  var p = 0
+  while p < total {
+    var e = p
+    while e < total && model::src_at(e) != 10 {
+      e = e + 1
+    }
+    var ind = 0
+    while p + ind < e && model::src_at(p + ind) == 32 {
+      ind = ind + 1
+    }
+    let q = p + ind
+    if q < e {
+      if tp_at(q, e, "FUNCW.off", "FUNCW.len") == 1 {
+        if ind != 0 {
+          model::fail(3)
+        }
+        var ne = q + 5
+        while ne < e && model::src_at(ne) != 32 {
+          ne = ne + 1
+        }
+        let f = model::nd_add(-1, model::NK_FUNC, q + 5, ne - (q + 5))
+        if f < 0 {
+          model::fail(4)
+        }
+        var rt = model::TK_INT
+        if ne < e {
+          rt = tp_basic(ne + 1, e - (ne + 1))
+          if rt < 0 {
+            model::fail(3)
+          }
+        }
+        model::nd_set_ty(f, rt)
+        tpst[0] = f
+      } else {
+        if ind == 0 || ind % 2 == 1 {
+          model::fail(3)
+        }
+        let depth = ind / 2
+        let parent = tpst[(depth - 1) & 255]
+        if depth > 200 || parent < 0 {
+          model::fail(3)
+        }
+        var we = q
+        while we < e && model::src_at(we) != 32 {
+          we = we + 1
+        }
+        let kd = model::kind_by_name(q, we - q)
+        if kd < 0 {
+          model::fail(3)
+        }
+        var toff = 0
+        var tlen = 0
+        var hasval = 0
+        var val = 0
+        var pos = we
+        if pos + 1 < e && model::src_at(pos) == 32 && model::src_at(pos + 1) != 58 {
+          var w2 = pos + 1
+          while w2 < e && model::src_at(w2) != 32 {
+            w2 = w2 + 1
+          }
+          if kd == model::NK_INT {
+            hasval = 1
+            val = tp_num(pos + 1, w2)
+          } else {
+            toff = pos + 1
+            tlen = w2 - (pos + 1)
+          }
+          pos = w2
+        }
+        var ty = -1
+        if pos < e {
+          if pos + 3 > e || model::src_at(pos) != 32 || model::src_at(pos + 1) != 58 || model::src_at(pos + 2) != 32 {
+            model::fail(3)
+          }
+          ty = tp_basic(pos + 3, e - (pos + 3))
+          if ty < 0 {
+            model::fail(3)
+          }
+          pos = e
+        }
+        let n = model::nd_add(parent, kd, toff, tlen)
+        if n < 0 {
+          model::fail(4)
+        }
+        if hasval == 1 {
+          model::nd_set_val(n, val)
+        }
+        if ty >= 0 {
+          model::nd_set_ty(n, ty)
+        }
+        tpst[depth & 255] = n
+      }
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+# ---- the types
+
+# the integer promotion of t
+fn tp_promote(t: i64) -> i64 {
+  if t == model::TK_BOOL || t == model::TK_CHAR || t == model::TK_UCHAR || t == model::TK_SHORT || t == model::TK_USHORT {
+    return model::TK_INT
+  }
+  return t
+}
+
+# the usual arithmetic conversions of two types (each promoted first)
+fn tp_usual(a0: i64, b0: i64) -> i64 {
+  let a = tp_promote(a0)
+  let b = tp_promote(b0)
+  if a == b {
+    return a
+  }
+  if a == model::TK_DOUBLE || b == model::TK_DOUBLE {
+    return model::TK_DOUBLE
+  }
+  if a == model::TK_FLOAT || b == model::TK_FLOAT {
+    return model::TK_FLOAT
+  }
+  let sa = model::ty_size(a)
+  let sb = model::ty_size(b)
+  if sa > sb {
+    return a
+  }
+  if sb > sa {
+    return b
+  }
+  if model::ty_signed(a) == 0 {
+    return a
+  }
+  return b
+}
+
+# the type of a node: a leaf keeps its type (int when it has none); the others are computed from their operands
+fn tp_rtype(n: i64) -> i64 {
+  let k = model::nd_kind(n)
+  if k == model::NK_INT || k == model::NK_VAR || k == model::NK_CALL || k == model::NK_CAST || k == model::NK_FUNC {
+    let t = model::nd_ty(n)
+    if t < 0 {
+      return model::TK_INT
+    }
+    return t
+  }
+  let a = model::nd_first(n)
+  if a < 0 {
+    model::fail(3)
+  }
+  let b = model::nd_next(a)
+  if k == model::NK_ADD || k == model::NK_SUB || k == model::NK_MUL || k == model::NK_DIV || k == model::NK_REM
+      || k == model::NK_BITAND || k == model::NK_BITOR || k == model::NK_BITXOR {
+    return tp_usual(tp_rtype(a), tp_rtype(b))
+  }
+  if k == model::NK_SHL || k == model::NK_SHR {
+    return tp_promote(tp_rtype(a))
+  }
+  if k == model::NK_EQ || k == model::NK_NE || k == model::NK_LT || k == model::NK_LE || k == model::NK_GT
+      || k == model::NK_GE || k == model::NK_LOGAND || k == model::NK_LOGOR {
+    return model::TK_INT
+  }
+  if k == model::NK_NEG || k == model::NK_BITNOT {
+    return tp_promote(tp_rtype(a))
+  }
+  if k == model::NK_ASSIGN || k == model::NK_PREINC || k == model::NK_POSTINC {
+    return tp_rtype(a)
+  }
+  if k == model::NK_COND {
+    return tp_usual(tp_rtype(b), tp_rtype(model::nd_next(b)))
+  }
+  if k == model::NK_COMMA {
+    return tp_rtype(b)
+  }
+  model::fail(3)
+  return 0
+}
+
+# the value of the Int n as it is in type t: wrapped to the size of t
+fn tp_wrap(v: i64, t: i64) -> i64 {
+  if t == model::TK_CHAR {
+    var x = v & 255
+    if x >= 128 {
+      x = x - 256
+    }
+    return x
+  }
+  if t == model::TK_UCHAR {
+    return v & 255
+  }
+  if t == model::TK_SHORT {
+    var x = v & 65535
+    if x >= 32768 {
+      x = x - 65536
+    }
+    return x
+  }
+  if t == model::TK_USHORT {
+    return v & 65535
+  }
+  if t == model::TK_INT {
+    var x = v & 4294967295
+    if x >= 2147483648 {
+      x = x - 4294967296
+    }
+    return x
+  }
+  if t == model::TK_UINT {
+    return v & 4294967295
+  }
+  if t == model::TK_BOOL {
+    if v != 0 {
+      return 1
+    }
+    return 0
+  }
+  return v
+}
+
+# ---- the printing
+
+# the operand of n at position i (0 a, 1 b, 2 c), or -1
+fn tp_child(n: i64, i: i64) -> i64 {
+  var c = model::nd_first(n)
+  var k = 0
+  while c >= 0 && k < i {
+    c = model::nd_next(c)
+    k = k + 1
+  }
+  return c
+}
+
+# the conversion that the operands of n need, as the types they are converted to (-1 for none)
+fn tp_want(n: i64, i: i64) -> i64 {
+  let k = model::nd_kind(n)
+  let a = tp_child(n, 0)
+  let b = tp_child(n, 1)
+  if k == model::NK_ADD || k == model::NK_SUB || k == model::NK_MUL || k == model::NK_DIV || k == model::NK_REM
+      || k == model::NK_BITAND || k == model::NK_BITOR || k == model::NK_BITXOR || k == model::NK_EQ
+      || k == model::NK_NE || k == model::NK_LT || k == model::NK_LE || k == model::NK_GT || k == model::NK_GE {
+    return tp_usual(tp_rtype(a), tp_rtype(b))
+  }
+  if k == model::NK_SHL || k == model::NK_SHR {
+    if i == 0 {
+      return tp_promote(tp_rtype(a))
+    }
+    return tp_promote(tp_rtype(a))
+  }
+  if k == model::NK_NEG || k == model::NK_BITNOT {
+    return tp_promote(tp_rtype(a))
+  }
+  if k == model::NK_ASSIGN {
+    if i == 0 {
+      return -1
+    }
+    return tp_rtype(a)
+  }
+  if k == model::NK_COND {
+    if i == 0 {
+      return -1
+    }
+    return tp_rtype(n)
+  }
+  return -1
+}
+
+# writes the kind name, the value or name, the type and the category of expression n, then its operands
+# (t: the type printed; v: the value printed for an Int)
+fn tp_line(n: i64, depth: i64, t: i64, v: i64) -> i64 {
+  var i = 0
+  while i < depth {
+    model::out_byte(32)
+    model::out_byte(32)
+    i = i + 1
+  }
+  let k = model::nd_kind(n)
+  tp_item("KINDS.off", "KINDS.len", k)
+  if k == model::NK_INT {
+    model::out_byte(32)
+    model::out_num(v)
+  } else if model::nd_txt_len(n) > 0 {
+    model::out_byte(32)
+    model::out_src(model::nd_txt_off(n), model::nd_txt_len(n))
+  }
+  tp_lit("COLON.off", 3)
+  tp_item("TYNAMES.off", "TYNAMES.len", t)
+  model::out_byte(32)
+  if k == model::NK_VAR {
+    tp_lit("CAT_LV.off", 6)
+  } else {
+    tp_lit("CAT_RV.off", 7)
+  }
+  model::out_byte(10)
+  if k == model::NK_CALL {
+    var a = model::nd_first(n)
+    while a >= 0 {
+      tp_expr(a, depth + 1, -1)
+      a = model::nd_next(a)
+    }
+    return 0
+  }
+  var c = 0
+  while c < 3 {
+    let x = tp_child(n, c)
+    if x >= 0 {
+      tp_expr(x, depth + 1, tp_want(n, c))
+    }
+    c = c + 1
+  }
+  return 0
+}
+
+# expression n at depth, converted to type want (-1 for none): an Int takes the type with its value wrapped; any
+# other operand of another type gets a Cast line above it
+fn tp_expr(n: i64, depth: i64, want: i64) -> i64 {
+  let t = tp_rtype(n)
+  if want < 0 || t == want {
+    return tp_line(n, depth, t, model::nd_val(n))
+  }
+  if model::nd_kind(n) == model::NK_INT {
+    return tp_line(n, depth, want, tp_wrap(model::nd_val(n), want))
+  }
+  var i = 0
+  while i < depth {
+    model::out_byte(32)
+    model::out_byte(32)
+    i = i + 1
+  }
+  tp_item("KINDS.off", "KINDS.len", model::NK_CAST)
+  tp_lit("COLON.off", 3)
+  tp_item("TYNAMES.off", "TYNAMES.len", want)
+  model::out_byte(32)
+  tp_lit("CAT_RV.off", 7)
+  model::out_byte(10)
+  return tp_line(n, depth + 1, t, 0)
+}
+
+# a statement at depth
+fn tp_stmt(s: i64, depth: i64) -> i64 {
+  var i = 0
+  while i < depth {
+    model::out_byte(32)
+    model::out_byte(32)
+    i = i + 1
+  }
+  let k = model::nd_kind(s)
+  if k == model::NK_BLOCK {
+    tp_item("KINDS.off", "KINDS.len", k)
+    model::out_byte(10)
+    var c = model::nd_first(s)
+    while c >= 0 {
+      tp_stmt(c, depth + 1)
+      c = model::nd_next(c)
+    }
+    return 0
+  }
+  if k == model::NK_EXPR {
+    tp_item("KINDS.off", "KINDS.len", k)
+    model::out_byte(10)
+    tp_expr(model::nd_first(s), depth + 1, -1)
+    return 0
+  }
+  if k == model::NK_DECL {
+    # the dump prints the declared name; a tree without it (ccast prints `Decl` alone) cannot be printed the same
+    if model::nd_txt_len(s) == 0 {
+      model::fail(3)
+    }
+    tp_item("KINDS.off", "KINDS.len", k)
+    model::out_byte(32)
+    model::out_src(model::nd_txt_off(s), model::nd_txt_len(s))
+    model::out_byte(10)
+    let e = model::nd_first(s)
+    if e >= 0 {
+      tp_expr(e, depth + 1, -1)
+    }
+    return 0
+  }
+  if k == model::NK_RETURN {
+    tp_item("KINDS.off", "KINDS.len", k)
+    model::out_byte(10)
+    let e = model::nd_first(s)
+    if e >= 0 {
+      tp_expr(e, depth + 1, tpw[0])
+    }
+    return 0
+  }
+  model::fail(3)
+  return 0
+}
+
+# prints every function of the tree, in order
+fn run() -> i64 {
+  tp_read()
+  var n = 0
+  while n < model::nd_count() {
+    if model::nd_depth(n) == 0 {
+      tpw[0] = model::nd_ty(n)
+      tp_lit("FUNCW.off", 5)
+      model::out_src(model::nd_txt_off(n), model::nd_txt_len(n))
+      model::out_byte(10)
+      var s = model::nd_first(n)
+      while s >= 0 {
+        tp_stmt(s, 1)
+        s = model::nd_next(s)
+      }
+    }
+    n = n + 1
+  }
+  return 0
+}

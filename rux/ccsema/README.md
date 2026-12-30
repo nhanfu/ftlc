@@ -135,3 +135,35 @@ gives status 3 with no output, and that a pointer to the struct itself lays out.
 Build: `ruxc --lib=$PWD/rux rux/ccsema/layout_tool.rux OUT`. Run: `sh rux/ccsema/layout_check.sh` (`TMPDIR` a private directory).
 
 Not done: bit-fields, packed structs, `alignas`, and the C++ rules.
+  functions.
+- Not done here: qualifiers (`TQ_*` exist, nothing sets them), struct and union members, function parameters as symbols,
+  the lookup of `Var` nodes to symbols, and any check against FTLC's own types.
+
+## Typing: `typing.rux`, `typing_tool.rux`, `typing_check.sh`
+
+`ccsema.typing` gives every expression the type and value category that FTLC gives it, inserts the implicit conversions
+as FTLC does (a `Cast` line above the operand, or the literal retyped and wrapped), and prints the functions in the typed
+dump's format. Its rules are in the header of `typing.rux`. It reads the tree of `rux/ccast/tu.rux`
+(`tu < FILE.c | typing_tool`); the parser's own types on expressions are ignored and recomputed.
+
+Build: `ruxc --lib=$PWD/rux rux/ccsema/typing_tool.rux OUT`. Check: `sh rux/ccsema/typing_check.sh` (`SYMREF`, `RUXC`,
+`TMPDIR`). Exit 3 from the program: a construct it does not type (a statement other than Block, Expr, Decl, Return; a
+`Decl` without its name, which the parser's tree does not carry; a node kind it has no rule for).
+
+Public functions of `ccsema.typing` (for the lowering; all take model nodes):
+- `run()`: reads stdin into the model (`model::src_read` first) and prints every function.
+- `tp_rtype(n) -> t`: the type of node n (a leaf keeps its type, int when none; the others are computed).
+- `tp_want(n, i) -> t`: the type that operand i of n is converted to (-1 for none).
+- `tp_usual(a, b) -> t`, `tp_promote(t) -> t`: the usual arithmetic conversions and integer promotion.
+- `tp_wrap(v, t) -> v'`: the value v as it is in type t (an Int that is converted).
+- `tp_child(n, i) -> node`: operand i of n (0 a, 1 b, 2 c), or -1.
+
+Results (`typing_check.sh`, last run): parser inputs (`corpus/task2_integers`, `corpus/task3_operators`, `ref/tests`):
+same 19, different 0, unsupported 37 (35 at the parser, 2 for a `Decl` without its name). Shaped inputs
+(`typing_tests/*.c`, trees made from the dump with the conversions and types taken out, see `typing_tests/shape.awk`):
+same 10, different 1. The one difference is `t08`: the parser gives `!c` the same tree as `c == 0`, and FTLC types the
+literal of `!c` as int but the literal of `c == 0` as the operand's type (uint). It cannot match until the parser keeps
+`!` as its own node.
+
+The shaped inputs are not parser output: they are taken from the dump, so their tests check the typing rules, not the
+parser. The parser inputs are the real pipeline.
