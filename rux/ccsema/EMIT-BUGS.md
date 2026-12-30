@@ -26,3 +26,15 @@ int main(void) {
 Rux exits 0; FTLC exits 3.  Direct calls to `add` work; only the function
 pointer call is wrong.  A fix checks the IR function's name length before
 comparing the bytes.
+
+## Driver metadata refuses a const variable as an array bound
+
+`rux/ccdriver/meta.rux` exits 3 for an array whose bound is a `const int`
+variable, even though the front end folds the bound and the lowering emits
+the expected alloca (40 bytes).  FTLC accepts the program and returns 40.
+
+```c
+int main(void) { const int x = 10; int a[x]; return (int)sizeof(a); }
+```
+
+Rux's `lower` exits 0 with an `Alloca #40` and `Ret 40`; `meta` exits 3.
