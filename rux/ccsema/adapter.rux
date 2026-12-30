@@ -1,206 +1,231 @@
-# rux/ccsema/adapter.rux: the module ccsema.adapter. It reads the tree that rux/ccparse/decl/decl.rux prints (ccparse's
-# format, see rux/ccparse/ref/dump.cpp) and builds the typed AST in ccsema.model. This is the only place that knows the
-# format; when rux/ccast replaces rux/ccparse, only this file changes.
+# rux/ccsema/adapter.rux: the module ccsema.adapter. It parses a translation unit with the C parser of rux/ccast and
+# builds the typed AST in ccsema.model: one function node per definition (`func NAME`), its body below it in the same
+# shape as ccast's tree, the expression types (int, every node of ccast is int) and the names copied into the model.
+# This is the only file that knows ccast's node layout; the lowering reads the model.
 #
 #   use ccsema.adapter
-#   adapter::read_tree()     # reads stdin; 0 when the tree was read, 3 when it is not in the format (nothing built)
+#   adapter::read_unit()     # reads stdin; returns 0. Anything ccast does not cover exits with status 3 (ccast's own
+#                            # tok::fail), before anything is built or printed.
 #
-# The format: a line `func NAME` for each function, then its body, two spaces of indentation per depth. Each other
-# line is `KIND`, `KIND WORD`, `KIND : TYPE` or `KIND WORD : TYPE`, where WORD is a decimal number (the value of an
-# Int) or a name (Var x), and TYPE is a word of the type names (int, ptr, struct ...). A line that does not fit ends the
-# read with status 3.
-#
-# Each `func NAME` is declared as a symbol (SYK_FUNC, at file scope); its body is in a scope that is pushed after the
-# declaration and popped at the next function or at the end.
+# parse_external below is the file-scope loop of rux/ccast/unit.rux, with the one difference that a function body is
+# converted into the model instead of printed (ccast's define_function prints it). When unit.rux changes, change this
+# loop to match. Output of the model: model::dump_all (rux/ccsema/tree.rux).
 
+use ccast.tok
+use ccast.ast
+use ccast.sym
+use ccast.expr
+use ccast.decl
+use ccast.stmt
 use ccsema.model
 
-# the node of the last line at each depth (the parent of the next line one level deeper)
-arena stk: i64 len 64
-
-# 1 for a letter, a digit or an underscore
-fn is_word(c: i64) -> i64 {
-  if 48 <= c && c <= 57 {
-    return 1
-  }
-  if 65 <= c && c <= 90 {
-    return 1
-  }
-  if 97 <= c && c <= 122 {
-    return 1
-  }
-  if c == 95 {
-    return 1
-  }
-  return 0
+# the model kind of a ccast expression kind (N_*), or -1 when the model has no kind for it
+fn expr_nk(k: i64) -> i64 {
+  if k == ast::N_INT { return model::NK_INT }
+  if k == ast::N_VAR { return model::NK_VAR }
+  if k == ast::N_ADD { return model::NK_ADD }
+  if k == ast::N_SUB { return model::NK_SUB }
+  if k == ast::N_MUL { return model::NK_MUL }
+  if k == ast::N_DIV { return model::NK_DIV }
+  if k == ast::N_REM { return model::NK_REM }
+  if k == ast::N_NEG { return model::NK_NEG }
+  if k == ast::N_SHL { return model::NK_SHL }
+  if k == ast::N_SHR { return model::NK_SHR }
+  if k == ast::N_LT { return model::NK_LT }
+  if k == ast::N_LE { return model::NK_LE }
+  if k == ast::N_GT { return model::NK_GT }
+  if k == ast::N_GE { return model::NK_GE }
+  if k == ast::N_EQ { return model::NK_EQ }
+  if k == ast::N_NE { return model::NK_NE }
+  if k == ast::N_BITAND { return model::NK_BITAND }
+  if k == ast::N_BITOR { return model::NK_BITOR }
+  if k == ast::N_BITXOR { return model::NK_BITXOR }
+  if k == ast::N_BITNOT { return model::NK_BITNOT }
+  if k == ast::N_LOGAND { return model::NK_LOGAND }
+  if k == ast::N_LOGOR { return model::NK_LOGOR }
+  if k == ast::N_ASSIGN { return model::NK_ASSIGN }
+  if k == ast::N_COND { return model::NK_COND }
+  if k == ast::N_COMMA { return model::NK_COMMA }
+  if k == ast::N_PREINC { return model::NK_PREINC }
+  if k == ast::N_POSTINC { return model::NK_POSTINC }
+  if k == ast::N_CALL { return model::NK_CALL }
+  if k == ast::N_CAST { return model::NK_CAST }
+  return -1
 }
 
-# 1 when the token src[s..e) starts like a number (a digit or a minus sign)
-fn starts_num(s: i64) -> i64 {
-  let c = model::src_at(s)
-  if c == 45 || (48 <= c && c <= 57) {
-    return 1
-  }
-  return 0
+# the model kind of a ccast statement kind (S_*), or -1
+fn stmt_nk(k: i64) -> i64 {
+  if k == ast::S_BLOCK { return model::NK_BLOCK }
+  if k == ast::S_EXPR { return model::NK_EXPR }
+  if k == ast::S_IF { return model::NK_IF }
+  if k == ast::S_WHILE { return model::NK_WHILE }
+  if k == ast::S_DOWHILE { return model::NK_DOWHILE }
+  if k == ast::S_FOR { return model::NK_FOR }
+  if k == ast::S_RETURN { return model::NK_RETURN }
+  if k == ast::S_BREAK { return model::NK_BREAK }
+  if k == ast::S_CONTINUE { return model::NK_CONTINUE }
+  if k == ast::S_EMPTY { return model::NK_EMPTY }
+  if k == ast::S_DECL { return model::NK_DECL }
+  return -1
 }
 
-# 1 when src[s..e) is a decimal number of 1 to 18 digits with an optional minus sign
-fn tok_is_num(s: i64, e: i64) -> i64 {
-  var i = s
-  var digits = 0
-  var ok = 1
-  if i < e && model::src_at(i) == 45 {
+# copy the n bytes of ccast's source at off into the model's text; returns the model offset
+fn copy_src(off: i64, n: i64) -> i64 {
+  let s = model::text_begin()
+  var i = 0
+  while i < n {
+    model::text_put(tok::src_get(off + i))
     i = i + 1
   }
-  while i < e {
-    let c = model::src_at(i)
-    if 48 <= c && c <= 57 {
-      digits = digits + 1
+  return s
+}
+
+# the expression m of ccast as the last child of model node parent; returns the model node
+fn expr_to_model(m: i64, parent: i64) -> i64 {
+  let k = ast::nk_get(m)
+  let mk = expr_nk(k)
+  if mk < 0 {
+    tok::fail(3)
+  }
+  var toff = 0
+  var tlen = 0
+  if k == ast::N_VAR {
+    toff = copy_src(ast::nv_get(m), ast::nl_get(m))
+    tlen = ast::nl_get(m)
+  }
+  let n = model::nd_add(parent, mk, toff, tlen)
+  if n < 0 {
+    tok::fail(3)
+  }
+  model::nd_set_ty(n, model::TK_INT)
+  if k == ast::N_INT {
+    model::nd_set_val(n, ast::nv_get(m))
+  }
+  # the arguments of a call are the chain of nx from na; the other kinds have up to three children a, b, c
+  if k == ast::N_CALL {
+    var arg = ast::na_get(m)
+    while arg >= 0 {
+      expr_to_model(arg, n)
+      arg = ast::nx_get(arg)
+    }
+    return n
+  }
+  let a = ast::na_get(m)
+  let b = ast::nb_get(m)
+  let c = ast::nc_get(m)
+  if a >= 0 {
+    expr_to_model(a, n)
+  }
+  if b >= 0 {
+    expr_to_model(b, n)
+  }
+  if c >= 0 {
+    expr_to_model(c, n)
+  }
+  return n
+}
+
+# the statement m of ccast as the last child of model node parent: its expression, its initializer, its body, then its
+# items (the order of ccast's print_stmt; the else and the step are not in the unit tree, as in ccast's unit program)
+fn stmt_to_model(m: i64, parent: i64) -> i64 {
+  let mk = stmt_nk(ast::sk_get(m))
+  if mk < 0 {
+    tok::fail(3)
+  }
+  let n = model::nd_add(parent, mk, 0, 0)
+  if n < 0 {
+    tok::fail(3)
+  }
+  let e = ast::se_get(m)
+  if e >= 0 {
+    expr_to_model(e, n)
+  }
+  let i = ast::si_get(m)
+  if i >= 0 {
+    stmt_to_model(i, n)
+  }
+  let b = ast::sb_get(m)
+  if b >= 0 {
+    stmt_to_model(b, n)
+  }
+  var it = ast::sl_get(m)
+  while it >= 0 {
+    stmt_to_model(it, n)
+    it = ast::snx_get(it)
+  }
+  return n
+}
+
+# the body of the function of the symbol sym: a `func` node at the file scope, its body under it; the parameters are
+# in scope while the body is parsed. Returns the function node.
+fn define_body(sym: i64) -> i64 {
+  tok::advance()
+  let body = ast::new_stmt(ast::S_BLOCK)
+  stmt::parse_items(body, tok::K_RBRACE)
+  let nlen = sym::yn_get(sym)
+  let noff = copy_src(sym::ys_get(sym), nlen)
+  let f = model::nd_add(-1, model::NK_FUNC, noff, nlen)
+  if f < 0 {
+    tok::fail(3)
+  }
+  let s = model::sym_declare(noff, nlen, model::SYK_FUNC, -1)
+  if s < 0 {
+    tok::fail(3)
+  }
+  model::nd_set_sym(f, s)
+  model::scope_push()
+  stmt_to_model(body, f)
+  model::scope_pop()
+  sym::sym_reset(sym + 1)
+  tok::st_set((tok::S_NN), 0)
+  tok::st_set((tok::S_SN), 0)
+  return f
+}
+
+# one external declaration (see the note at the top: the loop of ccast's unit.rux)
+fn parse_external() -> i64 {
+  let base = decl::parse_specs(0)
+  var more = 1
+  while more == 1 {
+    let kind = decl::parse_declarator(base, 0)
+    let sym = tok::st_get((tok::S_DSYM))
+    if kind == decl::DK_FUNC && tok::peek_kind() == tok::K_LBRACE {
+      if tok::st_get((tok::S_DRET)) != 1 {
+        tok::fail(3)
+      }
+      define_body(sym)
+      return 0
+    }
+    if kind == decl::DK_FUNC {
+      sym::sym_reset(sym + 1)
+    }
+    if tok::peek_kind() == tok::K_ASSIGN {
+      if kind == decl::DK_FUNC {
+        tok::fail(3)
+      }
+      tok::advance()
+      if tok::peek_kind() == tok::K_LBRACE {
+        tok::fail(3)
+      }
+      # a global initializer is checked and not kept in the model
+      let rhs = expr::parse_assign()
+    }
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
     } else {
-      ok = 0
+      tok::expect(tok::K_SEMI)
+      more = 0
     }
-    i = i + 1
   }
-  if digits == 0 || 18 < digits {
-    ok = 0
-  }
-  return ok
+  return 0
 }
 
-# the value of a token for which tok_is_num is 1
-fn tok_val(s: i64, e: i64) -> i64 {
-  var i = s
-  var neg = 0
-  var v = 0
-  if i < e && model::src_at(i) == 45 {
-    neg = 1
-    i = i + 1
-  }
-  while i < e {
-    v = v * 10 + (model::src_at(i) - 48)
-    i = i + 1
-  }
-  if neg == 1 {
-    return 0 - v
-  }
-  return v
-}
-
-# read the tree on stdin into the model; 0 on success, 3 when the input is not in the format
-fn read_tree() -> i64 {
+# read the translation unit on stdin into the model (the model is reset first)
+fn read_unit() -> i64 {
   model::reset()
-  model::src_read()
-  let srcn = model::gl_get(model::G_SRCN)
-  var p = 0
-  var top = -1
-  var inbody = 0
-  while p < srcn {
-    var ind = 0
-    while p < srcn && model::src_at(p) == 32 {
-      p = p + 1
-      ind = ind + 1
-    }
-    if ind % 2 != 0 {
-      return 3
-    }
-    let depth = ind / 2
-    if depth > top + 1 || depth >= 64 {
-      return 3
-    }
-    # the kind word
-    let k0 = p
-    while p < srcn && is_word(model::src_at(p)) == 1 {
-      p = p + 1
-    }
-    let kind = model::kind_by_name(k0, p - k0)
-    if kind < 0 {
-      return 3
-    }
-    # an optional word: a number (the value) or a name
-    var toff = 0
-    var tlen = 0
-    var hasv = 0
-    var val = 0
-    if model::src_at(p) == 32 && model::src_at(p + 1) != 58 {
-      p = p + 1
-      let s = p
-      while p < srcn && model::src_at(p) != 32 && model::src_at(p) != 10 {
-        p = p + 1
-      }
-      if p == s {
-        return 3
-      }
-      if tok_is_num(s, p) == 1 {
-        hasv = 1
-        val = tok_val(s, p)
-      } else {
-        if starts_num(s) == 1 {
-          return 3
-        }
-        toff = s
-        tlen = p - s
-      }
-    }
-    # an optional type word after " : "
-    var tyo = 0
-    var tyl = 0
-    if model::src_at(p) == 32 && model::src_at(p + 1) == 58 && model::src_at(p + 2) == 32 {
-      p = p + 3
-      tyo = p
-      while p < srcn && model::src_at(p) != 10 && model::src_at(p) != 32 {
-        p = p + 1
-      }
-      tyl = p - tyo
-      if tyl == 0 {
-        return 3
-      }
-    }
-    if p < srcn && model::src_at(p) != 10 {
-      return 3
-    }
-    p = p + 1
-    # the parent is the last node at depth - 1
-    var parent = -1
-    if 0 < depth {
-      parent = stk[(depth - 1) & 63]
-    }
-    var fsym = -1
-    if kind == model::NK_FUNC {
-      if depth != 0 || tlen == 0 || hasv == 1 {
-        return 3
-      }
-      if inbody == 1 {
-        model::scope_pop()
-      }
-      fsym = model::sym_declare(toff, tlen, model::SYK_FUNC, -1)
-      if fsym < 0 {
-        return 3
-      }
-      model::scope_push()
-      inbody = 1
-    }
-    let n = model::nd_add(parent, kind, toff, tlen)
-    if n < 0 {
-      return 3
-    }
-    if hasv == 1 {
-      model::nd_set_val(n, val)
-    }
-    if 0 < tyl {
-      let t = model::ty_named(tyo, tyl)
-      if t < 0 {
-        return 3
-      }
-      model::nd_set_ty(n, t)
-    }
-    if kind == model::NK_FUNC {
-      model::nd_set_sym(n, fsym)
-    }
-    stk[depth & 63] = n
-    top = depth
-  }
-  if inbody == 1 {
-    model::scope_pop()
+  ast::start(tok::MODE_SYM + tok::MODE_DECL)
+  while tok::peek_kind() != tok::K_EOF {
+    parse_external()
   }
   return 0
 }
