@@ -8,7 +8,7 @@ C source -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
 ```
 
 No host C/C++ compiler is invoked. The only external tools are `as` and `ld`
-(plus `sed` and `awk` for small text fixups described below).
+(plus `sed` for the tiny text fixups described below).
 
 ## Usage
 
@@ -109,49 +109,37 @@ without the passes so compilation still succeeds with the `-O0` IR.
   `rux/ccemit/start.s` calls C library `exit` with `main`'s result so buffered
   stdout is flushed before the process ends. `ccemit` permits direct calls to
   symbols that are not defined in the IR module; the linker resolves them.
-  `printf` is rewritten by `pf.rux` to fixed-signature helper calls chosen from
-  its format string (the lowering has no variadic calls yet); the helper
-  definitions are lowered, removed and each call is renamed back to `@printf`,
-  so `ccemit` emits a real variadic call with `%al` and the linker resolves
-  libc `printf`.
+  `printf` is rewritten by `pf.rux` to fixed-signature helper calls with
+  prototype declarations chosen from its format string; after lowering, the
+  helper calls are renamed back to `@printf`, `ccemit` types the arguments
+  from the literal format (so integer-valued floating constants are still
+  passed in `xmm` registers), and the linker resolves libc `printf`.
 
-## Fixups for current neighboring modules
+## Driver-side fixups for neighboring modules
 
-Compatibility steps happen in the driver because the Rux modules it must call
-do not handle them yet:
+The compiler now accepts prototypes, `void` functions and calls to external
+functions directly, so the driver no longer prepends temporary stub
+definitions, rewrites `void exit`, strips the `printf` declaration, or filters
+stub functions out of the IR. A few small fixups remain because the modules it
+drives do not handle these shapes yet:
 
-1. `rux/pp` emits `# line "file"` markers in its output, and `rux/ccast`'s
-   lexer does not accept lines beginning with `#`. The driver strips lines
-   starting with `#` before feeding the lowering. For local includes `pp` has
-   already expanded the header, so only markers (and unresolved system include
-   directives) are discarded.
-2. `rux/ccsema/lower` refuses calls to functions that are declared but not
-   defined in the translation unit, and does not accept `void` functions or
-   parameters. So the driver prepends temporary stub definitions for
-   `putchar`, `abs` and `exit` (unless the source defines them), rewrites a
-   `void exit(...)` declaration to `int exit(...)`, lowers, and then removes
-   the stub function bodies from the IR before `ccemit`. The calls remain as
-   external `Call @putchar`, `Call @abs`, `Call @exit` instructions.
-3. `rux/ccast`/`rux/ccsema` do not parse variadic declarations or calls yet, so
-   `pf.rux` rewrites every `printf` call to a numbered `__rux_pf_N` call with a
-   parameter list derived from the format string, a matching stub definition
-   is prepended, and the variadic `printf` declaration is removed. After
-   lowering, the stubs are dropped and the calls are renamed back to `@printf`.
-4. The metadata for globals and strings is side-channel information that the
-   plain lowering text does not print; `meta.rux` reproduces it from the same
-   preprocessed unit and the driver puts it before the lowered functions.
+1. `rux/pp` emits `# line "file"` markers and `rux/ccast`'s lexer does not
+   accept lines beginning with `#`; the driver strips those lines.
+2. `rux/ccast`/`rux/ccsema` represent variadic calls with a hidden packed
+   argument array rather than the C ABI, and `rux/ccsema` does not expand
+   `printf`. `pf.rux` therefore rewrites each literal-format `printf` call to
+   a numbered helper name and adds a matching fixed-signature prototype (no
+   function body). Calls are renamed to `@printf` after lowering; `ccemit`
+   uses the format string to recover the argument types for the ABI.
+3. The plain lowering text carries globals and strings through side-channel
+   `; global`, `; data`, `; reloc` and `; string` lines emitted by `meta.rux`.
+   `meta.rux` also puts a `fnid=<id>:<hex name>:<hex key>` token on the
+   `; module` line for each address-taken function so `ccemit` can synthesize
+   the `__ftl_fnptr_call<...>` dispatch that `rux/ccsema` names in calls but
+   does not emit as a function definition.
 
-What would be better from the neighboring modules:
-
-- `rux/ccast`: ignore `# line` directives in its lexer (or provide a
-  preprocessed-text input mode), so `pp` output can be piped to lowering
-  directly.
-- `rux/ccsema`: lower calls to declared/undefined functions as direct calls
-  without requiring a definition in the unit (the Plan's Task 9
-  `c_undeclared_library_function`), and support `void` returns/parameters,
-  removing the stub/IR-filter step.
-- `rux/pp`: optionally suppress line markers for this pipeline (optional; the
-  current fixup handles them).
+Known failures that belong to the untouched neighboring modules are recorded
+in `LOWER-BUGS.md`.
 
 ## Tests
 
@@ -167,9 +155,14 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 22 programs (22 x 2 optimisation levels = 44 checks) cover return values, `#define`, local `#include` (macros
-and a header function), arithmetic, branches, loops, calls/recursion,
-pointers, switch, integer widths, `putchar`/`abs`/`exit` (including a
-`void exit` declaration), globals, static locals, string literals,
-`float`/`double`, more than six arguments, initializers and `printf` (including a
-floating-point argument, which exercises `%al`), with stdout comparison.
+The 54 programs (54 x 2 optimisation levels = 108 checks) cover return values,
+`#define`, local `#include` (macros and a header function), arithmetic,
+branches, loops, calls/recursion, pointers, switch, integer widths,
+`putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
+locals, string literals, `float`/`double`, more than six arguments,
+initializers and `printf` (including a floating-point argument, which exercises
+`%al`), plus 32 programs that print with `printf` over structs, unions,
+bit-fields, nested and designated initializers, arrays, pointers and pointer
+chains, function pointers, floating-point arrays and mixed arguments, globals
+and relocations, volatile locals, and large unsigned conversions; stdout and
+exit status are compared with FTLC.
