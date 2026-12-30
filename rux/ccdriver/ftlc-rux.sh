@@ -67,6 +67,7 @@ build_prog() {
 build_prog pp "$ROOT/rux/pp/pp.rux" "$ROOT/rux/pp"
 build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib"
 build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux"
+build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast"
 
 START_OBJ="$BUILD/start.o"
 if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
@@ -134,7 +135,9 @@ awk -v stubs="$STUBS" '
     if ($0 == "}") print ""
   }
 ' "$WORK/unit.raw.ir" > "$WORK/unit.ir" || fail 2
-"$BUILD/ccemit" < "$WORK/unit.ir" > "$WORK/unit.s" || fail $?
+"$BUILD/meta" < "$WORK/unit.stitched.c" > "$WORK/unit.meta" || fail $?
+cat "$WORK/unit.meta" "$WORK/unit.ir" > "$WORK/unit.full.ir" || fail 2
+"$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
 as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?
 ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$START_OBJ" "$WORK/unit.o" -lc || fail $?
 exit 0
