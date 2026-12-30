@@ -37,11 +37,70 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-elf \
 sh rux/ccelf/check.sh
 ```
 
-`check.sh` builds `ccelf` with `ruxc` (verified, no `--allow-unverified`),
-then checks a static link, a static two-object link, a dynamic program built
-from `rux/ccdriver -S` assembly (libc functions, PLT, GOT, COPY for
-`stdout`/`stderr`), a two-object dynamic program, and ccasm text objects
-against `ld` or the expected result.
+`check.sh` builds `ccelf` and `ccasm` with `ruxc` (verified, no
+`--allow-unverified`), then checks a static link, a static two-object link, a
+dynamic program built from `rux/ccdriver -S` assembly (libc functions, PLT,
+GOT, COPY for `stdout`/`stderr`), a two-object dynamic program, and ccasm text
+objects against `ld` or the expected result. It also assembles every
+`rux/ccdriver/tests` and `rux/ccemit/tests` program (including the multi-file
+projects, at `-O0` and `-O1`) with `ccasm` and links it with `ccelf` using a
+`ccasm`-assembled `start.s`, then checks that exit status, stdout and stderr
+match the same program assembled with `as` and linked with `ld`.
+
+## Exact lines for rux/ccdriver/ftlc-rux.sh
+
+The driver can stop invoking `as` and `ld` with these changes. Add the two
+programs to `with_prog()`:
+
+```sh
+    ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
+    ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
+```
+
+and add them to the `build_parallel` list in `ensure_compiler()`:
+
+```sh
+  build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
+```
+
+Call `ensure_compiler` before the compile loop (for `.s` inputs) and before
+the link loop (for `.o`/`.s` inputs), adding `  ensure_compiler` after
+`  compile)` and adding `ensure_compiler` after `: > "$WORK/objects"`.
+
+Replace `as` in `assemble_to_obj()`:
+
+```sh
+assemble_to_obj() {
+  local src obj
+  src=$1
+  obj=$2
+  "$BUILD/ccasm" < "$src" > "$obj" || return $?
+}
+```
+
+Replace `as` in `ensure_start()`:
+
+```sh
+  START_OBJ="$BUILD/start.o"
+  if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
+    tmp="$START_OBJ.tmp.$$"
+    if ! "$BUILD/ccasm" < "$ROOT/rux/ccemit/start.s" > "$tmp"; then
+      rm -f "$tmp"
+      exit 2
+    fi
+    mv "$tmp" "$START_OBJ" || exit 2
+  fi
+```
+
+Replace the final `ld` line:
+
+```sh
+"$BUILD/ccelf" -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$@" || exit $?
+```
+
+(`ccelf` accepts the driver's `-L DIR`, `-lc` and `-lm` arguments; `.a`
+inputs and libraries other than libc/libm still need the unsupported list
+below.)
 
 ## What is missing
 
@@ -80,14 +139,17 @@ against `ld` or the expected result.
   earlier weak one, and undefined weak symbols are not treated as 0. No
   `--gc-sections`, `-s`, `-r`, `--as-needed`, `-z`, map files or response
   files. Options other than the ones listed above are refused.
-* **ccasm text input**: only the `ccasm 1` format (`.text`/`.data`, symbols,
-  `pc32`/`abs64`/`abs32` relocations) is understood. Since that format does
-  not mark function references, a `pc32` in `.text` is treated as a PLT
+* **ccasm text input**: the `ccasm 1` format is understood with `.text`,
+  `.rodata`, `.data` and `.bss` sections, symbols with optional type/size,
+  and `pc32`/`abs64`/`abs32` relocations. Since that format does not mark
+  function references explicitly, a `pc32` in `.text` is treated as a PLT
   function reference only when the immediately preceding byte is `call`
   (`0xe8`) or `jmp` (`0xe9`); otherwise it is treated as a data reference
-  needing a COPY symbol. `ccasm` currently cannot emit `.rodata`, `.bss`,
-  `.type`/`.size`, several instructions or `syscall`, so it cannot assemble
-  the full `ccdriver -S` output yet.
+  needing a COPY symbol. Local ccasm symbols are scoped to their input
+  object. `ccasm` now covers the instructions and directives emitted by
+  `ccdriver -S` (including `start.s`), but it is not a general assembler:
+  outside that set it still refuses unsupported instructions, syntax and
+  relocations with status 3 rather than guessing.
 * **Limits**: fixed Rux arenas bound each input object to 4 MiB, each output
   `.text`/`.rodata`/`.data` to 4 MiB, 8192 symbols, 16384 relocations, 1024
   PLT entries and 4096 dynamic symbols/GOT slots; alignment above 65536 is
