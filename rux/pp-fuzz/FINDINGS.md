@@ -25,14 +25,14 @@ truth; the expected outputs are FTLC's.
 | `hand/` (hand-written, `hand_gen.py`) | 110 | 77 | 12 | 21 |
 | `gen.py 1` (random) | 300 | 183 | 18 | 99 |
 | `gen.py 2` (random) | 400 | 253 | 29 | 118 |
-| `gen.py 3 valid` (random, no known error path) | 400 | 337 | 12 | 51 |
+| `gen.py 3 valid` (random, fewer error paths) | 400 | 337 | 12 | 51 |
 
 "both reject" is not compared beyond the fact that both fail. `cases/`: 83 inputs, all different
 (`run.sh`: differs 83, same 0, reference changed 0).
 
-The 71 differing random inputs (18 + 29 + 12) and the 12 differing hand inputs were minimised (`minimise.py`,
-`fuzz.sh`). Every minimised input is in `cases/`: `fz1_*` (seed 1), `fz2_*` (seed 2), `fz3v_*` (seed 3, valid) and
-`NN_*`, which are the hand-picked smallest form of each class listed below. The minimiser keeps only "still a
+The 71 differing random inputs (18 + 29 + 12) were shrunk by `minimise.py` (from `fuzz.sh`), and the 12 differing
+hand inputs were shrunk by hand or with `minimise.py`. The shrunk inputs are in `cases/`: `fz1_*` (seed 1), `fz2_*`
+(seed 2), `fz3v_*` (seed 3, valid), and `NN_*`, the hand-picked smallest form of each class listed below. The minimiser keeps only "still a
 difference of the same kind", so some minimised inputs show a second, unrelated error (for example a stray `#ifdef`);
 they are noted in the class they belong to, not counted twice.
 
@@ -47,8 +47,8 @@ The file name in `#line` markers is the base name of the case.
    `#define E(x) x` / `[E()]`. FTLC `[]`, port `[ ]`. Same for `[E( )]` and for `#define V(...) __VA_ARGS__` with
    `[V()]`. `[E(1)]` with `#define E(x)` is correct. gcc: `[]`.
 2. **Paste of `,` and `(` in a variadic macro** (`27_paste_comma_paren_spacing.c`).
-   `#define C(...)__VA_ARGS__##__VA_ARGS__` / `C((),)`. FTLC `(),(),`, port `(), (),`. FTLC accepts the paste
-   without an error; gcc errors on the paste and prints `(),(),` too.
+   `#define C(...)__VA_ARGS__##__VA_ARGS__` / `C((),)`. FTLC `(),(),`, port `(), (),`. FTLC and gcc print `(),(),`
+   with no diagnostic. The port puts a space where the paste meets, and that is the only difference.
 3. **Unterminated `"` in text prints FTLC garbage** (`10_unterminated_dquote.c`, `fz1_04_...`). Input `"` on a line.
    FTLC prints `"0200000"` (the same for `z "a`, `x \"`, `"abc`). Port prints `"` (the text). gcc keeps `"` and
    warns ("missing terminating \" character"). The `0200000` looks like a stale value in FTLC's lexer.
@@ -72,13 +72,13 @@ The file name in `#line` markers is the base name of the case.
 10. **Stringify of `#__VA_OPT__(x)`** (`23_stringify_va_opt.cpp`). FTLC `"x"`, port ` #x` (no expansion, `#` kept).
     gcc (C++26) prints `"x"`, like FTLC.
 11. **Nested `__VA_OPT__`** (`24_nested_va_opt.cpp`). `__VA_OPT__(__VA_OPT__(x))` with `O(1)`. FTLC prints the inner
-    one unexpanded (`__VA_OPT__(x)`), port prints `x`. gcc rejects (ill-formed). Both are wrong per the standard;
-    the port is at least plausible.
+    one unexpanded (`__VA_OPT__(x)`), port prints `x`. gcc rejects it (ill-formed in the standard).
 
 ### B. Shifts (`#if`): FTLC gives the mathematical result, the port masks the count
 
-The port takes the count modulo 64 (x86), FTLC gives 0 for a left shift and a logical right shift with a count of 64 or
-more, and gives `x >> n` as `x << -n` for a negative count. Probed with `#if (...) == k`:
+The port seems to take the count modulo 64 (as x86 does). FTLC gives 0 for a shift count of 64 or more (except that
+a negative value shifted right gives -1), and treats a negative count as the opposite shift: `1 >> -1` is `1 << 1`.
+Probed with `#if (...) == k`:
 
 | expression | FTLC | port |
 |---|---|---|
@@ -91,14 +91,14 @@ more, and gives `x >> n` as `x << -n` for a negative count. Probed with `#if (..
 | `(1 >> -1) == 2` (`22_shift_right_negative.c`) | true | false |
 | `(-8 >> 70) == -1` | true | true |
 
-gcc agrees with FTLC on `(1 << -1) == 0` (gcc warns about overflow for the others).
+gcc agrees with FTLC on `(1 << -1) == 0`, and warns about overflow for `1 << 64`.
 Found also through fuzzing: `#if ~o<<0XFF` (the count is 255, `o` is undefined so the value is 0 and FTLC skips the
 group). The port takes the group, expands `H` from `#define H )##"` and fails with `## does not give one token`.
 The same class gives a diff for `#if ~o<<0XFF` with `H` in the group (`fz2`, seed 2).
 
 ### C. `#if` expressions: syntax errors are accepted by the port
 
-FTLC rejects these; the port evaluates them. gcc rejects them too.
+FTLC rejects these; the port evaluates them. gcc rejects each of them too (checked for 12, 13 and 14).
 
 12. **Two operands in a row** (`12_if_adjacent_operands.c`): `#if 1 2`. Port accepts. Also `#if X X`, `#if X = 2`
     (FTLC says "missing binary operator" or "missing '('"). A macro that expands to two tokens is the same case:
