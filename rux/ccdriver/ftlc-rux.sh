@@ -208,7 +208,6 @@ ccfn-fold_known_compares
 ccfn-eliminate_dead_code
 ccfn-fold_ranged_checks
 ccir-tailrec
-ccfn-hoist_loop_invariants
 ccfn-thread_constant_branches
 ccfn-widen_counted_extensions
 ccfn-propagate_equalities
