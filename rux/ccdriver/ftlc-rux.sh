@@ -201,13 +201,17 @@ if [ "$OPT" = "-O1" ]; then
     run_pass "$p" || fail $?
   done
 fi
+CEMIT_FLAGS=
+if [ "$OPT" = "-O1" ]; then
+  CEMIT_FLAGS=--regalloc
+fi
 cat "$WORK/unit.meta" "$WORK/unit.ir" > "$WORK/unit.full.ir" || fail 2
-if ! "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" 2>/dev/null; then
+if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" 2>/dev/null; then
   if [ "$OPT" = "-O1" ] && ! cmp -s "$WORK/unit.ir" "$WORK/unit.orig.ir"; then
     cat "$WORK/unit.meta" "$WORK/unit.orig.ir" > "$WORK/unit.full.ir" || fail 2
-    "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
+    "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
   else
-    "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
+    "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
   fi
 fi
 as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?

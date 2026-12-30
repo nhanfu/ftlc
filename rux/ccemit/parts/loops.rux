@@ -1,0 +1,203 @@
+# Block-level CFG liveness (bitsets) used to extend the linear-scan value
+# intervals over arbitrary control flow, including loops and blocks whose
+# layout order does not match the execution order.
+
+fn loop_term(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let ni = ir::blk_get(bi, ir::BK_NINSTS)
+  if ni <= 0 {
+    return 0 - 1
+  }
+  return ir::blk_inst(bi, ni - 1)
+}
+
+fn block_find(bid: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    if bidv[k & 32767] == bid {
+      return k
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn lb_set(base: i64, b: i64, id: i64, words: i64) -> i64 {
+  let idx = (base + b * words + (id >> 6)) & LBIT_MASK
+  lbit[idx] = lbit[idx] | (1 << (id & 63))
+  return 0
+}
+
+fn succ_add(bid: i64, n: i64, nb: i64) -> i64 {
+  let k = block_find(bid, nb)
+  if k < 0 {
+    return n
+  }
+  var i = 0
+  while i < n {
+    if lstack[i & 32767] == k {
+      return n
+    }
+    i = i + 1
+  }
+  if n >= 32768 {
+    fail(4)
+  }
+  lstack[n & 32767] = k
+  return n + 1
+}
+
+fn fill_succs(fi: i64, k: i64, nb: i64) -> i64 {
+  let ti = loop_term(fi, k)
+  if ti < 0 {
+    return 0
+  }
+  let op = ir::inst_get(ti, ir::IN_OP)
+  var n = 0
+  if op == O_BR {
+    n = succ_add(ir::inst_get(ti, ir::IN_TARGET0), n, nb)
+  } else if op == O_CONDBR {
+    n = succ_add(ir::inst_get(ti, ir::IN_TARGET0), n, nb)
+    n = succ_add(ir::inst_get(ti, ir::IN_TARGET1), n, nb)
+  } else if op == O_SWITCH {
+    n = succ_add(ir::inst_get(ti, ir::IN_SW_DEFAULT), n, nb)
+    let cb = ir::inst_get(ti, ir::IN_SW_BEGIN)
+    let nc = ir::inst_get(ti, ir::IN_NCASE)
+    var j = 0
+    while j < nc {
+      n = succ_add(ir::case_get(cb + j, ir::CS_SUCC), n, nb)
+      j = j + 1
+    }
+  }
+  return n
+}
+
+fn alloc_liveness(fi: i64, maxid: i64) -> i64 {
+  if maxid < 0 {
+    return 0
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  let words = (maxid + 64) / 64
+  if words <= 0 {
+    return 0
+  }
+  let bw = nb * words
+  if bw < 0 || 4 * bw > LBIT_LEN {
+    fail(4)
+  }
+  let use_b = 0
+  let def_b = bw
+  let in_b = 2 * bw
+  let out_b = 3 * bw
+  var t = 0
+  while t < 4 * bw {
+    lbit[t & LBIT_MASK] = 0
+    t = t + 1
+  }
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let nops = ir::inst_get(ii, ir::IN_NOPS)
+        var o = 0
+        while o < nops {
+          let oi = ob + o
+          if ir::op_get(oi, ir::OP_KIND) == K_REF {
+            let v = ir::op_get(oi, ir::OP_VAL)
+            if 0 <= v && v <= maxid {
+              let vi = v & 262143
+              if is_int_ty(vty[vi]) == 1 && vdefblk[vi] != k {
+                lb_set(use_b, k, v, words)
+              }
+            }
+          }
+          o = o + 1
+        }
+        let ty = ir::inst_get(ii, ir::IN_TY)
+        if 0 < ty && is_int_ty(ty) == 1 {
+          let id = ir::inst_get(ii, ir::IN_ID)
+          if 0 <= id && id <= maxid {
+            lb_set(def_b, k, id, words)
+          }
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    var rev = 0
+    while rev < nb {
+      let b = nb - 1 - rev
+      let nsucc = fill_succs(fi, b, nb)
+      var w = 0
+      while w < words {
+        var no = 0
+        var s = 0
+        while s < nsucc {
+          let sk = lstack[s & 32767]
+          no = no | lbit[(in_b + sk * words + w) & LBIT_MASK]
+          s = s + 1
+        }
+        let op = (out_b + b * words + w) & LBIT_MASK
+        if no != lbit[op] {
+          lbit[op] = no
+          changed = 1
+        }
+        let dp = (def_b + b * words + w) & LBIT_MASK
+        let up = (use_b + b * words + w) & LBIT_MASK
+        let ni2 = lbit[up] | (lbit[op] & (lbit[dp] ^ (0 - 1)))
+        let ip = (in_b + b * words + w) & LBIT_MASK
+        if ni2 != lbit[ip] {
+          lbit[ip] = ni2
+          changed = 1
+        }
+        w = w + 1
+      }
+      rev = rev + 1
+    }
+  }
+  k = 0
+  while k < nb {
+    var bs = bstart[k & 32767]
+    var be = bend[k & 32767]
+    if be < bs {
+      be = bs
+    }
+    var w = 0
+    while w < words {
+      let iw = lbit[(in_b + k * words + w) & LBIT_MASK] | lbit[(out_b + k * words + w) & LBIT_MASK]
+      var bit = 0
+      while bit < 64 {
+        if ((iw >> bit) & 1) == 1 {
+          let id = w * 64 + bit
+          if id <= maxid {
+            let vi = id & 262143
+            if is_int_ty(vty[vi]) == 1 && vstart[vi] >= 0 {
+              if bs < vstart[vi] {
+                vstart[vi] = bs
+              }
+              if be > vend[vi] {
+                vend[vi] = be
+              }
+            }
+          }
+        }
+        bit = bit + 1
+      }
+      w = w + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
