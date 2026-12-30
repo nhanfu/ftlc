@@ -149,7 +149,7 @@ int main(int argc, char** argv) {
             if (has_flag(fl, "fnptr_thunk")) f->fnptr_thunk = true;
             if (has_flag(fl, "undefined")) f->undefined = true;
             if (has_flag(fl, "runtime")) f->is_runtime = true;
-            long alloc = nn(n, r[5]);
+            long alloc = num(n, r[5]);
             if (alloc < -1 || alloc > 127) fail_input(n, "allocator out of range");
             f->allocator = i8(alloc);
             if (r[6] != "-") Facts::ir_before[f] = u32(nn(n, r[6]));
