@@ -1,0 +1,399 @@
+# rux/cchash/cchash.rux: the hashes of FTLC as a program.
+#
+#   cchash < FILE > HASHES
+#
+# It reads the bytes of stdin (a file given with `<`, or a pipe) and writes two lines:
+#
+#   sha256 <HEX> <LF>        the SHA-256 digest of the bytes, 64 lowercase hex digits (src/support/sha256.h, sha256_hex)
+#   hash128 <HEX> <LF>       the 128 bit hash of the bytes, 32 lowercase hex digits, the high word first
+#                            (src/support/hash.h, hash128 and Hash128::hex)
+#
+# The reference is ref/hashref.cpp, which calls FTLC's own sha256_hex and hash128 on the same bytes, so check.sh
+# compares the two outputs. The input is read in chunks of CH bytes and fed to both hashes as it comes, so a
+# file of any length is accepted; the state of each hash is in fixed arenas. Both hashes take the bytes one at a
+# time, filling their block (64 bytes for SHA-256, 16 for hash.h): the result is the same as one call of the C++
+# function on the whole input, which ref/hashref.cpp checks (its pieces of 1, 7 and 16 bytes).
+#
+# Mapping of the C++ to the Rux:
+#   u32 arithmetic of SHA-256 is i64 arithmetic masked with M32; rotr32 is the rotation of the low 32 bits.
+#   The 64 bit multiply of hash.h is the wrapping product `*` (low word) and mul_high_u (high word).
+#   Rux's `>>` is the logical shift, as the unsigned `>>` of C++.
+#   The hex digits of the 64 bit words are taken with the logical shift, the most significant digit first.
+#
+# Exit status: 0 done, 3 a read from stdin failed.
+
+cap STDIO|DIVERGE
+
+# the chunk read from stdin
+arena inb: u8 slot 0 len 65536
+# the output: both lines, 113 bytes
+arena outb: u8 slot 1 len 128
+# sha256: the pending block, the message schedule, the state h[0..8], the round constants k[0..64]
+arena shbuf: u8 slot 2 len 64
+arena shw: i64 slot 3 len 64
+arena shh: i64 slot 4 len 8
+arena shk: i64 slot 5 len 64
+# sha256 bookkeeping: the number of bytes so far, the number of bytes in shbuf
+arena sg: i64 slot 6 len 4
+# hash128: the pending bytes, the state a, b, the number of bytes so far, the number of bytes in hbuf
+arena hbuf: u8 slot 7 len 16
+arena hs: i64 slot 8 len 4
+
+const CH = 65536
+const M32 = 4294967295
+const SG_LEN = 0
+const SG_FILL = 1
+const HS_A = 0
+const HS_B = 1
+const HS_LEN = 2
+const HS_FILL = 3
+const K0 = -6884282663029611473
+const K1 = -1800455987208640293
+const K2 = -8161530843051276573
+const K3 = 6384245875588680899
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+# the digit of the value v in 0..15, as ASCII
+fn nib(v: i64) -> i64 {
+  if v < 10 {
+    return 48 + v
+  }
+  return 87 + v
+}
+
+# writes the low nd hex digits of v (most significant first) at outb[p..p+nd)
+fn hex_n(p: i64, v: i64, nd: i64) -> i64
+  requires 0 <= p && p <= 128 && 0 <= nd && nd <= 16 && p + nd <= 128
+{
+  var k = 0
+  while k < nd invariant 0 <= k && k <= nd {
+    outb[p + k] = u8(nib((v >> (4 * (nd - 1 - k))) & 15) & 255)
+    k += 1
+  }
+  return 0
+}
+
+fn put(p: i64, c: i64) -> i64
+  requires 0 <= p && p < 128
+{
+  outb[p] = u8(c & 255)
+  return 0
+}
+
+# ---- SHA-256 (src/support/sha256.h) ----
+
+fn sha_init() -> i64 {
+  shh[0] = 1779033703
+  shh[1] = 3144134277
+  shh[2] = 1013904242
+  shh[3] = 2773480762
+  shh[4] = 1359893119
+  shh[5] = 2600822924
+  shh[6] = 528734635
+  shh[7] = 1541459225
+  shk[0] = 1116352408
+  shk[1] = 1899447441
+  shk[2] = 3049323471
+  shk[3] = 3921009573
+  shk[4] = 961987163
+  shk[5] = 1508970993
+  shk[6] = 2453635748
+  shk[7] = 2870763221
+  shk[8] = 3624381080
+  shk[9] = 310598401
+  shk[10] = 607225278
+  shk[11] = 1426881987
+  shk[12] = 1925078388
+  shk[13] = 2162078206
+  shk[14] = 2614888103
+  shk[15] = 3248222580
+  shk[16] = 3835390401
+  shk[17] = 4022224774
+  shk[18] = 264347078
+  shk[19] = 604807628
+  shk[20] = 770255983
+  shk[21] = 1249150122
+  shk[22] = 1555081692
+  shk[23] = 1996064986
+  shk[24] = 2554220882
+  shk[25] = 2821834349
+  shk[26] = 2952996808
+  shk[27] = 3210313671
+  shk[28] = 3336571891
+  shk[29] = 3584528711
+  shk[30] = 113926993
+  shk[31] = 338241895
+  shk[32] = 666307205
+  shk[33] = 773529912
+  shk[34] = 1294757372
+  shk[35] = 1396182291
+  shk[36] = 1695183700
+  shk[37] = 1986661051
+  shk[38] = 2177026350
+  shk[39] = 2456956037
+  shk[40] = 2730485921
+  shk[41] = 2820302411
+  shk[42] = 3259730800
+  shk[43] = 3345764771
+  shk[44] = 3516065817
+  shk[45] = 3600352804
+  shk[46] = 4094571909
+  shk[47] = 275423344
+  shk[48] = 430227734
+  shk[49] = 506948616
+  shk[50] = 659060556
+  shk[51] = 883997877
+  shk[52] = 958139571
+  shk[53] = 1322822218
+  shk[54] = 1537002063
+  shk[55] = 1747873779
+  shk[56] = 1955562222
+  shk[57] = 2024104815
+  shk[58] = 2227730452
+  shk[59] = 2361852424
+  shk[60] = 2428436474
+  shk[61] = 2756734187
+  shk[62] = 3204031479
+  shk[63] = 3329325298
+  sg[SG_LEN] = 0
+  return 0
+}
+
+# the compression of the block in shbuf into the state
+fn sha_block() -> i64 {
+  var i = 0
+  while i < 16 invariant 0 <= i && i <= 16 {
+    shw[i] = load_be32(shbuf, 4 * i)
+    i += 1
+  }
+  while i < 64 invariant 16 <= i && i <= 64 {
+    let w15 = shw[i - 15]
+    let w2 = shw[i - 2]
+    let s0 = rotr32(w15, 7) ^ rotr32(w15, 18) ^ (w15 >> 3)
+    let s1 = rotr32(w2, 17) ^ rotr32(w2, 19) ^ (w2 >> 10)
+    shw[i] = (shw[i - 16] + shw[i - 7] + s0 + s1) & M32
+    i += 1
+  }
+  var a = shh[0]
+  var b = shh[1]
+  var c = shh[2]
+  var d = shh[3]
+  var e = shh[4]
+  var f = shh[5]
+  var g = shh[6]
+  var h = shh[7]
+  var t = 0
+  while t < 64 invariant 0 <= t && t <= 64 {
+    let big1 = rotr32(e, 6) ^ rotr32(e, 11) ^ rotr32(e, 25)
+    let ch = (e & f) ^ ((e ^ M32) & g)
+    let t1 = (h + big1 + ch + shk[t] + shw[t]) & M32
+    let big0 = rotr32(a, 2) ^ rotr32(a, 13) ^ rotr32(a, 22)
+    let maj = (a & b) ^ (a & c) ^ (b & c)
+    let t2 = (big0 + maj) & M32
+    h = g
+    g = f
+    f = e
+    e = (d + t1) & M32
+    d = c
+    c = b
+    b = a
+    a = (t1 + t2) & M32
+    t += 1
+  }
+  shh[0] = (shh[0] + a) & M32
+  shh[1] = (shh[1] + b) & M32
+  shh[2] = (shh[2] + c) & M32
+  shh[3] = (shh[3] + d) & M32
+  shh[4] = (shh[4] + e) & M32
+  shh[5] = (shh[5] + f) & M32
+  shh[6] = (shh[6] + g) & M32
+  shh[7] = (shh[7] + h) & M32
+  return 0
+}
+
+# one byte c goes to the message, fill is the number of bytes in shbuf; the result is the new fill
+fn sha_byte(c: i64, fill: i64) -> i64
+  requires 0 <= fill && fill < 64
+  ensures 0 <= result && result < 64
+{
+  shbuf[fill] = u8(c & 255)
+  let f = fill + 1
+  if f == 64 {
+    sha_block()
+    return 0
+  }
+  return f
+}
+
+# the bytes inb[at .. at+n) go to the message; fill is the number of bytes in shbuf, the result the new one
+fn sha_add(at: i64, n: i64, fill: i64) -> i64
+  requires 0 <= at && at <= 65536 && 0 <= n && n <= 65536 && at + n <= 65536 && 0 <= fill && fill < 64
+  ensures 0 <= result && result < 64
+{
+  var i = 0
+  var f = fill
+  while i < n invariant 0 <= i && i <= n && 0 <= f && f < 64 && at + n <= 65536 {
+    f = sha_byte(i64(inb[at + i]), f)
+    i += 1
+  }
+  sg[SG_LEN] = sg[SG_LEN] + n
+  return f
+}
+
+# zero bytes of shbuf from `from` up to `to`
+fn sha_pad(from: i64, to: i64) -> i64
+  requires 0 <= from && from <= to && to <= 64
+{
+  var f = from
+  while f < to invariant from <= f && f <= to {
+    shbuf[f] = u8(0)
+    f += 1
+  }
+  return 0
+}
+
+# the padding, the last block, and the digest in outb[7..71) as lowercase hex; fill is the number of bytes in shbuf
+fn sha_finish(fill: i64) -> i64
+  requires 0 <= fill && fill < 64
+{
+  let bits = sg[SG_LEN] * 8
+  shbuf[fill] = u8(128)
+  if fill < 56 {
+    sha_pad(fill + 1, 56)
+  } else {
+    sha_pad(fill + 1, 64)
+    sha_block()
+    sha_pad(0, 56)
+  }
+  var k = 0
+  while k < 8 invariant 0 <= k && k <= 8 {
+    shbuf[56 + k] = u8((bits >> (56 - 8 * k)) & 255)
+    k += 1
+  }
+  sha_block()
+  var i = 0
+  while i < 8 invariant 0 <= i && i <= 8 {
+    hex_n(7 + 8 * i, shh[i], 8)
+    i += 1
+  }
+  return 0
+}
+
+# ---- the 128 bit hash (src/support/hash.h) ----
+
+fn hash_init() -> i64 {
+  hs[HS_A] = 2611923443488327891
+  hs[HS_B] = 1376283091369227076
+  hs[HS_LEN] = 0
+  return 0
+}
+
+# the low word of the product x*y xor its high word
+fn mum(x: i64, y: i64) -> i64 {
+  return (x * y) ^ mul_high_u(x, y)
+}
+
+# the block of two words x, y (the bytes at offset 0 and 8 of a 16 byte block)
+fn hash_mix(x: i64, y: i64) -> i64 {
+  let s = hs[HS_A] ^ x
+  let t = hs[HS_B] ^ y
+  hs[HS_A] = (s * t) + ((t << 23) | (t >> 41))
+  hs[HS_B] = mul_high_u(s, t) + ((s << 37) | (s >> 27))
+  return 0
+}
+
+# one byte c goes to the hash; fill is the number of bytes in hbuf, the result the new one
+fn hash_byte(c: i64, fill: i64) -> i64
+  requires 0 <= fill && fill < 16
+  ensures 0 <= result && result < 16
+{
+  hbuf[fill] = u8(c & 255)
+  let f = fill + 1
+  if f == 16 {
+    hash_mix(load_le64(hbuf, 0), load_le64(hbuf, 8))
+    return 0
+  }
+  return f
+}
+
+# the bytes inb[at .. at+n) go to the hash, as Hasher::add does; fill is the number of bytes in hbuf
+fn hash_add(at: i64, n: i64, fill: i64) -> i64
+  requires 0 <= at && at <= 65536 && 0 <= n && n <= 65536 && at + n <= 65536 && 0 <= fill && fill < 16
+  ensures 0 <= result && result < 16
+{
+  var i = 0
+  var f = fill
+  while i < n invariant 0 <= i && i <= n && 0 <= f && f < 16 && at + n <= 65536 {
+    f = hash_byte(i64(inb[at + i]), f)
+    i += 1
+  }
+  hs[HS_LEN] = hs[HS_LEN] + n
+  return f
+}
+
+# the finish of Hasher::finish: the value goes to outb[80..112) as 32 hex digits, the high word first;
+# fill is the number of bytes in hbuf
+fn hash_finish(fill: i64) -> i64
+  requires 0 <= fill && fill < 16
+{
+  var i = fill
+  while i < 16 invariant fill <= i && i <= 16 {
+    hbuf[i] = u8(0)
+    i += 1
+  }
+  let x = load_le64(hbuf, 0)
+  let y = load_le64(hbuf, 8)
+  let len = hs[HS_LEN]
+  let a = mum(hs[HS_A] ^ x ^ K2, y ^ len ^ K3)
+  let b = mum(hs[HS_B] ^ y ^ K0, x ^ (len << 1) ^ K1)
+  let lo = mum(a ^ K1, b ^ K2)
+  let hi = mum(b ^ K3, a ^ lo ^ K0)
+  hex_n(80, hi, 16)
+  hex_n(96, lo, 16)
+  return 0
+}
+
+entry fn main() -> i64 {
+  sha_init()
+  hash_init()
+  var sf = 0
+  var hf = 0
+  var done = 0
+  while done == 0 invariant 0 <= sf && sf < 64 && 0 <= hf && hf < 16 {
+    let n = sys_read(0, inb, 0, CH)
+    if n == 0 {
+      done = 1
+    } else if 0 < n && n <= CH {
+      sf = sha_add(0, n, sf)
+      hf = hash_add(0, n, hf)
+    } else {
+      fail(3)
+    }
+  }
+  sha_finish(sf)
+  hash_finish(hf)
+  put(0, 115)
+  put(1, 104)
+  put(2, 97)
+  put(3, 50)
+  put(4, 53)
+  put(5, 54)
+  put(6, 32)
+  put(71, 10)
+  put(72, 104)
+  put(73, 97)
+  put(74, 115)
+  put(75, 104)
+  put(76, 49)
+  put(77, 50)
+  put(78, 56)
+  put(79, 32)
+  put(112, 10)
+  let w = sys_write(1, outb, 0, 113)
+  sys_exit(0)
+  return 0
+}
