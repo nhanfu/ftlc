@@ -28,7 +28,10 @@ struct BlkRec {
   pred_begin: i64,
   npreds: i64,
   inst_begin: i64,
-  ninsts: i64
+  ninsts: i64,
+  seq_begin: i64,
+  seq_len: i64,
+  idom: i64
 }
 
 struct InstRec {
@@ -50,7 +53,9 @@ struct InstRec {
   target1: i64,
   sw_default: i64,
   sw_begin: i64,
-  ncase: i64
+  ncase: i64,
+  dead: i64,
+  blk: i64
 }
 
 # an operand: kind 0 a value %id, kind 1 a number token (off, len), kind 2 <null>; pred is the Phi predecessor id
@@ -85,6 +90,24 @@ arena cases: CaseRec slot 7 len 65536
 arena params: i64 slot 8 len 32768
 arena preds: i64 slot 9 len 131072
 
+# the instruction list of each block (inst indices, dead ones included until drop_dead), the use lists of the
+# pass (keyed by instruction index), the block marks and the dominator work arrays
+arena bseq: i64 slot 14 len 524288
+arena ustart: i64 slot 15 len 131073
+arena ucur: i64 slot 16 len 131073
+arena ulist: i64 slot 17 len 262144
+arena inl: i64 slot 18 len 32768
+arena wk: i64 slot 19 len 262144
+arena dstk: i64 slot 20 len 32768
+arena dsk: i64 slot 21 len 32768
+arena dmark: i64 slot 22 len 32768
+arena rpoa: i64 slot 23 len 32768
+arena bmap: i64 slot 24 len 32768
+arena vidx: i64 slot 25 len 262144
+arena mkb: i64 slot 26 len 4096
+arena mki: i64 slot 27 len 4096
+arena lateb: i64 slot 28 len 4096
+
 # the start and length of each type name in TYS and each op name in OPS (data group d0)
 arena tyoff: i64 slot 10 len 16
 arena tylen: i64 slot 11 len 16
@@ -107,6 +130,15 @@ const NTY = 11
 const K_REF = 0
 const K_NUM = 1
 const K_NULL = 2
+# a constant made by the pass (the value is in val; the printed text is the decimal of val)
+const K_IMM = 3
+
+const NSEQ = 524288
+const NUSE = 262144
+const NVAL = 262144
+const NMADE = 4096
+const NLATE = 4096
+const NBIDX = 32768
 
 # global words
 const G_P = 0
@@ -122,6 +154,33 @@ const G_NPRED = 9
 const G_NTY = 10
 const G_NOP = 11
 
+# the pass state (the candidate loop of rebase_latch_counters)
+const G_NSEQ = 12
+const G_NEXTID = 13
+const G_FB = 14
+const G_FE = 15
+const G_BB = 16
+const G_BE = 17
+const G_NMADE = 18
+const G_NLATE = 19
+const G_CHG = 20
+const G_NX = 22
+const G_X = 23
+const G_S = 24
+const G_TY = 26
+const G_BACK = 27
+const G_H = 28
+const G_PRE = 29
+const G_Y = 31
+const G_YN = 32
+const G_T = 33
+const G_AFTER = 34
+const G_UFE = 36
+const G_IV = 21
+const G_IK = 39
+const G_IVAL = 40
+const G_NEGK = 41
+
 # the op numbers of FTLC's enum class Op (the order of FTL_IR_OPS in src/ir/ir.h)
 const O_CONST = 0
 const O_FCONST = 1
@@ -132,6 +191,9 @@ const O_STRADDR = 5
 const O_LOAD = 6
 const O_STORE = 7
 const O_ADD = 9
+const O_SHL = 19
+const O_EQ = 31
+const O_NE = 32
 const O_FROUND = 50
 const O_CALL = 74
 const O_PHI = 76
@@ -625,6 +687,1978 @@ fn operand_begins(p: i64) -> i64 {
   return 0
 }
 
+# ---- the pass: rebase_latch_counters (FTLC src/ir/unroll.cpp:1602) and the CFG helpers it uses
+#
+# Operands: K_REF (val = instruction index, after prep_fn), K_NUM (a number token), K_IMM (a number made by the
+# pass), K_NULL. A constant operand is K_NUM or K_IMM. A block keeps its instructions in bseq, dead ones included
+# until drop_dead, so positions match FTLC's vector positions. The use lists are a snapshot taken before the first
+# change (ustart/ulist, keyed by instruction index); instructions made by the pass are not in it, and asking for
+# their uses stops with exit 3. Anything the port does not model (an edge split) stops with exit 3.
+
+# guarded access to the block and function records and to the scratch arenas of the pass
+fn blk_seq_len(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].seq_len
+  }
+  fail(3)
+  return 0
+}
+
+fn blk_seq_begin(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].seq_begin
+  }
+  fail(3)
+  return 0
+}
+
+fn blk_set_seq(bi: i64, b: i64, n: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    blks[bi].seq_begin = b
+    blks[bi].seq_len = n
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn blk_idom_raw(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].idom
+  }
+  fail(3)
+  return 0
+}
+
+fn blk_set_idom(bi: i64, v: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    blks[bi].idom = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn blk_id(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].id
+  }
+  fail(3)
+  return 0
+}
+
+fn blk_inst_begin(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].inst_begin
+  }
+  fail(3)
+  return 0
+}
+
+fn blk_ninsts(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].ninsts
+  }
+  fail(3)
+  return 0
+}
+
+fn fn_bb(fi: i64) -> i64 {
+  if 0 <= fi && fi < NFUNC {
+    return fns[fi].block_begin
+  }
+  fail(3)
+  return 0
+}
+
+fn fn_nb(fi: i64) -> i64 {
+  if 0 <= fi && fi < NFUNC {
+    return fns[fi].nblocks
+  }
+  fail(3)
+  return 0
+}
+
+fn dmark_get(i: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    return dmark[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn dmark_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    dmark[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn dstk_get(i: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    return dstk[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn dstk_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    dstk[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn dsk_get(i: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    return dsk[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn dsk_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    dsk[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn rpoa_get(i: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    return rpoa[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn rpoa_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    rpoa[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn inl_get(i: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    return inl[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn inl_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NBLK {
+    inl[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn wk_get(i: i64) -> i64 {
+  if 0 <= i && i < NPRED {
+    return wk[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn wk_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NPRED {
+    wk[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn ustart_get(i: i64) -> i64 {
+  if 0 <= i && i < NINST + 1 {
+    return ustart[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn ustart_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NINST + 1 {
+    ustart[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn ucur_get(i: i64) -> i64 {
+  if 0 <= i && i < NINST + 1 {
+    return ucur[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn ucur_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NINST + 1 {
+    ucur[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn bmap_get(i: i64) -> i64 {
+  if 0 <= i && i < NBIDX {
+    return bmap[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn bmap_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NBIDX {
+    bmap[i] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn mb_get(i: i64) -> i64 {
+  if 0 <= i && i < NMADE {
+    return mkb[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn mi_get(i: i64) -> i64 {
+  if 0 <= i && i < NMADE {
+    return mki[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn lateb_get(i: i64) -> i64 {
+  if 0 <= i && i < NLATE {
+    return lateb[i]
+  }
+  fail(3)
+  return 0
+}
+
+fn seq_init(bi: i64, ib: i64, ni: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    let base = gl[G_NSEQ]
+    if 0 <= base && 0 <= ni && base + ni <= NSEQ {
+      blks[bi].seq_begin = base
+      blks[bi].seq_len = ni
+      gl[G_NSEQ] = base + ni
+      var j = 0
+      while j < ni {
+        let ii = ib + j
+        let at = base + j
+        if 0 <= ii && ii < NINST && 0 <= at && at < NSEQ {
+          bseq[at] = ii
+          insts[ii].blk = bi
+          insts[ii].dead = 0
+        } else {
+          fail(4)
+        }
+        j = j + 1
+      }
+    } else {
+      fail(4)
+    }
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn slen(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].seq_len
+  }
+  fail(3)
+  return 0
+}
+
+fn seqat(bi: i64, k: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    if 0 <= k && k < blks[bi].seq_len {
+      let at = blks[bi].seq_begin + k
+      if 0 <= at && at < NSEQ {
+        return bseq[at]
+      }
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn bseq_set(at: i64, v: i64) -> i64 {
+  if 0 <= at && at < NSEQ {
+    bseq[at] = v
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+# insert ii at position pos of block bi (the block gets a fresh copy of its list at the end of bseq)
+fn seq_insert(bi: i64, pos: i64, ii: i64) -> i64 {
+  let n = slen(bi)
+  if pos < 0 || pos > n {
+    fail(3)
+  }
+  let base = gl[G_NSEQ]
+  if base + n + 1 > NSEQ {
+    fail(4)
+  }
+  var k = 0
+  while k < n {
+    let v = seqat(bi, k)
+    var dst = k + 1
+    if k < pos {
+      dst = k
+    }
+    bseq_set(base + dst, v)
+    k = k + 1
+  }
+  bseq_set(base + pos, ii)
+  blk_set_seq(bi, base, blk_seq_len(bi))
+  blk_set_seq(bi, blk_seq_begin(bi), n + 1)
+  gl[G_NSEQ] = base + n + 1
+  return 0
+}
+
+# drop the dead instructions of every block of the function (in place: the new list is never longer)
+fn drop_dead_fn() -> i64 {
+  var bi = gl[G_BB]
+  while bi < gl[G_BE] {
+    let n = slen(bi)
+    let b0 = blk_seq_begin(bi)
+    var w = 0
+    var k = 0
+    while k < n {
+      let ii = seqat(bi, k)
+      if idead(ii) == 0 {
+        bseq_set(b0 + w, ii)
+        w = w + 1
+      }
+      k = k + 1
+    }
+    blk_set_seq(bi, blk_seq_begin(bi), w)
+    bi = bi + 1
+  }
+  return 0
+}
+
+fn is_term(op: i64) -> i64 {
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn is_cmp(op: i64) -> i64 {
+  if 31 <= op && op <= 40 {
+    return 1
+  }
+  return 0
+}
+
+fn iop(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return insts[ii].op
+  }
+  fail(3)
+  return 0
+}
+
+fn ity(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return insts[ii].ty
+  }
+  fail(3)
+  return 0
+}
+
+fn iid(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return insts[ii].id
+  }
+  fail(3)
+  return 0
+}
+
+fn iblk(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return insts[ii].blk
+  }
+  fail(3)
+  return 0
+}
+
+fn idead(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return insts[ii].dead
+  }
+  fail(3)
+  return 0
+}
+
+fn ikill(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    insts[ii].dead = 1
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn irevive(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    insts[ii].dead = 0
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+# a branch target (w 0) or the switch default (w 0) and case count (w 2) or the first case (w 1)
+fn itgt(ii: i64, w: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    if w == 0 {
+      return insts[ii].target0
+    }
+    return insts[ii].target1
+  }
+  fail(3)
+  return 0
+}
+
+fn isw(ii: i64, w: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    if w == 0 {
+      return insts[ii].sw_default
+    }
+    if w == 1 {
+      return insts[ii].sw_begin
+    }
+    return insts[ii].ncase
+  }
+  fail(3)
+  return 0
+}
+
+fn case_succ(ci: i64) -> i64 {
+  if 0 <= ci && ci < NCASE {
+    return cases[ci].succ
+  }
+  fail(3)
+  return 0
+}
+
+# operands: oidx gives the index into ops, or -1 when there is no such operand
+fn oidx(ii: i64, j: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    let nn = insts[ii].nops
+    if 0 <= j && j < nn {
+      let at = insts[ii].op_begin + j
+      if 0 <= at && at < NOPS {
+        return at
+      }
+    }
+  }
+  return 0 - 1
+}
+
+fn inops(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return insts[ii].nops
+  }
+  fail(3)
+  return 0
+}
+
+fn okind(ii: i64, j: i64) -> i64 {
+  let at = oidx(ii, j)
+  if 0 <= at && at < NOPS {
+    return ops[at].kind
+  }
+  return 0 - 1
+}
+
+fn oval(ii: i64, j: i64) -> i64 {
+  let at = oidx(ii, j)
+  if 0 <= at && at < NOPS {
+    return ops[at].val
+  }
+  return 0 - 1
+}
+
+# 1 when operand j of ii is the instruction t
+fn isref(ii: i64, j: i64, t: i64) -> i64 {
+  if okind(ii, j) == K_REF && oval(ii, j) == t {
+    return 1
+  }
+  return 0
+}
+
+# 1 when operand j is a constant (a number token or a number made by the pass)
+fn isconst(ii: i64, j: i64) -> i64 {
+  let kd = okind(ii, j)
+  if kd == K_NUM || kd == K_IMM {
+    return 1
+  }
+  return 0
+}
+
+# the value of an integer token: digits with an optional minus, at most 18 digits (else not ok)
+fn tokok(off: i64, n: i64) -> i64 {
+  var i = 0
+  if 0 < n && inb(off) == 45 {
+    i = 1
+  }
+  if n - i < 1 || 18 < n - i {
+    return 0
+  }
+  while i < n {
+    let c = inb(off + i)
+    if c < 48 || 57 < c {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn tokint(off: i64, n: i64) -> i64 {
+  if tokok(off, n) == 0 {
+    fail(3)
+  }
+  var i = 0
+  var neg = 0
+  if inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var v = 0
+  while i < n {
+    v = v * 10 + (inb(off + i) - 48)
+    i = i + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+# the value of a constant operand; a number token that is not an integer stops the port
+fn oimm(ii: i64, j: i64) -> i64 {
+  let at = oidx(ii, j)
+  if 0 <= at && at < NOPS {
+    if ops[at].kind == K_IMM {
+      return ops[at].val
+    }
+    if ops[at].kind == K_NUM {
+      return tokint(ops[at].off, ops[at].len)
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# as oimm, but 0 for a token that is not an integer (for a test that must not stop the port)
+fn oimm_safe(ii: i64, j: i64) -> i64 {
+  let at = oidx(ii, j)
+  if 0 <= at && at < NOPS {
+    if ops[at].kind == K_IMM {
+      return ops[at].val
+    }
+    if ops[at].kind == K_NUM && tokok(ops[at].off, ops[at].len) == 1 {
+      return tokint(ops[at].off, ops[at].len)
+    }
+  }
+  return 0
+}
+
+fn oset(ii: i64, j: i64, kd: i64, vl: i64) -> i64 {
+  let at = oidx(ii, j)
+  if 0 <= at && at < NOPS {
+    ops[at].kind = kd
+    ops[at].val = vl
+    ops[at].off = 0
+    ops[at].len = 0
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn oset_pred(ii: i64, j: i64, p: i64) -> i64 {
+  let at = oidx(ii, j)
+  if 0 <= at && at < NOPS {
+    ops[at].pred = p
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+# operand dj of dst becomes operand sj of src, all of its fields
+fn opy(dst: i64, dj: i64, src: i64, sj: i64) -> i64 {
+  let a = oidx(src, sj)
+  let b = oidx(dst, dj)
+  if 0 <= a && a < NOPS && 0 <= b && b < NOPS {
+    ops[b].kind = ops[a].kind
+    ops[b].val = ops[a].val
+    ops[b].off = ops[a].off
+    ops[b].len = ops[a].len
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+# the constant of type ty: an I32 value is taken modulo 2^32 (signed), as const_imm does
+fn cimm(ty: i64, v: i64) -> i64 {
+  if ty == 3 {
+    let m = v & 4294967295
+    if 2147483648 <= m {
+      return m - 4294967296
+    }
+    return m
+  }
+  return v
+}
+
+# arithmetic that stops the port instead of wrapping
+fn addw(a: i64, b: i64) -> i64 {
+  if 0 < b {
+    if a > 9223372036854775807 - b {
+      fail(3)
+    }
+  }
+  if b < 0 {
+    if a < 0 - 9223372036854775807 - 1 - b {
+      fail(3)
+    }
+  }
+  return a + b
+}
+
+fn subw(a: i64, b: i64) -> i64 {
+  if 0 < b {
+    if a < 0 - 9223372036854775807 - 1 + b {
+      fail(3)
+    }
+  }
+  if b < 0 {
+    if a > 9223372036854775807 + b {
+      fail(3)
+    }
+  }
+  return a - b
+}
+
+fn negw(a: i64) -> i64 {
+  if a == 0 - 9223372036854775807 - 1 {
+    fail(3)
+  }
+  return 0 - a
+}
+
+# a * c for c in 2, 4, 8 (the bounds are the i64 range divided by c, rounded as the product needs)
+fn mulw(a: i64, c: i64) -> i64 {
+  if c == 2 {
+    if a > 4611686018427387903 || a < 0 - 4611686018427387903 - 1 {
+      fail(3)
+    }
+    return a * 2
+  }
+  if c == 4 {
+    if a > 2305843009213693951 || a < 0 - 2305843009213693951 - 1 {
+      fail(3)
+    }
+    return a * 4
+  }
+  if c == 8 {
+    if a > 1152921504606846975 || a < 0 - 1152921504606846975 - 1 {
+      fail(3)
+    }
+    return a * 8
+  }
+  fail(3)
+  return 0
+}
+
+# the block with text id id (the current function only)
+fn bfind(id: i64) -> i64 {
+  if 0 <= id && id < NBIDX {
+    let v = bmap_get(id)
+    if 0 < v && v <= NBLK {
+      let bi = v - 1
+      if gl[G_BB] <= bi && bi < gl[G_BE] {
+        return bi
+      }
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn npred(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blks[bi].npreds
+  }
+  fail(3)
+  return 0
+}
+
+# the block of the j-th predecessor of bi
+fn pred_bi(bi: i64, j: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    if 0 <= j && j < blks[bi].npreds {
+      let at = blks[bi].pred_begin + j
+      if 0 <= at && at < NPRED {
+        return bfind(preds[at])
+      }
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# the raw text id of the j-th predecessor of bi
+fn pred_id(bi: i64, j: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    if 0 <= j && j < blks[bi].npreds {
+      let at = blks[bi].pred_begin + j
+      if 0 <= at && at < NPRED {
+        return preds[at]
+      }
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# the terminator of bi, or -1
+fn bterm(bi: i64) -> i64 {
+  let n = slen(bi)
+  if n > 0 {
+    let t = seqat(bi, n - 1)
+    if is_term(iop(t)) == 1 {
+      return t
+    }
+  }
+  return 0 - 1
+}
+
+fn nsucc(bi: i64) -> i64 {
+  let t = bterm(bi)
+  if t < 0 {
+    return 0
+  }
+  let o = iop(t)
+  if o == O_BR {
+    return 1
+  }
+  if o == O_CONDBR {
+    return 2
+  }
+  if o == O_SWITCH {
+    return 1 + isw(t, 2)
+  }
+  return 0
+}
+
+fn succ(bi: i64, k: i64) -> i64 {
+  let t = bterm(bi)
+  if t < 0 {
+    fail(3)
+  }
+  let o = iop(t)
+  if o == O_BR {
+    return bfind(itgt(t, 0))
+  }
+  if o == O_CONDBR {
+    if k == 0 {
+      return bfind(itgt(t, 0))
+    }
+    return bfind(itgt(t, 1))
+  }
+  if o == O_SWITCH {
+    if k == 0 {
+      return bfind(isw(t, 0))
+    }
+    return bfind(case_succ(isw(t, 1) + k - 1))
+  }
+  fail(3)
+  return 0
+}
+
+fn contains_succ(bi: i64, target: i64) -> i64 {
+  var k = 0
+  let n = nsucc(bi)
+  while k < n {
+    if succ(bi, k) == target {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn idom_of(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return blk_idom_raw(bi)
+  }
+  return 0 - 1
+}
+
+# a dominates b (a and b are block indices of the current function)
+fn dominates(a: i64, b: i64) -> i64 {
+  var x = b
+  var res = 0
+  var more = 1
+  while more == 1 {
+    if x == a {
+      res = 1
+      more = 0
+    } else if x == gl[G_BB] || idom_of(x) < 0 {
+      more = 0
+    } else {
+      x = idom_of(x)
+    }
+  }
+  return res
+}
+
+# is_back_edge: h dominates p and p is at or after h in the order
+fn is_back(h: i64, p: i64) -> i64 {
+  if p == h || h < p {
+    return dominates(h, p)
+  }
+  return 0
+}
+
+fn inl_at(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    return inl_get(bi)
+  }
+  return 0
+}
+
+# the block order must be the reverse postorder of the successor DFS from the entry (compute_rpo keeps it);
+# a block order that differs stops the port
+fn rpo_check() -> i64 {
+  let bb = gl[G_BB]
+  let n = gl[G_BE] - bb
+  var bi = bb
+  while bi < gl[G_BE] {
+    dmark_set(bi, 0)
+    bi = bi + 1
+  }
+  dstk_set(0, bb)
+  dsk_set(0, 0)
+  dmark_set(bb, 1)
+  var sp = 1
+  var post = 0
+  while 0 < sp {
+    let cur = dstk_get(sp - 1)
+    let k = dsk_get(sp - 1)
+    if k < nsucc(cur) {
+      let s = succ(cur, k)
+      dsk_set(sp - 1, k + 1)
+      if dmark_get(s) == 0 {
+        dmark_set(s, 1)
+        dstk_set(sp, s)
+        dsk_set(sp, 0)
+        sp = sp + 1
+      }
+    } else {
+      rpoa_set(post, cur)
+      post = post + 1
+      sp = sp - 1
+    }
+  }
+  if post != n {
+    fail(3)
+  }
+  var m = 0
+  while m < n {
+    if rpoa_get(n - 1 - m) != bb + m {
+      fail(3)
+    }
+    m = m + 1
+  }
+  return 0
+}
+
+fn intersect(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  while x != y {
+    while x > y {
+      x = idom_of(x)
+      if x < 0 {
+        fail(3)
+      }
+    }
+    while y > x {
+      y = idom_of(y)
+      if y < 0 {
+        fail(3)
+      }
+    }
+  }
+  return x
+}
+
+# immediate dominators by the iteration over the reverse postorder (the result is the unique dominator tree)
+fn idom_compute() -> i64 {
+  let bb = gl[G_BB]
+  var bi = bb
+  while bi < gl[G_BE] {
+    blk_set_idom(bi, 0 - 1)
+    bi = bi + 1
+  }
+  blk_set_idom(bb, bb)
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    bi = bb + 1
+    while bi < gl[G_BE] {
+      var nd = 0 - 1
+      var j = 0
+      let np = npred(bi)
+      while j < np {
+        let p = pred_bi(bi, j)
+        if idom_of(p) >= 0 {
+          if nd < 0 {
+            nd = p
+          } else {
+            nd = intersect(p, nd)
+          }
+        }
+        j = j + 1
+      }
+      if nd != idom_of(bi) {
+        blk_set_idom(bi, nd)
+        changed = 1
+      }
+      bi = bi + 1
+    }
+  }
+  return 0
+}
+
+# the use lists of the instructions fb..fe-1: their operand references, in block, instruction and operand order
+fn use_lo(v: i64) -> i64 {
+  if 0 <= v && v < NINST {
+    if v < gl[G_UFE] {
+      return ustart_get(v)
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn use_hi(v: i64) -> i64 {
+  if 0 <= v && v < NINST {
+    if v < gl[G_UFE] {
+      return ustart_get(v + 1)
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn use_n(v: i64) -> i64 {
+  return use_hi(v) - use_lo(v)
+}
+
+fn use_get(k: i64) -> i64 {
+  if 0 <= k && k < NUSE {
+    return ulist[k]
+  }
+  fail(3)
+  return 0
+}
+
+fn build_uses(fb: i64, fe: i64) -> i64 {
+  var v = fb
+  while v < fe {
+    ucur_set(v, 0)
+    v = v + 1
+  }
+  var bi = gl[G_BB]
+  while bi < gl[G_BE] {
+    let n = slen(bi)
+    var k = 0
+    while k < n {
+      let ii = seqat(bi, k)
+      var j = 0
+      let nn = inops(ii)
+      while j < nn {
+        if okind(ii, j) == K_REF {
+          let t = oval(ii, j)
+          if t < fb || fe <= t {
+            fail(3)
+          }
+          ucur_set(t, ucur_get(t) + 1)
+        }
+        j = j + 1
+      }
+      k = k + 1
+    }
+    bi = bi + 1
+  }
+  var acc = 0
+  v = fb
+  while v < fe {
+    ustart_set(v, acc)
+    acc = acc + ucur_get(v)
+    ucur_set(v, ustart_get(v))
+    v = v + 1
+  }
+  ustart_set(fe, acc)
+  if acc > NUSE {
+    fail(4)
+  }
+  gl[G_UFE] = fe
+  bi = gl[G_BB]
+  while bi < gl[G_BE] {
+    let n = slen(bi)
+    var k = 0
+    while k < n {
+      let ii = seqat(bi, k)
+      var j = 0
+      let nn = inops(ii)
+      while j < nn {
+        if okind(ii, j) == K_REF {
+          let t = oval(ii, j)
+          let at = ucur_get(t)
+          if 0 <= at && at < NUSE {
+            ulist[at] = ii
+          } else {
+            fail(4)
+          }
+          ucur_set(t, at + 1)
+        }
+        j = j + 1
+      }
+      k = k + 1
+    }
+    bi = bi + 1
+  }
+  return 0
+}
+
+# the rebase test: a use of v that is only an address, or an address base plus v (two levels at most)
+fn leaf_ok(u: i64, v: i64) -> i64 {
+  if iop(u) == O_LOAD && isref(u, 0, v) == 1 {
+    return 1
+  }
+  if iop(u) == O_STORE && isref(u, 0, v) == 1 && isref(u, 1, v) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn addr0(v: i64) -> i64 {
+  var q = use_lo(v)
+  let hi = use_hi(v)
+  var r = 1
+  while q < hi {
+    let u = use_get(q)
+    if leaf_ok(u, v) == 0 {
+      r = 0
+    }
+    q = q + 1
+  }
+  return r
+}
+
+fn addr1(v: i64) -> i64 {
+  var q = use_lo(v)
+  let hi = use_hi(v)
+  var r = 1
+  while q < hi {
+    let u = use_get(q)
+    if leaf_ok(u, v) == 0 {
+      var good = 0
+      if iop(u) == O_ADD && isref(u, 0, v) == 1 && isconst(u, 1) == 1 {
+        if addr0(u) == 1 {
+          good = 1
+        }
+      }
+      if good == 0 {
+        r = 0
+      }
+    }
+    q = q + 1
+  }
+  return r
+}
+
+fn addr2(v: i64) -> i64 {
+  var q = use_lo(v)
+  let hi = use_hi(v)
+  var r = 1
+  while q < hi {
+    let u = use_get(q)
+    if leaf_ok(u, v) == 0 {
+      var good = 0
+      if iop(u) == O_ADD && isref(u, 0, v) == 1 && isconst(u, 1) == 1 {
+        if addr1(u) == 1 {
+          good = 1
+        }
+      }
+      if good == 0 {
+        r = 0
+      }
+    }
+    q = q + 1
+  }
+  return r
+}
+
+# based(u, v): u = Add(v, a) or Add(a, v) with a not iv, next or v, and every use of u an address (addresses, depth 2)
+fn based(u: i64, v: i64) -> i64 {
+  if iop(u) != O_ADD {
+    return 0
+  }
+  if isconst(u, 0) == 1 || isconst(u, 1) == 1 {
+    return 0
+  }
+  var j = 0
+  if isref(u, 0, v) == 1 {
+    j = 1
+  }
+  if okind(u, j) == K_REF {
+    let a = oval(u, j)
+    if a == gl[G_IV] || a == gl[G_NX] || a == v {
+      return 0
+    }
+  }
+  return addr2(u)
+}
+
+fn all_based(u: i64) -> i64 {
+  var q = use_lo(u)
+  let hi = use_hi(u)
+  var r = 1
+  while q < hi {
+    let z = use_get(q)
+    if based(z, u) == 0 {
+      r = 0
+    }
+    q = q + 1
+  }
+  return r
+}
+
+# the use of next or iv at a position after next (in the same block, or in a block next dominates)
+fn after_next(u: i64) -> i64 {
+  let nx = gl[G_NX]
+  if iblk(u) == iblk(nx) {
+    if idx_of(u) > idx_of(nx) {
+      return 1
+    }
+    return 0
+  }
+  return dominates(iblk(nx), iblk(u))
+}
+
+# the position of ii in its block (dead instructions count)
+fn idx_of(ii: i64) -> i64 {
+  let bi = iblk(ii)
+  let n = slen(bi)
+  var k = 0
+  while k < n {
+    if seqat(bi, k) == ii {
+      return k
+    }
+    k = k + 1
+  }
+  fail(3)
+  return 0
+}
+
+# the position of the first instruction after the leading phis of bi
+fn count_leading_phi(bi: i64) -> i64 {
+  var k = 0
+  var more = 1
+  while more == 1 {
+    if k < slen(bi) {
+      if iop(seqat(bi, k)) == O_PHI {
+        k = k + 1
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  return k
+}
+
+# the position before the terminator of bi
+fn term_pos(bi: i64) -> i64 {
+  let n = slen(bi)
+  if n > 0 {
+    if is_term(iop(seqat(bi, n - 1))) == 1 {
+      return n - 1
+    }
+  }
+  return n
+}
+
+# the candidate fold kind of a use u of v: 1 add, 2 address, 3 scaled index, 4 based, 5 late (after next), 0 none
+fn fold_of(u: i64, v: i64) -> i64 {
+  let o = iop(u)
+  if o == O_ADD && isref(u, 0, v) == 1 && isconst(u, 1) == 1 {
+    return 1
+  }
+  if o == O_LOAD && isref(u, 0, v) == 1 {
+    return 2
+  }
+  if o == O_STORE && isref(u, 0, v) == 1 && isref(u, 1, v) == 0 {
+    return 2
+  }
+  if o == O_SHL && isref(u, 0, v) == 1 && isconst(u, 1) == 1 {
+    let sh = oimm_safe(u, 1)
+    if 1 <= sh && sh <= 3 {
+      if use_n(u) > 0 {
+        if all_based(u) == 1 {
+          return 3
+        }
+      }
+    }
+  }
+  if based(u, v) == 1 {
+    return 4
+  }
+  if v == gl[G_NX] && o != O_PHI {
+    if after_next(u) == 1 {
+      return 5
+    }
+  }
+  return 0
+}
+
+fn folds(v: i64) -> i64 {
+  var q = use_lo(v)
+  let hi = use_hi(v)
+  var r = 1
+  while q < hi {
+    let u = use_get(q)
+    if u != gl[G_X] && u != gl[G_IV] && u != gl[G_NX] {
+      if inl_at(iblk(u)) == 1 {
+        if fold_of(u, v) == 0 {
+          r = 0
+        }
+      }
+    }
+    q = q + 1
+  }
+  return r
+}
+
+# the candidate test: every use of c is a comparison inside the loop
+fn all_cmp_in(c: i64) -> i64 {
+  var q = use_lo(c)
+  let hi = use_hi(c)
+  var r = 1
+  while q < hi {
+    let u = use_get(q)
+    if is_cmp(iop(u)) == 0 {
+      r = 0
+    } else if inl_at(iblk(u)) == 0 {
+      r = 0
+    }
+    q = q + 1
+  }
+  return r
+}
+
+# tested(v, other): an Add c = v + const (not other) inside the loop, used only by comparisons in the loop
+fn tested(v: i64, other: i64) -> i64 {
+  var q = use_lo(v)
+  let hi = use_hi(v)
+  var found = 0 - 1
+  while q < hi {
+    let c = use_get(q)
+    if found < 0 {
+      if c != other && iop(c) == O_ADD && isref(c, 0, v) == 1 && isconst(c, 1) == 1 {
+        if inl_at(iblk(c)) == 1 {
+          if use_n(c) > 0 {
+            if all_cmp_in(c) == 1 {
+              found = c
+            }
+          }
+        }
+      }
+    }
+    q = q + 1
+  }
+  return found
+}
+
+# counter_of: the phi an Add (of a phi, or of Add(phi, const), plus a constant) counts, or -1
+fn counter_of(x: i64) -> i64 {
+  if iop(x) != O_ADD {
+    return 0 - 1
+  }
+  let t = ity(x)
+  if t != 3 && t != 4 {
+    return 0 - 1
+  }
+  if isconst(x, 1) == 0 {
+    return 0 - 1
+  }
+  if okind(x, 0) != K_REF {
+    return 0 - 1
+  }
+  var p = oval(x, 0)
+  if iop(p) == O_ADD && isconst(p, 1) == 1 {
+    if okind(p, 0) != K_REF {
+      return 0 - 1
+    }
+    p = oval(p, 0)
+  }
+  if iop(p) != O_PHI {
+    return 0 - 1
+  }
+  var j = 0
+  var hit = 0
+  while j < inops(p) {
+    if isref(p, j, x) == 1 {
+      hit = 1
+    }
+    j = j + 1
+  }
+  if hit == 1 {
+    return 0 - 1
+  }
+  return p
+}
+
+# the gate: a conditional branch in the function tests a counter that is a successor target of that block
+fn gate() -> i64 {
+  var bi = gl[G_BB]
+  while bi < gl[G_BE] {
+    let t = bterm(bi)
+    if t >= 0 && iop(t) == O_CONDBR && okind(t, 0) == K_REF {
+      let c = oval(t, 0)
+      if is_cmp(iop(c)) == 1 {
+        var j = 0
+        while j < inops(c) {
+          if okind(c, j) == K_REF {
+            let p = counter_of(oval(c, j))
+            if p >= 0 {
+              if contains_succ(bi, iblk(p)) == 1 {
+                return 1
+              }
+            }
+          }
+          j = j + 1
+        }
+      }
+    }
+    bi = bi + 1
+  }
+  return 0
+}
+
+fn mk_inst(op: i64, ty: i64, bi: i64, nops: i64) -> i64 {
+  let ii = gl[G_NINST]
+  let ob = gl[G_NOPS]
+  if 0 <= ii && ii < NINST && 0 <= ob && 0 <= nops && ob + nops <= NOPS {
+    insts[ii].id = gl[G_NEXTID]
+    gl[G_NEXTID] = gl[G_NEXTID] + 1
+    insts[ii].ty = ty
+    insts[ii].op = op
+    insts[ii].mem_ty = 0 - 1
+    insts[ii].mem_signed = 0
+    insts[ii].tbaa = 0
+    insts[ii].imm = 0
+    insts[ii].has_imm = 0
+    insts[ii].heximm = 0
+    insts[ii].has_hex = 0
+    insts[ii].callee_off = 0
+    insts[ii].callee_len = 0
+    insts[ii].op_begin = ob
+    insts[ii].nops = nops
+    insts[ii].target0 = 0
+    insts[ii].target1 = 0
+    insts[ii].sw_default = 0
+    insts[ii].sw_begin = 0
+    insts[ii].ncase = 0
+    insts[ii].dead = 0
+    insts[ii].blk = bi
+    gl[G_NINST] = ii + 1
+    gl[G_NOPS] = ob + nops
+    var k = 0
+    while k < nops {
+      let at = ob + k
+      if 0 <= at && at < NOPS {
+        ops[at].kind = 0
+        ops[at].val = 0
+        ops[at].off = 0
+        ops[at].len = 0
+        ops[at].pred = 0
+      }
+      k = k + 1
+    }
+    return ii
+  }
+  fail(4)
+  return 0
+}
+
+fn made_add(bi: i64, ii: i64) -> i64 {
+  let n = gl[G_NMADE]
+  if 0 <= n && n < NMADE {
+    mkb[n] = bi
+    mki[n] = ii
+    gl[G_NMADE] = n + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn late_add(ii: i64) -> i64 {
+  let n = gl[G_NLATE]
+  if 0 <= n && n < NLATE {
+    lateb[n] = ii
+    gl[G_NLATE] = n + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn replace_ref(u: i64, from: i64, to: i64) -> i64 {
+  var j = 0
+  while j < inops(u) {
+    if isref(u, j, from) == 1 {
+      oset(u, j, K_REF, to)
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# offset_add: u becomes base + c (or, for c 0, is replaced by base)
+fn offset_add(u: i64, base: i64, c: i64) -> i64 {
+  if c != 0 {
+    oset(u, 0, K_REF, base)
+    oset(u, 1, K_IMM, cimm(gl[G_TY], c))
+  } else {
+    oset(u, 0, K_REF, base)
+    oset(u, 1, K_IMM, 0)
+    ikill(u)
+    var q = use_lo(u)
+    let hi = use_hi(u)
+    while q < hi {
+      let z = use_get(q)
+      replace_ref(z, u, base)
+      q = q + 1
+    }
+  }
+  return 0
+}
+
+# rebase_base: u = Add(other, to) is put before u, and the Adds of u take it as their base
+fn rebase_base(u: i64, v: i64, to: i64, off: i64) -> i64 {
+  var oj = 1
+  if isref(u, 0, v) == 1 {
+    oj = 1
+  } else {
+    oj = 0
+  }
+  let w = mk_inst(O_ADD, gl[G_TY], iblk(u), 2)
+  opy(w, 0, u, oj)
+  oset(w, 1, K_REF, to)
+  seq_insert(iblk(u), idx_of(u), w)
+  var q = use_lo(u)
+  let hi = use_hi(u)
+  while q < hi {
+    let z = use_get(q)
+    if iop(z) == O_ADD && isref(z, 0, u) == 1 && isconst(z, 1) == 1 {
+      offset_add(z, w, addw(oimm(z, 1), off))
+    }
+    q = q + 1
+  }
+  offset_add(u, w, off)
+  return 0
+}
+
+# after_loop: a use outside the loop gets the value of the loop after it (for a Phi, at the end of its edge)
+fn after_loop(u: i64, j: i64, base: i64, off: i64) -> i64 {
+  let op = iop(u)
+  if (op == O_EQ || op == O_NE) && isconst(u, 1 - j) == 1 {
+    oset(u, j, K_REF, base)
+    oset(u, 1 - j, K_IMM, cimm(gl[G_TY], subw(oimm(u, 1 - j), off)))
+    return 0
+  }
+  var xat = iblk(u)
+  if op == O_PHI {
+    let p = pred_bi(iblk(u), j)
+    if inl_at(p) == 1 {
+      fail(3)
+    }
+    xat = p
+  }
+  var v = 0 - 1
+  var m = 0
+  while m < gl[G_NMADE] {
+    if mb_get(m) == xat {
+      let cand = mi_get(m)
+      if isref(cand, 0, base) == 1 {
+        if op == O_PHI {
+          v = cand
+        } else if idx_of(cand) < idx_of(u) {
+          v = cand
+        }
+      }
+    }
+    m = m + 1
+  }
+  if v < 0 {
+    let a = mk_inst(O_ADD, gl[G_TY], xat, 2)
+    oset(a, 0, K_REF, base)
+    oset(a, 1, K_IMM, cimm(gl[G_TY], off))
+    var pos = count_leading_phi(xat)
+    if op == O_PHI {
+      pos = term_pos(xat)
+    }
+    seq_insert(xat, pos, a)
+    made_add(xat, a)
+    v = a
+  }
+  oset(u, j, K_REF, v)
+  return 0
+}
+
+# rebase_use: a use inside the loop of iv (or next) is rebased on y (addr is the instruction for an address)
+fn rebase_use(u: i64, v: i64, addr: i64, off: i64) -> i64 {
+  let f = fold_of(u, v)
+  if f == 1 {
+    offset_add(u, gl[G_Y], addw(oimm(u, 1), off))
+  } else if f == 2 {
+    if off != 0 {
+      oset(u, 0, K_REF, addr)
+      irevive(addr)
+    } else {
+      oset(u, 0, K_REF, gl[G_Y])
+    }
+  } else if f == 3 {
+    oset(u, 0, K_REF, gl[G_Y])
+    var q = use_lo(u)
+    let hi = use_hi(u)
+    let sh = oimm(u, 1)
+    while q < hi {
+      let z = use_get(q)
+      rebase_base(z, u, u, mulw(off, 1 << sh))
+      q = q + 1
+    }
+  } else if f == 4 {
+    rebase_base(u, v, gl[G_Y], off)
+  } else if f == 5 {
+    var m = 0 - 1
+    var q = 0
+    while q < gl[G_NLATE] {
+      let l = lateb_get(q)
+      if iblk(l) == iblk(u) {
+        m = l
+      }
+      q = q + 1
+    }
+    if m < 0 {
+      m = mk_inst(O_ADD, gl[G_TY], iblk(u), 2)
+      oset(m, 0, K_REF, gl[G_YN])
+      oset(m, 1, K_IMM, cimm(gl[G_TY], gl[G_NEGK]))
+      seq_insert(iblk(u), idx_of(u), m)
+      late_add(m)
+    }
+    replace_ref(u, v, m)
+  }
+  return 0
+}
+
+# try_iv: the candidate test and the rewrite for the phi iv of the header (FTLC's loop body of the iv loop)
+fn try_iv(iv: i64) -> i64 {
+  let back = gl[G_BACK]
+  if okind(iv, back) != K_REF {
+    return 0
+  }
+  let nx = oval(iv, back)
+  let ty = ity(iv)
+  if ty != 3 && ty != 4 {
+    return 0
+  }
+  if iop(nx) != O_ADD {
+    return 0
+  }
+  if isref(nx, 0, iv) == 0 {
+    return 0
+  }
+  if isconst(nx, 1) == 0 {
+    return 0
+  }
+  if inl_at(iblk(nx)) == 0 {
+    return 0
+  }
+  gl[G_TY] = ty
+  gl[G_NX] = nx
+  gl[G_IV] = iv
+  let s = oimm(nx, 1)
+  gl[G_S] = s
+  var k = 0
+  var x = tested(iv, nx)
+  if x >= 0 {
+    k = oimm(x, 1)
+  } else {
+    x = tested(nx, 0 - 1)
+    if x >= 0 {
+      k = addw(s, oimm(x, 1))
+    }
+  }
+  if x < 0 {
+    return 0
+  }
+  if cimm(ty, k) == 0 || cimm(ty, k) == cimm(ty, s) {
+    return 0
+  }
+  gl[G_X] = x
+  if folds(iv) == 0 {
+    return 0
+  }
+  if folds(nx) == 0 {
+    return 0
+  }
+  var after = 1
+  var q = use_lo(x)
+  let xhi = use_hi(x)
+  while q < xhi {
+    let u = use_get(q)
+    if after_next(u) == 0 {
+      after = 0
+    }
+    q = q + 1
+  }
+  if after == 1 {
+    k = subw(k, s)
+  }
+  gl[G_AFTER] = after
+  let pre = gl[G_PRE]
+  let h = gl[G_H]
+  gl[G_NEGK] = negw(k)
+  gl[G_NMADE] = 0
+  gl[G_NLATE] = 0
+
+  # the start value of the new phi: a constant, or an Add made before the terminator of the preheader
+  if isconst(iv, 1 - back) == 1 {
+    gl[G_IK] = K_IMM
+    gl[G_IVAL] = cimm(ty, addw(oimm(iv, 1 - back), k))
+  } else {
+    let ia = mk_inst(O_ADD, ty, pre, 2)
+    opy(ia, 0, iv, 1 - back)
+    oset(ia, 1, K_IMM, cimm(ty, k))
+    seq_insert(pre, term_pos(pre), ia)
+    gl[G_IK] = K_REF
+    gl[G_IVAL] = ia
+  }
+  let y = mk_inst(O_PHI, ty, h, 2)
+  oset(y, 0, gl[G_IK], gl[G_IVAL])
+  oset(y, 1, gl[G_IK], gl[G_IVAL])
+  oset_pred(y, 0, pred_id(h, 0))
+  oset_pred(y, 1, pred_id(h, 1))
+  seq_insert(h, 0, y)
+  gl[G_Y] = y
+
+  let yn = mk_inst(O_ADD, ty, iblk(nx), 2)
+  oset(yn, 0, K_REF, y)
+  oset(yn, 1, K_IMM, cimm(ty, s))
+  seq_insert(iblk(nx), idx_of(nx) + 1, yn)
+  gl[G_YN] = yn
+  oset(y, back, K_REF, yn)
+
+  let t = mk_inst(O_ADD, ty, h, 2)
+  oset(t, 0, K_REF, y)
+  oset(t, 1, K_IMM, cimm(ty, gl[G_NEGK]))
+  seq_insert(h, count_leading_phi(h), t)
+  gl[G_T] = t
+
+  var to = y
+  if after == 1 {
+    to = yn
+  }
+  q = use_lo(x)
+  while q < xhi {
+    let u = use_get(q)
+    replace_ref(u, x, to)
+    q = q + 1
+  }
+  oset(x, 0, K_REF, y)
+  oset(x, 1, K_IMM, 0)
+  ikill(x)
+  ikill(iv)
+  ikill(t)
+  ikill(nx)
+  oset(nx, 0, K_REF, y)
+  oset(nx, 1, K_IMM, cimm(ty, subw(s, k)))
+
+  let negk = gl[G_NEGK]
+  q = use_lo(iv)
+  let ivhi = use_hi(iv)
+  while q < ivhi {
+    let u = use_get(q)
+    q = q + 1
+    if u == iv || u == x || u == nx {
+      continue
+    }
+    if inl_at(iblk(u)) == 0 {
+      var j = 0
+      while j < inops(u) {
+        if isref(u, j, iv) == 1 {
+          after_loop(u, j, y, negk)
+        }
+        j = j + 1
+      }
+    } else {
+      rebase_use(u, iv, t, negk)
+    }
+  }
+  q = use_lo(nx)
+  let nxhi = use_hi(nx)
+  while q < nxhi {
+    let u = use_get(q)
+    q = q + 1
+    if u == iv || u == x {
+      continue
+    }
+    if inl_at(iblk(u)) == 0 {
+      var j = 0
+      while j < inops(u) {
+        if isref(u, j, nx) == 1 {
+          after_loop(u, j, yn, negk)
+        }
+        j = j + 1
+      }
+    } else {
+      rebase_use(u, nx, nx, subw(s, k))
+    }
+  }
+  return 1
+}
+
+# the header h: its loop (the blocks that reach the latch without passing h) and its phis
+fn process_header(h: i64) -> i64 {
+  if npred(h) != 2 {
+    return 0
+  }
+  if slen(h) == 0 {
+    return 0
+  }
+  if iop(seqat(h, 0)) != O_PHI {
+    return 0
+  }
+  let p0 = pred_bi(h, 0)
+  let p1 = pred_bi(h, 1)
+  var back = 1
+  if is_back(h, p0) == 1 {
+    back = 0
+  }
+  var latch = p1
+  var pre = p0
+  if back == 0 {
+    latch = p0
+    pre = p1
+  }
+  if dominates(h, latch) == 0 {
+    return 0
+  }
+  if is_back(h, pre) == 1 {
+    return 0
+  }
+  if nsucc(pre) != 1 {
+    return 0
+  }
+  gl[G_H] = h
+  gl[G_BACK] = back
+  gl[G_PRE] = pre
+  var bi = gl[G_BB]
+  while bi < gl[G_BE] {
+    inl_set(bi, 0)
+    bi = bi + 1
+  }
+  inl_set(h, 1)
+  wk_set(0, latch)
+  var nw = 1
+  while 0 < nw {
+    nw = nw - 1
+    let x = wk_get(nw)
+    if inl_get(x) == 0 {
+      inl_set(x, 1)
+      var j = 0
+      let np = npred(x)
+      while j < np {
+        let p = pred_bi(x, j)
+        if inl_get(p) == 0 {
+          wk_set(nw, p)
+          nw = nw + 1
+        }
+        j = j + 1
+      }
+    }
+  }
+  var k = 0
+  var more = 1
+  while more == 1 {
+    if k < slen(h) {
+      if iop(seqat(h, k)) == O_PHI {
+        if try_iv(seqat(h, k)) == 1 {
+          return 1
+        }
+        k = k + 1
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  return 0
+}
+
+# the pass on function fi (FTLC's rebase_latch_counters): exit 3 for a case the port does not model
+fn rebase_fn(fi: i64) -> i64 {
+  let bb = fn_bb(fi)
+  let be = bb + fn_nb(fi)
+  if bb < 0 || be <= bb || be > NBLK {
+    return 0
+  }
+  gl[G_BB] = bb
+  gl[G_BE] = be
+  let fb = blk_inst_begin(bb)
+  let fe = blk_inst_begin(be - 1) + blk_ninsts(be - 1)
+  if gate() == 0 {
+    return 0
+  }
+  rpo_check()
+  idom_compute()
+  build_uses(fb, fe)
+  var changed = 0
+  var bi = bb
+  while bi < be {
+    if process_header(bi) == 1 {
+      changed = 1
+    }
+    bi = bi + 1
+  }
+  if changed == 1 {
+    drop_dead_fn()
+  }
+  return changed
+}
+
+# prep_fn: the block ids and value ids of function fi become indices, and the fresh ids start after the largest
+fn prep_fn(fi: i64) -> i64 {
+  let bb = fn_bb(fi)
+  let be = bb + fn_nb(fi)
+  var bi = bb
+  while bi < be {
+    let id = blk_id(bi)
+    if 0 <= id && id < NBIDX {
+      bmap_set(id, bi + 1)
+    } else {
+      fail(3)
+    }
+    bi = bi + 1
+  }
+  var maxid = 0
+  bi = bb
+  while bi < be {
+    var k = 0
+    while k < slen(bi) {
+      let ii = seqat(bi, k)
+      if ity(ii) >= 0 {
+        let id = iid(ii)
+        if 0 <= id && id < NVAL {
+          vidx[id] = ii + 1
+          if maxid < id {
+            maxid = id
+          }
+        } else {
+          fail(3)
+        }
+      }
+      k = k + 1
+    }
+    bi = bi + 1
+  }
+  gl[G_NEXTID] = maxid + 1
+  bi = bb
+  while bi < be {
+    var k = 0
+    while k < slen(bi) {
+      let ii = seqat(bi, k)
+      var j = 0
+      while j < inops(ii) {
+        if okind(ii, j) == K_REF {
+          let id = oval(ii, j)
+          if 0 <= id && id < NVAL {
+            let t = vidx[id]
+            if t <= 0 {
+              fail(3)
+            }
+            oset(ii, j, K_REF, t - 1)
+          } else {
+            fail(3)
+          }
+        }
+        j = j + 1
+      }
+      k = k + 1
+    }
+    bi = bi + 1
+  }
+  bi = bb
+  while bi < be {
+    var k = 0
+    while k < slen(bi) {
+      let ii = seqat(bi, k)
+      if ity(ii) >= 0 {
+        let id = iid(ii)
+        if 0 <= id && id < NVAL {
+          vidx[id] = 0
+        }
+      }
+      k = k + 1
+    }
+    bi = bi + 1
+  }
+  return 0
+}
+
 fn parse_inst() -> i64 {
   expect_ch(32)
   expect_ch(32)
@@ -925,6 +2959,7 @@ fn parse_block() -> i64 {
   }
   let ni = gl[G_NINST] - ib
   let np = gl[G_NPRED] - pb
+  seq_init(bi, ib, ni)
   if 0 <= bi && bi < NBLK {
     blks[bi].id = id
     blks[bi].pred_begin = pb
@@ -1246,9 +3281,11 @@ fn print_operand(at: i64) -> i64 {
     let kind = ops[at].kind
     if kind == K_REF {
       put(37)
-      put_num(ops[at].val)
+      put_num(iid(ops[at].val))
     } else if kind == K_NUM {
       put_input(ops[at].off, ops[at].len)
+    } else if kind == K_IMM {
+      put_num(ops[at].val)
     } else if kind == K_NULL {
       put_lit("L_NULL.off", "L_NULL.len")
     } else {
@@ -1394,11 +3431,10 @@ fn print_block(bi: i64) -> i64 {
     }
   }
   put(10)
-  let ib = blks[bi].inst_begin
-  let ni = blks[bi].ninsts
+  let nseq = blks[bi].seq_len
   var j = 0
-  while j < ni {
-    print_inst(ib + j)
+  while j < nseq {
+    print_inst(seqat(bi, j))
     j = j + 1
   }
   } else {
@@ -1478,6 +3514,16 @@ entry fn main() -> i64 {
   gl[G_OUT] = 0
   parse_module()
   var i = 0
+  while i < gl[G_NFUNC] {
+    prep_fn(i)
+    i = i + 1
+  }
+  i = 0
+  while i < gl[G_NFUNC] {
+    rebase_fn(i)
+    i = i + 1
+  }
+  i = 0
   while i < gl[G_NFUNC] {
     print_fn(i)
     i = i + 1
