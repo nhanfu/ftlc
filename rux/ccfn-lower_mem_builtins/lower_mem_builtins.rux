@@ -1,0 +1,750 @@
+# rux/ccfn-lower_mem_builtins/lower_mem_builtins.rux: FTLC's pass lower_mem_builtins(Function&) (src/ir/builtins.cpp),
+# run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the
+# pass on every function, and prints the module in the plain format.
+#
+#   lower_mem_builtins < IR.txt > IR.txt        (the input is the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-lower_mem_builtins/lower_mem_builtins.rux OUT
+#
+# The pass, for each runtime call (a Call whose callee is is_runtime):
+#   fold_pow       pow/powf with an exponent 0, 1, 2 or -1 (FConst or an integer constant 0, 1, 2): becomes a constant,
+#                  a copy, a multiply or a divide; a float base of F32 under an F64 call gets an FExt first.
+#   lower_mem_call memcpy (len <= 128) becomes MemCopy; memmove (len <= 32) and memset (len <= 64) with a constant
+#                  length become loads and stores (memset with a constant byte or a variable byte).
+#
+# Constants are operands with their number text (FTLC prints Const and FConst instructions as numbers, so the
+# constants this pass makes are operands, not instructions). A value is a code: an id (>= 0) of a value, or -(k+1)
+# for entry k of the number table ntab (its text offset, length, OP_CST flag and OP_VAL). The edits are made in place:
+# an instruction that is inserted moves its block's records (irlib: insert_inst), so the value map vmap is rebuilt
+# before the next lookup after an insert.
+#
+# Limits (exit 3, the input is not handled): a call to a name pow<...> (a C++ template); a null operand of a lowered
+# call; an operand that names a constant the pass cannot classify. The callee's flags are read from the text of its
+# header line (is_runtime=1, user_body=1), because irlib has no accessor for them (its keys are found by literal name
+# only, and it does not know these names).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not handled (no output); 4 an arena is too small;
+# 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the value id -> instruction index map (rebuilt after each insert), the number table (4 fields per entry), the
+# pass state (pg: see the P_ constants) and the loads of a memmove (3 fields per load)
+arena vmap: i64 slot 0 len 262144
+arena ntab: i64 slot 1 len 16384
+arena pg: i64 slot 2 len 64
+arena lds: i64 slot 3 len 256
+
+const NID = 262144
+const NINST = 131072
+const NNT = 4096
+const NLDS = 32
+
+const P_NNT = 0
+const P_FI = 1
+const P_BI = 2
+const P_AT = 3
+const P_DIRTY = 4
+const P_G = 5
+
+# the ops and types of FTLC's enum (src/ir/ir.h: FTL_IR_OPS order, Ty order)
+const O_CONST = 0
+const O_FCONST = 1
+const O_LOAD = 6
+const O_STORE = 7
+const O_COPY = 8
+const O_ADD = 9
+const O_MUL = 11
+const O_TRUNC = 61
+const O_ZEXT = 60
+const O_ZEXT8 = 63
+const O_FMUL = 43
+const O_FDIV = 44
+const O_FEXT = 70
+const O_FTRUNC = 71
+const O_CALL = 74
+const O_MEMCOPY = 77
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const WORD_ONES = 72340172838076673
+
+# the literal names of the pass (data group d0): the callee names and the flag tokens of a header line
+data d0 {
+  L_MEMCPY = "memcpy"
+  L_MEMMOVE = "memmove"
+  L_MEMSET = "memset"
+  L_POW = "pow"
+  L_POWF = "powf"
+  L_POWT = "pow<"
+  L_RT = "is_runtime=1"
+  L_UB = "user_body=1"
+  L_CRT = "callee_is_runtime=1"
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+# 1 when the input bytes at off are the bytes of the literal at lo (length ll)
+fn lit_at(off: i64, lo: i64, ll: i64) -> i64 {
+  var k = 0
+  while k < ll {
+    if ir::inb(off + k) != dch(lo + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# 1 when the n input bytes at off are the n bytes at o2 (both in the input text)
+fn same_text(off: i64, n: i64, o2: i64, n2: i64) -> i64 {
+  if n != n2 {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if ir::inb(off + k) != ir::inb(o2 + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# the name of the call ii is the literal at lo (length ll)
+fn callee_is(ii: i64, lo: i64, ll: i64) -> i64 {
+  return same_lit(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN), lo, ll)
+}
+
+fn same_lit(off: i64, n: i64, lo: i64, ll: i64) -> i64 {
+  if n != ll {
+    return 0
+  }
+  return lit_at(off, lo, ll)
+}
+
+# 1 when the header line of function g (from its name to the end of the line) holds the token at lo (length ll)
+fn fn_line_has(g: i64, lo: i64, ll: i64) -> i64 {
+  let bound = ir::gl_get(ir::G_N)
+  var j = ir::fn_get(g, ir::FN_NAME_OFF)
+  while j < bound && ir::inb(j) != 10 {
+    if lit_at(j, lo, ll) == 1 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# the function whose name is the callee name of call ii: its index, or -1
+fn callee_fn(ii: i64) -> i64 {
+  let co = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  let cn = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  var g = 0
+  while g < ir::gl_get(ir::G_NFUNC) {
+    if same_text(ir::fn_get(g, ir::FN_NAME_OFF), ir::fn_get(g, ir::FN_NAME_LEN), co, cn) == 1 {
+      return g
+    }
+    g = g + 1
+  }
+  return 0 - 1
+}
+
+# ---- the value map: value id -> instruction index, for the instructions of the function being lowered
+
+fn vm_rebuild() -> i64 {
+  let fi = pg[P_FI]
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id && id < NID {
+          vmap[id & 262143] = ii
+        } else {
+          fail(4)
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  pg[P_DIRTY] = 0
+  return 0
+}
+
+# the instruction that defines value id (the map is rebuilt first when an insert moved the records)
+fn vlook(id: i64) -> i64 {
+  if pg[P_DIRTY] == 1 {
+    vm_rebuild()
+  }
+  if 0 <= id && id < NID {
+    let ii = vmap[id & 262143]
+    if 0 <= ii && ii < NINST {
+      if ir::inst_get(ii, ir::IN_ID) == id {
+        return ii
+      }
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# ---- codes: an id (>= 0) of a value, or -(k+1) for number table entry k
+
+fn nv(code: i64, f: i64) -> i64 {
+  let k = 0 - code - 1
+  if 0 <= k && k < NNT {
+    return ntab[(k & 4095) * 4 + (f & 3)]
+  }
+  fail(4)
+  return 0
+}
+
+fn ncode(off: i64, n: i64, cst: i64, val: i64) -> i64 {
+  let k = pg[P_NNT]
+  if 0 <= k && k < NNT {
+    ntab[(k & 4095) * 4] = off
+    ntab[(k & 4095) * 4 + 1] = n
+    ntab[(k & 4095) * 4 + 2] = cst
+    ntab[(k & 4095) * 4 + 3] = val
+    pg[P_NNT] = k + 1
+    return 0 - k - 1
+  }
+  fail(4)
+  return 0
+}
+
+# the number v (its decimal text is written to the text area); cst and val are its OP_CST and OP_VAL
+fn num_code(v: i64, cst: i64, val: i64) -> i64 {
+  let off = ir::text_begin()
+  var x = v
+  if x == 0 - 9223372036854775807 - 1 {
+    fail(3)
+  }
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  if x == 0 {
+    ir::text_put(48)
+  } else {
+    var p = 1000000000000000000
+    var started = 0
+    while 0 < p {
+      let d = (x / p) % 10
+      if d != 0 || started == 1 {
+        ir::text_put(48 + d)
+        started = 1
+      }
+      p = p / 10
+    }
+  }
+  return ncode(off, ir::text_len(off), cst, val)
+}
+
+# the code of operand oi (its value, or its number text)
+fn code_of(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM {
+    return ncode(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN), ir::op_get(oi, ir::OP_CST), ir::op_get(oi, ir::OP_VAL))
+  }
+  fail(3)
+  return 0
+}
+
+# operand oi becomes the code v
+fn setop(oi: i64, v: i64) -> i64 {
+  if 0 <= v {
+    ir::op_set(oi, ir::OP_KIND, K_REF)
+    ir::op_set(oi, ir::OP_VAL, v)
+    ir::op_set(oi, ir::OP_OFF, 0)
+    ir::op_set(oi, ir::OP_LEN, 0)
+    ir::op_set(oi, ir::OP_CST, 0)
+  } else {
+    ir::op_set(oi, ir::OP_KIND, K_NUM)
+    ir::op_set(oi, ir::OP_OFF, nv(v, 0))
+    ir::op_set(oi, ir::OP_LEN, nv(v, 1))
+    ir::op_set(oi, ir::OP_CST, nv(v, 2))
+    ir::op_set(oi, ir::OP_VAL, nv(v, 3))
+  }
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# the operands of instruction ii are made again from its list (the old ones are left in the arena)
+fn reset_ops(ii: i64) -> i64 {
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ir::gl_get(ir::G_NOPS))
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  return 0
+}
+
+# add operand v to the last instruction made (ii)
+fn addc(ii: i64, v: i64) -> i64 {
+  if 0 <= v {
+    ir::op_add_ref(ii, v)
+  } else {
+    let at = ir::op_add_num(ii, nv(v, 0), nv(v, 1))
+    ir::op_set(at, ir::OP_CST, nv(v, 2))
+    ir::op_set(at, ir::OP_VAL, nv(v, 3))
+  }
+  return 0
+}
+
+# the operand's type: its defining value's type, or dflt for a number of unknown type
+fn ty_of(oi: i64, dflt: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::inst_get(vlook(ir::op_get(oi, ir::OP_VAL)), ir::IN_TY)
+  }
+  if kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    return ir::inst_get(vlook(ir::op_get(oi, ir::OP_VAL)), ir::IN_TY)
+  }
+  return dflt
+}
+
+# the op of the constant an operand names (O_CONST or O_FCONST), or -1 when it names none
+fn const_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    return ir::inst_get(vlook(ir::op_get(oi, ir::OP_VAL)), ir::IN_OP)
+  }
+  return 0 - 1
+}
+
+# ---- the inserts: ins puts an instruction at pg[P_AT] of block pg[P_BI] (the call stays right after it)
+
+fn ins(op: i64, ty: i64) -> i64 {
+  let ii = ir::insert_inst(pg[P_FI], pg[P_BI], pg[P_AT], op)
+  pg[P_AT] = pg[P_AT] + 1
+  pg[P_DIRTY] = 1
+  ir::inst_set(ii, ir::IN_TY, ty)
+  return ii
+}
+
+# the code of the offset of base: base itself at 0, else an Add of base and off
+fn off_code(base: i64, off: i64) -> i64 {
+  if off == 0 {
+    return base
+  }
+  let a = ins(O_ADD, TY_I64)
+  addc(a, base)
+  addc(a, num_code(off, 0, 0))
+  return ir::inst_get(a, ir::IN_ID)
+}
+
+# every use of value id old becomes the code v
+fn repl(old: i64, v: i64) -> i64 {
+  let fi = pg[P_FI]
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(ii, ir::IN_NOPS) {
+        let oi = ob + m
+        if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) == old {
+          setop(oi, v)
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- the number of a float constant text: 0, 1, 2, -1 (and -0 as 0), or 99 for any other text
+fn float_e(off: i64, n: i64) -> i64 {
+  if n == 1 {
+    let c = ir::inb(off)
+    if c == 48 {
+      return 0
+    }
+    if c == 49 {
+      return 1
+    }
+    if c == 50 {
+      return 2
+    }
+    return 99
+  }
+  if n == 2 && ir::inb(off) == 45 {
+    let c = ir::inb(off + 1)
+    if c == 48 {
+      return 0
+    }
+    if c == 49 {
+      return 0 - 1
+    }
+  }
+  return 99
+}
+
+# the exponent of a float constant operand (FTrunc of an FConst is one too): 99 when it is none
+fn const_float_e(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 0 || const_op(oi) == O_FCONST {
+      return float_e(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+    }
+    return 99
+  }
+  if kind == K_REF {
+    let ii = vlook(ir::op_get(oi, ir::OP_VAL))
+    if ir::inst_get(ii, ir::IN_OP) == O_FTRUNC && ir::inst_get(ii, ir::IN_NOPS) == 1 {
+      let o = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      if ir::op_get(o, ir::OP_KIND) == K_NUM {
+        if ir::op_get(o, ir::OP_CST) == 0 || const_op(o) == O_FCONST {
+          return float_e(ir::op_get(o, ir::OP_OFF), ir::op_get(o, ir::OP_LEN))
+        }
+      }
+    }
+  }
+  return 99
+}
+
+# fold_pow (builtins.cpp) for the call at position p of block pg[P_BI]; returns the advance past the call (0: no fold)
+fn fold_pow(p: i64) -> i64 {
+  let bi = pg[P_BI]
+  let ci = ir::blk_inst(bi, p)
+  let ity = ir::inst_get(ci, ir::IN_TY)
+  if ir::inst_get(ci, ir::IN_NOPS) != 2 || (ity != TY_F64 && ity != TY_F32) {
+    return 0
+  }
+  if callee_is(ci, "L_POW.off", "L_POW.len") == 0 && callee_is(ci, "L_POWF.off", "L_POWF.len") == 0 {
+    if callee_is(ci, "L_POWT.off", "L_POWT.len") == 0 {
+      return 0
+    }
+    fail(3)
+  }
+  let oi0 = ir::inst_get(ci, ir::IN_OP_BEGIN)
+  let oi1 = oi0 + 1
+  var e = 99
+  if ir::op_get(oi1, ir::OP_KIND) == K_NUM && const_op(oi1) == O_CONST {
+    let ty1 = ir::inst_get(vlook(ir::op_get(oi1, ir::OP_VAL)), ir::IN_TY)
+    if ty1 == TY_I32 || ty1 == TY_I64 {
+      let v = ir::span_int(ir::op_get(oi1, ir::OP_OFF), ir::op_get(oi1, ir::OP_LEN))
+      e = v
+      if v < 0 {
+        e = 3
+      }
+    } else {
+      e = const_float_e(oi1)
+    }
+  } else {
+    e = const_float_e(oi1)
+  }
+  if e != 0 && e != 1 && e != 2 && e != 0 - 1 {
+    return 0
+  }
+  let xty = ty_of(oi0, ity)
+  if xty != ity && !(xty == TY_F32 && ity == TY_F64) {
+    return 0
+  }
+  var x = code_of(oi0)
+  if xty != ity {
+    let fx = ins(O_FEXT, TY_F64)
+    addc(fx, x)
+    x = ir::inst_get(fx, ir::IN_ID)
+  }
+  let cj = ir::blk_inst(bi, pg[P_AT])
+  let id = ir::inst_get(cj, ir::IN_ID)
+  if e == 0 {
+    ir::inst_set(cj, ir::IN_OP, O_FCONST)
+    reset_ops(cj)
+    repl(id, num_code(1, 1, id))
+  } else if e == 1 {
+    ir::inst_set(cj, ir::IN_OP, O_COPY)
+    reset_ops(cj)
+    addc(cj, x)
+    repl(id, x)
+  } else if e == 2 {
+    ir::inst_set(cj, ir::IN_OP, O_FMUL)
+    reset_ops(cj)
+    addc(cj, x)
+    addc(cj, x)
+  } else {
+    ir::inst_set(cj, ir::IN_OP, O_FDIV)
+    reset_ops(cj)
+    addc(cj, num_code(1, 0, 0))
+    addc(cj, x)
+  }
+  return pg[P_AT] - p + 1
+}
+
+# the memory type of a width (int_ty_of_width)
+fn int_ty_w(w: i64) -> i64 {
+  if w == 8 {
+    return TY_I64
+  }
+  if w == 4 {
+    return TY_I32
+  }
+  if w == 2 {
+    return TY_I16
+  }
+  return TY_I8
+}
+
+# the width of a word for n bytes left (word_width)
+fn word_w(n: i64) -> i64 {
+  if n >= 8 {
+    return 8
+  }
+  if n >= 4 {
+    return 4
+  }
+  if n >= 2 {
+    return 2
+  }
+  return 1
+}
+
+# the call at position p is removed; the next position is returned
+fn kill_call(id: i64) -> i64 {
+  let bi = pg[P_BI]
+  let cj = ir::blk_inst(bi, pg[P_AT])
+  if ir::inst_get(cj, ir::IN_ID) != id {
+    fail(4)
+  }
+  ir::kill_inst(cj)
+  return pg[P_AT] + 1
+}
+
+# memcpy, memmove, memset (lower_mem_call with loops = false) for the call at position p; returns the advance (0: none)
+fn lower_mem_call(p: i64) -> i64 {
+  let bi = pg[P_BI]
+  let ci = ir::blk_inst(bi, p)
+  if ir::inst_get(ci, ir::IN_NOPS) != 3 {
+    return 0
+  }
+  let g = pg[P_G]
+  if ir::fn_get(g, ir::FN_NPARAMS) != 3 || fn_line_has(g, "L_UB.off", "L_UB.len") == 1 {
+    return 0
+  }
+  let oi0 = ir::inst_get(ci, ir::IN_OP_BEGIN)
+  let oi1 = oi0 + 1
+  let oi2 = oi0 + 2
+  if ir::op_get(oi2, ir::OP_KIND) != K_NUM {
+    return 0
+  }
+  let ln = ir::span_int(ir::op_get(oi2, ir::OP_OFF), ir::op_get(oi2, ir::OP_LEN))
+  let id = ir::inst_get(ci, ir::IN_ID)
+  if callee_is(ci, "L_MEMCPY.off", "L_MEMCPY.len") == 1 && 0 <= ln && ln <= 128 {
+    let d = code_of(oi0)
+    let s = code_of(oi1)
+    if ir::inst_get(ci, ir::IN_TY) >= 0 {
+      repl(id, d)
+    }
+    if ln == 0 {
+      ir::kill_inst(ci)
+      return 1
+    }
+    ir::inst_set(ci, ir::IN_OP, O_MEMCOPY)
+    ir::inst_set(ci, ir::IN_TY, 0 - 1)
+    ir::inst_set(ci, ir::IN_NOPS, 2)
+    ir::inst_imm(ci, ln)
+    return 1
+  }
+  if callee_is(ci, "L_MEMMOVE.off", "L_MEMMOVE.len") == 1 && 0 <= ln && ln <= 32 {
+    let d = code_of(oi0)
+    let s = code_of(oi1)
+    if ir::inst_get(ci, ir::IN_TY) >= 0 {
+      repl(id, d)
+    }
+    pg[P_AT] = p
+    var nl = 0
+    var off = 0
+    while off < ln {
+      let w = word_w(ln - off)
+      let sa = off_code(s, off)
+      let ld = ins(O_LOAD, if_ty(w))
+      addc(ld, sa)
+      ir::inst_mem(ld, int_ty_w(w), 0, 0)
+      if nl >= NLDS {
+        fail(4)
+      }
+      lds[(nl & 31) * 3] = off
+      lds[(nl & 31) * 3 + 1] = ir::inst_get(ld, ir::IN_ID)
+      lds[(nl & 31) * 3 + 2] = int_ty_w(w)
+      nl = nl + 1
+      off = off + w
+    }
+    var j = 0
+    while j < nl {
+      let da = off_code(d, lds[(j & 31) * 3])
+      let st = ins(O_STORE, 0 - 1)
+      addc(st, da)
+      addc(st, lds[(j & 31) * 3 + 1])
+      ir::inst_mem(st, lds[(j & 31) * 3 + 2], 0, 0)
+      j = j + 1
+    }
+    return kill_call(id) - p
+  }
+  if callee_is(ci, "L_MEMSET.off", "L_MEMSET.len") == 1 && 0 <= ln && ln <= 64 {
+    let d = code_of(oi0)
+    let c = code_of(oi1)
+    if ir::inst_get(ci, ir::IN_TY) >= 0 {
+      repl(id, d)
+    }
+    if ln == 0 {
+      ir::kill_inst(ci)
+      return 1
+    }
+    pg[P_AT] = p
+    var byte = 0
+    var word = 0
+    if ir::op_get(oi1, ir::OP_KIND) == K_NUM {
+      let bv = ir::span_int(ir::op_get(oi1, ir::OP_OFF), ir::op_get(oi1, ir::OP_LEN)) & 255
+      byte = num_code(bv, 0, 0)
+      if ln >= 4 {
+        var wv = 0
+        var k = 0
+        while k < 8 {
+          wv = wv | (bv << (8 * k))
+          k = k + 1
+        }
+        word = num_code(wv, 0, 0)
+      }
+    } else {
+      let z = ins(O_ZEXT8, TY_I32)
+      addc(z, c)
+      byte = ir::inst_get(z, ir::IN_ID)
+      if ln >= 4 {
+        let zz = ins(O_ZEXT, TY_I64)
+        addc(zz, byte)
+        let wd = ins(O_MUL, TY_I64)
+        addc(wd, ir::inst_get(zz, ir::IN_ID))
+        addc(wd, num_code(WORD_ONES, 0, 0))
+        word = ir::inst_get(wd, ir::IN_ID)
+      }
+    }
+    var off = 0
+    while off < ln {
+      let w = word_w(ln - off)
+      let a = off_code(d, off)
+      var v = byte
+      if w >= 4 {
+        v = word
+      }
+      if w == 2 {
+        let m = ins(O_MUL, TY_I32)
+        addc(m, byte)
+        addc(m, num_code(257, 0, 0))
+        v = ir::inst_get(m, ir::IN_ID)
+      }
+      if w == 4 {
+        let t = ins(O_TRUNC, TY_I32)
+        addc(t, word)
+        v = ir::inst_get(t, ir::IN_ID)
+      }
+      let st = ins(O_STORE, 0 - 1)
+      addc(st, a)
+      addc(st, v)
+      ir::inst_mem(st, int_ty_w(w), 0, 0)
+      off = off + w
+    }
+    return kill_call(id) - p
+  }
+  return 0
+}
+
+# the call at position p of block pg[P_BI]: the advance past it (1 when it is not lowered)
+fn call_site(p: i64) -> i64 {
+  let bi = pg[P_BI]
+  let ci = ir::blk_inst(bi, p)
+  let g = callee_fn(ci)
+  if g < 0 {
+    if callee_is(ci, "L_CRT.off", "L_CRT.len") == 1 {
+      fail(3)
+    }
+    return p + 1
+  }
+  if fn_line_has(g, "L_RT.off", "L_RT.len") == 0 {
+    return p + 1
+  }
+  pg[P_G] = g
+  pg[P_AT] = p
+  pg[P_NNT] = 0
+  var adv = 0
+  if ir::inst_get(ci, ir::IN_NOPS) == 2 {
+    adv = fold_pow(p)
+  }
+  if adv == 0 {
+    adv = lower_mem_call(p)
+  }
+  if adv == 0 {
+    return p + 1
+  }
+  return p + adv
+}
+
+# the type of a load of width w: the value's type
+fn if_ty(w: i64) -> i64 {
+  if w == 8 {
+    return TY_I64
+  }
+  return TY_I32
+}
+
+# lower_mem_builtins(Function&) for function fi
+fn lower_fn(fi: i64) -> i64 {
+  pg[P_FI] = fi
+  pg[P_DIRTY] = 1
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    pg[P_BI] = bi
+    var pos = 0
+    while pos < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, pos)
+      if ir::is_live(ii) == 1 && ir::inst_get(ii, ir::IN_OP) == O_CALL {
+        pos = call_site(pos)
+      } else {
+        pos = pos + 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    lower_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
