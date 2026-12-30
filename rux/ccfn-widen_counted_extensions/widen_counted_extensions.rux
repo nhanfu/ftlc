@@ -1,0 +1,1409 @@
+# rux/ccfn-widen_counted_extensions/widen_counted_extensions.rux: FTLC's pass widen_counted_extensions (src/ir/widen.cpp)
+# on the IR read and printed by rux/irlib/ir.rux. Only this pass and the helpers it needs are ported.
+#
+#   widen_counted_extensions < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-widen_counted_extensions/widen_counted_extensions.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is
+# written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena vmap: i64 slot 0 len 262144
+arena vgen: i64 slot 1 len 262144
+arena twinmap: i64 slot 2 len 262144
+arena twingen: i64 slot 3 len 262144
+arena cid: i64 slot 4 len 131072
+arena clo: i64 slot 5 len 131072
+arena chi: i64 slot 6 len 131072
+arena cts: i64 slot 7 len 131072
+arena ctl: i64 slot 8 len 131072
+arena tbuf: i64 slot 9 len 262144
+arena us: i64 slot 10 len 262146
+arena ucur: i64 slot 11 len 262144
+arena uit: i64 slot 12 len 262144
+arena wbuf: i64 slot 13 len 131072
+arena ebuf: i64 slot 14 len 131072
+arena repl: i64 slot 15 len 131072
+arena st: i64 slot 16 len 256
+arena chop: i64 slot 17 len 32
+arena chim: i64 slot 18 len 32
+arena nums: i64 slot 19 len 32
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NCASE = 65536
+const NPARAM = 32768
+const NPRED = 131072
+const NVAL = 262144
+const NTY = 11
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_SHL = 19
+const O_SLT = 33
+const O_ULT = 37
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_PHI = 76
+const O_CONDBR = 90
+const TY_I32 = 3
+const TY_I64 = 4
+const TOP = 2147483647
+const CAP = 2147483648
+
+const ST_FI = 0
+const ST_GEN = 1
+const ST_CC = 2
+const ST_MAXID = 3
+const ST_TLEN = 4
+const ST_CHANGED = 5
+const ST_RLO = 6
+const ST_RHI = 7
+const ST_REPL = 8
+
+fn sync_block(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < n {
+      let ii = ib + k
+      if 0 <= ii && ii < NINST {
+        let ty = ir::inst_get(ii, ir::IN_TY)
+        if ty >= 0 {
+          let id = ir::inst_get(ii, ir::IN_ID)
+          if 0 <= id && id < NVAL {
+            vgen[id] = st[ST_GEN]
+            vmap[id] = ii
+          } else {
+            ir::fail(4)
+          }
+        }
+      } else {
+        ir::fail(4)
+      }
+      k = k + 1
+    }
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn build_vmap(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    sync_block(bb + b)
+    b = b + 1
+  }
+  return 0
+}
+
+fn vget(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if vgen[id] == st[ST_GEN] {
+      return vmap[id]
+    }
+  }
+  return 0 - 1
+}
+
+fn twget(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if twingen[id] == st[ST_GEN] {
+      return twinmap[id]
+    }
+  }
+  return 0 - 1
+}
+
+fn twset(id: i64, t: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    twingen[id] = st[ST_GEN]
+    twinmap[id] = t
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn op_kind(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    return ir::op_get(oi, ir::OP_KIND)
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn op_ref_id(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    if ir::op_get(oi, ir::OP_KIND) == K_REF {
+      return ir::op_get(oi, ir::OP_VAL)
+    }
+  }
+  return 0 - 1
+}
+
+fn op_is_const(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let k = ir::op_get(oi, ir::OP_KIND)
+    if k == K_NUM {
+      return 1
+    }
+    if k == K_REF {
+      let ii = vget(ir::op_get(oi, ir::OP_VAL))
+      if ii >= 0 {
+        if ir::inst_get(ii, ir::IN_OP) == O_CONST {
+          return 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+fn parse_tok(off: i64, len: i64) -> i64 {
+  if len <= 0 {
+    ir::fail(3)
+  }
+  var i = 0
+  var neg = 0
+  if ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var v = 0
+  var nd = 0
+  while i < len {
+    let c = ir::inb(off + i)
+    if 48 <= c && c <= 57 {
+      if v < CAP {
+        v = v * 10 + (c - 48)
+        if v > CAP {
+          v = CAP
+        }
+      }
+      nd = nd + 1
+    } else {
+      ir::fail(3)
+    }
+    i = i + 1
+  }
+  if nd == 0 {
+    ir::fail(3)
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+fn op_const_val(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let k = ir::op_get(oi, ir::OP_KIND)
+    if k == K_NUM {
+      if ir::op_get(oi, ir::OP_CST) == 1 {
+        let cid0 = ir::op_get(oi, ir::OP_VAL)
+        let cii = vget(cid0)
+        if cii >= 0 {
+          if ir::inst_get(cii, ir::IN_OP) == O_CONST {
+            return ir::inst_get(cii, ir::IN_IMM)
+          }
+        }
+        ir::fail(4)
+      }
+      return parse_tok(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+    }
+    if k == K_REF {
+      let cii = vget(ir::op_get(oi, ir::OP_VAL))
+      if cii >= 0 {
+        if ir::inst_get(cii, ir::IN_OP) == O_CONST {
+          return ir::inst_get(cii, ir::IN_IMM)
+        }
+      }
+      ir::fail(4)
+    }
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn op_type(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let k = ir::op_get(oi, ir::OP_KIND)
+    if k == K_REF {
+      let ii = vget(ir::op_get(oi, ir::OP_VAL))
+      if ii >= 0 {
+        return ir::inst_get(ii, ir::IN_TY)
+      }
+      return 0 - 1
+    }
+    if k == K_NUM {
+      if ir::op_get(oi, ir::OP_CST) == 1 {
+        let cii = vget(ir::op_get(oi, ir::OP_VAL))
+        if cii >= 0 {
+          return ir::inst_get(cii, ir::IN_TY)
+        }
+        return 0 - 1
+      }
+      return TY_I32
+    }
+  }
+  return 0 - 1
+}
+
+fn blk_of_id(fi: i64, bid: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    if ir::blk_get(bi, ir::BK_ID) == bid {
+      return bi
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn back_of(p_id: i64) -> i64 {
+  let p_ii = vget(p_id)
+  if p_ii < 0 {
+    return 1
+  }
+  let nops = ir::inst_get(p_ii, ir::IN_NOPS)
+  if nops < 1 {
+    return 1
+  }
+  let ob = ir::inst_get(p_ii, ir::IN_OP_BEGIN)
+  let id0 = op_ref_id(ob)
+  if id0 >= 0 {
+    let i0 = vget(id0)
+    if i0 >= 0 {
+      if ir::inst_get(i0, ir::IN_OP) == O_ADD {
+        if ir::inst_get(i0, ir::IN_NOPS) >= 1 {
+          let o00 = ir::inst_get(i0, ir::IN_OP_BEGIN)
+          if op_ref_id(o00) == p_id {
+            return 0
+          }
+        }
+      }
+    }
+  }
+  return 1
+}
+
+fn find_pos(bi: i64, ii: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var p = 0
+    while p < n {
+      if ib + p == ii {
+        return p
+      }
+      p = p + 1
+    }
+  }
+  return 0 - 1
+}
+
+fn next_ops(n: i64) -> i64 {
+  let cur = ir::gl_get(ir::G_NOPS)
+  if n < 0 {
+    ir::fail(4)
+  }
+  if cur < 0 || cur + n > NOPS {
+    ir::fail(4)
+  }
+  ir::gl_set(ir::G_NOPS, cur + n)
+  return cur
+}
+
+fn ins_new(fi: i64, bi: i64, pos: i64, op: i64) -> i64 {
+  return ir::insert_inst(fi, bi, pos, op)
+}
+
+fn finish_new(ii: i64, bi: i64, ty: i64, nops: i64) -> i64 {
+  ir::inst_set(ii, ir::IN_TY, ty)
+  let ob = next_ops(nops)
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ob)
+  ir::inst_set(ii, ir::IN_NOPS, nops)
+  sync_block(bi)
+  return 0
+}
+
+fn set_ref(ii: i64, k: i64, id: i64, pred: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+    let oi = ob + k
+    if 0 <= oi && oi < NOPS {
+      ir::op_set(oi, ir::OP_KIND, K_REF)
+      ir::op_set(oi, ir::OP_VAL, id)
+      ir::op_set(oi, ir::OP_OFF, 0)
+      ir::op_set(oi, ir::OP_LEN, 0)
+      ir::op_set(oi, ir::OP_PRED, pred)
+      ir::op_set(oi, ir::OP_CST, 0)
+      ir::op_set(oi, ir::OP_DEF, 0 - 1)
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn emit_dec(v: i64) -> i64 {
+  let off = ir::text_begin()
+  if v == 0 {
+    ir::text_put(48)
+    return off
+  }
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  var n = 0
+  while x > 0 && n < 32 {
+    if 0 <= n && n < 32 {
+      nums[n] = x % 10
+    } else {
+      ir::fail(4)
+    }
+    x = x / 10
+    n = n + 1
+  }
+  while n > 0 {
+    n = n - 1
+    if 0 <= n && n < 32 {
+      ir::text_put(48 + nums[n])
+    } else {
+      ir::fail(4)
+    }
+  }
+  return off
+}
+
+fn set_num_pred(ii: i64, k: i64, v: i64, pred: i64) -> i64 {
+  let off = emit_dec(v)
+  let len = ir::text_len(off)
+  if 0 <= ii && ii < NINST {
+    let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+    let oi = ob + k
+    if 0 <= oi && oi < NOPS {
+      ir::op_set(oi, ir::OP_KIND, K_NUM)
+      ir::op_set(oi, ir::OP_VAL, 0)
+      ir::op_set(oi, ir::OP_OFF, off)
+      ir::op_set(oi, ir::OP_LEN, len)
+      ir::op_set(oi, ir::OP_PRED, pred)
+      ir::op_set(oi, ir::OP_CST, 0)
+      ir::op_set(oi, ir::OP_DEF, 0 - 1)
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn try_back(fi: i64, h: i64, p: i64, back: i64) -> i64 {
+  let pob = ir::inst_get(p, ir::IN_OP_BEGIN)
+  let p_id = ir::inst_get(p, ir::IN_ID)
+  let s_oi = pob + (1 - back)
+  let p1_oi = pob + back
+  if op_is_const(s_oi) == 0 {
+    return 0
+  }
+  let s_imm = op_const_val(s_oi)
+  if s_imm < 0 || s_imm >= TOP {
+    return 0
+  }
+  let p1_id = op_ref_id(p1_oi)
+  if p1_id < 0 {
+    return 0
+  }
+  let p1_ii = vget(p1_id)
+  if p1_ii < 0 {
+    return 0
+  }
+  if ir::inst_get(p1_ii, ir::IN_OP) != O_ADD {
+    return 0
+  }
+  if ir::inst_get(p1_ii, ir::IN_NOPS) < 2 {
+    return 0
+  }
+  let ob1 = ir::inst_get(p1_ii, ir::IN_OP_BEGIN)
+  if op_ref_id(ob1) != p_id {
+    return 0
+  }
+  let c1 = ob1 + 1
+  if op_is_const(c1) == 0 {
+    return 0
+  }
+  if op_const_val(c1) != 1 {
+    return 0
+  }
+  let h_id = ir::blk_get(h, ir::BK_ID)
+  let pi = ir::blk_get(h, ir::BK_PRED_BEGIN) + back
+  let pbid = ir::pred_get(pi)
+  let l = blk_of_id(fi, pbid)
+  if l < 0 {
+    return 0
+  }
+  let lni = ir::blk_get(l, ir::BK_NINSTS)
+  if lni < 1 {
+    return 0
+  }
+  let t = ir::blk_get(l, ir::BK_INST_BEGIN) + lni - 1
+  if ir::inst_get(t, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  if ir::inst_get(t, ir::IN_TARGET0) != h_id {
+    return 0
+  }
+  if ir::inst_get(t, ir::IN_TARGET1) == h_id {
+    return 0
+  }
+  if ir::inst_get(t, ir::IN_NOPS) < 1 {
+    return 0
+  }
+  let tob = ir::inst_get(t, ir::IN_OP_BEGIN)
+  let c_id = op_ref_id(tob)
+  if c_id < 0 {
+    return 0
+  }
+  let c_ii = vget(c_id)
+  if c_ii < 0 {
+    return 0
+  }
+  let cop = ir::inst_get(c_ii, ir::IN_OP)
+  if cop != O_ULT && cop != O_SLT {
+    return 0
+  }
+  if ir::inst_get(c_ii, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  let cob = ir::inst_get(c_ii, ir::IN_OP_BEGIN)
+  if op_ref_id(cob) != p1_id {
+    return 0
+  }
+  if op_is_const(cob + 1) == 0 {
+    return 0
+  }
+  let n = op_const_val(cob + 1)
+  if n <= 0 || n > TOP {
+    return 0
+  }
+  let cc = st[ST_CC]
+  var hi = s_imm
+  let nm1 = n - 1
+  if nm1 > hi {
+    hi = nm1
+  }
+  if 0 <= cc && cc < NINST {
+    cid[cc] = p_id
+    clo[cc] = s_imm
+    chi[cc] = hi
+  } else {
+    ir::fail(4)
+  }
+  st[ST_CC] = cc + 1
+  return 1
+}
+
+fn collect_counters(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var bk = 0
+  while bk < nb {
+    let h = bb + bk
+    if ir::blk_get(h, ir::BK_NPREDS) == 2 {
+      let ib = ir::blk_get(h, ir::BK_INST_BEGIN)
+      let ni = ir::blk_get(h, ir::BK_NINSTS)
+      var px = 0
+      var phimore = 1
+      while px < ni && phimore == 1 {
+        let p = ib + px
+        if ir::inst_get(p, ir::IN_OP) != O_PHI {
+          phimore = 0
+        } else {
+          if ir::inst_get(p, ir::IN_TY) == TY_I32 && ir::inst_get(p, ir::IN_NOPS) >= 2 {
+            var got = 0
+            got = try_back(fi, h, p, 0)
+            if got == 0 {
+              got = try_back(fi, h, p, 1)
+            }
+          }
+          px = px + 1
+        }
+      }
+    }
+    bk = bk + 1
+  }
+  return 0
+}
+
+fn build_users(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var maxid = 0
+  var b = 0
+  while b < nb {
+    let bi = bb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < n {
+      let ii = ib + k
+      let ty = ir::inst_get(ii, ir::IN_TY)
+      if ty >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if id > maxid {
+          maxid = id
+        }
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  if maxid >= NVAL {
+    ir::fail(4)
+  }
+  st[ST_MAXID] = maxid
+  var i = 0
+  while i <= maxid {
+    if 0 <= i && i < NVAL {
+      us[i] = 0
+      ucur[i] = 0
+    } else {
+      ir::fail(4)
+    }
+    i = i + 1
+  }
+  b = 0
+  while b < nb {
+    let bi = bb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < n {
+      let ii = ib + k
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var m = 0
+      while m < nops {
+        let oi = ob + m
+        if op_kind(oi) == K_REF {
+          let id = ir::op_get(oi, ir::OP_VAL)
+          if 0 <= id && id < NVAL && id <= maxid {
+            us[id] = us[id] + 1
+          } else {
+            ir::fail(4)
+          }
+        }
+        m = m + 1
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  var sum = 0
+  i = 0
+  while i <= maxid {
+    if 0 <= i && i < NVAL {
+      let cnt = us[i]
+      us[i] = sum
+      ucur[i] = sum
+      sum = sum + cnt
+    } else {
+      ir::fail(4)
+    }
+    i = i + 1
+  }
+  let mi1 = maxid + 1
+  if 0 <= mi1 && mi1 < NVAL + 2 {
+    us[mi1] = sum
+  } else {
+    ir::fail(4)
+  }
+  b = 0
+  while b < nb {
+    let bi = bb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < n {
+      let ii = ib + k
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var m = 0
+      while m < nops {
+        let oi = ob + m
+        if op_kind(oi) == K_REF {
+          let id = ir::op_get(oi, ir::OP_VAL)
+          if 0 <= id && id < NVAL {
+            let pos = ucur[id]
+            if 0 <= pos && pos < NOPS {
+              uit[pos] = ii
+              ucur[id] = pos + 1
+            } else {
+              ir::fail(4)
+            }
+          } else {
+            ir::fail(4)
+          }
+        }
+        m = m + 1
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+fn range_of(oi0: i64) -> i64 {
+  var cur = oi0
+  var depth = 0
+  var cn = 0
+  var base = 0
+  var lo = 0
+  var hi = 0
+  while base == 0 {
+    if depth > 8 {
+      return 0
+    }
+    if op_type(cur) != TY_I32 {
+      return 0
+    }
+    if op_is_const(cur) == 1 {
+      let v = op_const_val(cur)
+      if v < 0 || v > TOP {
+        return 0
+      }
+      lo = v
+      hi = v
+      base = 1
+    } else {
+      let eid = op_ref_id(cur)
+      if eid < 0 {
+        return 0
+      }
+      var matched = 0
+      var kk = 0
+      let cc = st[ST_CC]
+      while kk < cc && matched == 0 {
+        if 0 <= kk && kk < NINST {
+          if cid[kk] == eid {
+            lo = clo[kk]
+            hi = chi[kk]
+            matched = 1
+          }
+        } else {
+          ir::fail(4)
+        }
+        kk = kk + 1
+      }
+      if matched == 1 {
+        base = 1
+      } else {
+        let eii = vget(eid)
+        if eii < 0 {
+          return 0
+        }
+        if ir::inst_get(eii, ir::IN_NOPS) != 2 {
+          return 0
+        }
+        let eob = ir::inst_get(eii, ir::IN_OP_BEGIN)
+        if op_is_const(eob + 1) == 0 {
+          return 0
+        }
+        let c = op_const_val(eob + 1)
+        let eop = ir::inst_get(eii, ir::IN_OP)
+        if 0 <= cn && cn < 32 {
+          chop[cn] = eop
+          chim[cn] = c
+        } else {
+          ir::fail(4)
+        }
+        cn = cn + 1
+        cur = eob
+        depth = depth + 1
+      }
+    }
+  }
+  var idx = cn - 1
+  while idx >= 0 {
+    if 0 <= idx && idx < 32 {
+      let op = chop[idx]
+      let c = chim[idx]
+      if op == O_ADD {
+        lo = lo + c
+        hi = hi + c
+      } else if op == O_SHL {
+        if c < 0 || c > 30 {
+          return 0
+        }
+        lo = lo << c
+        hi = hi << c
+      } else if op == O_MUL {
+        if c < 0 || c > TOP {
+          return 0
+        }
+        lo = lo * c
+        hi = hi * c
+      } else if op == O_AND {
+        if c < 0 {
+          return 0
+        }
+        lo = 0
+        if c < hi {
+          hi = c
+        }
+      } else {
+        return 0
+      }
+      if lo < 0 || hi > TOP {
+        return 0
+      }
+    } else {
+      ir::fail(4)
+    }
+    idx = idx - 1
+  }
+  st[ST_RLO] = lo
+  st[ST_RHI] = hi
+  return 1
+}
+
+fn filter_counters(fi: i64) -> i64 {
+  var out = 0
+  let cc = st[ST_CC]
+  let tlen0 = st[ST_TLEN]
+  var tlen = tlen0
+  var k = 0
+  while k < cc {
+    if 0 <= k && k < NINST {
+      let p_id = cid[k]
+      let slo = clo[k]
+      let shi = chi[k]
+      let p_ii = vget(p_id)
+      if p_ii < 0 {
+        ir::fail(4)
+      }
+      let pob = ir::inst_get(p_ii, ir::IN_OP_BEGIN)
+      let back = back_of(p_id)
+      let p1_id = op_ref_id(pob + back)
+      if p1_id < 0 {
+        ir::fail(4)
+      }
+      var ok = 1
+      var any = 0
+      if 0 <= 0 && 0 < NINST {
+        wbuf[0] = p_id
+      } else {
+        ir::fail(4)
+      }
+      var wc = 1
+      var ec = 0
+      var w = 0
+      while w < wc && ok == 1 && w < 64 {
+        var vid = 0 - 1
+        if 0 <= w && w < NINST {
+          vid = wbuf[w]
+        } else {
+          ir::fail(4)
+        }
+        if 0 <= vid && vid < NVAL && vid <= st[ST_MAXID] {
+          var up = us[vid]
+          let ue = us[vid + 1]
+          while up < ue && ok == 1 {
+            if 0 <= up && up < NOPS {
+              let uii = uit[up]
+              if 0 <= uii && uii < NINST {
+                let uty = ir::inst_get(uii, ir::IN_TY)
+                let uop = ir::inst_get(uii, ir::IN_OP)
+                var uid = 0 - 1
+                if uty >= 0 {
+                  uid = ir::inst_get(uii, ir::IN_ID)
+                }
+                if uid == p1_id || uid == p_id {
+                } else if (uop == O_ZEXT || uop == O_SEXT) && uty == TY_I64 {
+                  any = 1
+                  if 0 <= ec && ec < NINST {
+                    ebuf[ec] = uid
+                  } else {
+                    ir::fail(4)
+                  }
+                  ec = ec + 1
+                } else {
+                  var derived = 0
+                  if uop == O_ADD || uop == O_SHL || uop == O_MUL || uop == O_AND {
+                    if uty == TY_I32 {
+                      if ir::inst_get(uii, ir::IN_NOPS) >= 2 {
+                        let uob = ir::inst_get(uii, ir::IN_OP_BEGIN)
+                        if op_ref_id(uob) == vid {
+                          if op_is_const(uob + 1) == 1 {
+                            derived = 1
+                          }
+                        }
+                      }
+                    }
+                  }
+                  if derived == 1 {
+                    if 0 <= wc && wc < NINST {
+                      wbuf[wc] = uid
+                    } else {
+                      ir::fail(4)
+                    }
+                    wc = wc + 1
+                  } else {
+                    ok = 0
+                  }
+                }
+              } else {
+                ir::fail(4)
+              }
+            } else {
+              ir::fail(4)
+            }
+            up = up + 1
+          }
+        } else if vid < 0 || vid >= NVAL {
+          ir::fail(4)
+        }
+        w = w + 1
+      }
+      if ok == 1 && any == 1 {
+        let ts = tlen
+        var z = 1
+        while z < wc {
+          if 0 <= z && z < NINST {
+            if 0 <= tlen && tlen < 262144 {
+              tbuf[tlen] = wbuf[z]
+            } else {
+              ir::fail(4)
+            }
+          } else {
+            ir::fail(4)
+          }
+          tlen = tlen + 1
+          z = z + 1
+        }
+        var z2 = 0
+        while z2 < ec {
+          if 0 <= z2 && z2 < NINST {
+            if 0 <= tlen && tlen < 262144 {
+              tbuf[tlen] = ebuf[z2]
+            } else {
+              ir::fail(4)
+            }
+          } else {
+            ir::fail(4)
+          }
+          tlen = tlen + 1
+          z2 = z2 + 1
+        }
+        if 0 <= out && out < NINST {
+          cid[out] = p_id
+          clo[out] = slo
+          chi[out] = shi
+          cts[out] = ts
+          ctl[out] = tlen - ts
+        } else {
+          ir::fail(4)
+        }
+        out = out + 1
+      }
+    } else {
+      ir::fail(4)
+    }
+    k = k + 1
+  }
+  st[ST_CC] = out
+  st[ST_TLEN] = tlen
+  return 0
+}
+
+fn twin_of(fi: i64, p_id: i64) -> i64 {
+  let existing = twget(p_id)
+  if existing >= 0 {
+    return existing
+  }
+  let back = back_of(p_id)
+  let p_ii = vget(p_id)
+  if p_ii < 0 {
+    ir::fail(4)
+  }
+  let pob = ir::inst_get(p_ii, ir::IN_OP_BEGIN)
+  let p1_id = op_ref_id(pob + back)
+  if p1_id < 0 {
+    ir::fail(4)
+  }
+  let s_oi = pob + (1 - back)
+  if op_is_const(s_oi) == 0 {
+    ir::fail(4)
+  }
+  let s_imm = op_const_val(s_oi)
+  let h = ir::inst_get(p_ii, ir::IN_BLK)
+  let t_ii = ins_new(fi, h, 0, O_PHI)
+  finish_new(t_ii, h, TY_I64, 2)
+  let t_id = ir::inst_get(t_ii, ir::IN_ID)
+  let p1_ii = vget(p1_id)
+  if p1_ii < 0 {
+    ir::fail(4)
+  }
+  let l2 = ir::inst_get(p1_ii, ir::IN_BLK)
+  let at = find_pos(l2, p1_ii)
+  if at < 0 {
+    ir::fail(4)
+  }
+  let t1_ii = ins_new(fi, l2, at + 1, O_ADD)
+  finish_new(t1_ii, l2, TY_I64, 2)
+  let t1_id = ir::inst_get(t1_ii, ir::IN_ID)
+  set_ref(t1_ii, 0, t_id, 0)
+  set_num_pred(t1_ii, 1, 1, 0)
+  let pbb = ir::blk_get(h, ir::BK_PRED_BEGIN)
+  let pred0 = ir::pred_get(pbb)
+  let pred1 = ir::pred_get(pbb + 1)
+  if back == 0 {
+    set_ref(t_ii, 0, t1_id, pred0)
+    set_num_pred(t_ii, 1, s_imm, pred1)
+  } else {
+    set_num_pred(t_ii, 0, s_imm, pred0)
+    set_ref(t_ii, 1, t1_id, pred1)
+  }
+  twset(p_id, t_id)
+  return t_id
+}
+
+fn rebuild(fi: i64, e_id: i64, z_blk: i64, curpos0: i64) -> i64 {
+  var cn = 0
+  var cur_id = e_id
+  var base_const = 0
+  var base_val = 0
+  var base_id = 0
+  var done = 0
+  while done == 0 {
+    var matched = 0
+    var kk = 0
+    let cc = st[ST_CC]
+    while kk < cc && matched == 0 {
+      if 0 <= kk && kk < NINST {
+        if cid[kk] == cur_id {
+          matched = 1
+        }
+      } else {
+        ir::fail(4)
+      }
+      kk = kk + 1
+    }
+    if matched == 1 {
+      base_id = cur_id
+      done = 1
+    } else {
+      let ii = vget(cur_id)
+      if ii < 0 {
+        ir::fail(4)
+      }
+      if ir::inst_get(ii, ir::IN_OP) == O_CONST {
+        base_const = 1
+        base_val = ir::inst_get(ii, ir::IN_IMM)
+        done = 1
+      } else {
+        let op = ir::inst_get(ii, ir::IN_OP)
+        if ir::inst_get(ii, ir::IN_NOPS) < 2 {
+          ir::fail(4)
+        }
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        if op_is_const(ob + 1) == 0 {
+          ir::fail(4)
+        }
+        let c = op_const_val(ob + 1)
+        if 0 <= cn && cn < 32 {
+          chop[cn] = op
+          chim[cn] = c
+        } else {
+          ir::fail(4)
+        }
+        cn = cn + 1
+        if op_is_const(ob) == 1 {
+          base_const = 1
+          base_val = op_const_val(ob)
+          done = 1
+        } else {
+          let id0 = op_ref_id(ob)
+          if id0 < 0 {
+            ir::fail(4)
+          }
+          cur_id = id0
+        }
+      }
+    }
+  }
+  var prev_const = base_const
+  var prev_val = base_val
+  var prev_id = 0
+  if prev_const == 0 {
+    prev_id = twin_of(fi, base_id)
+  }
+  var curpos = curpos0
+  var idx = cn - 1
+  while idx >= 0 {
+    if 0 <= idx && idx < 32 {
+      let op = chop[idx]
+      let c = chim[idx]
+      let nii = ins_new(fi, z_blk, curpos, op)
+      curpos = curpos + 1
+      finish_new(nii, z_blk, TY_I64, 2)
+      let nid = ir::inst_get(nii, ir::IN_ID)
+      if prev_const == 1 {
+        set_num_pred(nii, 0, prev_val, 0)
+      } else {
+        set_ref(nii, 0, prev_id, 0)
+      }
+      set_num_pred(nii, 1, c, 0)
+      prev_const = 0
+      prev_id = nid
+    } else {
+      ir::fail(4)
+    }
+    idx = idx - 1
+  }
+  if prev_const == 1 {
+    ir::fail(4)
+  }
+  return prev_id
+}
+
+fn in_repl(id: i64, rc: i64) -> i64 {
+  var k = 0
+  while k < rc {
+    if 0 <= k && k < NINST {
+      if repl[k] == id {
+        return 1
+      }
+    } else {
+      ir::fail(4)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn tree_has(k: i64, id: i64) -> i64 {
+  if 0 <= k && k < NINST {
+    let ts = cts[k]
+    let tl = ctl[k]
+    var j = 0
+    while j < tl {
+      let pos = ts + j
+      if 0 <= pos && pos < 262144 {
+        if tbuf[pos] == id {
+          return 1
+        }
+      } else {
+        ir::fail(4)
+      }
+      j = j + 1
+    }
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn retire_counters(fi: i64) -> i64 {
+  let rc = st[ST_REPL]
+  let cc = st[ST_CC]
+  let maxid = st[ST_MAXID]
+  var k = 0
+  while k < cc {
+    if 0 <= k && k < NINST {
+      let p_id = cid[k]
+      let t_id = twget(p_id)
+      if t_id >= 0 {
+        let back = back_of(p_id)
+        let p_ii = vget(p_id)
+        let t_ii = vget(t_id)
+        if p_ii < 0 || t_ii < 0 {
+          ir::fail(4)
+        }
+        let pob = ir::inst_get(p_ii, ir::IN_OP_BEGIN)
+        let p1_id = op_ref_id(pob + back)
+        let h = ir::inst_get(p_ii, ir::IN_BLK)
+        let pbb = ir::blk_get(h, ir::BK_PRED_BEGIN)
+        let pred_id = ir::pred_get(pbb + back)
+        let l = blk_of_id(fi, pred_id)
+        if l < 0 {
+          ir::fail(4)
+        }
+        let lni = ir::blk_get(l, ir::BK_NINSTS)
+        if lni < 1 {
+          ir::fail(4)
+        }
+        let tterm = ir::blk_get(l, ir::BK_INST_BEGIN) + lni - 1
+        let tob_term = ir::inst_get(tterm, ir::IN_OP_BEGIN)
+        let c_id = op_ref_id(tob_term)
+        if c_id < 0 {
+          ir::fail(4)
+        }
+        let ttob = ir::inst_get(t_ii, ir::IN_OP_BEGIN)
+        let t1_id = op_ref_id(ttob + back)
+        if t1_id < 0 {
+          ir::fail(4)
+        }
+        let ts = cts[k]
+        let tl = ctl[k]
+        var alone = 1
+        var j = 0
+        while j < tl && alone == 1 {
+          let pos = ts + j
+          if 0 <= pos && pos < 262144 {
+            let uid = tbuf[pos]
+            let uii = vget(uid)
+            if uii >= 0 {
+              let uop = ir::inst_get(uii, ir::IN_OP)
+              if uop == O_ZEXT || uop == O_SEXT {
+                if in_repl(uid, rc) == 0 {
+                  alone = 0
+                }
+              }
+            } else {
+              ir::fail(4)
+            }
+          } else {
+            ir::fail(4)
+          }
+          j = j + 1
+        }
+        if alone == 1 && 0 <= p_id && p_id < NVAL && p_id <= maxid {
+          var up = us[p_id]
+          let ue = us[p_id + 1]
+          while up < ue && alone == 1 {
+            if 0 <= up && up < NOPS {
+              let uii = uit[up]
+              var uid = 0 - 1
+              if 0 <= uii && uii < NINST {
+                if ir::inst_get(uii, ir::IN_TY) >= 0 {
+                  uid = ir::inst_get(uii, ir::IN_ID)
+                }
+              } else {
+                ir::fail(4)
+              }
+              var ok = 0
+              if uid == p1_id {
+                ok = 1
+              }
+              if ok == 0 {
+                if in_repl(uid, rc) == 1 {
+                  ok = 1
+                }
+              }
+              if ok == 0 {
+                if tree_has(k, uid) == 1 {
+                  ok = 1
+                }
+              }
+              if ok == 0 {
+                alone = 0
+              }
+            } else {
+              ir::fail(4)
+            }
+            up = up + 1
+          }
+        }
+        if alone == 1 && 0 <= p1_id && p1_id < NVAL && p1_id <= maxid {
+          var up = us[p1_id]
+          let ue = us[p1_id + 1]
+          while up < ue && alone == 1 {
+            if 0 <= up && up < NOPS {
+              let uii = uit[up]
+              var uid = 0 - 1
+              if 0 <= uii && uii < NINST {
+                if ir::inst_get(uii, ir::IN_TY) >= 0 {
+                  uid = ir::inst_get(uii, ir::IN_ID)
+                }
+              } else {
+                ir::fail(4)
+              }
+              var ok = 0
+              if uid == p_id {
+                ok = 1
+              }
+              if ok == 0 {
+                if uid == c_id {
+                  ok = 1
+                }
+              }
+              if ok == 0 {
+                if in_repl(uid, rc) == 1 {
+                  ok = 1
+                }
+              }
+              if ok == 0 {
+                alone = 0
+              }
+            } else {
+              ir::fail(4)
+            }
+            up = up + 1
+          }
+        }
+        if alone == 1 {
+          let c_ii = vget(c_id)
+          if c_ii < 0 {
+            ir::fail(4)
+          }
+          let cob = ir::inst_get(c_ii, ir::IN_OP_BEGIN)
+          if op_is_const(cob + 1) == 0 {
+            ir::fail(4)
+          }
+          let bound = op_const_val(cob + 1)
+          ir::inst_set(c_ii, ir::IN_OP, O_SLT)
+          set_ref(c_ii, 0, t1_id, 0)
+          set_num_pred(c_ii, 1, bound, 0)
+        }
+      }
+    } else {
+      ir::fail(4)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn widen_fn(fi: i64) -> i64 {
+  st[ST_FI] = fi
+  st[ST_GEN] = st[ST_GEN] + 1
+  st[ST_CC] = 0
+  st[ST_TLEN] = 0
+  st[ST_REPL] = 0
+  st[ST_CHANGED] = 0
+  build_vmap(fi)
+  collect_counters(fi)
+  if st[ST_CC] == 0 {
+    return 0
+  }
+  build_users(fi)
+  filter_counters(fi)
+  if st[ST_CC] == 0 {
+    return 0
+  }
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var bk = 0
+  while bk < nb {
+    let b = bb + bk
+    var x = 0
+    var more = 1
+    while more == 1 {
+      let ni = ir::blk_get(b, ir::BK_NINSTS)
+      if x < 0 || x >= ni {
+        more = 0
+      } else {
+        let ib = ir::blk_get(b, ir::BK_INST_BEGIN)
+        let zii = ib + x
+        var is_z = 0
+        if 0 <= zii && zii < NINST {
+          let zop = ir::inst_get(zii, ir::IN_OP)
+          let zty = ir::inst_get(zii, ir::IN_TY)
+          if zop == O_ZEXT || zop == O_SEXT {
+            if zty == TY_I64 {
+              if ir::inst_get(zii, ir::IN_NOPS) >= 1 {
+                let zob = ir::inst_get(zii, ir::IN_OP_BEGIN)
+                if op_type(zob) == TY_I32 {
+                  if op_is_const(zob) == 0 {
+                    if range_of(zob) == 1 {
+                      is_z = 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+        } else {
+          ir::fail(4)
+        }
+        if is_z == 1 {
+          let zid = ir::inst_get(zii, ir::IN_ID)
+          let zob = ir::inst_get(zii, ir::IN_OP_BEGIN)
+          let e_id = op_ref_id(zob)
+          if e_id < 0 {
+            ir::fail(4)
+          }
+          var counter_only = 0
+          var kk = 0
+          let cc = st[ST_CC]
+          while kk < cc && counter_only == 0 {
+            if 0 <= kk && kk < NINST {
+              if cid[kk] == e_id {
+                counter_only = 1
+              }
+            } else {
+              ir::fail(4)
+            }
+            kk = kk + 1
+          }
+          let zblk = ir::inst_get(zii, ir::IN_BLK)
+          var w_id = 0 - 1
+          if counter_only == 1 {
+            w_id = twin_of(fi, e_id)
+          } else {
+            w_id = rebuild(fi, e_id, zblk, x)
+          }
+          ir::replace_uses(fi, zid, w_id)
+          let rc = st[ST_REPL]
+          if 0 <= rc && rc < NINST {
+            repl[rc] = zid
+          } else {
+            ir::fail(4)
+          }
+          st[ST_REPL] = rc + 1
+          st[ST_CHANGED] = 1
+          let zcur = vget(zid)
+          if zcur < 0 {
+            ir::fail(4)
+          }
+          let ppos = find_pos(zblk, zcur)
+          if ppos < 0 {
+            ir::fail(4)
+          }
+          x = ppos + 1
+        } else {
+          x = x + 1
+        }
+      }
+    }
+    bk = bk + 1
+  }
+  retire_counters(fi)
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  st[ST_GEN] = 0
+  st[ST_CHANGED] = 0
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    widen_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
