@@ -3,5 +3,5 @@
 _start:
   call main
   movl %eax, %edi
-  movl $60, %eax
-  syscall
+  call exit
+.section .note.GNU-stack,"",@progbits
