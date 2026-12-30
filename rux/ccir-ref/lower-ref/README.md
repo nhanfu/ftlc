@@ -78,18 +78,21 @@ written to stdout.
 
 ## Do `--emit-ir` outputs include runtime functions for a small C file?
 
-Answer from reading the driver and `ir/lower.cpp`; not confirmed by running.
+Answer from reading the driver and `ir/lower.cpp`, checked against the built tool (`_run/lower-ref`) on `tests/runtime_call.c` and `tests/unused.c`.
 
 - Yes, when the lowered code reaches a runtime or library function.
   `driver/main.cpp:3312` prints `mod` without any filter, and `mod.funcs` holds
   every function `reach()` found from `main`.  A file that calls `printf` or
   `malloc` therefore gets their IR in `--emit-ir` output, and this tool's default
-  leaves them out.  `tests/runtime_call.c` is the case to check.
+  leaves them out.  Checked: for `tests/runtime_call.c` the built tool prints only
+  `main`.  Its `printf` call is lowered inline to `Call @__ftl_put_i32` and
+  `Call @__ftl_put_char`, so no `printf` function appears.  The `__ftl_` helpers
+  are calls, not printed functions.  The coordinator's build filters them.
 - For `int main(void) { return 1 + 2; }`, reading `lower.cpp` shows no call
   emitted for the return expression, so no runtime function should be reached.
   I did not trace every helper that lowering might insert (for example for
-  stack protection, traps or sanitizers), so the golden output for
-  `tests/sum.c` is the check.
+  stack protection, traps or sanitizers); the snapshot `tests/expected/sum.ir`
+  shows only `main`.
 
 ## Tests
 
@@ -113,5 +116,5 @@ before committing it.
 sh rux/ccir-ref/lower-ref/check.sh [path/to/lower-ref]
 ```
 
-Status: no test has been run.  The snapshots under `tests/expected/` do not
-exist yet.
+Status: the snapshots under `tests/expected/` were made with the built tool and
+`REGEN=1`; `check.sh` then reported 5 snapshots same, 0 failed.
