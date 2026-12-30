@@ -138,6 +138,11 @@ const O_UGE = 40
 const O_FEQ = 53
 const O_FGE = 58
 const TY_I32 = 3
+const O_XOR = 18
+const O_ZEXT = 60
+const O_TRUNC = 61
+const G_NEXT = 18
+const G_LIT = 19
 
 # the op numbers of FTLC's enum class Op (the order of FTL_IR_OPS in src/ir/ir.h)
 const O_CONST = 0
@@ -1993,55 +1998,6 @@ fn kval(z: i64) -> i64 {
   return -1
 }
 
-# the instruction of the current function that defines printed id, or -1
-fn find_inst(id: i64) -> i64 {
-  let nb = gl[G_NB]
-  var j = 0
-  while j < nb {
-    let ib = blk_get(j, 3)
-    let ni = blk_get(j, 4)
-    var q = 0
-    while q < ni {
-      let ii = ib + q
-      if ins_get(ii, 1) >= 0 {
-        if ins_get(ii, 2) == id {
-          return ii
-        }
-      }
-      q = q + 1
-    }
-    j = j + 1
-  }
-  return -1
-}
-
-fn is_cmp(o: i64) -> i64 {
-  if (O_EQ <= o && o <= O_UGE) || (O_FEQ <= o && o <= O_FGE) {
-    return 1
-  }
-  return 0
-}
-
-# the callee of instruction ci has the name of the current function
-fn same_name(ci: i64) -> i64 {
-  let co = ins_get(ci, 10)
-  let cl = ins_get(ci, 11)
-  let no = gl[G_NOFF]
-  let nl = gl[G_NLEN]
-  if cl != nl {
-    return 0
-  }
-  var i = 0
-  var same = 1
-  while i < cl {
-    if inb(co + i) != inb(no + i) {
-      same = 0
-    }
-    i = i + 1
-  }
-  return same
-}
-
 fn switch_const(j: i64, t: i64) -> i64 {
   let x = num_val(ins_get(t, 4))
   if x < 0 || x > 2147483647 {
@@ -2118,8 +2074,176 @@ fn condbr_const(j: i64, t: i64) -> i64 {
   return 0
 }
 
-# the Ret-of-compare shape: FTLC returns the condition itself when the true arm returns 1 and the false arm 0
-# (k == 1, i32 result).  Every other shape creates a new instruction and exits 3.
+# Helpers for emitting instructions.  A block that gets new instructions is moved to the end of the
+# instruction arena: its instructions except the terminator are copied there, then the new ones, then the
+# terminator.  New ids are the highest printed id of the function + 1, + 2, ... (gl[G_NEXT]).
+fn next_id() -> i64 {
+  let v = gl[G_NEXT]
+  gl[G_NEXT] = v + 1
+  return v
+}
+
+fn ins_copy(dst: i64, src: i64) -> i64 {
+  if 0 <= dst && dst < NINST && 0 <= src && src < NINST {
+    insts[dst].id = insts[src].id
+    insts[dst].ty = insts[src].ty
+    insts[dst].op = insts[src].op
+    insts[dst].mem_ty = insts[src].mem_ty
+    insts[dst].mem_signed = insts[src].mem_signed
+    insts[dst].tbaa = insts[src].tbaa
+    insts[dst].imm = insts[src].imm
+    insts[dst].has_imm = insts[src].has_imm
+    insts[dst].heximm = insts[src].heximm
+    insts[dst].has_hex = insts[src].has_hex
+    insts[dst].callee_off = insts[src].callee_off
+    insts[dst].callee_len = insts[src].callee_len
+    insts[dst].op_begin = insts[src].op_begin
+    insts[dst].nops = insts[src].nops
+    insts[dst].target0 = insts[src].target0
+    insts[dst].target1 = insts[src].target1
+    insts[dst].sw_default = insts[src].sw_default
+    insts[dst].sw_begin = insts[src].sw_begin
+    insts[dst].ncase = insts[src].ncase
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+# append an instruction (no callee, no immediate) at the end of the instruction arena; returns its index
+# obn packs the first operand record (obn / 4) and the operand count (obn % 4)
+fn ins_add(op: i64, ty: i64, id: i64, obn: i64) -> i64 {
+  let ob = obn / 4
+  let nops = obn % 4
+  let i = gl[G_NINST]
+  if 0 <= i && i < NINST {
+    insts[i].id = id
+    insts[i].ty = ty
+    insts[i].op = op
+    insts[i].mem_ty = 0 - 1
+    insts[i].mem_signed = 0
+    insts[i].tbaa = 0
+    insts[i].imm = 0
+    insts[i].has_imm = 0
+    insts[i].heximm = 0
+    insts[i].has_hex = 0
+    insts[i].callee_off = 0
+    insts[i].callee_len = 0
+    insts[i].op_begin = ob
+    insts[i].nops = nops
+    insts[i].target0 = 0
+    insts[i].target1 = 0
+    insts[i].sw_default = 0
+    insts[i].sw_begin = 0
+    insts[i].ncase = 0
+    gl[G_NINST] = i + 1
+  } else {
+    fail(4)
+  }
+  return i
+}
+
+# append an operand record; kind K_REF with value v, or K_NUM with the text at off, len
+fn op_put(kind: i64, v: i64, off: i64, len: i64) -> i64 {
+  let o = gl[G_NOPS]
+  if 0 <= o && o < NOPS {
+    ops[o].kind = kind
+    ops[o].val = v
+    ops[o].off = off
+    ops[o].len = len
+    ops[o].pred = 0
+    gl[G_NOPS] = o + 1
+  } else {
+    fail(4)
+  }
+  return o
+}
+
+# move block j's instructions to the end of the arena, keeping room for nnew instructions before its
+# terminator; the terminator is re-added last by the caller.  Returns the old terminator index.
+fn relocate(j: i64, nnew: i64) -> i64 {
+  let n = blk_get(j, 4)
+  let ib = blk_get(j, 3)
+  let old_t = term(j)
+  let start = gl[G_NINST]
+  if start + n + nnew + 1 > NINST {
+    fail(4)
+  }
+  var k = 0
+  while k < n - 1 {
+    ins_copy(start + k, ib + k)
+    k = k + 1
+  }
+  gl[G_NINST] = start + n - 1
+  blk_set(j, 3, start)
+  return old_t
+}
+
+# the instruction of the current function that defines printed id, or -1
+fn find_inst(id: i64) -> i64 {
+  let nb = gl[G_NB]
+  var j = 0
+  while j < nb {
+    let ib = blk_get(j, 3)
+    let ni = blk_get(j, 4)
+    var q = 0
+    while q < ni {
+      let ii = ib + q
+      if ins_get(ii, 1) >= 0 {
+        if ins_get(ii, 2) == id {
+          return ii
+        }
+      }
+      q = q + 1
+    }
+    j = j + 1
+  }
+  return -1
+}
+
+fn is_cmp(o: i64) -> i64 {
+  if (O_EQ <= o && o <= O_UGE) || (O_FEQ <= o && o <= O_FGE) {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's inverted_compare for the integer compares (Eq..Uge)
+fn inv_cmp(o: i64) -> i64 {
+  if o == O_EQ { return O_EQ + 1 }
+  if o == O_EQ + 1 { return O_EQ }
+  if o == O_EQ + 2 { return O_EQ + 5 }
+  if o == O_EQ + 3 { return O_EQ + 4 }
+  if o == O_EQ + 4 { return O_EQ + 3 }
+  if o == O_EQ + 5 { return O_EQ + 2 }
+  if o == O_EQ + 6 { return O_EQ + 9 }
+  if o == O_EQ + 7 { return O_EQ + 8 }
+  if o == O_EQ + 8 { return O_EQ + 7 }
+  return O_EQ + 6
+}
+
+# the callee of instruction ci has the name of the current function
+fn same_name(ci: i64) -> i64 {
+  let co = ins_get(ci, 10)
+  let cl = ins_get(ci, 11)
+  let no = gl[G_NOFF]
+  let nl = gl[G_NLEN]
+  if cl != nl {
+    return 0
+  }
+  var i = 0
+  var same = 1
+  while i < cl {
+    if inb(co + i) != inb(no + i) {
+      same = 0
+    }
+    i = i + 1
+  }
+  return same
+}
+
+# the Ret-of-compare shape.  FTLC returns the condition itself when the true arm returns 1 and the false arm
+# 0 (k == 1), and otherwise an inverted compare or Xor with 1 (k == 0); then ZExt/Trunc to the return type.
 fn bool_path(j: i64, t: i64) -> i64 {
   let rt = gl[G_RET]
   if rt < 1 || rt > 4 {
@@ -2129,7 +2253,8 @@ fn bool_path(j: i64, t: i64) -> i64 {
   if op_get(oc, 0) != K_REF {
     fail(3)
   }
-  let ci = find_inst(op_get(oc, 1))
+  let cv = op_get(oc, 1)
+  let ci = find_inst(cv)
   if ci < 0 {
     fail(3)
   }
@@ -2153,13 +2278,43 @@ fn bool_path(j: i64, t: i64) -> i64 {
   if a < 0 || d < 0 || a == d {
     return 0
   }
-  if a == 0 || rt != 3 {
-    fail(3)
-  }
   remove_one(s0, j)
   remove_one(s1, j)
-  ins_set(t, 0, O_RET)
-  return 0
+  let old_t = relocate(j, 3)
+  var vid = cv
+  if a == 0 {
+    if cop >= O_EQ && cop <= O_UGE {
+      let cid = next_id()
+      let ob = gl[G_NOPS]
+      op_put(op_get(ins_get(ci, 4), 0), op_get(ins_get(ci, 4), 1), op_get(ins_get(ci, 4), 2), op_get(ins_get(ci, 4), 3))
+      op_put(op_get(ins_get(ci, 4) + 1, 0), op_get(ins_get(ci, 4) + 1, 1), op_get(ins_get(ci, 4) + 1, 2), op_get(ins_get(ci, 4) + 1, 3))
+      ins_add(inv_cmp(cop), TY_I32, cid, ob * 4 + 2)
+      vid = cid
+    } else {
+      next_id()
+      let xid = next_id()
+      let ob = gl[G_NOPS]
+      op_put(K_REF, cv, 0, 0)
+      op_put(K_NUM, 0, gl[G_LIT], 1)
+      ins_add(O_XOR, TY_I32, xid, ob * 4 + 2)
+      vid = xid
+    }
+  }
+  if rt == 4 {
+    let zid = next_id()
+    let ob = op_put(K_REF, vid, 0, 0)
+    ins_add(O_ZEXT, 4, zid, ob * 4 + 1)
+    vid = zid
+  } else if rt != 3 {
+    let tid = next_id()
+    let ob = op_put(K_REF, vid, 0, 0)
+    ins_add(O_TRUNC, rt, tid, ob * 4 + 1)
+    vid = tid
+  }
+  let ro = op_put(K_REF, vid, 0, 0)
+  ins_add(O_RET, 0 - 1, 0, ro * 4 + 1)
+  blk_set(j, 4, gl[G_NINST] - blk_get(j, 3))
+  return old_t
 }
 
 fn condbr_general(j: i64, t: i64) -> i64 {
@@ -2378,6 +2533,19 @@ fn reach_compact() -> i64 {
   return 0
 }
 
+# the text "1" for the Xor with 1 of a compare that is not an integer compare; appended to the input
+fn add_literal_one() -> i64 {
+  let p = gl[G_N]
+  if 0 <= p && p < INMAX {
+    inp[p] = u8(49)
+    gl[G_LIT] = p
+    gl[G_N] = p + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
 # FTLC's fold_constant_branches on every function of the module
 fn fold_all() -> i64 {
   var fi = 0
@@ -2394,12 +2562,25 @@ fn fold_all() -> i64 {
     }
     let nb = gl[G_NB]
     var j = 0
+    var top = 0
     while j < nb {
       if blk_get(j, 0) != j {
         fail(3)
       }
+      let ib = blk_get(j, 3)
+      let ni = blk_get(j, 4)
+      var q = 0
+      while q < ni {
+        if ins_get(ib + q, 1) >= 0 {
+          if ins_get(ib + q, 2) + 1 > top {
+            top = ins_get(ib + q, 2) + 1
+          }
+        }
+        q = q + 1
+      }
       j = j + 1
     }
+    gl[G_NEXT] = top
     j = 0
     while j < nb {
       fold_block(j)
@@ -2422,6 +2603,7 @@ entry fn main() -> i64 {
   gl[G_P] = 0
   gl[G_OUT] = 0
   parse_module()
+  add_literal_one()
   fold_all()
   var i = 0
   while i < gl[G_NFUNC] {
