@@ -7,13 +7,6 @@ when they are left out of the pipeline.
 
 ## Wrong passes (left out)
 
-- `ccfn-fold_constant_branches`
-  (`rux/ccfn-fold_constant_branches/fold_constant_branches.rux`): exits 0 but
-  emits a dangling successor after removing unreachable blocks.
-  - `rux/ccemit/tests/13_switch.c`: after the pass the second `Switch` still
-    names default `b13`, while blocks `b10`..`b15` were removed; `ccemit`
-    exits 3 (expected exit 35).
-
 ## Full-format passes that refuse the lowered IR (left out)
 
 The Rux lowering prints plain IR (bare numeric operands, no `Const`

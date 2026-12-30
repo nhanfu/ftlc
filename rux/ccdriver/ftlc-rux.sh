@@ -116,6 +116,7 @@ ccir-constants
 ccfn-lower_bit_builtins
 ccfn-lower_mem_builtins
 ccfn-simplify_cfg
+ccfn-fold_constant_branches
 ccir-branches
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
