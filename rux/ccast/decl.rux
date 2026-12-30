@@ -7,7 +7,8 @@
 #   use ccast.decl
 #
 # Declarators: DK_INT, DK_OBJ, DK_FUNC (the kind of the one being parsed); see parse_declarator. A specifier list gives a
-# spec: the type code of cty (TY_OTHER for a non-integer type) plus 16 when it is const and 32 when it is extern.
+# spec: the type code of cty (TY_OTHER for a non-integer type), plus 16 when it is const, 32 when it is extern, 64 when
+# it is a typedef, 128 when it is volatile, and 256 when the type comes from a typedef of a derived type.
 
 use ccast.tok
 use ccast.ast
@@ -20,24 +21,29 @@ use ccast.cty
 const DK_INT = 0
 const DK_OBJ = 1
 const DK_FUNC = 2
-# whether the token at the position starts a declaration: a type word, a qualifier or a storage class
+# whether the token at the position starts a declaration: a type word, a qualifier, a storage class or a typedef name
 fn is_decl_start() -> i64 {
   if tok::mode_has(tok::MODE_DECL) == 0 {
     return 0
   }
   let p = tok::st_get((tok::S_POS))
-  if tok::tk_get(p) != tok::K_KW {
+  if tok::tk_get(p) == tok::K_KW {
+    let w = tok::tv_get(p)
+    if 1 <= w && w <= 11 {
+      return 1
+    }
+    if 24 <= w && w <= 30 {
+      return 1
+    }
+    if 33 <= w && w <= 36 {
+      return 1
+    }
     return 0
   }
-  let w = tok::tv_get(p)
-  if 1 <= w && w <= 11 {
-    return 1
-  }
-  if 24 <= w && w <= 30 {
-    return 1
-  }
-  if 33 <= w && w <= 36 {
-    return 1
+  if tok::tk_get(p) == tok::K_ID {
+    if sym::sym_find_type(tok::tv_get(p), tok::tl_get(p)) >= 0 {
+      return 1
+    }
   }
   return 0
 }
@@ -49,36 +55,201 @@ fn at_qualifier() -> i64 {
   }
   return 0
 }
-# the declaration specifiers, as a spec (see the header). Its type words are counted in cty and turned into the type code
-# there; it ends the program with status 3 for a specifier it does not cover, for a typedef name, and for a storage class
-# in a local declaration (local = 1)
-fn parse_specs(local: i64) -> i64 {
-  var isconst = 0
-  var isext = 0
-  cty::spec_clear()
-  while is_decl_start() == 1 {
-    let w = tok::tv_get((tok::st_get((tok::S_POS))))
-    if 1 <= w && w <= 10 {
-      cty::spec_word(w)
-    } else if w == tok::KW_CONST || w == tok::KW_VOLATILE {
-      # a qualifier does not change the type of the tree; const is kept, see parse_declarator
-      if w == tok::KW_CONST {
-        isconst = 1
-      }
-    } else if w == 27 {
-      # extern: at file scope, or in a block (a declaration there names the file-scope object)
-      isext = 1
-    } else if (w == 26 || w == 28) && local == 0 {
-      # static and inline at file scope
-    } else if (w == 30 || w == 33) && local == 1 {
-      # register and auto in a block
-    } else {
-      tok::fail(3)
-    }
+# an enum specifier: `enum [tag] { name [= expr], ... }` or a reference `enum tag` to a defined tag. Returns its type
+# code. The enumerators have the enum type when the enum is big (a value outside int), else int when they fit int;
+# the enum type itself is int when a value is negative, else uint (long or ulong when a value is outside int).
+fn parse_enum() -> i64 {
+  tok::advance()
+  var tagoff = 0
+  var taglen = 0
+  var hastag = 0
+  if tok::peek_kind() == tok::K_ID {
+    let p = tok::st_get((tok::S_POS))
+    tagoff = tok::tv_get(p)
+    taglen = tok::tl_get(p)
+    hastag = 1
     tok::advance()
   }
-  let ty = cty::spec_type()
-  return ty + 16 * isconst + 32 * isext
+  if tok::peek_kind() == tok::K_COLON {
+    tok::fail(3)
+  }
+  if tok::peek_kind() != tok::K_LBRACE {
+    if hastag == 1 {
+      let y = sym::sym_find_kind(tagoff, taglen, sym::SY_ENUMTAG)
+      if y >= 0 {
+        return sym::yt_get(y)
+      }
+    }
+    tok::fail(3)
+  }
+  tok::advance()
+  let mark = tok::st_get((tok::S_NS))
+  var v = 0
+  var lo = 0
+  var hi = 0
+  var nconst = 0
+  var anyneg = 0
+  var big = 0
+  var enum_ty = cty::TY_INT
+  var more = 1
+  while more == 1 {
+    let p = tok::st_get((tok::S_POS))
+    if tok::tk_get(p) != tok::K_ID {
+      tok::fail(3)
+    }
+    let noff = tok::tv_get(p)
+    let nlen = tok::tl_get(p)
+    tok::advance()
+    if tok::peek_kind() == tok::K_ASSIGN {
+      tok::advance()
+      let e = expr::parse_cond()
+      if ast::kind_of(e) != ast::N_INT {
+        tok::fail(3)
+      }
+      v = ast::nv_get(e)
+    }
+    if nconst == 0 || v < lo {
+      lo = v
+    }
+    if nconst == 0 || v > hi {
+      hi = v
+    }
+    nconst += 1
+    if v < 0 {
+      anyneg = 1
+    }
+    if v > 2147483647 || v < -2147483648 {
+      big = 1
+    }
+    if big == 1 {
+      if lo < 0 {
+        enum_ty = cty::TY_LONG
+      } else if hi <= 4294967295 {
+        enum_ty = cty::TY_UINT
+      } else {
+        enum_ty = cty::TY_ULONG
+      }
+    }
+    var cur_ty = cty::TY_INT
+    if big == 1 {
+      cur_ty = enum_ty
+    }
+    let idx = sym::sym_push(noff, nlen, sym::SY_ENUM, 0)
+    sym::yt_set(idx, cur_ty)
+    sym::qual_set(idx, sym::SQ_HASVAL)
+    sym::val_set(idx, v)
+    v = v + 1
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+      if tok::peek_kind() == tok::K_RBRACE {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  tok::expect(tok::K_RBRACE)
+  var final_ty = enum_ty
+  if big == 0 && anyneg == 0 {
+    final_ty = cty::TY_UINT
+  }
+  if big == 1 {
+    var i = mark
+    while i < tok::st_get((tok::S_NS)) {
+      if sym::yk_get(i) == sym::SY_ENUM {
+        sym::yt_set(i, final_ty)
+      }
+      i += 1
+    }
+  }
+  if hastag == 1 {
+    let ti = sym::sym_push(tagoff, taglen, sym::SY_ENUMTAG, 0)
+    sym::yt_set(ti, final_ty)
+  }
+  return final_ty
+}
+# the declaration specifiers, as a spec (see the header). Its type words are counted in cty and turned into the type code
+# there; it ends the program with status 3 for a specifier it does not cover and for a storage class in the wrong place
+# (local = 1 for a block)
+fn parse_specs(local: i64) -> i64 {
+  var isconst = 0
+  var isvol = 0
+  var isext = 0
+  var istd = 0
+  var derived = 0
+  var base = -1
+  var words = 0
+  cty::spec_clear()
+  var more = 1
+  while more == 1 {
+    let p = tok::st_get((tok::S_POS))
+    let kind = tok::tk_get(p)
+    if kind == tok::K_ID {
+      if base < 0 && words == 0 {
+        let y = sym::sym_find_type(tok::tv_get(p), tok::tl_get(p))
+        if y >= 0 {
+          base = sym::yt_get(y)
+          let q = sym::qual_get(y)
+          if q % 2 == 1 {
+            isconst = 1
+          }
+          if (q / 2) % 2 == 1 {
+            isvol = 1
+          }
+          if (q / 8) % 2 == 1 {
+            derived = 1
+          }
+          tok::advance()
+        } else {
+          more = 0
+        }
+      } else {
+        more = 0
+      }
+    } else if kind == tok::K_KW {
+      let w = tok::tv_get(p)
+      if 1 <= w && w <= 10 {
+        if base >= 0 {
+          tok::fail(3)
+        }
+        cty::spec_word(w)
+        words = 1
+        tok::advance()
+      } else if w == tok::KW_CONST {
+        isconst = 1
+        tok::advance()
+      } else if w == tok::KW_VOLATILE {
+        isvol = 1
+        tok::advance()
+      } else if w == 27 {
+        isext = 1
+        tok::advance()
+      } else if (w == 26 || w == 28) && local == 0 {
+        tok::advance()
+      } else if (w == 30 || w == 33) && local == 1 {
+        tok::advance()
+      } else if w == 34 {
+        istd = 1
+        tok::advance()
+      } else if w == 35 {
+        if base >= 0 || words != 0 {
+          tok::fail(3)
+        }
+        base = parse_enum()
+      } else {
+        tok::fail(3)
+      }
+    } else {
+      more = 0
+    }
+  }
+  if base < 0 {
+    if words == 0 {
+      tok::fail(3)
+    }
+    base = cty::spec_type()
+  }
+  return base + 16 * isconst + 32 * isext + 64 * istd + 128 * isvol + 256 * derived
 }
 # whether the tokens at the position are `void )`, the parameter list of no parameters
 fn at_void_params() -> i64 {
@@ -143,6 +314,9 @@ fn parse_params() -> i64 {
 fn parse_declarator(spec: i64, param: i64) -> i64 {
   let base = spec % 16
   let cst = (spec / 16) % 2
+  let istd = (spec / 64) % 2
+  let isvol = (spec / 128) % 2
+  let isder = (spec / 256) % 2
   var stars = 0
   while tok::peek_kind() == tok::K_STAR {
     tok::advance()
@@ -213,15 +387,26 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
     if param == 1 {
       kind = DK_OBJ
     }
-  } else if has == 0 && nested == 0 && arr == 0 && stars == 0 && base != cty::TY_OTHER {
+  } else if has == 0 && nested == 0 && arr == 0 && stars == 0 && base != cty::TY_OTHER && isder == 0 {
     kind = DK_INT
   }
   if sym >= 0 {
-    if kind == DK_INT && cst == 0 {
-      sym::yk_set(sym, sym::SY_INT)
+    var q = 0
+    if cst == 1 {
+      q += sym::SQ_CONST
+    }
+    if isvol == 1 {
+      q += sym::SQ_VOLATILE
+    }
+    if istd == 1 {
+      sym::yk_set(sym, sym::SY_TYPEDEF)
+      if kind != DK_INT {
+        q += sym::SQ_DERIVED
+      }
+      sym::qual_set(sym, q)
     } else if kind == DK_INT {
-      # FTLC folds a const int into its value; not covered, so a use of it ends the program
-      sym::yk_set(sym, sym::SY_OBJ)
+      sym::yk_set(sym, sym::SY_INT)
+      sym::qual_set(sym, q)
     } else if kind == DK_FUNC {
       sym::yp_set(sym, np)
       sym::yk_set(sym, sym::SY_OFUNC)
@@ -233,8 +418,10 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
         sym::yq_set(sym * 8 + i, pty_get(i))
         i += 1
       }
+      sym::qual_set(sym, q)
     } else {
       sym::yk_set(sym, sym::SY_OBJ)
+      sym::qual_set(sym, q)
     }
     sym::yt_set(sym, base)
   }
@@ -248,35 +435,49 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
   return kind
 }
 # a declaration in a block or in a for statement: a Block with one Decl per declarator, each with its Assign when it has
-# an initializer (only for an int object). An extern declaration gives an empty Block. It ends with the semicolon.
+# an initializer (only for an int object). An extern or typedef declaration gives an empty Block. It ends with the
+# semicolon. A const int with a constant initializer keeps its value for folding at its uses.
 fn parse_local_decl() -> i64 {
   let spec = parse_specs(1)
   let ext = (spec / 32) % 2
+  let istd = (spec / 64) % 2
   let m = ast::new_stmt(ast::S_BLOCK)
   var last = -1
+  if tok::peek_kind() == tok::K_SEMI {
+    tok::advance()
+    return m
+  }
   var more = 1
   while more == 1 {
     let kind = parse_declarator(spec, 0)
-    if kind == DK_FUNC {
+    if istd == 0 && kind == DK_FUNC {
       tok::fail(3)
     }
     let sym = tok::st_get((tok::S_DSYM))
-    if ext == 1 {
+    if ext == 1 || istd == 1 {
       if tok::peek_kind() == tok::K_ASSIGN {
         tok::fail(3)
       }
+      if istd == 1 && kind == DK_FUNC {
+        sym::sym_reset(sym + 1)
+      }
     } else {
+      let t = sym::yt_get(sym)
+      let q = sym::qual_get(sym)
       let d = ast::new_stmt(ast::S_DECL)
       let vn = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
-      ast::nt_set(vn, sym::yt_get(sym))
+      ast::nt_set(vn, t + 16 * (q % 2) + 32 * ((q / 2) % 2))
       ast::sx_set(d, vn)
       if tok::peek_kind() == tok::K_ASSIGN {
-        if kind != DK_INT || (spec / 16) % 2 == 1 {
+        if kind != DK_INT {
           tok::fail(3)
         }
         tok::advance()
-        let t = sym::yt_get(sym)
         let rhs = expr::conv(expr::parse_assign(), t)
+        if q % 2 == 1 && (q / 2) % 2 == 0 && ast::kind_of(rhs) == ast::N_INT {
+          sym::qual_set(sym, q + sym::SQ_HASVAL)
+          sym::val_set(sym, ast::nv_get(rhs))
+        }
         let lhs = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
         ast::nt_set(lhs, t)
         let asg = ast::new_bin(ast::N_ASSIGN, lhs, rhs)
