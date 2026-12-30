@@ -10,5 +10,5 @@ root=${RUL_LANG:-/home/nhanjs/projects/rul-wt/develop-merge}
 scratch=${TMPDIR:-/tmp}/decl-check.$$
 mkdir -p "$scratch" || exit 2
 trap 'rm -rf "$scratch"' EXIT
-timeout 900 "$root/rux/build/ruxc" "$here/decl.rux" "$scratch/decl" || { echo "FAIL build"; exit 2; }
+timeout 900 "$root/rux/build/ruxc" --lib="$here/../.." "$here/decl.rux" "$scratch/decl" || { echo "FAIL build"; exit 2; }
 sh "$here/../../ccparse-corpus/run.sh" "$scratch/decl"

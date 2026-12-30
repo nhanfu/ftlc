@@ -1,0 +1,624 @@
+# rux/ccast/tok.rux: the module ccast.tok, the token input of the C parsers (src/front/parse_*.cpp, as in
+# rux/ccparse). It reads the source text on stdin, keeps the global state of a run, and makes the tokens.
+#
+#   use ccast.tok
+#
+# The program declares `cap STDIO|DIVERGE` and exits through fail. Nothing here is a program.
+#
+# A token is a record in tk (its kind, a K_ constant), tv and tl:
+#   K_ID   tv = the start of the name in src, tl = its length
+#   K_NUM  tv = the value (decimal, octal, hexadecimal or a character constant), tl = the length of the text
+#   K_KW   tv = the index of the keyword in data kw (0 is sizeof, 1 is int, see KW_*), tl = its length
+#   others tv = 0, tl = the length of the punctuator
+# The last token is K_EOF. The arrays are read and written through the accessors (tk_get, tk_set, ...), each of
+# which masks the index to the size of its arena.
+#
+# The global state is the arena st, read with st_get(S_*) and written with st_set(S_*, v). S_MODE holds the
+# dialect bits MODE_SYM, MODE_DECL and MODE_ELSE, which the parsers test with mode_has(MODE_*).
+#
+# Limits: MAXTOK tokens, MAXIN bytes of input; more than that ends the program with status 3.
+#
+# The keywords and the kind names are one data group, names: the keywords (KW) at offset 0, then the kind names
+# (KN) at KN_OFF. A module may have only one data group in practice (a second one reads the first one's bytes), so
+# every name table lives here. kn_char(x) reads byte x of the kind names; kn_init fills kat and klen.
+
+
+arena src: u8 len 65536
+arena tk: i64 len 4096
+arena tv: i64 len 4096
+arena tl: i64 len 4096
+arena st: i64 len 16
+arena kat: i64 len 64
+arena klen: i64 len 64
+arena wat: i64 len 64
+arena wlen: i64 len 64
+
+fn kat_get(i: i64) -> i64 {
+  return kat[i & 63]
+}
+
+fn kat_set(i: i64, v: i64) -> i64 {
+  kat[i & 63] = v
+  return 0
+}
+
+fn klen_get(i: i64) -> i64 {
+  return klen[i & 63]
+}
+
+fn klen_set(i: i64, v: i64) -> i64 {
+  klen[i & 63] = v
+  return 0
+}
+
+fn src_get(i: i64) -> i64 {
+  return i64(src[i & 65535])
+}
+
+fn st_get(i: i64) -> i64 {
+  return st[i & 15]
+}
+
+fn st_set(i: i64, v: i64) -> i64 {
+  st[i & 15] = v
+  return 0
+}
+
+fn tk_get(i: i64) -> i64 {
+  return tk[i & 4095]
+}
+
+fn tk_set(i: i64, v: i64) -> i64 {
+  tk[i & 4095] = v
+  return 0
+}
+
+fn tl_get(i: i64) -> i64 {
+  return tl[i & 4095]
+}
+
+fn tl_set(i: i64, v: i64) -> i64 {
+  tl[i & 4095] = v
+  return 0
+}
+
+fn tv_get(i: i64) -> i64 {
+  return tv[i & 4095]
+}
+
+fn tv_set(i: i64, v: i64) -> i64 {
+  tv[i & 4095] = v
+  return 0
+}
+
+const MAXTOK = 4096
+const MAXIN = 65536
+const MAXINT = 2147483647
+const MAXLIT = 2147483648
+# token kinds
+const K_EOF = 0
+const K_ID = 1
+const K_NUM = 2
+const K_PLUS = 3
+const K_MINUS = 4
+const K_STAR = 5
+const K_SLASH = 6
+const K_PERCENT = 7
+const K_LP = 8
+const K_RP = 9
+const K_COMMA = 10
+const K_QUEST = 11
+const K_COLON = 12
+const K_NOT = 13
+const K_TILDE = 14
+const K_AMP = 15
+const K_PIPE = 16
+const K_CARET = 17
+const K_LT = 18
+const K_GT = 19
+const K_LE = 20
+const K_GE = 21
+const K_EQ = 22
+const K_NE = 23
+const K_SHL = 24
+const K_SHR = 25
+const K_ANDAND = 26
+const K_OROR = 27
+const K_INC = 28
+const K_DEC = 29
+const K_ASSIGN = 30
+const K_PLUSEQ = 31
+const K_MINUSEQ = 32
+const K_STAREQ = 33
+const K_SLASHEQ = 34
+const K_PERCENTEQ = 35
+const K_AMPEQ = 36
+const K_PIPEEQ = 37
+const K_CARETEQ = 38
+const K_SHLEQ = 39
+const K_SHREQ = 40
+const K_LBRACKET = 41
+const K_RBRACKET = 42
+const K_DOT = 43
+const K_ARROW = 44
+const K_LBRACE = 46
+const K_RBRACE = 47
+const K_SEMI = 48
+# an identifier that is a keyword of C (sizeof, int, return, ...): never a variable or a function
+const K_KW = 45
+const NKW = 40
+# globals, in st
+const S_N = 0
+const S_TN = 1
+const S_POS = 2
+const S_NN = 3
+const S_OUT = 4
+const S_SN = 5
+# the number of symbols
+const S_NS = 6
+# the symbol of the last declarator (-1 when it has no name), its number of parameters, whether its parameters are all
+# int, and whether its result is int
+const S_DSYM = 7
+const S_DNP = 8
+const S_DALL = 9
+const S_DRET = 10
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+fn kn_init() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "KN.len" {
+    if i64(names["KN.off" + i]) == 64 {
+      kat_set(k, at)
+      klen_set(k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  kat_set(k, at)
+  klen_set(k, i - at)
+  return 0
+}
+fn kw_init() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "KW.len" {
+    if i64(names["KW.off" + i]) == 64 {
+      wat[k & 63] = at
+      wlen[k & 63] = i - at
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  wat[k & 63] = at
+  wlen[k & 63] = i - at
+  return 0
+}
+# whether the n bytes at from are a keyword of the table kw
+# the index plus one of the keyword of the n bytes at from, 0 when they are not a keyword
+fn is_keyword(from: i64, n: i64) -> i64 {
+  var k = 0
+  while k < NKW {
+    if wlen[k & 63] == n {
+      var same = 1
+      var j = 0
+      while j < n {
+        if src_get((from + j)) != i64(names[(wat[k & 63] + j) & 255]) {
+          same = 0
+        }
+        j += 1
+      }
+      if same == 1 {
+        return k + 1
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+fn read_input() -> i64 {
+  var n = 0
+  var eof = 0
+  # one byte at a time: the range n .. n + 1 is inside src, which the proof kernel can check
+  while eof == 0 && 0 <= n && n < MAXIN {
+    let got = sys_read(0, src, n, 1)
+    if got <= 0 {
+      eof = 1
+    } else {
+      n = n + 1
+    }
+  }
+  if eof == 0 {
+    fail(3)
+  }
+  st_set((S_N), n)
+  return 0
+}
+fn is_alpha(c: i64) -> i64 {
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if 65 <= c && c <= 90 {
+    return 1
+  }
+  if c == 95 {
+    return 1
+  }
+  return 0
+}
+# the value of a hexadecimal digit, -1 when c is not one
+fn hex_val(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return -1
+}
+# the value of the character after a backslash in a character constant; ends the program for an escape it does not cover
+fn esc_val(c: i64) -> i64 {
+  if c == 110 {
+    return 10
+  }
+  if c == 116 {
+    return 9
+  }
+  if c == 114 {
+    return 13
+  }
+  if c == 48 {
+    return 0
+  }
+  if c == 92 || c == 39 || c == 34 {
+    return c
+  }
+  fail(3)
+  return 0
+}
+fn is_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+# the kind of the operator at the byte i and the length of it, 0 when there is no operator there
+fn op_kind(i: i64, n: i64) -> i64 {
+  let c = src_get(i)
+  var d = 0
+  if i + 1 < n {
+    d = src_get((i + 1))
+  }
+  var e = 0
+  if i + 2 < n {
+    e = src_get((i + 2))
+  }
+  if c == 60 && d == 60 && e == 61 {
+    return K_SHLEQ * 10 + 3
+  }
+  if c == 62 && d == 62 && e == 61 {
+    return K_SHREQ * 10 + 3
+  }
+  if c == 60 && d == 60 {
+    return K_SHL * 10 + 2
+  }
+  if c == 62 && d == 62 {
+    return K_SHR * 10 + 2
+  }
+  if c == 60 && d == 61 {
+    return K_LE * 10 + 2
+  }
+  if c == 62 && d == 61 {
+    return K_GE * 10 + 2
+  }
+  if c == 61 && d == 61 {
+    return K_EQ * 10 + 2
+  }
+  if c == 33 && d == 61 {
+    return K_NE * 10 + 2
+  }
+  if c == 38 && d == 38 {
+    return K_ANDAND * 10 + 2
+  }
+  if c == 124 && d == 124 {
+    return K_OROR * 10 + 2
+  }
+  if c == 43 && d == 43 {
+    return K_INC * 10 + 2
+  }
+  if c == 45 && d == 45 {
+    return K_DEC * 10 + 2
+  }
+  if c == 45 && d == 62 {
+    return K_ARROW * 10 + 2
+  }
+  if d == 61 && c == 43 {
+    return K_PLUSEQ * 10 + 2
+  }
+  if d == 61 && c == 45 {
+    return K_MINUSEQ * 10 + 2
+  }
+  if d == 61 && c == 42 {
+    return K_STAREQ * 10 + 2
+  }
+  if d == 61 && c == 47 {
+    return K_SLASHEQ * 10 + 2
+  }
+  if d == 61 && c == 37 {
+    return K_PERCENTEQ * 10 + 2
+  }
+  if d == 61 && c == 38 {
+    return K_AMPEQ * 10 + 2
+  }
+  if d == 61 && c == 124 {
+    return K_PIPEEQ * 10 + 2
+  }
+  if d == 61 && c == 94 {
+    return K_CARETEQ * 10 + 2
+  }
+  if c == 43 {
+    return K_PLUS * 10 + 1
+  }
+  if c == 45 {
+    return K_MINUS * 10 + 1
+  }
+  if c == 42 {
+    return K_STAR * 10 + 1
+  }
+  if c == 47 {
+    return K_SLASH * 10 + 1
+  }
+  if c == 37 {
+    return K_PERCENT * 10 + 1
+  }
+  if c == 40 {
+    return K_LP * 10 + 1
+  }
+  if c == 41 {
+    return K_RP * 10 + 1
+  }
+  if c == 44 {
+    return K_COMMA * 10 + 1
+  }
+  if c == 63 {
+    return K_QUEST * 10 + 1
+  }
+  if c == 58 {
+    return K_COLON * 10 + 1
+  }
+  if c == 33 {
+    return K_NOT * 10 + 1
+  }
+  if c == 126 {
+    return K_TILDE * 10 + 1
+  }
+  if c == 38 {
+    return K_AMP * 10 + 1
+  }
+  if c == 124 {
+    return K_PIPE * 10 + 1
+  }
+  if c == 94 {
+    return K_CARET * 10 + 1
+  }
+  if c == 60 {
+    return K_LT * 10 + 1
+  }
+  if c == 62 {
+    return K_GT * 10 + 1
+  }
+  if c == 61 {
+    return K_ASSIGN * 10 + 1
+  }
+  if c == 91 {
+    return K_LBRACKET * 10 + 1
+  }
+  if c == 93 {
+    return K_RBRACKET * 10 + 1
+  }
+  if c == 46 {
+    return K_DOT * 10 + 1
+  }
+  if c == 123 {
+    return K_LBRACE * 10 + 1
+  }
+  if c == 125 {
+    return K_RBRACE * 10 + 1
+  }
+  if c == 59 {
+    return K_SEMI * 10 + 1
+  }
+  return 0
+}
+# the tokens of the input, the last one is K_EOF
+fn lex() -> i64 {
+  let n = st_get((S_N))
+  var i = 0
+  while i < n {
+    let c = src_get(i)
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else if is_alpha(c) == 1 {
+      var j = i
+      while j < n && (is_alpha(src_get(j)) == 1 || is_digit(src_get(j)) == 1) {
+        j += 1
+      }
+      let t = st_get((S_TN))
+      if t >= MAXTOK {
+        fail(3)
+      }
+      let kwi = is_keyword(i, j - i)
+      tk_set(t, K_ID)
+      tv_set(t, i)
+      if kwi > 0 {
+        tk_set(t, K_KW)
+        tv_set(t, kwi - 1)
+      }
+      tl_set(t, j - i)
+      st_set((S_TN), t + 1)
+      i = j
+    } else if is_digit(c) == 1 {
+      var j = i
+      var v = 0
+      # a literal that starts with 0 is octal, and 0x or 0X starts a hexadecimal one
+      var base = 10
+      if c == 48 && i + 1 < n && is_digit(src_get((i + 1))) == 1 {
+        base = 8
+      }
+      if c == 48 && i + 1 < n && (src_get((i + 1)) == 120 || src_get((i + 1)) == 88) {
+        base = 16
+        j = i + 2
+      }
+      while j < n && hex_val(src_get(j)) >= 0 {
+        let dg = hex_val(src_get(j))
+        if dg >= base {
+          fail(3)
+        }
+        v = v * base + dg
+        if v > MAXLIT {
+          fail(3)
+        }
+        j += 1
+      }
+      if base == 16 && j == i + 2 {
+        fail(3)
+      }
+      let t = st_get((S_TN))
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk_set(t, K_NUM)
+      tv_set(t, v)
+      tl_set(t, j - i)
+      st_set((S_TN), t + 1)
+      i = j
+    } else if c == 39 {
+      # a character constant: one byte or a simple escape, and its value is an int
+      var j = i + 1
+      var v = 0
+      if j + 1 < n && src_get(j) == 92 {
+        v = esc_val(src_get((j + 1)))
+        j += 2
+      } else if j < n {
+        v = src_get(j)
+        if v >= 128 || v == 39 || v == 10 {
+          fail(3)
+        }
+        j += 1
+      } else {
+        fail(3)
+      }
+      if j >= n || src_get(j) != 39 {
+        fail(3)
+      }
+      let t = st_get((S_TN))
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk_set(t, K_NUM)
+      tv_set(t, v)
+      tl_set(t, j + 1 - i)
+      st_set((S_TN), t + 1)
+      i = j + 1
+    } else if c == 32 {
+      i += 1
+    } else {
+      let ok = op_kind(i, n)
+      if ok == 0 {
+        fail(3)
+      }
+      let len = ok % 10
+      let kind = ok / 10
+      let t = st_get((S_TN))
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk_set(t, kind)
+      tv_set(t, 0)
+      tl_set(t, len)
+      st_set((S_TN), t + 1)
+      i += len
+    }
+  }
+  let t = st_get((S_TN))
+  if t >= MAXTOK {
+    fail(3)
+  }
+  tk_set(t, K_EOF)
+  tv_set(t, 0)
+  tl_set(t, 0)
+  st_set((S_TN), t + 1)
+  return 0
+}
+fn peek_kind() -> i64 {
+  let p = st_get((S_POS))
+  return tk_get(p)
+}
+fn advance() -> i64 {
+  st_set((S_POS), st_get((S_POS)) + 1)
+  return 0
+}
+# the keyword indices (see kw)
+const KW_INT = 1
+const KW_RETURN = 12
+const KW_IF = 13
+const KW_ELSE = 14
+const KW_WHILE = 15
+const KW_FOR = 16
+const KW_DO = 17
+const KW_BREAK = 21
+const KW_CONTINUE = 22
+# whether the token at the position is the keyword w
+fn at_kw(w: i64) -> i64 {
+  let p = st_get((S_POS))
+  if tk_get(p) == K_KW && tv_get(p) == w {
+    return 1
+  }
+  return 0
+}
+# consume the token of kind k, or end the program: the grammar is not covered
+fn expect(k: i64) -> i64 {
+  if peek_kind() != k {
+    fail(3)
+  }
+  advance()
+  return 0
+}
+# the keyword indices of the types and the qualifiers (see kw)
+const KW_VOID = 7
+const KW_CONST = 25
+const KW_VOLATILE = 29
+data names {
+  KW = "sizeof@int@long@char@short@unsigned@signed@void@double@float@_Bool@bool@return@if@else@while@for@do@switch@case@default@break@continue@goto@struct@const@static@extern@inline@volatile@register@true@false@auto@typedef@enum@union"
+  KN = "Int@Var@Add@Sub@Mul@Div@Rem@Neg@Shl@Shr@Lt@Le@Gt@Ge@Eq@Ne@BitAnd@BitOr@BitXor@BitNot@LogAnd@LogOr@Assign@Cond@Comma@PreInc@PostInc@Call@Cast@Block@Expr@If@While@DoWhile@For@Return@Break@Continue@Empty@Else@Step@Decl"
+}
+# the offset of the kind names in names, after the keywords
+const KN_OFF = 226
+# byte x of the kind names
+fn kn_char(x: i64) -> i64 {
+  return i64(names[(KN_OFF + x) & 1023])
+}
+
+# the dialect of a run, in the state word S_MODE: MODE_SYM (a name is a declared symbol and a call needs a declared
+# function), MODE_DECL (a declaration is allowed in a block), MODE_ELSE (print the else of an If and the step of a For)
+const S_MODE = 11
+const MODE_SYM = 1
+const MODE_DECL = 2
+const MODE_ELSE = 4
+
+# whether the bit b is set in the mode
+fn mode_has(b: i64) -> i64 {
+  if (st_get(S_MODE) & b) != 0 {
+    return 1
+  }
+  return 0
+}
