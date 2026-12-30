@@ -4,7 +4,7 @@
 
 ```
 C source -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
-         -> rux/ccsema/lower/lower.rux -> rux/ccemit -> as -> ld
+         -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccemit -> as -> ld
 ```
 
 No host C/C++ compiler is invoked. The only external tools are `as` and `ld`
@@ -17,19 +17,73 @@ From the repository root:
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
 TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
-rux/ccdriver/ftlc-rux.sh FILE.c -o OUT
+rux/ccdriver/ftlc-rux.sh FILE.c -o OUT [-O0|-O1]
 ```
 
-`FILE.c` and `OUT` may be relative or absolute. Exit status is 0 on success;
-otherwise the failing stage's status is returned (for example 3 when the
-lowering or `ccemit` refuses the input).
+`FILE.c` and `OUT` may be relative or absolute. `-O0` is the default; `-O1`
+runs the ported IR passes listed below between lowering and `ccemit`. Exit
+status is 0 on success; otherwise the failing stage's status is returned (for
+example 3 when the lowering or `ccemit` refuses the input).
 
 ## Build caching
 
 The script builds `pp`, `lower`, `ccemit`, `meta` and `pf` with
 `$RUL_LANG/rux/build/ruxc --lib=<root>/rux` when the binary is missing or older
-than any `.rux` source of the module it uses. Binaries and `start.o` are put in
-`${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`.
+than any `.rux` source of the module it uses. At `-O1` it also builds each pass
+binary lazily (as `p_<dir>`) before running it. Binaries and `start.o` are put
+in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`.
+
+## Optimisation passes at `-O1`
+
+The pass list is in `ftlc-rux.sh` (`opt_passes`), in the order the FTLC
+pipeline runs them. Each pass is a separate Rux program provided by its
+`rux/ccfn-*` or `rux/ccir-*` directory:
+
+```
+ccir-constants ccfn-lower_bit_builtins ccfn-lower_mem_builtins
+ccfn-simplify_cfg ccfn-fold_known_compares ccfn-eliminate_dead_code
+ccfn-fold_ranged_checks ccir-tailrec ccfn-hoist_loop_invariants
+ccfn-thread_constant_branches ccfn-widen_counted_extensions
+ccfn-propagate_equalities ccfn-combine_byte_loads ccfn-combine_byte_stores
+ccfn-merge_loop_entries ccfn-retire_narrow_counters ccfn-phi_join_reloads
+ccfn-fold_known_compares ccfn-eliminate_dead_code ccir-jumpthread
+ccfn-fold_loop_bound_compares ccfn-fold_ranged_checks
+ccfn-eliminate_dead_stores ccfn-combine_byte_loads
+ccfn-reassociate_by_height ccfn-split_combined_stores
+ccfn-split_reloaded_copies ccfn-reduce_counter_products
+ccfn-rebase_latch_counters ccir-extend ccfn-fold_three_way_compares
+ccir-jumpthread ccfn-sink_increments ccfn-merge_select_diamonds
+ccfn-merge_constant_stores ccfn-fold_fresh_local_loads
+ccfn-eliminate_dead_code ccfn-merge_zero_stores ccfn-merge_duplicate_phis
+ccfn-expand_ovf ccfn-test_remainders_by_mask ccfn-sink_into_arms
+ccfn-drop_stores_of_loaded_values ccfn-sink_single_uses ccir-switch
+```
+
+Passes whose program reads the plain lowering text get the current IR
+directly. Passes that use `irlib.ir` or the full-format reader get the
+`meta.rux` metadata lines prepended again (the pass output itself is plain
+format, so the metadata is re-prepended for each such pass). A pass that exits
+non-zero (its documented unsupported input shape) is skipped and the IR is
+left as it was; if `ccemit` rejects the final optimised IR, the driver retries
+without the passes so compilation still succeeds with the `-O0` IR.
+
+### Left out
+
+- `ccir-branches`: produces wrong switch results and invalid IR on the tests;
+  see `PASS-BUGS.md` (examples `tests/09_switch.c`,
+  `ccemit/tests/14_switch_negative.c`, `ccemit/tests/19_mixed.c`).
+- `ccfn-fold_constant_branches`: leaves a dangling `Switch` target after
+  removing unreachable blocks on `ccemit/tests/13_switch.c`; see `PASS-BUGS.md`.
+- `ccfn-forward_stores_through_joins`, `ccfn-fold_dominated_branches`,
+  `ccfn-narrow_floats`, `ccfn-promote_loop_loads`,
+  `ccfn-reassociate_loop_chains`, `ccfn-widen_sign_extensions`: require
+  full-format `Const` instructions / function keys that the Rux lowering text
+  does not print, so they refuse the lowered IR (exit 3) on ordinary inputs;
+  see `PASS-BUGS.md`.
+- `ccir-mem2reg`: `promote_allocas` introduces `Phi` instructions that
+  `ccemit` does not support; see `PASS-BUGS.md`.
+
+`ccir-ref` is a reference harness directory, not an IR pass program.
 
 ## Supported input
 
@@ -101,8 +155,8 @@ What would be better from the neighboring modules:
 
 ## Tests
 
-`check.sh` compiles every `tests/*.c` with `ftlc-rux.sh` and with the FTLC
-reference binary (`FTLC_NOCACHE=1
+`check.sh` compiles every `tests/*.c` at both `-O0` and `-O1` with
+`ftlc-rux.sh` and with the FTLC reference binary (`FTLC_NOCACHE=1
 /tmp/claude-1000/s/215139395683/scratchpad/ftlc-base/build/stage2`), compares
 exit status and stdout, prints `ccdriver: N passed, M failed` as the last line
 and exits 1 on any failure:
@@ -113,7 +167,7 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 22 programs cover return values, `#define`, local `#include` (macros
+The 22 programs (22 x 2 optimisation levels = 44 checks) cover return values, `#define`, local `#include` (macros
 and a header function), arithmetic, branches, loops, calls/recursion,
 pointers, switch, integer widths, `putchar`/`abs`/`exit` (including a
 `void exit` declaration), globals, static locals, string literals,

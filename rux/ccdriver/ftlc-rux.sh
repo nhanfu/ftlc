@@ -88,12 +88,19 @@ build_pass() {
 }
 
 run_pass() {
-  name=$1
-  build_pass "$name"
-  tmp="$WORK/pass.$name.ir"
-  if ! { cat "$WORK/unit.meta" "$WORK/unit.ir"; } | "$BUILD/p_$name" > "$tmp"; then
+  pname=$1
+  src=$(pass_src "$pname") || exit 2
+  build_pass "$pname"
+  tmp="$WORK/pass.$pname.ir"
+  rc=0
+  if grep -q '^use irlib.ir' "$src" || grep -q 'irref-full\|W_IRREF\|G_FULL' "$src"; then
+    { cat "$WORK/unit.meta" "$WORK/unit.ir"; } | "$BUILD/p_$pname" > "$tmp" || rc=$?
+  else
+    "$BUILD/p_$pname" < "$WORK/unit.ir" > "$tmp" || rc=$?
+  fi
+  if [ "$rc" -ne 0 ]; then
     rm -f "$tmp"
-    return 1
+    return 0
   fi
   mv "$tmp" "$WORK/unit.ir" || exit 2
   return 0
@@ -105,6 +112,51 @@ opt_passes() {
     return 0
   fi
   cat <<'EOF_PASSES'
+ccir-constants
+ccfn-lower_bit_builtins
+ccfn-lower_mem_builtins
+ccfn-simplify_cfg
+ccfn-fold_known_compares
+ccfn-eliminate_dead_code
+ccfn-fold_ranged_checks
+ccir-tailrec
+ccfn-hoist_loop_invariants
+ccfn-thread_constant_branches
+ccfn-widen_counted_extensions
+ccfn-propagate_equalities
+ccfn-combine_byte_loads
+ccfn-combine_byte_stores
+ccfn-merge_loop_entries
+ccfn-retire_narrow_counters
+ccfn-phi_join_reloads
+ccfn-fold_known_compares
+ccfn-eliminate_dead_code
+ccir-jumpthread
+ccfn-fold_loop_bound_compares
+ccfn-fold_ranged_checks
+ccfn-eliminate_dead_stores
+ccfn-combine_byte_loads
+ccfn-reassociate_by_height
+ccfn-split_combined_stores
+ccfn-split_reloaded_copies
+ccfn-reduce_counter_products
+ccfn-rebase_latch_counters
+ccir-extend
+ccfn-fold_three_way_compares
+ccir-jumpthread
+ccfn-sink_increments
+ccfn-merge_select_diamonds
+ccfn-merge_constant_stores
+ccfn-fold_fresh_local_loads
+ccfn-eliminate_dead_code
+ccfn-merge_zero_stores
+ccfn-merge_duplicate_phis
+ccfn-expand_ovf
+ccfn-test_remainders_by_mask
+ccfn-sink_into_arms
+ccfn-drop_stores_of_loaded_values
+ccfn-sink_single_uses
+ccir-switch
 EOF_PASSES
 }
 
@@ -179,13 +231,21 @@ awk -v stubs="$STUBS" '
 ' "$WORK/unit.raw.ir" > "$WORK/unit.ir0" || fail 2
 sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$WORK/unit.ir0" > "$WORK/unit.ir" || fail 2
 "$BUILD/meta" < "$WORK/unit.stitched.c" > "$WORK/unit.meta" || fail $?
+cp "$WORK/unit.ir" "$WORK/unit.orig.ir" || fail 2
 if [ "$OPT" = "-O1" ]; then
   for p in $(opt_passes); do
     run_pass "$p" || fail $?
   done
 fi
 cat "$WORK/unit.meta" "$WORK/unit.ir" > "$WORK/unit.full.ir" || fail 2
-"$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
+if ! "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" 2>/dev/null; then
+  if [ "$OPT" = "-O1" ] && ! cmp -s "$WORK/unit.ir" "$WORK/unit.orig.ir"; then
+    cat "$WORK/unit.meta" "$WORK/unit.orig.ir" > "$WORK/unit.full.ir" || fail 2
+    "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
+  else
+    "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
+  fi
+fi
 as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?
 ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$START_OBJ" "$WORK/unit.o" -lc || fail $?
 exit 0
