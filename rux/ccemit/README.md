@@ -119,6 +119,14 @@ that same source.
   function cannot emit duplicate labels.
 - Function names may contain `.` after the first character, so generated
   wrappers such as `alpha.fnptr.2` and static-local names validate.
+- `rux/ccdriver/meta.rux` records the value of a `const int` initialized with
+  an integer constant (both local and file scope), so a later array bound such
+  as `const int x = 10; int a[x];` is folded by the metadata parser instead of
+  being refused (EMIT-BUGS).
+- `start.s` initializes `main`'s System V arguments from the kernel entry
+  stack: `rdi` = `argc`, `rsi` = `argv`, `rdx` = `envp`. Programs whose
+  `main` takes `argc`/`argv` now see 1 and the argument vector instead of
+  garbage (EMIT-BUGS).
 - Plain IR operands that are bare numeric tokens carry no type. Comparisons
   with two untyped constants, `CondBr`, `Switch` and `Select` conditions, and
   `SIToF` choose the 64-bit form when the token does not fit in a signed
@@ -129,7 +137,8 @@ that same source.
   `rux/ccdriver/meta.rux`, and the tests include larger programs for prefix
   function names, function-pointer tables and struct members, struct
   passing/returning, 16 mixed parameters, 64-bit switch cases, `f32`/`f64`
-  arithmetic and comparisons, and globals with relocations.
+  arithmetic and comparisons, globals with relocations, `const int` array
+  bounds, and `argc`/`argv` startup values.
 
 ## What does not work (exits 3)
 

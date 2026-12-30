@@ -171,7 +171,7 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 72 programs (72 x 2 optimisation levels = 144 checks) cover return values,
+The 75 programs (75 x 2 optimisation levels = 150 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -190,8 +190,9 @@ headers `stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`
 and `math.h` (including libc globals and `-lm`); the last two exercise
 variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
 `sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
-`char *` and more than six arguments; stdout and exit status are compared
-with FTLC.
+`char *` and more than six arguments; the last three exercise a `const int`
+array bound, `argc`/`argv` startup values, and function-pointer dispatch with
+a prefix-named function; stdout and exit status are compared with FTLC.
 
 ## Benchmarks
 
