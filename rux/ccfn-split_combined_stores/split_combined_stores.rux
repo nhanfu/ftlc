@@ -1,0 +1,625 @@
+# rux/ccfn-split_combined_stores/split_combined_stores.rux: FTLC's pass split_combined_stores(Function&)
+# (src/ir/storemerge.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   split_combined_stores < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-split_combined_stores/split_combined_stores.rux OUT
+#
+# What the pass does (FTLC): a 64-bit store of an Or whose two halves are a zero-extended i32 (the low half) and a
+# zero-extended i32 shifted left by 32 (the high half), or a constant in place of one half, is split into two 32-bit
+# stores: the low half at the address, the high half at address + 4. The address + 4 is an Add placed before the
+# first store; the second store follows the first. A half that is a Bitcast of an f32 is stored as f32 (the
+# Bitcast is left in place, for dead code elimination to remove).
+#
+# Port notes (what is kept the same, and what is refused with exit status 3):
+#   - The candidates are found, and changed, one block at a time, from the last instruction to the first. Each
+#     change only inserts next to its own store, so the positions of the earlier instructions do not move; the
+#     result is the same as FTLC's order. The use counts are taken once, before any change, as FTLC does.
+#   - The constants are number operands. A constant half is the i32 of the constant (sign-extended), as FTLC's
+#     IRBuilder::constant does. The address constant 4 is a number operand of the Add.
+#   - A store that carries a key (in the full format, e.g. the lifetime flag) exits 3: the module does not keep the
+#     key names, so the port cannot tell a lifetime store from an ordinary one.
+#   - A zero-extension of a constant (its type is not in the plain format) and a shift of a constant operand exit 3.
+#   - The pass's return value is not printed here (the program prints the module); the pipeline's use of it is not
+#     ported.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a function has a
+# shape the port does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays (value ids are per function; the masks and guards keep each index in its arena)
+arena vmap: i64 slot 0 len 262144      # value id -> instruction index (-1 none)
+arena nuses: i64 slot 1 len 262144     # value id -> number of operand uses in the function
+
+const NVAL = 262144
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F32 = 7
+const O_ALLOCA = 3
+const O_STORE = 7
+const O_ADD = 9
+const O_OR = 17
+const O_SHL = 19
+const O_ZEXT = 60
+const O_BITCAST = 72
+const MASK32 = 4294967295
+const TWO31 = 2147483648
+const TWO32 = 4294967296
+const MAXI = 9223372036854775807
+const MINI = 0 - 9223372036854775807 - 1
+
+# ---- small accessors
+
+fn iop(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP)
+}
+
+fn ity(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn iob(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn okind(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_KIND)
+}
+
+fn oval(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_VAL)
+}
+
+# 1 when operand oi is a number (FTLC's is_const())
+fn isk(oi: i64) -> i64 {
+  if okind(oi) == K_NUM {
+    return 1
+  }
+  return 0
+}
+
+# the instruction index of value id (exits 3 when the value has no instruction)
+fn vget(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    let ii = vmap[id]
+    if 0 <= ii {
+      return ii
+    }
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the use count of value id
+fn nget(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return nuses[id]
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the instruction that defines the value of reference operand oi (exits 3 for a number or <null>; use defop first)
+fn vdef(oi: i64) -> i64 {
+  if okind(oi) == K_REF {
+    return vget(oval(oi))
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the op of the instruction that defines operand oi: -1 for a number; exits 3 for <null>
+fn defop(oi: i64) -> i64 {
+  if okind(oi) == K_REF {
+    return iop(vdef(oi))
+  }
+  if okind(oi) == K_NUM {
+    return 0 - 1
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the value of the number operand oi (K_NUM): an optional '-', then decimal digits, or 0x and hex digits. A value
+# outside i64 exits 3. A reference operand gives 0 (callers test isk first where it matters).
+fn cnum(oi: i64) -> i64 {
+  if okind(oi) != K_NUM {
+    return 0
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  var neg = 0
+  if 0 < n && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var base = 10
+  if i + 1 < n && ir::inb(off + i) == 48 && ir::inb(off + i + 1) == 120 {
+    base = 16
+    i = i + 2
+  }
+  if i >= n {
+    ir::fail(3)
+  }
+  var v = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    var d = 0 - 1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    }
+    if base == 16 {
+      if 97 <= c && c <= 102 {
+        d = c - 87
+      }
+      if 65 <= c && c <= 70 {
+        d = c - 55
+      }
+    }
+    if d < 0 {
+      ir::fail(3)
+    }
+    # v is accumulated negative for a '-' (so the i64 minimum is reached), else positive
+    if base == 10 {
+      if neg == 1 {
+        if v < (MINI + d) / 10 {
+          ir::fail(3)
+        }
+        v = v * 10 - d
+      } else {
+        if v > (MAXI - d) / 10 {
+          ir::fail(3)
+        }
+        v = v * 10 + d
+      }
+    } else {
+      if neg == 1 {
+        if v < (MINI + d) / 16 {
+          ir::fail(3)
+        }
+        v = v * 16 - d
+      } else {
+        if v > (MAXI - d) / 16 {
+          ir::fail(3)
+        }
+        v = v * 16 + d
+      }
+    }
+    i = i + 1
+  }
+  return v
+}
+
+# the i32 that the constant v is (sign-extended to i64), as IRBuilder::constant(I32, v) keeps it
+fn sext32(x: i64) -> i64 {
+  let m = x & MASK32
+  if m >= TWO31 {
+    return m - TWO32
+  }
+  return m
+}
+
+# writes the decimal text of v at the end of the text area; returns its offset (the length is text_len)
+fn put_num(v: i64) -> i64 {
+  if v == MINI {
+    ir::fail(3)
+  }
+  var a = v
+  if a < 0 {
+    a = 0 - a
+  }
+  var p = 1
+  while p <= a / 10 {
+    p = p * 10
+  }
+  let off = ir::text_begin()
+  if v < 0 {
+    ir::text_put(45)
+  }
+  while p > 0 {
+    let d = (a / p) % 10
+    ir::text_put(48 + d)
+    p = p / 10
+  }
+  return off
+}
+
+# the operand oi takes the number v (in place)
+fn set_num_op(oi: i64, v: i64) -> i64 {
+  let off = put_num(v)
+  ir::op_set(oi, ir::OP_KIND, K_NUM)
+  ir::op_set(oi, ir::OP_VAL, 0)
+  ir::op_set(oi, ir::OP_OFF, off)
+  ir::op_set(oi, ir::OP_LEN, ir::text_len(off))
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# the operand oi refers to the value with id id (in place)
+fn set_ref_op(oi: i64, id: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_REF)
+  ir::op_set(oi, ir::OP_VAL, id)
+  ir::op_set(oi, ir::OP_OFF, 0)
+  ir::op_set(oi, ir::OP_LEN, 0)
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# a new operand of the instruction just inserted: a copy of the operand src (a reference or a number)
+fn add_copy(ii: i64, src: i64) -> i64 {
+  if okind(src) == K_REF {
+    return ir::op_add_ref(ii, oval(src))
+  }
+  if okind(src) == K_NUM {
+    return ir::op_add_num(ii, ir::op_get(src, ir::OP_OFF), ir::op_get(src, ir::OP_LEN))
+  }
+  ir::fail(3)
+  return 0
+}
+
+# a new number operand of the instruction just inserted
+fn add_num_v(ii: i64, v: i64) -> i64 {
+  let off = put_num(v)
+  return ir::op_add_num(ii, off, ir::text_len(off))
+}
+
+# the value ids of the block's instructions are in vmap again (after the block was changed)
+fn refresh_block(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  var j = 0
+  while j < n {
+    let ii = b0 + j
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= id && id < NVAL {
+        vmap[id & 262143] = ii
+      } else {
+        ir::fail(4)
+      }
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# ---- the function: value map and use counts (FTLC's count_operand_uses)
+
+fn prep_fn(fi: i64) -> i64 {
+  # top: one more than the largest value id the function names (its defined values and its operands). The plain
+  # format does not print the next id (FN_NEXT_ID is -1 then), so the bound is taken from the instructions.
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var top = 0
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ity(ii) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id && id < NVAL && top <= id {
+          top = id + 1
+        }
+      }
+      var m = 0
+      while m < ir::inst_get(ii, ir::IN_NOPS) {
+        let oi = iob(ii) + m
+        if okind(oi) == K_REF {
+          let v = oval(oi)
+          if 0 <= v && v < NVAL && top <= v {
+            top = v + 1
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  if top > NVAL {
+    ir::fail(4)
+  }
+  var id = 0
+  while id < top {
+    vmap[id & 262143] = 0 - 1
+    nuses[id & 262143] = 0
+    id = id + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ity(ii) >= 0 {
+        let id2 = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id2 && id2 < NVAL {
+          vmap[id2 & 262143] = ii
+        } else {
+          ir::fail(4)
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let ob = iob(ii)
+      var m = 0
+      while m < ir::inst_get(ii, ir::IN_NOPS) {
+        let oi = ob + m
+        if okind(oi) == K_REF {
+          let v = oval(oi)
+          if 0 <= v && v < NVAL {
+            nuses[v & 262143] = nuses[v & 262143] + 1
+          } else {
+            ir::fail(3)
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- split_combined_stores (FTLC src/ir/storemerge.cpp)
+
+# the value that low(v) gives for the operand oi: the i32 under a zero-extension, or -1 (FTLC's nullptr)
+fn low_val(oi: i64) -> i64 {
+  if okind(oi) != K_REF {
+    return 0 - 1
+  }
+  let d = vdef(oi)
+  if iop(d) != O_ZEXT {
+    return 0 - 1
+  }
+  let s = iob(d)
+  if isk(s) == 1 {
+    # a zero-extension of a number: its type is not in the plain format
+    ir::fail(3)
+  }
+  if ity(vdef(s)) != TY_I32 {
+    return 0 - 1
+  }
+  return oval(s)
+}
+
+# high(v) for the operand oi: the i32 under a shift left by 32, or -1 (FTLC's nullptr)
+fn high_val(oi: i64) -> i64 {
+  if okind(oi) != K_REF {
+    return 0 - 1
+  }
+  let d = vdef(oi)
+  if iop(d) != O_SHL {
+    return 0 - 1
+  }
+  let s1 = iob(d) + 1
+  if isk(s1) == 0 {
+    return 0 - 1
+  }
+  if cnum(s1) != 32 {
+    return 0 - 1
+  }
+  return low_val(iob(d))
+}
+
+# 1 when the address operand oi is an alloca, or an alloca plus a constant (FTLC skips such stores)
+fn is_alloca_addr(oi: i64) -> i64 {
+  if defop(oi) == O_ALLOCA {
+    return 1
+  }
+  if defop(oi) == O_ADD {
+    let d = vdef(oi)
+    let a0 = iob(d)
+    if isk(a0 + 1) == 1 && defop(a0) == O_ALLOCA {
+      return 1
+    }
+  }
+  return 0
+}
+
+# 1 when the instruction ii is a store of an i64 whose value is an Or (FTLC's candidate test, before the shape checks)
+fn is_cand(ii: i64) -> i64 {
+  if iop(ii) != O_STORE {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_MEM_TY) != TY_I64 {
+    return 0
+  }
+  if defop(iob(ii) + 1) != O_OR {
+    return 0
+  }
+  return 1
+}
+
+# FTLC's Bitcast fold for the store at position pos of block bi: a value that is a Bitcast of an f32 (used once) is
+# stored as the f32 itself
+fn fold_part(bi: i64, pos: i64) -> i64 {
+  let p = ir::blk_inst(bi, pos)
+  let oi = iob(p) + 1
+  if okind(oi) != K_REF {
+    return 0
+  }
+  let d = vdef(oi)
+  if iop(d) != O_BITCAST {
+    return 0
+  }
+  let src = iob(d)
+  if isk(src) == 1 {
+    ir::fail(3)
+  }
+  if ity(vdef(src)) == TY_F32 && nget(oval(oi)) == 1 {
+    ir::inst_set(p, ir::IN_MEM_TY, TY_F32)
+    set_ref_op(oi, oval(src))
+  }
+  return 0
+}
+
+# split the store at position j of block bi (instruction ii) if FTLC would
+fn split_one(fi: i64, bi: i64, j: i64, ii: i64) -> i64 {
+  # a store with a key (the lifetime flag, in the full format) is not known to the module: refused
+  if ir::inst_get(ii, ir::IN_NKEYS) > 0 {
+    ir::fail(3)
+  }
+  let ab = iob(ii)
+  if is_alloca_addr(ab) == 1 {
+    return 0
+  }
+  let orv = ab + 1
+  let ob = iob(vdef(orv))
+  var x = ob
+  var y = ob + 1
+  if okind(x) == K_NULL || okind(y) == K_NULL {
+    ir::fail(3)
+  }
+  # if (high(x)) swap(x, y);
+  if high_val(x) != 0 - 1 {
+    let t = x
+    x = y
+    y = t
+  }
+  let lo = low_val(x)
+  let hi = high_val(y)
+  var ok = 0
+  if lo != 0 - 1 && hi != 0 - 1 {
+    ok = 1
+  }
+  if lo != 0 - 1 && isk(y) == 1 && (cnum(y) & MASK32) == 0 {
+    ok = 1
+  }
+  if hi != 0 - 1 && isk(x) == 1 && ((cnum(x) >> 32) & MASK32) == 0 {
+    ok = 1
+  }
+  if ok == 0 {
+    return 0
+  }
+  if nget(oval(orv)) != 1 {
+    return 0
+  }
+  var single = 1
+  var m = 0
+  while m < 2 {
+    let o = ob + m
+    if isk(o) == 0 {
+      if nget(oval(o)) != 1 {
+        single = 0
+      }
+      if defop(o) == O_SHL {
+        let s0 = iob(vdef(o))
+        if isk(s0) == 1 {
+          ir::fail(3)
+        }
+        if nget(oval(s0)) != 1 {
+          single = 0
+        }
+      }
+    }
+    m = m + 1
+  }
+  if single == 0 {
+    return 0
+  }
+  # the constant operand of the Or (unswapped), k
+  var kop = 0 - 1
+  if isk(ob) == 1 {
+    kop = ob
+  } else if isk(ob + 1) == 1 {
+    kop = ob + 1
+  }
+  if kop < 0 && (lo == 0 - 1 || hi == 0 - 1) {
+    ir::fail(3)
+  }
+  var kimm = 0
+  if kop >= 0 {
+    kimm = cnum(kop)
+  }
+  let tbaa = ir::inst_get(ii, ir::IN_TBAA)
+  # Add addr, 4 before the store
+  let ad = ir::insert_inst(fi, bi, j, O_ADD)
+  ir::inst_set(ad, ir::IN_TY, TY_I64)
+  add_copy(ad, ab)
+  add_num_v(ad, 4)
+  let addid = ir::inst_get(ad, ir::IN_ID)
+  refresh_block(bi)
+  if 0 <= addid && addid < NVAL {
+    nuses[addid & 262143] = 1
+  } else {
+    ir::fail(4)
+  }
+  # the low store: the value is lo (or the i32 constant), its type i32
+  let sti = ir::blk_inst(bi, j + 1)
+  let sop1 = iob(sti) + 1
+  if lo != 0 - 1 {
+    set_ref_op(sop1, lo)
+  } else {
+    set_num_op(sop1, sext32(kimm))
+  }
+  ir::inst_set(sti, ir::IN_MEM_TY, TY_I32)
+  # the high store at address + 4, right after the low store
+  let s2 = ir::insert_inst(fi, bi, j + 2, O_STORE)
+  ir::inst_set(s2, ir::IN_MEM_TY, TY_I32)
+  ir::inst_set(s2, ir::IN_TBAA, tbaa)
+  ir::op_add_ref(s2, addid)
+  if hi != 0 - 1 {
+    ir::op_add_ref(s2, hi)
+  } else {
+    add_num_v(s2, sext32((kimm >> 32) & MASK32))
+  }
+  refresh_block(bi)
+  fold_part(bi, j + 1)
+  fold_part(bi, j + 2)
+  return 0
+}
+
+fn split_fn(fi: i64) -> i64 {
+  prep_fn(fi)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    # from the last instruction to the first: a change only inserts next to its own store
+    var j = ir::blk_get(bi, ir::BK_NINSTS) - 1
+    while j >= 0 {
+      let ii = ir::blk_inst(bi, j)
+      if is_cand(ii) == 1 {
+        split_one(fi, bi, j, ii)
+      }
+      j = j - 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    split_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
