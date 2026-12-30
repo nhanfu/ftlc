@@ -8,13 +8,14 @@
 #
 # Declarators: DK_INT, DK_OBJ, DK_FUNC (the kind of the one being parsed); see parse_declarator. A specifier list gives a
 # spec: the type handle of cty (the low 10 bits; TY_OTHER for a non-integer type), plus 1024 when it is const, 2048 when
-# it is extern, 4096 when it is a typedef and 8192 when it is volatile.
+# it is extern, 4096 when it is a typedef, 8192 when it is volatile and 16384 when it is static.
 
 use ccast.tok
 use ccast.ast
 use ccast.sym
 use ccast.expr
 use ccast.cty
+use ccast.glob
 
 
 # the kinds of a declarator: an int object, another object, a function
@@ -176,6 +177,7 @@ fn parse_specs(local: i64) -> i64 {
   var isvol = 0
   var isext = 0
   var istd = 0
+  var isstatic = 0
   var base = -1
   var words = 0
   cty::spec_clear()
@@ -220,7 +222,10 @@ fn parse_specs(local: i64) -> i64 {
       } else if w == 27 {
         isext = 1
         tok::advance()
-      } else if (w == 26 || w == 28) && local == 0 {
+      } else if w == 26 {
+        isstatic = 1
+        tok::advance()
+      } else if w == 28 && local == 0 {
         tok::advance()
       } else if (w == 30 || w == 33) && local == 1 {
         tok::advance()
@@ -245,7 +250,7 @@ fn parse_specs(local: i64) -> i64 {
     }
     base = cty::spec_type()
   }
-  return base + 1024 * isconst + 2048 * isext + 4096 * istd + 8192 * isvol
+  return base + 1024 * isconst + 2048 * isext + 4096 * istd + 8192 * isvol + 16384 * isstatic
 }
 # whether the tokens at the position are `void )`, the parameter list of no parameters
 fn at_void_params() -> i64 {
@@ -493,13 +498,154 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
   }
   return kind
 }
-# a declaration in a block or in a for statement: a Block with one Decl per declarator, each with its Assign when it has
-# an initializer (only for a scalar object). An extern or typedef declaration gives an empty Block. It ends with the
-# semicolon. A const int with a constant initializer keeps its value for folding at its uses.
+# the number of top-level items of an initializer list
+fn init_count(list: i64) -> i64 {
+  var n = 0
+  var c = ast::na_get(list)
+  while c >= 0 {
+    n += 1
+    c = ast::nx_get(c)
+  }
+  return n
+}
+
+# give an initializer list its type and convert each scalar element to the element type (a nested list recurses; a
+# string for an inner array stays as it is)
+fn set_init_type(list: i64, t: i64) -> i64 {
+  ast::nt_set(list, t)
+  if cty::ty_is_array(t) == 0 {
+    return 0
+  }
+  let base = cty::ty_base(t)
+  var prev = -1
+  var c = ast::na_get(list)
+  while c >= 0 {
+    let next = ast::nx_get(c)
+    var nc = c
+    if ast::kind_of(c) == ast::N_INITLIST {
+      set_init_type(c, base)
+    } else if cty::ty_is_array(base) == 1 {
+      if ast::kind_of(c) != ast::N_STR {
+        tok::fail(3)
+      }
+    } else {
+      nc = expr::conv(c, base)
+      if nc != c {
+        ast::nx_set(nc, next)
+        ast::nx_set(c, -1)
+        if prev < 0 {
+          ast::na_set(list, nc)
+        } else {
+          ast::nx_set(prev, nc)
+        }
+      }
+    }
+    prev = nc
+    c = next
+  }
+  return 0
+}
+
+# parse the initializer after the '=' of a declaration of object type t; returns the completed type and puts the
+# initializer node in S_INIT (an Assign value for a scalar, a string or an InitList for an array)
+fn parse_initializer_typed(t: i64) -> i64 {
+  var ty = t
+  if tok::peek_kind() == tok::K_LBRACE {
+    let list = expr::parse_init_list()
+    if cty::ty_is_array(ty) == 1 {
+      if cty::ty_count(ty) < 0 {
+        ty = cty::ty_array(cty::ty_base(ty), init_count(list))
+      }
+      set_init_type(list, ty)
+      tok::st_set((tok::S_INIT), list)
+    } else {
+      let first = ast::na_get(list)
+      if first < 0 || ast::nx_get(first) >= 0 {
+        tok::fail(3)
+      }
+      let rhs = expr::conv(first, ty)
+      tok::st_set((tok::S_INIT), rhs)
+    }
+    return ty
+  }
+  let rhs = expr::parse_assign()
+  if cty::ty_is_array(ty) == 1 {
+    if ast::kind_of(rhs) != ast::N_STR {
+      tok::fail(3)
+    }
+    let len = ast::nl_get(rhs)
+    if cty::ty_count(ty) < 0 {
+      ty = cty::ty_array(cty::ty_base(ty), len + 1)
+    }
+    tok::st_set((tok::S_INIT), rhs)
+    return ty
+  }
+  let r = expr::conv(rhs, ty)
+  tok::st_set((tok::S_INIT), r)
+  return ty
+}
+
+# a file-scope initializer: parse it, complete the declared type of sym and fold a const int it initializes
+fn parse_global_initializer(sym: i64, kind: i64) -> i64 {
+  tok::expect(tok::K_ASSIGN)
+  let t = sym::yt_get(sym)
+  let q = sym::qual_get(sym)
+  let nt = parse_initializer_typed(t)
+  if nt != t {
+    sym::yt_set(sym, nt)
+  }
+  let rhs = tok::st_get((tok::S_INIT))
+  if kind == DK_INT && q % 2 == 1 && (q / 2) % 2 == 0 && ast::kind_of(rhs) == ast::N_INT {
+    sym::qual_set(sym, q + sym::SQ_HASVAL)
+    sym::val_set(sym, ast::nv_get(rhs))
+  }
+  return 0
+}
+
+# give the symbol of a static local its hidden name (the source name, '.', and the static counter), keeping the source
+# name as its alias for lookups
+fn make_static_name(sym: i64) -> i64 {
+  let so = sym::ys_get(sym)
+  let sn = sym::yn_get(sym)
+  let no = tok::name_begin()
+  var i = 0
+  while i < sn {
+    tok::name_put(tok::src_get(so + i))
+    i += 1
+  }
+  tok::name_put(46)
+  let c = tok::st_get((tok::S_STC))
+  tok::st_set((tok::S_STC), c + 1)
+  if c == 0 {
+    tok::name_put(48)
+  } else {
+    var p = 1000000000
+    var started = 0
+    while 0 < p {
+      let d = (c / p) % 10
+      if d != 0 || started == 1 {
+        tok::name_put(48 + d)
+        started = 1
+      }
+      p = p / 10
+    }
+  }
+  let nl = tok::name_len(no)
+  sym::alias_set(sym, so, sn)
+  sym::ys_set(sym, no)
+  sym::yn_set(sym, nl)
+  return 0
+}
+
+# a declaration in a block or in a for statement: a Block with one Decl per local declarator, each with its Assign when
+# it has a scalar initializer or its string / InitList when it initializes an array. An extern or typedef declaration
+# gives an empty Block; a static local gives an empty Block too (it is a global, recorded in ccast.glob). It ends with
+# the semicolon. A const int with a constant initializer keeps its value for folding at its uses.
 fn parse_local_decl() -> i64 {
   let spec = parse_specs(1)
   let ext = (spec / 2048) % 2
   let istd = (spec / 4096) % 2
+  let isstatic = (spec / 16384) % 2
   let m = ast::new_stmt(ast::S_BLOCK)
   var last = -1
   if tok::peek_kind() == tok::K_SEMI {
@@ -520,28 +666,47 @@ fn parse_local_decl() -> i64 {
       if istd == 1 && kind == DK_FUNC {
         sym::sym_reset(sym + 1)
       }
-    } else {
+      if ext == 1 && istd == 0 && kind != DK_FUNC {
+        glob::g_add(sym::ys_get(sym), sym::yn_get(sym), sym::yt_get(sym), (sym::qual_get(sym) % 4) + 16)
+      }
+    } else if isstatic == 1 {
+      make_static_name(sym)
       let t = sym::yt_get(sym)
+      if tok::peek_kind() == tok::K_ASSIGN {
+        tok::advance()
+        let nt = parse_initializer_typed(t)
+        if nt != t {
+          sym::yt_set(sym, nt)
+        }
+      }
+      glob::g_add(sym::ys_get(sym), sym::yn_get(sym), sym::yt_get(sym), sym::qual_get(sym) % 4)
+    } else {
+      var t = sym::yt_get(sym)
       let q = sym::qual_get(sym)
       let d = ast::new_stmt(ast::S_DECL)
       let vn = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
       ast::nt_set(vn, t + 1024 * (q % 2) + 2048 * ((q / 2) % 2))
       ast::sx_set(d, vn)
       if tok::peek_kind() == tok::K_ASSIGN {
-        if ty_scalar(t) == 0 {
-          tok::fail(3)
-        }
         tok::advance()
-        let rhs = expr::conv(expr::parse_assign(), t)
-        if kind == DK_INT && q % 2 == 1 && (q / 2) % 2 == 0 && ast::kind_of(rhs) == ast::N_INT {
-          sym::qual_set(sym, q + sym::SQ_HASVAL)
-          sym::val_set(sym, ast::nv_get(rhs))
+        let nt = parse_initializer_typed(t)
+        let rhs = tok::st_get((tok::S_INIT))
+        if cty::ty_is_array(t) == 1 || cty::ty_is_array(nt) == 1 {
+          t = nt
+          sym::yt_set(sym, t)
+          ast::nt_set(vn, t + 1024 * (q % 2) + 2048 * ((q / 2) % 2))
+          ast::se_set(d, rhs)
+        } else {
+          if kind == DK_INT && q % 2 == 1 && (q / 2) % 2 == 0 && ast::kind_of(rhs) == ast::N_INT {
+            sym::qual_set(sym, q + sym::SQ_HASVAL)
+            sym::val_set(sym, ast::nv_get(rhs))
+          }
+          let lhs = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
+          ast::nt_set(lhs, t)
+          let asg = ast::new_bin(ast::N_ASSIGN, lhs, rhs)
+          ast::nt_set(asg, t)
+          ast::se_set(d, asg)
         }
-        let lhs = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
-        ast::nt_set(lhs, t)
-        let asg = ast::new_bin(ast::N_ASSIGN, lhs, rhs)
-        ast::nt_set(asg, t)
-        ast::se_set(d, asg)
       }
       if last < 0 {
         ast::sl_set(m, d)

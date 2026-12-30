@@ -14,7 +14,8 @@ Two agents can each add a construct without editing the same file, as long as ea
 | `lower_ctx` | the shared state: the current function and block, the handles (an operand: an IR value or an int constant), the call-argument stack, the emit and operand helpers, the block and branch helpers (`new_block`, `set_block`, `br_to`, `cond_br`), `refuse` | new handle kinds, new shared helpers. Don't change a helper's meaning. |
 | `lower_arith` | the operators on integers: the IR operation of each model kind (`ir_op`: arithmetic, comparisons, and the unsigned forms through `unsigned_op`), constant folding (`fold`), the binary instruction (`binary`), the unary ones (`unary`: Neg, Not) | a new operator: a row in `ir_op` (and in `fold` if it folds), or a case in `unary`. |
 | `lower_types` | the integer types (char .. unsigned long): IR type, memory type, tbaa id, constant values, the conversions (`convert`, `emit_convert`) | a new type or a new conversion rule: here, with a probe against lower-ref |
-| `lower_assign` | variables: `load`, `store` (with the tbaa id), `incdec` | a new kind of lvalue (a member, a pointer deref): its load and store here |
+| `lower_assign` | variables: `load`, `store` (with the tbaa id), `incdec` | a new kind of lvalue (a member, a pointer deref): its load and store here; a global is loaded or stored through `GlobalAddr` |
+| `lower_init` | globals and string literals (`global_addr`, `str_addr`), zero fill, string bytes and initializer-list element stores | a new kind of initializer here |
 | `lower_call` | a call by name with its arguments on the stack: `emit` | calls through pointers, varargs: here |
 | `lower_expr` | the one walk over expressions, `expr(n)`: one branch per model kind, the order of evaluation; `cond(n, t, f)` (a branch on a condition: && and \|\| make blocks there) and `conditional_value` (the value of && \|\| ?:, through a temp slot) | a new expression kind: a branch in `expr`. A new condition form: a branch in `cond`. The statements that branch (if, loops) call `cond` for their conditions. |
 | `lower_scan` | the pre-pass that makes the temp slots' Allocas before the body (irlib adds only to the block being filled); it mirrors the walk of `lower_stmt` and `lower_expr`, in the same order (a for: init, condition, body, step) | a new statement kind: a case in `scan_stmt`. A kind it does not know refuses. |
@@ -52,9 +53,14 @@ module cycles (an operator module does not call the expression walk).
   (`int`, `uint`, `long`, `ulong` by value range); `typedef` chains of scalars and derived types, including local
   typedefs and typedefs of enums; `const` scalar locals with a constant initializer folded at their uses; volatile loads
   and stores through the atomic Syscall, with the truncation and extension of narrower types.
+- Globals, static locals, initializers and string literals (Task 8): file-scope variables (including `extern`, `static`
+  and repeated declarations) and function `static` locals, whose hidden names and global indices follow FTLC's order;
+  `GlobalAddr` and `StrAddr` with FTLC's global and string indices; local char arrays from string literals (zero fill
+  then byte stores) and local brace initializer lists (zero fill when the list is partial, then scalar stores).
+  Global and static initializers are parsed and type-checked into their constant images but emit no function code.
 
-Refused (status 3, nothing printed): `bool` and other non-integer types, globals, `void`, structs, floating point, a
-unit without `main`.
+Refused (status 3, nothing printed): `bool` and other non-integer types, `void`, structs, floating point, a unit
+without `main`.
 
 ## Control flow (Task 5)
 
@@ -123,6 +129,7 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 | task4_locals | 18 | 0 | 0 |
 | task5_control | 23 | 0 | 0 |
 | task6_pointers | 16 | 0 | 0 |
+| task8_globals | 26 | 0 | 0 |
 | task10_enum_typedef | 16 | 0 | 0 |
 
 ## Limits to know about
