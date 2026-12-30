@@ -18,12 +18,66 @@ use ccast.sym
 use ccast.cty
 use ccast.fnum
 
+# the extra arguments of one call, on a stack of slots in exa (the count is tok's S_EXN)
+arena exa: i64 len 1024
+
+fn exa_get(i: i64) -> i64 {
+  return exa[i & 1023]
+}
+
+fn exa_set(i: i64, v: i64) -> i64 {
+  exa[i & 1023] = v
+  return 0
+}
 
 # the type of the node m
 fn ty_of(m: i64) -> i64 {
   return ast::nt_get(m)
 }
-# decay an array expression to a pointer to its first element: AddrOf with the pointer type of its base
+
+fn is_func_sym(k: i64) -> i64 {
+  if k == sym::SY_IFUNC || k == sym::SY_OFUNC {
+    return 1
+  }
+  return 0
+}
+
+# the function id of the function symbol symidx (the same id as any earlier symbol with that name), FTLC's func_id
+fn func_id_of(symidx: i64) -> i64 {
+  let noff = sym::ys_get(symidx)
+  let nlen = sym::yn_get(symidx)
+  let ns = tok::st_get(tok::S_NS)
+  var j = 0
+  while j < ns {
+    if j != symidx && is_func_sym(sym::yk_get(j)) == 1 && sym::sym_named(j, noff, nlen) == 1 {
+      let id = sym::fid_get(j)
+      if id >= 0 {
+        sym::fid_set(symidx, id)
+        return id
+      }
+    }
+    j += 1
+  }
+  let id = tok::st_get(tok::S_FIDN)
+  tok::st_set(tok::S_FIDN, id + 1)
+  sym::fid_set(symidx, id)
+  return id
+}
+
+# the function address of an N_FUNREF node: Int id : ptr(func type)
+fn func_address(e: i64) -> i64 {
+  let symidx = ast::nv_get(e)
+  let ft = sym::fty_get(symidx)
+  if ft < 0 {
+    tok::fail(3)
+  }
+  let id = func_id_of(symidx)
+  let n = ast::new_node(ast::N_INT, id, 0, -1)
+  ast::nt_set(n, cty::ty_ptr(ft))
+  return n
+}
+
+# decay an array to a pointer to its first element, a function designator to its address, and *f for function f
 fn decay(e: i64) -> i64 {
   let t = ty_of(e)
   if cty::ty_is_array(t) == 1 {
@@ -31,7 +85,58 @@ fn decay(e: i64) -> i64 {
     ast::nt_set(p, cty::ty_ptr(cty::ty_base(t)))
     return p
   }
+  if ast::kind_of(e) == ast::N_FUNREF {
+    return func_address(e)
+  }
+  if ast::kind_of(e) == ast::N_DEREF && cty::ty_is_func(t) == 1 {
+    return ast::na_get(e)
+  }
   return e
+}
+
+# a new temporary variable id for this function body
+fn new_temp_id() -> i64 {
+  let id = tok::st_get(tok::S_TMPN)
+  tok::st_set(tok::S_TMPN, id + 1)
+  return id
+}
+
+# a Var node named __tmp with the temporary id in nc and type t
+fn temp_var_node(t: i64, id: i64) -> i64 {
+  let off = tok::name_begin()
+  tok::name_put(95)
+  tok::name_put(95)
+  tok::name_put(116)
+  tok::name_put(109)
+  tok::name_put(112)
+  let n = ast::new_node(ast::N_VAR, off, tok::name_len(off), -1)
+  ast::nt_set(n, t)
+  ast::nid_set(n, id)
+  return n
+}
+
+# 1 when the expression has a side effect (a call, assignment or increment in it)
+fn has_effects(e: i64) -> i64 {
+  let k = ast::kind_of(e)
+  if k == ast::N_CALL || k == ast::N_ASSIGN || k == ast::N_PREINC || k == ast::N_POSTINC {
+    return 1
+  }
+  if k == ast::N_INT || k == ast::N_FLOAT || k == ast::N_STR || k == ast::N_VAR || k == ast::N_FUNREF {
+    return 0
+  }
+  let a = ast::na_get(e)
+  let b = ast::nb_get(e)
+  let c = ast::nc_get(e)
+  if a >= 0 && has_effects(a) == 1 {
+    return 1
+  }
+  if b >= 0 && has_effects(b) == 1 {
+    return 1
+  }
+  if c >= 0 && has_effects(c) == 1 {
+    return 1
+  }
+  return 0
 }
 # the value e converted to the type t. An array is decayed first. A constant converted to an integer or pointer type is
 # retyped (its value wrapped to an integer type); another node is wrapped in a Cast to t, unless it already has type t
@@ -681,7 +786,12 @@ fn parse_primary() -> i64 {
       return v
     }
     if yki == sym::SY_IFUNC || yki == sym::SY_OFUNC {
-      return ast::new_node(ast::N_FUNREF, y, 0, -1)
+      let r = ast::new_node(ast::N_FUNREF, y, 0, -1)
+      let ft = sym::fty_get(y)
+      if ft >= 0 {
+        ast::nt_set(r, ft)
+      }
+      return r
     }
     tok::fail(3)
     return -1
@@ -716,6 +826,9 @@ fn elem_size(t: i64) -> i64 {
 }
 # `*e`: e decays to a pointer; the dereference of &a is a, as FTLC simplifies it
 fn make_deref(e: i64) -> i64 {
+  if cty::ty_is_func(ty_of(e)) == 1 {
+    return e
+  }
   e = decay(e)
   let t = ty_of(e)
   if cty::ty_is_ptr(t) == 0 {
@@ -735,8 +848,14 @@ fn make_deref(e: i64) -> i64 {
 # `&a`: the address of an lvalue; &*p is p, and a comma keeps the left side as a comma expression
 fn make_addrof(a: i64) -> i64 {
   let k = ast::kind_of(a)
+  if k == ast::N_INT && cty::ty_is_ptr(ty_of(a)) == 1 && cty::ty_is_func(cty::ty_base(ty_of(a))) == 1 {
+    return a
+  }
   if k == ast::N_DEREF {
     return ast::na_get(a)
+  }
+  if cty::ty_is_func(ty_of(a)) == 1 {
+    return decay(a)
   }
   if k == ast::N_COMMA {
     let l = ast::na_get(a)
@@ -780,6 +899,210 @@ fn make_index(base: i64, idx: i64) -> i64 {
   return make_deref(sum)
 }
 
+# the type after default argument promotions for a variadic or no-prototype argument
+fn promote_vararg(e: i64) -> i64 {
+  e = decay(e)
+  let t = ty_of(e)
+  if t == cty::TY_CHAR || t == cty::TY_UCHAR || t == cty::TY_SHORT || t == cty::TY_USHORT {
+    return conv(e, cty::TY_INT)
+  }
+  if t == cty::TY_FLOAT {
+    return conv(e, cty::TY_DOUBLE)
+  }
+  return e
+}
+
+# pack the extra arguments of a variadic call into one array of long and return the pointer argument
+fn pack_varargs(base: i64, nextra: i64) -> i64 {
+  var ns = nextra
+  if ns < 1 {
+    ns = 1
+  }
+  let id = new_temp_id()
+  let arr_ty = cty::ty_array(cty::TY_LONG, ns)
+  var all = -1
+  var j = 0
+  while j < nextra {
+    let x = exa_get(base + j)
+    let xt = ty_of(x)
+    let tv = temp_var_node(arr_ty, id)
+    let aof = ast::new_node(ast::N_ADDROF, 0, 0, tv)
+    ast::nt_set(aof, cty::ty_ptr(cty::TY_LONG))
+    let offn = ast::new_node(ast::N_INT, j * 8, 0, -1)
+    ast::nt_set(offn, cty::TY_LONG)
+    let add = ast::new_bin(ast::N_ADD, aof, offn)
+    ast::nt_set(add, cty::ty_ptr(cty::TY_LONG))
+    var lhs = -1
+    var rty = cty::TY_LONG
+    if cty::ty_is_float(xt) == 1 {
+      let cp = ast::new_node(ast::N_CAST, 0, 0, add)
+      ast::nt_set(cp, cty::ty_ptr(cty::TY_DOUBLE))
+      let dr = ast::new_node(ast::N_DEREF, 0, 0, cp)
+      ast::nt_set(dr, cty::TY_DOUBLE)
+      lhs = dr
+      rty = cty::TY_DOUBLE
+    } else {
+      let dr = ast::new_node(ast::N_DEREF, 0, 0, add)
+      ast::nt_set(dr, cty::TY_LONG)
+      lhs = dr
+    }
+    let rhs = conv(x, rty)
+    let asg = ast::new_bin(ast::N_ASSIGN, lhs, rhs)
+    ast::nt_set(asg, rty)
+    if all < 0 {
+      all = asg
+    } else {
+      let c = ast::new_bin(ast::N_COMMA, all, asg)
+      ast::nt_set(c, rty)
+      all = c
+    }
+    j += 1
+  }
+  let tvf = temp_var_node(arr_ty, id)
+  let af = ast::new_node(ast::N_ADDROF, 0, 0, tvf)
+  ast::nt_set(af, cty::ty_ptr(cty::TY_LONG))
+  let p = ast::new_node(ast::N_CAST, 0, 0, af)
+  ast::nt_set(p, cty::ty_ptr(cty::TY_CHAR))
+  if all < 0 {
+    return p
+  }
+  let res = ast::new_bin(ast::N_COMMA, all, p)
+  ast::nt_set(res, cty::ty_ptr(cty::TY_CHAR))
+  return res
+}
+
+# a call: symidx >= 0 is a direct call of that symbol, -1 is a call through the pointer expression e
+fn parse_call(e: i64, fty: i64, symidx: i64) -> i64 {
+  let np = cty::ty_func_nparams(fty)
+  let variadic = cty::ty_func_variadic(fty)
+  let noproto = cty::ty_func_noproto(fty)
+  let base = tok::st_get(tok::S_EXN)
+  if base < 0 || base + 16 > 1000 {
+    tok::fail(3)
+  }
+  tok::st_set(tok::S_EXN, base + 16)
+  var first = -1
+  var last = -1
+  var nextra = 0
+  var cnt = 0
+  if tok::peek_kind() != tok::K_RP {
+    var more = 1
+    while more == 1 {
+      let arg = parse_assign()
+      var addarg = -1
+      if cnt < np {
+        let pt = cty::ty_func_param(fty, cnt)
+        addarg = conv(arg, pt)
+      } else {
+        let pv = promote_vararg(arg)
+        if variadic == 1 {
+          if nextra >= 16 {
+            tok::fail(3)
+          }
+          exa_set(base + nextra, pv)
+          nextra += 1
+        } else {
+          if noproto == 0 {
+            tok::fail(3)
+          }
+          addarg = pv
+        }
+      }
+      if addarg >= 0 {
+        ast::nx_set(addarg, -1)
+        if first < 0 {
+          first = addarg
+        } else {
+          ast::nx_set(last, addarg)
+        }
+        last = addarg
+      }
+      cnt += 1
+      if tok::peek_kind() == tok::K_COMMA {
+        tok::advance()
+      } else {
+        more = 0
+      }
+    }
+  }
+  if tok::peek_kind() != tok::K_RP {
+    tok::fail(3)
+  }
+  if cnt < np && noproto == 0 {
+    tok::fail(3)
+  }
+  if variadic == 1 {
+    let packed = pack_varargs(base, nextra)
+    ast::nx_set(packed, -1)
+    if first < 0 {
+      first = packed
+    } else {
+      ast::nx_set(last, packed)
+    }
+    last = packed
+  }
+  tok::advance()
+  let rty = cty::ty_func_ret(fty)
+  if symidx >= 0 {
+    let noff = sym::ys_get(symidx)
+    let nlen = sym::yn_get(symidx)
+    let c = ast::new_node(ast::N_CALL, noff, nlen, first)
+    ast::nt_set(c, rty)
+    return c
+  }
+  var fp = e
+  if ast::kind_of(fp) == ast::N_DEREF && cty::ty_is_func(ty_of(fp)) == 1 {
+    fp = ast::na_get(fp)
+  }
+  var pre = -1
+  if has_effects(fp) == 1 {
+    let ft = ty_of(fp)
+    let tid = new_temp_id()
+    let lv = temp_var_node(ft, tid)
+    let asg = ast::new_bin(ast::N_ASSIGN, lv, fp)
+    ast::nt_set(asg, ft)
+    pre = asg
+    fp = temp_var_node(ft, tid)
+  }
+  let fpcast = conv(fp, cty::TY_LONG)
+  ast::nx_set(fpcast, -1)
+  if first < 0 {
+    first = fpcast
+  } else {
+    ast::nx_set(last, fpcast)
+  }
+  last = fpcast
+  let noff = tok::name_begin()
+  tok::name_put(95)
+  tok::name_put(95)
+  tok::name_put(102)
+  tok::name_put(116)
+  tok::name_put(108)
+  tok::name_put(95)
+  tok::name_put(102)
+  tok::name_put(110)
+  tok::name_put(112)
+  tok::name_put(116)
+  tok::name_put(114)
+  tok::name_put(95)
+  tok::name_put(99)
+  tok::name_put(97)
+  tok::name_put(108)
+  tok::name_put(108)
+  tok::name_put(60)
+  cty::ty_key_put(fty)
+  tok::name_put(62)
+  let nlen = tok::name_len(noff)
+  let c = ast::new_node(ast::N_CALL, noff, nlen, first)
+  ast::nt_set(c, rty)
+  if pre < 0 {
+    return c
+  }
+  let cm = ast::new_bin(ast::N_COMMA, pre, c)
+  ast::nt_set(cm, rty)
+  return cm
+}
+
 # the postfix operators ++ --, subscript and the call of a function
 fn parse_postfix() -> i64 {
   var e = parse_primary()
@@ -807,74 +1130,63 @@ fn parse_postfix() -> i64 {
       tok::expect(tok::K_RBRACKET)
       e = make_index(e, idx)
     } else if k == tok::K_LP {
-      # only a function that can be called (see parse_primary) is the callee; its arguments must match its parameters
-      if tok::mode_has(tok::MODE_SYM) == 1 {
-        if ast::kind_of(e) != ast::N_FUNREF {
-          tok::fail(3)
-        }
-        if sym::yk_get(ast::nv_get(e)) != sym::SY_IFUNC {
-          tok::fail(3)
-        }
-      }
-      let fy = ast::nv_get(e)
       tok::advance()
-      var first = -1
-      var last = -1
-      var cnt = 0
-      if tok::peek_kind() != tok::K_RP {
-        var more2 = 1
-        while more2 == 1 {
-          let pt = param_type(fy, cnt)
-          let arg = parse_assign()
-          cnt += 1
-          let cv = conv_arg(arg, pt)
-          if first < 0 {
-            first = cv
-          } else {
-            ast::nx_set(last, cv)
-          }
-          last = cv
-          if tok::peek_kind() == tok::K_COMMA {
-            tok::advance()
-          } else {
-            more2 = 0
+      if tok::mode_has(tok::MODE_SYM) == 0 {
+        var first = -1
+        var last = -1
+        if tok::peek_kind() != tok::K_RP {
+          var more2 = 1
+          while more2 == 1 {
+            let arg = parse_assign()
+            ast::nx_set(arg, -1)
+            if first < 0 {
+              first = arg
+            } else {
+              ast::nx_set(last, arg)
+            }
+            last = arg
+            if tok::peek_kind() == tok::K_COMMA {
+              tok::advance()
+            } else {
+              more2 = 0
+            }
           }
         }
-      }
-      if tok::peek_kind() != tok::K_RP {
-        tok::fail(3)
-      }
-      if tok::mode_has(tok::MODE_SYM) == 1 && cnt != sym::yp_get(fy) {
-        tok::fail(3)
-      }
-      tok::advance()
-      # the callee's name (its start and length in the source) so the model can name the call; the symbol index is
-      # not needed after the arguments are checked
-      var cof = 0
-      var col = 0
-      if tok::mode_has(tok::MODE_SYM) == 1 {
-        cof = sym::ys_get(fy)
-        col = sym::yn_get(fy)
-      }
-      e = ast::new_node(ast::N_CALL, cof, col, first)
-      if tok::mode_has(tok::MODE_SYM) == 1 {
-        ast::nt_set(e, sym::yt_get(fy))
+        if tok::peek_kind() != tok::K_RP {
+          tok::fail(3)
+        }
+        tok::advance()
+        e = ast::new_node(ast::N_CALL, 0, 0, first)
+      } else if ast::kind_of(e) == ast::N_FUNREF {
+        let fy = ast::nv_get(e)
+        if sym::yk_get(fy) != sym::SY_IFUNC && sym::yk_get(fy) != sym::SY_OFUNC {
+          tok::fail(3)
+        }
+        let ft = sym::fty_get(fy)
+        if ft < 0 {
+          tok::fail(3)
+        }
+        e = parse_call(e, ft, fy)
+      } else {
+        let t = ty_of(e)
+        var ft = -1
+        if cty::ty_is_ptr(t) == 1 && cty::ty_is_func(cty::ty_base(t)) == 1 {
+          ft = cty::ty_base(t)
+        } else if cty::ty_is_func(t) == 1 {
+          ft = t
+        } else {
+          tok::fail(3)
+        }
+        e = parse_call(e, ft, -1)
       }
     } else {
       more = 0
     }
   }
   if ast::kind_of(e) == ast::N_FUNREF {
-    tok::fail(3)
+    e = decay(e)
   }
   return e
-}
-# an argument converted to the parameter type pt (only in MODE_SYM, where the parameters have types)
-fn conv_arg(arg: i64, pt: i64) -> i64 {
-  if tok::mode_has(tok::MODE_SYM) == 1 {
-    return conv(arg, pt)
-  }
-  return arg
 }
 # the unary operators. A minus in front of an integer literal is folded into it, as FTLC does
 fn parse_unary() -> i64 {
