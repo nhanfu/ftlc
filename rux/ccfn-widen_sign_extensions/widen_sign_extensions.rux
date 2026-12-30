@@ -1,0 +1,2453 @@
+# rux/ccfn-widen_sign_extensions/widen_sign_extensions.rux: FTLC's pass widen_sign_extensions(Function&) (src/ir/widen.cpp),
+# run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass
+# on every function, and prints the module in the plain format. Only this pass is ported; the rest of the optimiser is not.
+#
+#   widen_sign_extensions < IR.txt > IR.txt        (the input is the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-widen_sign_extensions/widen_sign_extensions.rux OUT
+#
+# The port follows class Widener of widen.cpp, function by function. Its helpers are the ones it calls: the dominator
+# tree and the loop bodies (cfg.cpp), the use lists (UseLists), and the value map of the function.
+#
+# Representation. In the full format a constant operand is `value@%id` and the id names a Const instruction in a block,
+# so every operand is a reference to an instruction. A new constant is a Const instruction that is not in any block (the
+# printer does not print it; FTLC's plain format prints a constant as its number). A new instruction is a record at the
+# end of the instruction arena; each block is then rebuilt as one run at the end of the arena (edit_insts in FTLC).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or the pass reaches a
+# case this port does not model (no output is written); 4 an arena is too small; 1 a read or write error.
+#
+# Not modelled (exit 3): the plain format (no constant ids, no nsw flags) when the function has a sign extension of a
+# value; a block order that is not the reverse postorder of the successors, or a block unreachable from the entry
+# (FTLC's compute_rpo reorders and drops blocks).
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+data d0 {
+  KN_NSW = "nsw"
+}
+
+# ---- the arenas of the pass. vw holds the per-value arrays (one region of NVAL cells each, region numbers V_*), iw the
+# per-instruction lists (regions of NINST cells, I_*), bw the per-block arrays (regions of NBLK cells, B_*), cn the counters
+# (C_*), sk the digits of a number.
+arena vw: i64 slot 0 len 4718592
+arena iw: i64 slot 1 len 2228224
+arena bw: i64 slot 2 len 524288
+arena cn: i64 slot 3 len 64
+arena sk: i64 slot 4 len 64
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NVAL = 262144
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const O_CONST = 0
+const O_ARG = 2
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_EQ = 31
+const O_SGE = 36
+const O_UGE = 40
+const O_SEXT = 59
+const O_TRUNC = 61
+const O_PHI = 76
+
+# value regions (vw, NVAL cells each)
+const V_VM = 0
+const V_MM = 1
+const V_TM = 2
+const V_RP = 3
+const V_STX = 4
+const V_UST = 5
+const V_UCNT = 6
+const V_ULIST = 7
+const V_AHD = 8
+const V_ATL = 9
+const V_DY0 = 10
+const V_DY1 = 11
+const V_ACCF = 12
+const V_ACCT = 13
+const V_PRD = 14
+const V_ILU = 15
+const V_FILL = 16
+
+# instruction lists (iw, NINST cells each)
+const I_APII = 0
+const I_APNX = 1
+const I_TWL = 2
+const I_SXL = 3
+const I_CML = 4
+const I_RSL = 5
+const I_RWL = 6
+const I_TVL = 7
+const I_TTL = 8
+const I_PCL = 9
+const I_SQI = 10
+const I_SEEN = 11
+const I_LWK = 12
+const I_TMT = 13
+const I_KPT = 14
+const I_WK = 15
+const I_AFP = 16
+
+# block arrays (bw, NBLK cells each)
+const B_IDM = 0
+const B_MRK = 1
+const B_SQS = 2
+const B_SQL = 3
+const B_NRL = 4
+const B_SCL = 5
+const B_STK = 6
+const B_STKK = 7
+const B_RPOA = 8
+const B_THH = 9
+const B_KPH = 10
+const B_PHH = 11
+const B_DM = 12
+const B_LAT = 13
+const B_BOD = 14
+
+# counters (cn)
+const C_NPOOL = 0
+const C_NTW = 1
+const C_NSX = 2
+const C_NCM = 3
+const C_NRS = 4
+const C_NTR = 5
+const C_NPC = 6
+const C_NNR = 7
+const C_NTERM = 8
+const C_NKEEP = 9
+const C_NSCL = 10
+const C_SQP = 11
+const C_STAMP = 12
+const C_DOMS = 13
+const C_N0 = 14
+const C_BB = 15
+const C_BE = 16
+const C_NLAT = 17
+const C_NBOD = 18
+const C_NWK = 19
+const C_NSEEN = 20
+const C_NAFP = 21
+const C_NLW = 22
+const C_OUT = 23
+const C_NSW = 24
+const C_TLEN = 25
+const C_NSEQ_SAVE = 26
+
+# ---- region accessors. The index is checked against the region size, so the proof holds.
+
+fn vg(r: i64, id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if r == V_VM { return vw[0 + id] }
+    if r == V_MM { return vw[262144 + id] }
+    if r == V_TM { return vw[524288 + id] }
+    if r == V_RP { return vw[786432 + id] }
+    if r == V_STX { return vw[1048576 + id] }
+    if r == V_UST { return vw[1310720 + id] }
+    if r == V_UCNT { return vw[1572864 + id] }
+    if r == V_ULIST { return vw[1835008 + id] }
+    if r == V_AHD { return vw[2097152 + id] }
+    if r == V_ATL { return vw[2359296 + id] }
+    if r == V_DY0 { return vw[2621440 + id] }
+    if r == V_DY1 { return vw[2883584 + id] }
+    if r == V_ACCF { return vw[3145728 + id] }
+    if r == V_ACCT { return vw[3407872 + id] }
+    if r == V_PRD { return vw[3670016 + id] }
+    if r == V_ILU { return vw[3932160 + id] }
+    if r == V_FILL { return vw[4194304 + id] }
+  }
+  return 0 - 1
+}
+
+fn vs(r: i64, id: i64, v: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if r == V_VM { vw[0 + id] = v }
+    if r == V_MM { vw[262144 + id] = v }
+    if r == V_TM { vw[524288 + id] = v }
+    if r == V_RP { vw[786432 + id] = v }
+    if r == V_STX { vw[1048576 + id] = v }
+    if r == V_UST { vw[1310720 + id] = v }
+    if r == V_UCNT { vw[1572864 + id] = v }
+    if r == V_ULIST { vw[1835008 + id] = v }
+    if r == V_AHD { vw[2097152 + id] = v }
+    if r == V_ATL { vw[2359296 + id] = v }
+    if r == V_DY0 { vw[2621440 + id] = v }
+    if r == V_DY1 { vw[2883584 + id] = v }
+    if r == V_ACCF { vw[3145728 + id] = v }
+    if r == V_ACCT { vw[3407872 + id] = v }
+    if r == V_PRD { vw[3670016 + id] = v }
+    if r == V_ILU { vw[3932160 + id] = v }
+    if r == V_FILL { vw[4194304 + id] = v }
+    return 0
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn ig(r: i64, k: i64) -> i64 {
+  if 0 <= k && k < NINST {
+    if r == I_APII { return iw[0 + k] }
+    if r == I_APNX { return iw[131072 + k] }
+    if r == I_TWL { return iw[262144 + k] }
+    if r == I_SXL { return iw[393216 + k] }
+    if r == I_CML { return iw[524288 + k] }
+    if r == I_RSL { return iw[655360 + k] }
+    if r == I_RWL { return iw[786432 + k] }
+    if r == I_TVL { return iw[917504 + k] }
+    if r == I_TTL { return iw[1048576 + k] }
+    if r == I_PCL { return iw[1179648 + k] }
+    if r == I_SQI { return iw[1310720 + k] }
+    if r == I_SEEN { return iw[1441792 + k] }
+    if r == I_LWK { return iw[1572864 + k] }
+    if r == I_TMT { return iw[1703936 + k] }
+    if r == I_KPT { return iw[1835008 + k] }
+    if r == I_WK { return iw[1966080 + k] }
+    if r == I_AFP { return iw[2097152 + k] }
+  }
+  return 0 - 1
+}
+
+fn is_(r: i64, k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NINST {
+    if r == I_APII { iw[0 + k] = v }
+    if r == I_APNX { iw[131072 + k] = v }
+    if r == I_TWL { iw[262144 + k] = v }
+    if r == I_SXL { iw[393216 + k] = v }
+    if r == I_CML { iw[524288 + k] = v }
+    if r == I_RSL { iw[655360 + k] = v }
+    if r == I_RWL { iw[786432 + k] = v }
+    if r == I_TVL { iw[917504 + k] = v }
+    if r == I_TTL { iw[1048576 + k] = v }
+    if r == I_PCL { iw[1179648 + k] = v }
+    if r == I_SQI { iw[1310720 + k] = v }
+    if r == I_SEEN { iw[1441792 + k] = v }
+    if r == I_LWK { iw[1572864 + k] = v }
+    if r == I_TMT { iw[1703936 + k] = v }
+    if r == I_KPT { iw[1835008 + k] = v }
+    if r == I_WK { iw[1966080 + k] = v }
+    if r == I_AFP { iw[2097152 + k] = v }
+    return 0
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn bg(r: i64, b: i64) -> i64 {
+  if 0 <= b && b < NBLK {
+    if r == B_IDM { return bw[0 + b] }
+    if r == B_MRK { return bw[32768 + b] }
+    if r == B_SQS { return bw[65536 + b] }
+    if r == B_SQL { return bw[98304 + b] }
+    if r == B_NRL { return bw[131072 + b] }
+    if r == B_SCL { return bw[163840 + b] }
+    if r == B_STK { return bw[196608 + b] }
+    if r == B_STKK { return bw[229376 + b] }
+    if r == B_RPOA { return bw[262144 + b] }
+    if r == B_THH { return bw[294912 + b] }
+    if r == B_KPH { return bw[327680 + b] }
+    if r == B_PHH { return bw[360448 + b] }
+    if r == B_DM { return bw[393216 + b] }
+    if r == B_LAT { return bw[425984 + b] }
+    if r == B_BOD { return bw[458752 + b] }
+  }
+  return 0 - 1
+}
+
+fn bs(r: i64, b: i64, v: i64) -> i64 {
+  if 0 <= b && b < NBLK {
+    if r == B_IDM { bw[0 + b] = v }
+    if r == B_MRK { bw[32768 + b] = v }
+    if r == B_SQS { bw[65536 + b] = v }
+    if r == B_SQL { bw[98304 + b] = v }
+    if r == B_NRL { bw[131072 + b] = v }
+    if r == B_SCL { bw[163840 + b] = v }
+    if r == B_STK { bw[196608 + b] = v }
+    if r == B_STKK { bw[229376 + b] = v }
+    if r == B_RPOA { bw[262144 + b] = v }
+    if r == B_THH { bw[294912 + b] = v }
+    if r == B_KPH { bw[327680 + b] = v }
+    if r == B_PHH { bw[360448 + b] = v }
+    if r == B_DM { bw[393216 + b] = v }
+    if r == B_LAT { bw[425984 + b] = v }
+    if r == B_BOD { bw[458752 + b] = v }
+    return 0
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cget(c: i64) -> i64 {
+  if 0 <= c && c < 64 {
+    return cn[c]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cset(c: i64, v: i64) -> i64 {
+  if 0 <= c && c < 64 {
+    cn[c] = v
+    return 0
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cinc(c: i64) -> i64 {
+  return cset(c, cget(c) + 1)
+}
+
+# ---- the instructions. An absent instruction is -1 (an operand that does not exist, a value with no block).
+
+fn valid_i(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return 1
+  }
+  return 0
+}
+
+fn op_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    return ir::inst_get(ii, ir::IN_OP)
+  }
+  return 0 - 1
+}
+
+fn ty_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    return ir::inst_get(ii, ir::IN_TY)
+  }
+  return 0
+}
+
+fn blk_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    return ir::inst_get(ii, ir::IN_BLK)
+  }
+  return 0 - 1
+}
+
+fn nops_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    return ir::inst_get(ii, ir::IN_NOPS)
+  }
+  return 0
+}
+
+fn ob_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    return ir::inst_get(ii, ir::IN_OP_BEGIN)
+  }
+  return 0
+}
+
+fn id_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      return ir::inst_get(ii, ir::IN_ID)
+    }
+  }
+  return 0 - 1
+}
+
+# 1 when ii is a Const instruction (an absent instruction is not)
+fn is_c(ii: i64) -> i64 {
+  if op_of(ii) == O_CONST {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the value of ii (an instruction with an id below n0, the value numbers of the function's original instructions)
+fn orig(ii: i64) -> i64 {
+  let id = id_of(ii)
+  if 0 <= id && id < cget(C_N0) {
+    return 1
+  }
+  return 0
+}
+
+fn imm_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    if ir::inst_get(ii, ir::IN_HAS_IMM) == 1 {
+      return ir::inst_get(ii, ir::IN_IMM)
+    }
+  }
+  ir::fail(3)
+  return 0
+}
+
+# 1 when the instruction has the flag nsw (the key `nsw=1`, written after the text of the input)
+fn nsw_of(ii: i64) -> i64 {
+  if valid_i(ii) == 1 {
+    let k = ir::inst_key(ii, "KN_NSW.off", "KN_NSW.len")
+    if k >= 0 {
+      if ir::kv_int(k, 0) == 1 {
+        return 1
+      }
+    }
+  }
+  return 0
+}
+
+# the instruction of operand k of ii (-1 when ii has no such operand)
+fn opnd(ii: i64, k: i64) -> i64 {
+  if valid_i(ii) == 0 || k < 0 || k >= nops_of(ii) {
+    return 0 - 1
+  }
+  let oi = ob_of(ii) + k
+  if oi < 0 || oi >= NOPS {
+    ir::fail(4)
+  }
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_NULL {
+    ir::fail(3)
+  }
+  if kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 0 {
+    ir::fail(3)
+  }
+  let d = vg(V_VM, ir::op_get(oi, ir::OP_VAL))
+  if d < 0 {
+    ir::fail(3)
+  }
+  return d
+}
+
+# the value id of operand k of ii, or -1 when it is not a reference (plain format, null)
+fn opid(ii: i64, k: i64) -> i64 {
+  if valid_i(ii) == 0 || k < 0 || k >= nops_of(ii) {
+    return 0 - 1
+  }
+  let oi = ob_of(ii) + k
+  if oi < 0 || oi >= NOPS {
+    ir::fail(4)
+  }
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  return 0 - 1
+}
+
+# the index of the operand record of operand k of ii
+fn oi_of(ii: i64, k: i64) -> i64 {
+  return ob_of(ii) + k
+}
+
+# a new instruction: a record at the end of the instruction arena, with a fresh id when it has a value (ty >= 0)
+fn mk_inst(fi: i64, op: i64, ty: i64, bi: i64) -> i64 {
+  let ii = irsmall_ninst()
+  if ii < 0 || ii >= NINST {
+    ir::fail(4)
+  }
+  ir::gl_set(ir::G_NINST, ii + 1)
+  var f = 0
+  while f < 32 {
+    ir::inst_set(ii, f, 0)
+    f = f + 1
+  }
+  ir::inst_set(ii, ir::IN_OP, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  var id = 0 - 1
+  if 0 <= ty {
+    id = ir::new_id(fi)
+  }
+  ir::inst_set(ii, ir::IN_ID, id)
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ir::gl_get(ir::G_NOPS))
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  ir::inst_set(ii, ir::IN_BLK, bi)
+  ir::inst_set(ii, ir::IN_POS, 0 - 1)
+  ir::inst_set(ii, ir::IN_CALLEE_ATTRS, 0 - 1)
+  ir::inst_set(ii, ir::IN_CALLEE_RET, 0 - 1)
+  ir::inst_set(ii, ir::IN_TABLE, 0 - 1)
+  ir::inst_set(ii, ir::IN_TARGET0, 0 - 1)
+  ir::inst_set(ii, ir::IN_TARGET1, 0 - 1)
+  if 0 <= id && id < NVAL {
+    vs(V_VM, id, ii)
+  }
+  return ii
+}
+
+# the next free instruction index (the module's count of instructions)
+fn irsmall_ninst() -> i64 {
+  return ir::gl_get(ir::G_NINST)
+}
+
+# reserve the operand records of ii: n records at the end of the operand arena, as the operands of ii
+fn reserve_ops(ii: i64, n: i64) -> i64 {
+  let ob = ir::gl_get(ir::G_NOPS)
+  if ob < 0 || ob + n > NOPS {
+    ir::fail(4)
+  }
+  ir::gl_set(ir::G_NOPS, ob + n)
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ob)
+  ir::inst_set(ii, ir::IN_NOPS, n)
+  return 0
+}
+
+# operand k of ii is the value h (an instruction; a Const is printed as its number); pred is the predecessor of a phi
+fn put_op(ii: i64, k: i64, h: i64, pred: i64) -> i64 {
+  if valid_i(h) == 0 || valid_i(ii) == 0 || k < 0 || k >= nops_of(ii) {
+    ir::fail(4)
+  }
+  let oi = oi_of(ii, k)
+  let id = id_of(h)
+  if id < 0 || id >= NVAL {
+    ir::fail(4)
+  }
+  if is_c(h) == 1 {
+    ir::op_set(oi, ir::OP_KIND, K_NUM)
+    ir::op_set(oi, ir::OP_OFF, ir::inst_get(h, ir::IN_CVAL_OFF))
+    ir::op_set(oi, ir::OP_LEN, ir::inst_get(h, ir::IN_CVAL_LEN))
+    ir::op_set(oi, ir::OP_CST, 1)
+  } else {
+    ir::op_set(oi, ir::OP_KIND, K_REF)
+    ir::op_set(oi, ir::OP_OFF, 0)
+    ir::op_set(oi, ir::OP_LEN, 0)
+    ir::op_set(oi, ir::OP_CST, 0)
+  }
+  ir::op_set(oi, ir::OP_VAL, id)
+  ir::op_set(oi, ir::OP_PRED, pred)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# the predecessor of operand k of ii (for a phi)
+fn pred_of(ii: i64, k: i64) -> i64 {
+  if valid_i(ii) == 0 || k < 0 || k >= nops_of(ii) {
+    return 0 - 1
+  }
+  return ir::op_get(oi_of(ii, k), ir::OP_PRED)
+}
+
+# the decimal digits of v in the text area: the offset, with the length in C_TLEN
+fn dec_text(v: i64) -> i64 {
+  var n = v
+  var neg = 0
+  if n < 0 {
+    neg = 1
+    if n == 0 - 9223372036854775807 - 1 {
+      ir::fail(3)
+    }
+    n = 0 - n
+  }
+  var k = 0
+  if n == 0 {
+    vs(V_TM, 0, 0)
+    k = 1
+    sk[0] = 48
+  }
+  while n > 0 {
+    if k < 0 || k >= 64 {
+      ir::fail(3)
+    }
+    sk[k & 63] = 48 + n % 10
+    n = n / 10
+    k = k + 1
+  }
+  let off = ir::text_begin()
+  if neg == 1 {
+    ir::text_put(45)
+  }
+  var j = k - 1
+  while j >= 0 {
+    if j >= 64 {
+      ir::fail(3)
+    }
+    ir::text_put(sk[j & 63])
+    j = j - 1
+  }
+  cset(C_TLEN, ir::text_len(off))
+  return off
+}
+
+# a constant of type ty and value imm: a Const instruction, not in any block
+fn new_const(fi: i64, ty: i64, imm: i64) -> i64 {
+  let c = mk_inst(fi, O_CONST, ty, 0 - 1)
+  ir::inst_set(c, ir::IN_IMM, imm)
+  ir::inst_set(c, ir::IN_HAS_IMM, 1)
+  let off = dec_text(imm)
+  ir::inst_set(c, ir::IN_CVAL_OFF, off)
+  ir::inst_set(c, ir::IN_CVAL_LEN, cget(C_TLEN))
+  return c
+}
+
+# the value of v truncated to 32 bits, signed (const_imm for I32)
+fn to_i32(x: i64) -> i64 {
+  let u = (x + 2147483648) & 4294967295
+  return u - 2147483648
+}
+
+# ---- the function: block range, value map, use lists
+
+fn bb() -> i64 {
+  return cget(C_BB)
+}
+
+fn be() -> i64 {
+  return cget(C_BE)
+}
+
+# the instruction at position pos of block bi (the block's run in the arena)
+fn run_at(bi: i64, pos: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_INST_BEGIN) + pos
+}
+
+fn run_n(bi: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_NINSTS)
+}
+
+# the value map of the function: the instruction that defines each id below n0
+fn init_values(fi: i64, n0: i64) -> i64 {
+  var v = 0
+  while v < n0 {
+    vs(V_VM, v, 0 - 1)
+    vs(V_MM, v, 0 - 1)
+    vs(V_TM, v, 0 - 1)
+    vs(V_RP, v, 0)
+    vs(V_STX, v, 0)
+    vs(V_UCNT, v, 0)
+    vs(V_AHD, v, 0 - 1)
+    vs(V_ATL, v, 0 - 1)
+    vs(V_DY0, v, 0)
+    vs(V_DY1, v, 0)
+    vs(V_ACCF, v, 0)
+    vs(V_ACCT, v, 127)
+    vs(V_PRD, v, 0)
+    vs(V_ILU, v, 0)
+    v = v + 1
+  }
+  let bb0 = bb()
+  let be0 = be()
+  var bi = bb0
+  while bi < be0 {
+    var j = 0
+    let nn = run_n(bi)
+    while j < nn {
+      let ii = run_at(bi, j)
+      if ty_of(ii) >= 0 {
+        let id = id_of(ii)
+        if 0 <= id && id < n0 {
+          vs(V_VM, id, ii)
+        } else {
+          ir::fail(3)
+        }
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  return 0
+}
+
+# the uses of each value id (the operand references of every instruction), in block, instruction, operand order
+fn build_uses(n0: i64) -> i64 {
+  var v = 0
+  while v < n0 {
+    vs(V_UCNT, v, 0)
+    v = v + 1
+  }
+  var bi = bb()
+  while bi < be() {
+    var j = 0
+    while j < run_n(bi) {
+      let ii = run_at(bi, j)
+      var k = 0
+      while k < nops_of(ii) {
+        let d = opid(ii, k)
+        if d >= 0 {
+          if d >= n0 {
+            ir::fail(3)
+          }
+          vs(V_UCNT, d, vg(V_UCNT, d) + 1)
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  var acc = 0
+  v = 0
+  while v < n0 {
+    vs(V_UST, v, acc)
+    vs(V_FILL, v, acc)
+    acc = acc + vg(V_UCNT, v)
+    v = v + 1
+  }
+  if acc > NOPS {
+    ir::fail(4)
+  }
+  bi = bb()
+  while bi < be() {
+    var j = 0
+    while j < run_n(bi) {
+      let ii = run_at(bi, j)
+      var k = 0
+      while k < nops_of(ii) {
+        let d = opid(ii, k)
+        if d >= 0 {
+          let at = vg(V_FILL, d)
+          vs(V_ULIST, at, ii)
+          vs(V_FILL, d, at + 1)
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  return 0
+}
+
+# the number of uses of value v (the stale list of FTLC's UseLists: built once, before the pass changes anything)
+fn use_n(v: i64) -> i64 {
+  if v < 0 || v >= cget(C_N0) {
+    return 0
+  }
+  return vg(V_UCNT, v)
+}
+
+fn use_at(v: i64, k: i64) -> i64 {
+  return vg(V_ULIST, vg(V_UST, v) + k)
+}
+
+# ---- the CFG: successors and predecessors, the reverse postorder check, the dominator tree, the loops
+
+# the number of successors of block bi (default first for a switch, then the cases)
+fn nsucc(bi: i64) -> i64 {
+  let nn = run_n(bi)
+  if nn == 0 {
+    return 0
+  }
+  let t = run_at(bi, nn - 1)
+  let op = op_of(t)
+  if op == 89 {
+    return 1
+  }
+  if op == 90 {
+    return 2
+  }
+  if op == 91 {
+    return 1 + ir::inst_get(t, ir::IN_NCASE)
+  }
+  return 0
+}
+
+# the k-th successor (absolute block index)
+fn succ_at(bi: i64, k: i64) -> i64 {
+  let nn = run_n(bi)
+  let t = run_at(bi, nn - 1)
+  let base = ir::blk_get(bi, ir::BK_FBASE)
+  let op = op_of(t)
+  if op == 89 {
+    return base + ir::inst_get(t, ir::IN_TARGET0)
+  }
+  if op == 90 {
+    if k == 0 {
+      return base + ir::inst_get(t, ir::IN_TARGET0)
+    }
+    return base + ir::inst_get(t, ir::IN_TARGET1)
+  }
+  if k == 0 {
+    return base + ir::inst_get(t, ir::IN_SW_DEFAULT)
+  }
+  let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+  return base + ir::case_get(cb + k - 1, ir::CS_SUCC)
+}
+
+fn npred(bi: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_NPREDS)
+}
+
+# the j-th predecessor of block bi (absolute block index)
+fn pred_bi(bi: i64, j: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_FBASE) + ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + j)
+}
+
+# the block order must be the reverse postorder of the successor DFS from the entry (compute_rpo keeps it), and every
+# block must be reachable; otherwise FTLC would reorder or drop blocks, which this port does not do
+fn rpo_check() -> i64 {
+  let b0 = bb()
+  let n = be() - b0
+  var bi = b0
+  while bi < be() {
+    bs(B_DM, bi, 0)
+    bi = bi + 1
+  }
+  bs(B_STK, 0, b0)
+  bs(B_STKK, 0, 0)
+  bs(B_DM, b0, 1)
+  var sp = 1
+  var post = 0
+  while 0 < sp {
+    let cur = bg(B_STK, sp - 1)
+    let k = bg(B_STKK, sp - 1)
+    if k < nsucc(cur) {
+      let s = succ_at(cur, k)
+      bs(B_STKK, sp - 1, k + 1)
+      if bg(B_DM, s) == 0 {
+        bs(B_DM, s, 1)
+        bs(B_STK, sp, s)
+        bs(B_STKK, sp, 0)
+        sp = sp + 1
+      }
+    } else {
+      bs(B_RPOA, post, cur)
+      post = post + 1
+      sp = sp - 1
+    }
+  }
+  if post != n {
+    ir::fail(3)
+  }
+  var m = 0
+  while m < n {
+    if bg(B_RPOA, n - 1 - m) != b0 + m {
+      ir::fail(3)
+    }
+    m = m + 1
+  }
+  return 0
+}
+
+fn idom_of(bi: i64) -> i64 {
+  return bg(B_IDM, bi)
+}
+
+fn intersect(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  while x != y {
+    while x > y {
+      x = idom_of(x)
+      if x < 0 {
+        ir::fail(3)
+      }
+    }
+    while y > x {
+      y = idom_of(y)
+      if y < 0 {
+        ir::fail(3)
+      }
+    }
+  }
+  return x
+}
+
+# the immediate dominators, by the iteration over the reverse postorder
+fn idom_compute() -> i64 {
+  let b0 = bb()
+  var bi = b0
+  while bi < be() {
+    bs(B_IDM, bi, 0 - 1)
+    bi = bi + 1
+  }
+  bs(B_IDM, b0, b0)
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    bi = b0 + 1
+    while bi < be() {
+      var nd = 0 - 1
+      var j = 0
+      let np = npred(bi)
+      while j < np {
+        let p = pred_bi(bi, j)
+        if idom_of(p) >= 0 {
+          if nd < 0 {
+            nd = p
+          } else {
+            nd = intersect(p, nd)
+          }
+        }
+        j = j + 1
+      }
+      if nd != idom_of(bi) {
+        bs(B_IDM, bi, nd)
+        changed = 1
+      }
+      bi = bi + 1
+    }
+  }
+  return 0
+}
+
+# compute the dominator tree once per function (FTLC's need_doms)
+fn need_doms() -> i64 {
+  if cget(C_DOMS) == 0 {
+    rpo_check()
+    idom_compute()
+    cset(C_DOMS, 1)
+  }
+  return 0
+}
+
+# a dominates b (block indices of the current function)
+fn dominates(a: i64, b: i64) -> i64 {
+  var x = b
+  var steps = 0
+  while steps <= NBLK {
+    if x == a {
+      return 1
+    }
+    if x == bb() || idom_of(x) < 0 || idom_of(x) == x {
+      return 0
+    }
+    x = idom_of(x)
+    steps = steps + 1
+  }
+  ir::fail(3)
+  return 0
+}
+
+# is_back_edge(h, p): h dominates p and p is at or after h in the order
+fn is_back(h: i64, p: i64) -> i64 {
+  if p == h || h < p {
+    return dominates(h, p)
+  }
+  return 0
+}
+
+# the latches of h (its back-edge predecessors) into B_LAT; returns their count
+fn latches_of(h: i64) -> i64 {
+  var n = 0
+  let np = npred(h)
+  var j = 0
+  while j < np {
+    let p = pred_bi(h, j)
+    if is_back(h, p) == 1 {
+      bs(B_LAT, n, p)
+      n = n + 1
+    }
+    j = j + 1
+  }
+  cset(C_NLAT, n)
+  return n
+}
+
+# a new stamp for the block marks
+fn new_stamp() -> i64 {
+  cinc(C_STAMP)
+  return cget(C_STAMP)
+}
+
+# the body of the loop of header h (loop_body from the latches, with h marked): the blocks into B_BOD, not h
+fn loop_body(h: i64, nl: i64, st: i64) -> i64 {
+  bs(B_MRK, h, st)
+  var w = 0
+  var k = 0
+  while k < nl {
+    is_(I_LWK, w, bg(B_LAT, k))
+    w = w + 1
+    k = k + 1
+  }
+  var nbod = 0
+  while w > 0 {
+    w = w - 1
+    let x = ig(I_LWK, w)
+    if bg(B_MRK, x) != st {
+      bs(B_MRK, x, st)
+      bs(B_BOD, nbod, x)
+      nbod = nbod + 1
+      var j = 0
+      let np = npred(x)
+      while j < np {
+        let p = pred_bi(x, j)
+        if bg(B_MRK, p) != st {
+          is_(I_LWK, w, p)
+          w = w + 1
+        }
+        j = j + 1
+      }
+    }
+  }
+  cset(C_NBOD, nbod)
+  return nbod
+}
+
+# vector_loop(h) of widen.cpp: a loop of at most 3 blocks besides the header, with no call and no phi that a back edge feeds
+fn vector_loop(h: i64) -> i64 {
+  need_doms()
+  let nl = latches_of(h)
+  if nl == 0 {
+    return 0
+  }
+  let st = new_stamp()
+  let nbod = loop_body(h, nl, st)
+  if nbod > 3 {
+    return 0
+  }
+  var k = 0
+  while k < nbod {
+    let b = bg(B_BOD, k)
+    var j = 0
+    while j < run_n(b) {
+      let x = run_at(b, j)
+      if op_of(x) == 74 {
+        return 0
+      }
+      if b != h && op_of(x) == O_PHI {
+        var q = 0
+        let np = npred(b)
+        while q < np {
+          if is_back(b, pred_bi(b, q)) == 1 {
+            return 0
+          }
+          q = q + 1
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- the predicates of widen.cpp
+
+# a value the pass may widen: an i32 phi, an i32 add, sub or mul with nsw, or an i32 arithmetic shift by a constant
+fn widenable(v: i64) -> i64 {
+  if valid_i(v) == 0 {
+    return 0
+  }
+  if ty_of(v) != TY_I32 {
+    return 0
+  }
+  let op = op_of(v)
+  if op == O_PHI {
+    return 1
+  }
+  if op == O_ADD || op == O_SUB || op == O_MUL {
+    if nsw_of(v) == 1 {
+      return 1
+    }
+  }
+  if op == O_SAR && is_c(opnd(v, 1)) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# the comparisons whose operands are signed (sext_exact_compare) and the integer compares (is_int_compare)
+fn sext_cmp(op: i64) -> i64 {
+  if O_EQ <= op && op <= O_SGE {
+    return 1
+  }
+  return 0
+}
+
+fn int_cmp(op: i64) -> i64 {
+  if O_EQ <= op && op <= O_UGE {
+    return 1
+  }
+  return 0
+}
+
+# has_twin: v is an original value with a widened twin
+fn has_twin(v: i64) -> i64 {
+  if valid_i(v) == 0 {
+    return 0
+  }
+  let id = id_of(v)
+  if id < 0 || id >= cget(C_N0) {
+    return 0
+  }
+  if vg(V_MM, id) >= 0 {
+    return 1
+  }
+  return 0
+}
+
+fn memo_of(v: i64) -> i64 {
+  return vg(V_MM, id_of(v))
+}
+
+# ok(x): a value the widened compares can use as it is (a twin, a constant, an argument, or defined in the entry block)
+fn ok_x(x: i64) -> i64 {
+  if has_twin(x) == 1 {
+    return 1
+  }
+  if is_c(x) == 1 {
+    return 1
+  }
+  if op_of(x) == O_ARG {
+    return 1
+  }
+  if valid_i(x) == 1 && blk_of(x) == bb() {
+    return 1
+  }
+  return 0
+}
+
+# before_loop(x, h): x is defined before the loop h, and every use of x is a sign extension, a compare or a phi outside h
+fn before_loop(x: i64, h: i64) -> i64 {
+  if h < 0 || valid_i(x) == 0 {
+    return 0
+  }
+  if blk_of(x) == h || op_of(x) == O_ARG || is_c(x) == 1 {
+    return 0
+  }
+  if blk_of(x) < 0 {
+    return 0
+  }
+  need_doms()
+  if dominates(blk_of(x), h) == 0 {
+    return 0
+  }
+  var k = 0
+  let n = use_n(id_of(x))
+  while k < n {
+    let u = use_at(id_of(x), k)
+    let ok = op_of(u) == O_SEXT || sext_cmp(op_of(u)) == 1 || (op_of(u) == O_PHI && blk_of(u) != h)
+    if !ok {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# ok_before(x, h): ok(x), or x is defined in a block that dominates h
+fn ok_before(x: i64, h: i64) -> i64 {
+  if ok_x(x) == 1 {
+    return 1
+  }
+  if valid_i(x) == 0 || blk_of(x) < 0 || blk_of(x) == h {
+    return 0
+  }
+  need_doms()
+  return dominates(blk_of(x), h)
+}
+
+# invariant_arith(v, ok_before(., h), depth)
+fn invariant_arith(v: i64, h: i64, depth: i64) -> i64 {
+  if ok_before(v, h) == 1 {
+    return 1
+  }
+  if depth <= 0 {
+    return 0
+  }
+  let op = op_of(v)
+  if op != O_ADD && op != O_SUB && op != O_MUL {
+    return 0
+  }
+  if widenable(v) == 0 {
+    return 0
+  }
+  if on_product_recurrence(v, 8) == 1 {
+    return 0
+  }
+  if invariant_arith(opnd(v, 0), h, depth - 1) == 0 {
+    return 0
+  }
+  return invariant_arith(opnd(v, 1), h, depth - 1)
+}
+
+# invariant_before(v, h, c, depth) of rebase_on_increment: v is invariant in the loop h, looking back from the compare c
+fn invariant_before(v: i64, h: i64, c: i64, depth: i64) -> i64 {
+  if is_c(v) == 1 {
+    return 1
+  }
+  if blk_of(v) < 0 {
+    return 0
+  }
+  if blk_of(v) != h && dominates(blk_of(v), h) == 1 {
+    return 1
+  }
+  let op = op_of(v)
+  if depth == 0 || nops_of(v) != 2 || (op != O_ADD && op != O_SUB && op != O_MUL) {
+    return 0
+  }
+  if blk_of(v) == blk_of(c) {
+    if seq_index(v) >= seq_index(c) {
+      return 0
+    }
+  } else if dominates(blk_of(v), blk_of(c)) == 0 {
+    return 0
+  }
+  if invariant_before(opnd(v, 0), h, v, depth - 1) == 0 {
+    return 0
+  }
+  return invariant_before(opnd(v, 1), h, v, depth - 1)
+}
+
+# twin_header(v, depth): the header of the phi that v is a twin of, or -1
+fn twin_header(v: i64, depth: i64) -> i64 {
+  if has_twin(v) == 0 || depth == 0 {
+    return 0 - 1
+  }
+  let w = memo_of(v)
+  if op_of(w) == O_PHI {
+    return blk_of(v)
+  }
+  if op_of(w) == O_SEXT || op_of(w) == O_CONST || nops_of(v) != 2 {
+    return 0 - 1
+  }
+  let h = twin_header(opnd(v, 0), depth - 1)
+  if h >= 0 {
+    return h
+  }
+  return twin_header(opnd(v, 1), depth - 1)
+}
+
+# reads_low_half(u, v): u reads only the low half of v (a narrow store, or a mask or shift by a constant)
+fn reads_low_half(u: i64, v: i64) -> i64 {
+  let op = op_of(u)
+  if op == O_STORE {
+    if opnd(u, 1) != v || opnd(u, 0) == v {
+      return 0
+    }
+    let m = ir::inst_get(u, ir::IN_MEM_TY)
+    if m == TY_I8 || m == TY_I16 || m == TY_I32 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_AND || op == O_OR || op == O_XOR || op == O_SHR || op == O_SAR {
+    if opnd(u, 0) == v && is_c(opnd(u, 1)) == 1 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the dies table of widen.cpp: dies_[wider][id], 0 unknown, 1 narrow dies, 2 does not
+fn dies_get(w: i64, id: i64) -> i64 {
+  if w == 0 {
+    return vg(V_DY0, id)
+  }
+  return vg(V_DY1, id)
+}
+
+fn dies_set(w: i64, id: i64, v: i64) -> i64 {
+  if w == 0 {
+    return vs(V_DY0, id, v)
+  }
+  return vs(V_DY1, id, v)
+}
+
+# narrow_dies(u, v, wider): the uses of v that u leaves narrow
+fn narrow_dies(u: i64, v: i64, wider: i64) -> i64 {
+  let op = op_of(u)
+  if op == O_SEXT || op == O_PHI {
+    return 1
+  }
+  if sext_cmp(op) == 1 {
+    var x = opnd(u, 1)
+    if opnd(u, 0) != v {
+      x = opnd(u, 0)
+    }
+    if wider == 0 {
+      return 1
+    }
+    if is_c(x) == 1 || op_of(x) == O_ARG || blk_of(x) == bb() {
+      return 1
+    }
+    return widenable(x)
+  }
+  if widenable(u) == 1 && orig(u) == 1 {
+    let id = id_of(u)
+    if dies_get(wider, id) == 0 {
+      dies_set(wider, id, 1)
+      var ok = 1
+      var k = 0
+      let n = use_n(id)
+      while k < n {
+        if narrow_dies(use_at(id, k), u, wider) == 0 {
+          ok = 0
+          k = n
+        }
+        k = k + 1
+      }
+      if ok == 1 {
+        dies_set(wider, id, 1)
+      } else {
+        dies_set(wider, id, 2)
+      }
+    }
+    if dies_get(wider, id) == 1 {
+      return 1
+    }
+  }
+  if wider == 1 && reads_low_half(u, v) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# all the uses of phi narrow (for wider == 0 or 1)
+fn all_narrow(phi: i64, wider: i64) -> i64 {
+  var k = 0
+  let n = use_n(id_of(phi))
+  while k < n {
+    if narrow_dies(use_at(id_of(phi), k), phi, wider) == 0 {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# wide_use_in_loop(phi): the phi reaches a sign extension or a compare inside its loop (memo in V_ILU: 1 yes, 2 no)
+fn wide_use_in_loop(phi: i64) -> i64 {
+  let id = id_of(phi)
+  let m = vg(V_ILU, id)
+  if m != 0 {
+    if m == 1 {
+      return 1
+    }
+    return 0
+  }
+  need_doms()
+  let bl = blk_of(phi)
+  let nl = latches_of(bl)
+  if nl == 0 {
+    vs(V_ILU, id, 1)
+    return 1
+  }
+  var k = 0
+  while k < nops_of(phi) {
+    let x = opnd(phi, k)
+    if (op_of(x) == O_ADD || op_of(x) == O_SUB) && opnd(x, 0) == phi && is_c(opnd(x, 1)) == 1 {
+      vs(V_ILU, id, 1)
+      return 1
+    }
+    k = k + 1
+  }
+  let st = new_stamp()
+  let nbod = loop_body(bl, nl, st)
+  var q = 0
+  while q < nbod {
+    let b = bg(B_BOD, q)
+    var j = 0
+    let np = npred(b)
+    while j < np {
+      if is_back(b, pred_bi(b, j)) == 1 {
+        vs(V_ILU, id, 1)
+        return 1
+      }
+      j = j + 1
+    }
+    q = q + 1
+  }
+  # the breadth-first search over the uses of phi inside the loop
+  is_(I_WK, 0, phi)
+  is_(I_SEEN, 0, phi)
+  var nw = 1
+  var ns = 1
+  var found = 0
+  while nw > 0 && found == 0 {
+    nw = nw - 1
+    let v = ig(I_WK, nw)
+    let n = use_n(id_of(v))
+    var k2 = 0
+    while k2 < n && found == 0 {
+      let u = use_at(id_of(v), k2)
+      let bu = blk_of(u)
+      if bu >= 0 && bg(B_MRK, bu) == st {
+        if op_of(u) == O_SEXT || sext_cmp(op_of(u)) == 1 {
+          found = 1
+        } else if (op_of(u) == O_PHI || widenable(u) == 1) && orig(u) == 1 {
+          var seen = 0
+          var s = 0
+          while s < ns {
+            if ig(I_SEEN, s) == u {
+              seen = 1
+            }
+            s = s + 1
+          }
+          if seen == 0 {
+            is_(I_SEEN, ns, u)
+            ns = ns + 1
+            is_(I_WK, nw, u)
+            nw = nw + 1
+          }
+        }
+      }
+      k2 = k2 + 1
+    }
+  }
+  if found == 1 {
+    vs(V_ILU, id, 1)
+    return 1
+  }
+  vs(V_ILU, id, 2)
+  return 0
+}
+
+# phi_worth_widening(phi)
+fn phi_worth_widening(phi: i64) -> i64 {
+  var ok = all_narrow(phi, 0)
+  if ok == 0 {
+    ok = all_narrow(phi, 1)
+  }
+  if ok == 0 {
+    return 0
+  }
+  return wide_use_in_loop(phi)
+}
+
+# narrow_accumulator(v, depth): v is an accumulator that stays narrow (memo: V_ACCF false depths, V_ACCT true depths)
+fn narrow_accumulator(v: i64, depth: i64) -> i64 {
+  if valid_i(v) == 0 || orig(v) == 0 || depth == 0 {
+    return 0
+  }
+  if widenable(v) == 0 {
+    return 0
+  }
+  let id = id_of(v)
+  if depth <= vg(V_ACCF, id) {
+    return 0
+  }
+  if depth >= vg(V_ACCT, id) {
+    return 1
+  }
+  let r = narrow_accumulator_walk(v, depth)
+  if r == 1 {
+    vs(V_ACCT, id, depth)
+  } else {
+    vs(V_ACCF, id, depth)
+  }
+  return r
+}
+
+fn narrow_accumulator_walk(v: i64, depth: i64) -> i64 {
+  if op_of(v) == O_PHI {
+    need_doms()
+    let bl = blk_of(v)
+    var j = 0
+    let np = npred(bl)
+    while j < np {
+      if is_back(bl, pred_bi(bl, j)) == 1 {
+        if product_recurrence(v) == 1 {
+          return 0
+        }
+        return 1 - wide_use_in_loop(v)
+      }
+      j = j + 1
+    }
+  }
+  if op_of(v) == O_SAR {
+    return narrow_accumulator(opnd(v, 0), depth - 1)
+  }
+  var k = 0
+  while k < nops_of(v) {
+    if narrow_accumulator(opnd(v, k), depth - 1) == 1 {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn scales(v: i64) -> i64 {
+  let op = op_of(v)
+  if op == O_MUL || op == O_SHL {
+    return 1
+  }
+  return 0
+}
+
+# reaches(v, phi, depth): v reaches phi through widenable values and scales
+fn reaches(v: i64, phi: i64, depth: i64) -> i64 {
+  if v == phi {
+    return 1
+  }
+  if op_of(v) == O_PHI || (widenable(v) == 0 && scales(v) == 0) || depth == 0 {
+    return 0
+  }
+  if reaches(opnd(v, 0), phi, depth - 1) == 1 {
+    return 1
+  }
+  return reaches(opnd(v, 1), phi, depth - 1)
+}
+
+fn product_feeds(v: i64, phi: i64, depth: i64) -> i64 {
+  if op_of(v) == O_PHI || (widenable(v) == 0 && scales(v) == 0) || depth == 0 {
+    return 0
+  }
+  if scales(v) == 1 {
+    return reaches(v, phi, 8)
+  }
+  if product_feeds(opnd(v, 0), phi, depth - 1) == 1 {
+    return 1
+  }
+  return product_feeds(opnd(v, 1), phi, depth - 1)
+}
+
+# product_recurrence(phi): an operand of phi is a product of phi (memo in V_PRD: 1 yes, 2 no)
+fn product_recurrence(phi: i64) -> i64 {
+  let id = id_of(phi)
+  if vg(V_PRD, id) == 0 {
+    var any = 0
+    var k = 0
+    while k < nops_of(phi) {
+      if product_feeds(opnd(phi, k), phi, 8) == 1 {
+        any = 1
+      }
+      k = k + 1
+    }
+    if any == 1 {
+      vs(V_PRD, id, 1)
+    } else {
+      vs(V_PRD, id, 2)
+    }
+  }
+  if vg(V_PRD, id) == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn on_product_recurrence(v: i64, depth: i64) -> i64 {
+  if valid_i(v) == 0 || orig(v) == 0 {
+    return 0
+  }
+  if op_of(v) == O_PHI {
+    if ty_of(v) == TY_I32 && product_recurrence(v) == 1 {
+      return 1
+    }
+    return 0
+  }
+  if widenable(v) == 0 && scales(v) == 0 {
+    return 0
+  }
+  if depth == 0 {
+    return 0
+  }
+  if on_product_recurrence(opnd(v, 0), depth - 1) == 1 {
+    return 1
+  }
+  return on_product_recurrence(opnd(v, 1), depth - 1)
+}
+
+# lane_term(v, depth, h): 1 a lane-sized term of the loop h, -1 a term that is not, 0 neither
+fn lane_term(v0: i64, depth: i64, h: i64) -> i64 {
+  var v = v0
+  if valid_i(v) == 0 {
+    return 0
+  }
+  if op_of(v) == O_SEXT {
+    v = opnd(v, 0)
+  }
+  if valid_i(v) == 0 {
+    return 0
+  }
+  if op_of(v) == O_LOAD {
+    if ir::inst_get(v, ir::IN_MEM_TY) == TY_I32 {
+      return 1
+    }
+    return 0 - 1
+  }
+  if op_of(v) == O_MUL && is_c(opnd(v, 1)) == 0 {
+    return 0 - 1
+  }
+  if depth == 0 {
+    return 0
+  }
+  if op_of(v) == O_PHI && blk_of(v) == h {
+    return 0
+  }
+  if op_of(v) == O_PHI {
+    need_doms()
+    let bl = blk_of(v)
+    var j = 0
+    let np = npred(bl)
+    while j < np {
+      if is_back(bl, pred_bi(bl, j)) == 1 {
+        return 0 - 1
+      }
+      j = j + 1
+    }
+  }
+  var r = 0
+  var k = 0
+  while k < nops_of(v) {
+    let o = opnd(v, k)
+    var t = 0
+    if is_c(o) == 0 {
+      t = lane_term(o, depth - 1, h)
+    }
+    if t < 0 {
+      return 0 - 1
+    }
+    if t == 1 {
+      r = 1
+    }
+    k = k + 1
+  }
+  return r
+}
+
+# real_twin(v): v has a twin that is not a plain sign extension of v
+fn real_twin(v: i64) -> i64 {
+  if valid_i(v) == 0 || orig(v) == 0 || widenable(v) == 0 {
+    return 0
+  }
+  let w = memo_of(v)
+  if w >= 0 {
+    if op_of(w) == O_SEXT && opnd(w, 0) == v {
+      return 0
+    }
+    return 1
+  }
+  if op_of(v) == O_PHI {
+    if product_recurrence(v) == 1 {
+      return 0
+    }
+    return phi_worth_widening(v)
+  }
+  if on_product_recurrence(v, 8) == 1 {
+    return 0
+  }
+  return 1
+}
+
+# ---- the widening: the twins, the leaves, the placement after their anchors (after_ in widen.cpp)
+
+# the anchor of list: place n after anchor (a value of the original function); n takes the block of the anchor
+fn place(anchor: i64, n: i64) -> i64 {
+  let p = cget(C_NPOOL)
+  if p < 0 || p >= NINST {
+    ir::fail(4)
+  }
+  cset(C_NPOOL, p + 1)
+  is_(I_APII, p, n)
+  is_(I_APNX, p, 0 - 1)
+  let id = id_of(anchor)
+  if id < 0 || id >= NVAL {
+    ir::fail(4)
+  }
+  if vg(V_AHD, id) < 0 {
+    vs(V_AHD, id, p)
+    vs(V_ATL, id, p)
+  } else {
+    let t = vg(V_ATL, id)
+    is_(I_APNX, t, p)
+    vs(V_ATL, id, p)
+  }
+  ir::inst_set(n, ir::IN_BLK, blk_of(anchor))
+  return 0
+}
+
+# the placed instructions after anchor, in order: the first pool index, or -1
+fn after_head(ii: i64) -> i64 {
+  let id = id_of(ii)
+  if id < 0 || id >= NVAL {
+    return 0 - 1
+  }
+  return vg(V_AHD, id)
+}
+
+# a sign extension of v to i64 (a leaf), placed after v, or after the last phi of v's block when v is a phi
+fn leaf(fi: i64, v: i64) -> i64 {
+  let w = mk_inst(fi, O_SEXT, TY_I64, 0 - 1)
+  reserve_ops(w, 1)
+  put_op(w, 0, v, 0 - 1)
+  var anchor = v
+  if op_of(v) == O_PHI {
+    let bl = blk_of(v)
+    var j = 0
+    while j < run_n(bl) && op_of(run_at(bl, j)) == O_PHI {
+      anchor = run_at(bl, j)
+      j = j + 1
+    }
+  }
+  place(anchor, w)
+  return w
+}
+
+# wide(v): the i64 twin of the value v (memo: V_MM, by id)
+fn wide(fi: i64, v: i64) -> i64 {
+  if valid_i(v) == 0 {
+    ir::fail(4)
+  }
+  let id = id_of(v)
+  if orig(v) == 1 && vg(V_MM, id) >= 0 {
+    return vg(V_MM, id)
+  }
+  var w = 0 - 1
+  if op_of(v) == O_CONST {
+    w = new_const(fi, TY_I64, to_i32(imm_of(v)))
+  } else if op_of(v) == O_PHI && ty_of(v) == TY_I32 && product_recurrence(v) == 0 && phi_worth_widening(v) == 1 {
+    w = mk_inst(fi, O_PHI, TY_I64, 0 - 1)
+    place(v, w)
+    vs(V_MM, id, w)
+    let p = cget(C_NTW)
+    is_(I_TWL, p, v)
+    cset(C_NTW, p + 1)
+    let n = nops_of(v)
+    reserve_ops(w, n)
+    var k = 0
+    while k < n {
+      let a = wide(fi, opnd(v, k))
+      put_op(w, k, a, pred_of(v, k))
+      k = k + 1
+    }
+    return w
+  } else if widenable(v) == 1 && op_of(v) != O_PHI && on_product_recurrence(v, 8) == 1 {
+    w = leaf(fi, v)
+  } else if widenable(v) == 1 && op_of(v) == O_SAR && real_twin(opnd(v, 0)) == 0 {
+    w = leaf(fi, v)
+  } else if widenable(v) == 1 && op_of(v) == O_SAR {
+    let a = wide(fi, opnd(v, 0))
+    w = mk_inst(fi, O_SAR, TY_I64, 0 - 1)
+    reserve_ops(w, 2)
+    put_op(w, 0, a, 0 - 1)
+    put_op(w, 1, opnd(v, 1), 0 - 1)
+    place(v, w)
+    let p = cget(C_NTW)
+    is_(I_TWL, p, v)
+    cset(C_NTW, p + 1)
+  } else if widenable(v) == 1 && op_of(v) != O_PHI {
+    let a = wide(fi, opnd(v, 0))
+    let b = wide(fi, opnd(v, 1))
+    w = mk_inst(fi, op_of(v), TY_I64, 0 - 1)
+    reserve_ops(w, 2)
+    put_op(w, 0, a, 0 - 1)
+    put_op(w, 1, b, 0 - 1)
+    place(v, w)
+    let p = cget(C_NTW)
+    is_(I_TWL, p, v)
+    cset(C_NTW, p + 1)
+  } else {
+    w = leaf(fi, v)
+  }
+  if orig(v) == 1 {
+    vs(V_MM, id, w)
+  }
+  return w
+}
+
+# the twin list of the function is in I_TWL (widen.cpp's twinned_), in push order
+fn twin_count() -> i64 {
+  return cget(C_NTW)
+}
+
+# ---- the block sequences (the instructions of each block after the out pass: sqs, sql into I_SQI)
+
+fn seq_len(bi: i64) -> i64 {
+  return bg(B_SQL, bi)
+}
+
+fn seq_at(bi: i64, k: i64) -> i64 {
+  return ig(I_SQI, bg(B_SQS, bi) + k)
+}
+
+# the position of ii in its block's sequence, or -1
+fn seq_index(ii: i64) -> i64 {
+  let bi = blk_of(ii)
+  if bi < 0 {
+    return 0 - 1
+  }
+  var k = 0
+  while k < seq_len(bi) {
+    if seq_at(bi, k) == ii {
+      return k
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+# insert ii at position pos of block bi's sequence (the sequence is copied to the end of I_SQI)
+fn seq_insert(bi: i64, pos: i64, ii: i64) -> i64 {
+  let n = seq_len(bi)
+  let at = cget(C_SQP)
+  if at < 0 || at + n + 1 > NINST {
+    ir::fail(4)
+  }
+  var k = 0
+  while k < n + 1 {
+    var x = 0
+    if k < pos {
+      x = seq_at(bi, k)
+    } else if k == pos {
+      x = ii
+    } else {
+      x = seq_at(bi, k - 1)
+    }
+    is_(I_SQI, at + k, x)
+    k = k + 1
+  }
+  bs(B_SQS, bi, at)
+  bs(B_SQL, bi, n + 1)
+  cset(C_SQP, at + n + 1)
+  return 0
+}
+
+# ---- rebase_on_increment(c) of widen.cpp: the compare c of a widened counter gets the bound from the i64 side
+
+fn rebase(fi: i64, c: i64) -> i64 {
+  var side = 0
+  while side < 2 {
+    let a = opnd(c, side)
+    let bound = opnd(c, 1 - side)
+    if op_of(a) == O_ADD && ty_of(a) == TY_I64 && is_c(opnd(a, 1)) == 1 && op_of(opnd(a, 0)) == O_PHI {
+      let p = opnd(a, 0)
+      var x = 0 - 1
+      var k = 0
+      while k < nops_of(p) {
+        let o = opnd(p, k)
+        if o != a && op_of(o) == O_ADD && ty_of(o) == TY_I64 && opnd(o, 0) == p && is_c(opnd(o, 1)) == 1 && blk_of(o) >= 0 {
+          x = o
+        }
+        k = k + 1
+      }
+      var go = 0
+      if x >= 0 {
+        go = 1
+      }
+      if go == 1 && blk_of(x) == blk_of(c) {
+        if seq_index(x) >= seq_index(c) {
+          go = 0
+        }
+      } else if go == 1 {
+        need_doms()
+        if dominates(blk_of(x), blk_of(c)) == 0 {
+          go = 0
+        }
+      }
+      if go == 1 {
+        let d = imm_of(opnd(x, 1)) - imm_of(opnd(a, 1))
+        var nb = 0 - 1
+        var ok = 1
+        if is_c(bound) == 1 {
+          nb = new_const(fi, TY_I64, imm_of(bound) + d)
+        } else {
+          need_doms()
+          if invariant_before(bound, blk_of(p), c, 3) == 0 {
+            ok = 0
+          } else {
+            let kc = new_const(fi, TY_I64, d)
+            nb = mk_inst(fi, O_ADD, TY_I64, blk_of(bound))
+            reserve_ops(nb, 2)
+            put_op(nb, 0, bound, 0 - 1)
+            put_op(nb, 1, kc, 0 - 1)
+            let bi = blk_of(bound)
+            let at0 = seq_index(bound)
+            if at0 < 0 {
+              ok = 0
+            } else {
+              var at = at0
+              while at + 1 < seq_len(bi) && op_of(seq_at(bi, at + 1)) == O_PHI {
+                at = at + 1
+              }
+              seq_insert(bi, at + 1, nb)
+            }
+          }
+        }
+        if ok == 1 {
+          put_op(c, side, x, pred_of(c, side))
+          put_op(c, 1 - side, nb, pred_of(c, 1 - side))
+          return 1
+        }
+      }
+    }
+    side = side + 1
+  }
+  return 0
+}
+
+# ---- the pass (widen_sign_extensions of widen.cpp, Widener::run)
+
+fn widen_fn(fi: i64) -> i64 {
+  if fi < 0 || fi >= NFUNC {
+    ir::fail(4)
+  }
+  let b0 = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nbk = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nbk == 0 {
+    return 0
+  }
+  let n0 = ir::fn_get(fi, ir::FN_NEXT_ID)
+  if n0 < 0 || n0 > NVAL || b0 < 0 || b0 + nbk > NBLK {
+    ir::fail(3)
+  }
+  cset(C_BB, b0)
+  cset(C_BE, b0 + nbk)
+  cset(C_N0, n0)
+  cset(C_DOMS, 0)
+  cset(C_NPOOL, 0)
+  cset(C_NTW, 0)
+  cset(C_NSX, 0)
+  cset(C_NCM, 0)
+  cset(C_NRS, 0)
+  cset(C_NTR, 0)
+  cset(C_NPC, 0)
+  cset(C_NNR, 0)
+  cset(C_NTERM, 0)
+  cset(C_NKEEP, 0)
+  cset(C_NSCL, 0)
+  cset(C_SQP, 0)
+  # a plain-format function has numbers without constant instructions: a sign extension there is not modelled
+  var plain = 0
+  var sext = 0
+  var bi = b0
+  while bi < b0 + nbk {
+    var j = 0
+    while j < run_n(bi) {
+      let ii = run_at(bi, j)
+      var k = 0
+      while k < nops_of(ii) {
+        let oi = oi_of(ii, k)
+        if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 0 {
+          plain = 1
+        }
+        k = k + 1
+      }
+      if op_of(ii) == O_SEXT && ty_of(ii) == TY_I64 && nops_of(ii) == 1 && ir::op_get(oi_of(ii, 0), ir::OP_KIND) == K_REF {
+        sext = 1
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  if plain == 1 {
+    if sext == 1 {
+      ir::fail(3)
+    }
+    return 0
+  }
+  init_values(fi, n0)
+  build_uses(n0)
+  # the candidates: the i64 sign extensions of i32 widenable values, and the i32 compares (run's first loop)
+  bi = b0
+  while bi < b0 + nbk {
+    var j = 0
+    while j < run_n(bi) {
+      let ii = run_at(bi, j)
+      if op_of(ii) == O_SEXT && ty_of(ii) == TY_I64 && ty_of(opnd(ii, 0)) == TY_I32 && widenable(opnd(ii, 0)) == 1 {
+        let s0 = opnd(ii, 0)
+        if !(op_of(s0) != O_PHI && on_product_recurrence(s0, 8) == 1) {
+          let p = cget(C_NSX)
+          is_(I_SXL, p, ii)
+          cset(C_NSX, p + 1)
+        }
+      }
+      if sext_cmp(op_of(ii)) == 1 && ty_of(opnd(ii, 0)) == TY_I32 {
+        let p = cget(C_NCM)
+        is_(I_CML, p, ii)
+        cset(C_NCM, p + 1)
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  if cget(C_NSX) == 0 {
+    return 0
+  }
+  # the loop headers fed by a phi that adds to an i64 (terms, keep, scalar), and their vector loops
+  bi = b0
+  while bi < b0 + nbk {
+    var j = 0
+    while j < run_n(bi) && op_of(run_at(bi, j)) == O_PHI {
+      let p = run_at(bi, j)
+      if ty_of(p) == TY_I64 {
+        var k = 0
+        while k < nops_of(p) {
+          let i = opnd(p, k)
+          if (op_of(i) == O_ADD || op_of(i) == O_SUB) && ty_of(i) == TY_I64 {
+            var kk = 0
+            var lim = 1
+            if op_of(i) == O_ADD {
+              lim = 2
+            }
+            while kk < lim {
+              if opnd(i, kk) == p {
+                let t = cget(C_NTERM)
+                is_(I_TMT, t, opnd(i, 1 - kk))
+                bs(B_THH, t, bi)
+                cset(C_NTERM, t + 1)
+              }
+              kk = kk + 1
+            }
+          }
+          k = k + 1
+        }
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  var q = 0
+  while q < cget(C_NTERM) {
+    let t = ig(I_TMT, q)
+    let h = bg(B_THH, q)
+    let lt = lane_term(t, 6, h)
+    if lt > 0 {
+      let kp = cget(C_NKEEP)
+      is_(I_KPT, kp, t)
+      bs(B_KPH, kp, h)
+      cset(C_NKEEP, kp + 1)
+    } else if lt < 0 && (op_of(t) == O_SEXT || op_of(t) == 61) {
+      let sc = cget(C_NSCL)
+      bs(B_SCL, sc, h)
+      cset(C_NSCL, sc + 1)
+    }
+    q = q + 1
+  }
+  var kq = 0
+  while kq < cget(C_NKEEP) {
+    let t = ig(I_KPT, kq)
+    let h = bg(B_KPH, kq)
+    if contains_block(h) == 0 && vector_loop(h) == 1 {
+      erase_sext(t)
+    }
+    kq = kq + 1
+  }
+  if cget(C_NSX) == 0 {
+    return 0
+  }
+  build_uses_done()
+  # repl: the sign extensions the pass replaces by their i64 twin (narrow_accumulator fails for them)
+  var s = 0
+  while s < cget(C_NSX) {
+    let sx = ig(I_SXL, s)
+    if narrow_accumulator(opnd(sx, 0), 6) == 0 {
+      let w = wide(fi, opnd(sx, 0))
+      let rp = cget(C_NRS)
+      is_(I_RSL, rp, sx)
+      is_(I_RWL, rp, w)
+      cset(C_NRS, rp + 1)
+    }
+    s = s + 1
+  }
+  widen_cmps(fi)
+  return 0
+}
+
+# the rest of run() after the replacements: the compares, the pending ones, the stays-narrow marks, the truncs, the
+# rebuilt blocks, the operands and the rebases
+fn widen_cmps(fi: i64) -> i64 {
+  var ci = 0
+  while ci < cget(C_NCM) {
+    let c = ig(I_CML, ci)
+    let a = opnd(c, 0)
+    let b = opnd(c, 1)
+    var xi = 0
+    while xi < 2 {
+      var x = a
+      var o = b
+      if xi == 1 {
+        x = b
+        o = a
+      }
+      if has_twin(x) == 0 && has_twin(o) == 0 && (op_of(x) == O_ADD || op_of(x) == O_SUB) && widenable(x) == 1 {
+        if is_c(opnd(x, 1)) == 1 && has_twin(opnd(x, 0)) == 1 && op_of(memo_of(opnd(x, 0))) == O_PHI {
+          if on_product_recurrence(x, 8) == 0 {
+            let h = blk_of(opnd(x, 0))
+            var fire = ok_x(o)
+            if fire == 0 {
+              fire = invariant_arith(o, h, 3)
+            }
+            if fire == 1 {
+              wide(fi, x)
+            }
+          }
+        }
+      }
+      xi = xi + 1
+    }
+    ci = ci + 1
+  }
+  return widen_cmps2(fi)
+}
+
+# the second half of the compare loop and the rest
+fn widen_cmps2(fi: i64) -> i64 {
+  var pending = 0
+  var ci = 0
+  cset(C_NNR, 0)
+  while ci < cget(C_NCM) {
+    let c = ig(I_CML, ci)
+    let a = opnd(c, 0)
+    let b = opnd(c, 1)
+    if has_twin(a) == 1 || has_twin(b) == 1 {
+      if ok_x(a) == 1 && ok_x(b) == 1 {
+        let wa = wide(fi, a)
+        let wb = wide(fi, b)
+        reserve_ops(c, 2)
+        put_op(c, 0, wa, 0 - 1)
+        put_op(c, 1, wb, 0 - 1)
+      } else {
+        var bound = a
+        var other = b
+        if ok_x(a) == 1 {
+          bound = b
+          other = a
+        }
+        let h = twin_header(other, 4)
+        if h >= 0 {
+          if invariant_arith_ok(bound, h) == 1 {
+            let wa = wide(fi, a)
+            let wb = wide(fi, b)
+            reserve_ops(c, 2)
+            put_op(c, 0, wa, 0 - 1)
+            put_op(c, 1, wb, 0 - 1)
+          } else if before_loop(bound, h) == 1 {
+            let p = cget(C_NPC)
+            is_(I_PCL, p, c)
+            bs(B_PHH, p, h)
+            cset(C_NPC, p + 1)
+            pending = 1
+          } else {
+            let nr = cget(C_NNR)
+            bs(B_NRL, nr, h)
+            cset(C_NNR, nr + 1)
+          }
+        }
+      }
+    }
+    ci = ci + 1
+  }
+  var pi = 0
+  while pi < cget(C_NPC) {
+    let c = ig(I_PCL, pi)
+    let h = bg(B_PHH, pi)
+    if contains_narrow(h) == 0 {
+      let wa = wide(fi, opnd(c, 0))
+      let wb = wide(fi, opnd(c, 1))
+      reserve_ops(c, 2)
+      put_op(c, 0, wa, 0 - 1)
+      put_op(c, 1, wb, 0 - 1)
+    }
+    pi = pi + 1
+  }
+  return finish_fn(fi)
+}
+
+fn invariant_arith_ok(bound: i64, h: i64) -> i64 {
+  return invariant_arith(bound, h, 3)
+}
+
+# the rest: stays-narrow marks, truncations, the rebuilt blocks, the operand map, the rebases, the arena runs
+fn finish_fn(fi: i64) -> i64 {
+  # stays_narrow: the operands of the i32 compares that have a twin, and what they depend on
+  var k = 0
+  let nr0 = 0
+  var bi = bb()
+  while bi < be() {
+    var j = 0
+    while j < run_n(bi) {
+      let ii = run_at(bi, j)
+      if int_cmp(op_of(ii)) == 1 && ty_of(opnd(ii, 0)) == TY_I32 {
+        var q = 0
+        while q < nops_of(ii) {
+          let o = opnd(ii, q)
+          if has_twin(o) == 1 && vg(V_STX, id_of(o)) == 0 {
+            vs(V_STX, id_of(o), 1)
+            is_(I_WK, cget(C_NWK), o)
+            cinc(C_NWK)
+          }
+          q = q + 1
+        }
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  while cget(C_NWK) > 0 {
+    cset(C_NWK, cget(C_NWK) - 1)
+    let v = ig(I_WK, cget(C_NWK))
+    var q = 0
+    while q < nops_of(v) {
+      let o = opnd(v, q)
+      if has_twin(o) == 1 && is_c(o) == 0 && vg(V_STX, id_of(o)) == 0 {
+        vs(V_STX, id_of(o), 1)
+        is_(I_WK, cget(C_NWK), o)
+        cinc(C_NWK)
+      }
+      q = q + 1
+    }
+  }
+  # the truncations: for each twinned value that is used outside the twins
+  var rq = 0
+  while rq < cget(C_NRS) {
+    vs(V_RP, id_of(ig(I_RSL, rq)), 1)
+    rq = rq + 1
+  }
+  var tq = 0
+  while tq < cget(C_NTW) {
+    let v = ig(I_TWL, tq)
+    tq = tq + 1
+    if vg(V_STX, id_of(v)) == 1 {
+      continue
+    }
+    if op_of(v) != O_PHI && all_replaced_or_twin(v) == 1 {
+      continue
+    }
+    let t = mk_inst(fi, O_TRUNC, TY_I32, 0 - 1)
+    reserve_ops(t, 1)
+    put_op(t, 0, memo_of(v), 0 - 1)
+    place(v, t)
+    let p = cget(C_NTR)
+    is_(I_TVL, p, v)
+    is_(I_TTL, p, t)
+    cset(C_NTR, p + 1)
+  }
+  k = 0
+  while k < 1 {
+    k = k + 1
+  }
+  return finish2(fi, nr0)
+}
+
+# every user of v is a twin or a replaced sign extension (all_users of widen.cpp)
+fn all_replaced_or_twin(v: i64) -> i64 {
+  var k = 0
+  let n = use_n(id_of(v))
+  while k < n {
+    let u = use_at(id_of(v), k)
+    if has_twin(u) == 0 && !(id_of(u) >= 0 && vg(V_RP, id_of(u)) == 1) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# the block sequences and the operand map
+fn finish2(fi: i64, nr0: i64) -> i64 {
+  # the to map: each replaced sign extension and each truncated value maps to its new value
+  var rq = 0
+  while rq < cget(C_NRS) {
+    vs(V_TM, id_of(ig(I_RSL, rq)), ig(I_RWL, rq))
+    rq = rq + 1
+  }
+  var tq = 0
+  while tq < cget(C_NTR) {
+    vs(V_TM, id_of(ig(I_TVL, tq)), ig(I_TTL, tq))
+    tq = tq + 1
+  }
+  # the new sequence of each block: its instructions with the placed ones after their anchors (edit_insts of widen.cpp)
+  cset(C_SQP, 0)
+  var bi = bb()
+  while bi < be() {
+    bs(B_SQS, bi, cget(C_SQP))
+    bs(B_SQL, bi, 0)
+    cset(C_NAFP, 0)
+    var j = 0
+    while j < run_n(bi) {
+      let ii = run_at(bi, j)
+      if op_of(ii) == O_PHI {
+        push_seq(bi, ii)
+        var p = after_head(ii)
+        while p >= 0 {
+          let n = ig(I_APII, p)
+          if op_of(n) == O_PHI {
+            push_seq(bi, n)
+          } else {
+            let at = cget(C_NAFP)
+            is_(I_AFP, at, n)
+            cinc(C_NAFP)
+          }
+          p = ig(I_APNX, p)
+        }
+      } else {
+        flush_afp(bi)
+        push_seq(bi, ii)
+        var p = after_head(ii)
+        while p >= 0 {
+          push_seq(bi, ig(I_APII, p))
+          p = ig(I_APNX, p)
+        }
+      }
+      j = j + 1
+    }
+    flush_afp(bi)
+    bi = bi + 1
+  }
+  # the operands of the uses of each replaced value and each truncated value, and of the placed instructions
+  var rq2 = 0
+  while rq2 < cget(C_NRS) {
+    map_uses(ig(I_RSL, rq2))
+    rq2 = rq2 + 1
+  }
+  var tq2 = 0
+  while tq2 < cget(C_NTR) {
+    map_uses(ig(I_TVL, tq2))
+    tq2 = tq2 + 1
+  }
+  var pq = 0
+  while pq < cget(C_NPOOL) {
+    map_ops(ig(I_APII, pq))
+    pq = pq + 1
+  }
+  # the rebases of the compares whose first operand is now i64
+  var cq = 0
+  while cq < cget(C_NCM) {
+    let c = ig(I_CML, cq)
+    if ty_of(opnd(c, 0)) == TY_I64 {
+      rebase(fi, c)
+    }
+    cq = cq + 1
+  }
+  relayout(fi)
+  return 1
+}
+
+fn push_seq(bi: i64, ii: i64) -> i64 {
+  let at = cget(C_SQP)
+  if at < 0 || at >= NINST {
+    ir::fail(4)
+  }
+  is_(I_SQI, at, ii)
+  cset(C_SQP, at + 1)
+  bs(B_SQL, bi, bg(B_SQL, bi) + 1)
+  return 0
+}
+
+fn flush_afp(bi: i64) -> i64 {
+  var k = 0
+  while k < cget(C_NAFP) {
+    push_seq(bi, ig(I_AFP, k))
+    k = k + 1
+  }
+  cset(C_NAFP, 0)
+  return 0
+}
+
+# the operands of the uses (stale: the uses of the function before the pass) of value v are mapped to the new values
+fn map_uses(v: i64) -> i64 {
+  var k = 0
+  let n = use_n(id_of(v))
+  while k < n {
+    map_ops(use_at(id_of(v), k))
+    k = k + 1
+  }
+  return 0
+}
+
+# map_operands with to_of: each operand that names a replaced or truncated value names its new value
+fn map_ops(u: i64) -> i64 {
+  if valid_i(u) == 0 {
+    return 0
+  }
+  var k = 0
+  while k < nops_of(u) {
+    let oi = oi_of(u, k)
+    if ir::op_get(oi, ir::OP_KIND) == K_REF {
+      let val = ir::op_get(oi, ir::OP_VAL)
+      if 0 <= val && val < cget(C_N0) {
+        let nw = vg(V_TM, val)
+        if nw >= 0 {
+          ir::op_set(oi, ir::OP_VAL, id_of(nw))
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the sequences become the runs of the blocks (a new run at the end of the instruction arena for each block)
+fn relayout(fi: i64) -> i64 {
+  var bi = bb()
+  while bi < be() {
+    let n = seq_len(bi)
+    let start = ir::gl_get(ir::G_NINST)
+    if start < 0 || start + n > NINST {
+      ir::fail(4)
+    }
+    var k = 0
+    while k < n {
+      let src = seq_at(bi, k)
+      let dst = start + k
+      var f = 0
+      while f < 32 {
+        ir::inst_set(dst, f, ir::inst_get(src, f))
+        f = f + 1
+      }
+      ir::inst_set(dst, ir::IN_POS, k)
+      ir::inst_set(dst, ir::IN_BLK, bi)
+      k = k + 1
+    }
+    ir::gl_set(ir::G_NINST, start + n)
+    ir::blk_set(bi, ir::BK_INST_BEGIN, start)
+    ir::blk_set(bi, ir::BK_NINSTS, n)
+    bi = bi + 1
+  }
+  return fi * 0
+}
+
+# erase(sexts, t): remove every entry t from the sign-extension list
+fn erase_sext(t: i64) -> i64 {
+  var r = 0
+  var w = 0
+  let n = cget(C_NSX)
+  while r < n {
+    let x = ig(I_SXL, r)
+    if x != t {
+      is_(I_SXL, w, x)
+      w = w + 1
+    }
+    r = r + 1
+  }
+  cset(C_NSX, w)
+  return 0
+}
+
+# contains(scalar, h)
+fn contains_block(h: i64) -> i64 {
+  var k = 0
+  while k < cget(C_NSCL) {
+    if bg(B_SCL, k) == h {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# contains(narrow, h)
+fn contains_narrow(h: i64) -> i64 {
+  var k = 0
+  while k < cget(C_NNR) {
+    if bg(B_NRL, k) == h {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn build_uses_done() -> i64 {
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    widen_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
