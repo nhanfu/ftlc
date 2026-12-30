@@ -10,6 +10,10 @@
 # the text of the token, LINE and COLUMN are 1 based and COLUMN counts bytes, and VALUE is "-" for a kind without a
 # value. The same lines come from ref/dump.cpp, the reference, which is FTLC's own lexer run on the same text.
 #
+# The splices (backslash-newline, with the blanks FTLC allows before the newline) are removed by a filter in front of
+# the lexer (filt_fill): FTLC's rewrite of a group of splices, or the local skipping of the others, as lexer.cpp and
+# lexer_raw.cpp do it. The lines and columns follow the marks the filter leaves (count_lines).
+#
 # This file is built up in stages. Stage 1 covers white space, comments, identifiers, keywords and punctuators, stage 2
 # the integer and character literals. What a later stage covers (floats, strings) ends the program with status 3.
 #
@@ -23,17 +27,29 @@ use zig.big_int as bigint { BigInt }
 use zig.bytes as bytes { Bytes }
 
 # the window of the text read from stdin: the bytes from offset G_BASE on, up to G_N (absolute offsets)
-arena inp: u8 slot 0 len 8388608
+arena inp: u8 slot 0 len 16777216
 # the output, flushed to stdout when nearly full
 arena outb: u8 slot 1 len 1048576
 # the start and the length of each kind name in data group names
 arena nmat: i64 slot 2 len 128
 arena nmlen: i64 slot 3 len 128
 # global state, see the G_ constants
-arena gl: i64 slot 4 len 64
+arena gl: i64 slot 4 len 96
+# the marks of the window, parallel to inp (see filt_step): the low 7 bits count the lines that a local splice adds
+# before the byte, bit 128 is set in a byte of a group of splices
+arena mkw: u8 slot 5 len 16777216
+# the raw bytes read from stdin, the bytes held back as a possible splice, the staged bytes of a group of splices
+arena rawb: u8 slot 6 len 65536
+arena hold: u8 slot 7 len 4096
+arena grp: u8 slot 8 len 1048576
+# the splices of the group being staged: four numbers each (the offset in grp, the sp and join flags, the
+# byte before the backslash, the blanks), see splice_done
+arena spl: i64 slot 9 len 20480
+arena allraw: u8 slot 10 len 4194304
+arena rdelim: u8 slot 11 len 16
 
 # the window holds WIN bytes; a token or comment is refilled to at least LOOK bytes ahead before it is scanned
-const WIN = 8388608
+const WIN = 16777216
 const LOOK = 4194304
 const OUTMAX = 1048576
 const FLUSH_AT = 1000000
@@ -143,26 +159,632 @@ fn refill(p: i64) -> i64 {
     fail(4)
   }
   var i = 0
-  while i < keep {
+  while i <= keep {
     let s = from + i
     if 0 <= s && s < WIN && 0 <= i && i < WIN {
       inp[i] = inp[s]
+      mkw[i] = mkw[s]
     }
     i += 1
   }
   gl[G_BASE] = p
   gl[G_N] = p + keep
-  while gl[G_EOF] == 0 && gl[G_N] - gl[G_BASE] <= WIN - 65536 {
-    let filled = gl[G_N] - gl[G_BASE]
-    if 0 <= filled && filled <= WIN - 65536 {
-      let got = sys_read(0, inp, filled, 65536)
-      if got <= 0 {
-        gl[G_EOF] = 1
+  filt_fill()
+  return 0
+}
+
+# ---- splices. The input goes through a filter before the lexer sees it. It removes the backslash-newline splices as
+# FTLC does: a line group (the lines linked by splices) that has a splice which is not a plain backslash-newline, or
+# which joins the characters on its two sides (splice_joins of FTLC's lexer.cpp), is written as FTLC's splice_text
+# writes it: the spliced text, then the blanks and the newlines of the splices, before the newline that ends the group.
+# Every other splice is removed where it stands and marks the next byte, so that the line counter adds a line there
+# (mkw, see count_lines). A byte in a group of splices has bit 128 in mkw: a raw string over it is not covered.
+# A splice is held back until the byte after it is read: a backslash, blanks and an optional carriage return stay in
+# hold until the newline (a splice) or until another byte (not a splice, written as it is).
+const FILL_AT = 13631488
+const GRP_MAX = 1048576
+const HOLD_MAX = 4096
+const SPL_MAX = 4096
+const MK_TAINT = 128
+const SPL_LEN = 20480
+
+const G_MPOS = 44
+const G_RPOS = 45
+const G_RN = 46
+const G_RAWEOF = 47
+const G_STATE = 48
+const G_HN = 49
+const G_HA = 50
+const G_PREV = 51
+const G_GOPEN = 52
+const G_GN = 53
+const G_NREC = 54
+const G_NUNRES = 55
+const G_GRAW = 56
+const G_PREVC = 57
+const G_GTOT = 58
+const G_CTX = 59
+const G_ESC = 60
+const G_TPREV = 61
+const G_HCTX = 62
+const G_MAINSEEN = 63
+const G_DRY = 64
+const G_MEM = 65
+const G_FILE = 66
+const G_APOS = 67
+const G_AR_N = 68
+const G_AR_EOF = 69
+const G_RSUB = 70
+const G_RDLN = 71
+const G_RMS = 72
+const ARMAX = 4194304
+
+# the raw input: the first ARMAX bytes are kept in allraw. An input that ends within them is read twice (see main):
+# the first pass finds whether a splice in a token context joins or blanks (G_FILE, FTLC's needs_splice), and the
+# second pass uses it for every group. A longer input is read once: a group uses the triggers seen before it.
+# The first bytes are read from allraw; the rest from stdin, through rawb.
+fn load_raw() -> i64 {
+  var n = 0
+  var eof = 0
+  gl[G_RPOS] = 0
+  gl[G_RN] = 0
+  while eof == 0 && n < ARMAX {
+    let got = sys_read(0, rawb, 0, 65536)
+    if got <= 0 {
+      eof = 1
+      gl[G_RAWEOF] = 1
+    } else {
+      gl[G_RN] = got
+      gl[G_RPOS] = 0
+      while gl[G_RPOS] < got && n < ARMAX {
+        let rp = gl[G_RPOS]
+        if 0 <= rp && rp < 65536 && 0 <= n && n < ARMAX {
+          allraw[n] = rawb[rp]
+        } else {
+          fail(4)
+        }
+        gl[G_RPOS] = rp + 1
+        n += 1
+      }
+    }
+  }
+  gl[G_AR_N] = n
+  gl[G_AR_EOF] = eof
+  return 0
+}
+
+# the next byte of the input, or -1 at its end
+fn raw_byte() -> i64 {
+  let ap = gl[G_APOS]
+  if ap < gl[G_AR_N] {
+    gl[G_APOS] = ap + 1
+    if 0 <= ap && ap < ARMAX {
+      return i64(allraw[ap])
+    }
+    fail(4)
+  }
+  if gl[G_AR_EOF] == 1 {
+    return -1
+  }
+  if gl[G_RPOS] >= gl[G_RN] {
+    if gl[G_RAWEOF] == 1 {
+      return -1
+    }
+    let got = sys_read(0, rawb, 0, 65536)
+    if got <= 0 {
+      gl[G_RAWEOF] = 1
+      return -1
+    }
+    gl[G_RN] = got
+    gl[G_RPOS] = 0
+  }
+  let rp = gl[G_RPOS]
+  gl[G_RPOS] = rp + 1
+  if 0 <= rp && rp < 65536 {
+    return i64(rawb[rp])
+  }
+  fail(4)
+  return 0
+}
+
+# the filter starts over (the input is read again from the start)
+fn filt_reset() -> i64 {
+  gl[G_APOS] = 0
+  gl[G_EOF] = 0
+  gl[G_STATE] = 0
+  gl[G_HN] = 0
+  gl[G_HA] = 0
+  gl[G_HCTX] = 0
+  gl[G_PREV] = 0
+  gl[G_GOPEN] = 0
+  gl[G_GN] = 0
+  gl[G_NREC] = 0
+  gl[G_NUNRES] = 0
+  gl[G_GRAW] = 0
+  gl[G_PREVC] = 0
+  gl[G_GTOT] = 0
+  gl[G_CTX] = 0
+  gl[G_ESC] = 0
+  gl[G_TPREV] = 0
+  gl[G_MAINSEEN] = 0
+  return 0
+}
+
+# is c a letter, a digit or another character of an identifier (FTLC's word test)
+fn word_c(c: i64) -> i64 {
+  if is_letter(c) == 1 || is_digit(c) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# is c one of FTLC's punctuator characters for splice_joins
+fn punct_c(c: i64) -> i64 {
+  if c == 43 || c == 45 || c == 42 || c == 47 || c == 37 || c == 94 || c == 38 || c == 124 || c == 60 || c == 62 {
+    return 1
+  }
+  if c == 61 || c == 33 || c == 58 || c == 35 || c == 46 {
+    return 1
+  }
+  return 0
+}
+
+# does a splice between the bytes a (before its backslash) and b (after it) join token characters (FTLC's splice_joins)
+fn join_ok(a: i64, b: i64) -> i64 {
+  if a == 0 || b == 0 {
+    return 0
+  }
+  if a == 92 {
+    return 1
+  }
+  if a == 34 || a == 39 {
+    return word_c(b)
+  }
+  if word_c(a) == 1 || a == 46 {
+    if word_c(b) == 1 {
+      return 1
+    }
+    if b == 46 || b == 40 || b == 34 || b == 39 || b == 43 || b == 45 {
+      return 1
+    }
+    return 0
+  }
+  if punct_c(a) == 1 && punct_c(b) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# write the byte c at the end of the window (nothing in the first pass, which only finds G_FILE)
+fn put_win(c: i64) -> i64 {
+  if gl[G_DRY] == 1 {
+    return 0
+  }
+  let k = gl[G_N] - gl[G_BASE]
+  if 0 <= k && k < WIN {
+    inp[k] = u8(c & 255)
+    mkw[k] = u8(0)
+    gl[G_N] = gl[G_N] + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+# the mark of the byte at the absolute offset i (0 outside the window)
+fn mark_at(i: i64) -> i64 {
+  let k = i - gl[G_BASE]
+  if 0 <= k && k < WIN && i <= gl[G_N] {
+    return i64(mkw[k])
+  }
+  return 0
+}
+
+# the staged bytes of a group of splices, the held bytes and the splice records: checked accesses
+fn grp_put(g: i64, c: i64) -> i64 {
+  if 0 <= g && g < GRP_MAX {
+    grp[g] = u8(c & 255)
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn grp_get(g: i64) -> i64 {
+  if 0 <= g && g < GRP_MAX {
+    return i64(grp[g])
+  }
+  fail(3)
+  return 0
+}
+
+fn hold_put(i: i64, c: i64) -> i64 {
+  if 0 <= i && i < HOLD_MAX {
+    hold[i] = u8(c & 255)
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn hold_get(i: i64) -> i64 {
+  if 0 <= i && i < HOLD_MAX {
+    return i64(hold[i])
+  }
+  fail(3)
+  return 0
+}
+
+fn spl_get(x: i64) -> i64 {
+  if 0 <= x && x < SPL_LEN {
+    return spl[x]
+  }
+  fail(3)
+  return 0
+}
+
+fn spl_set(x: i64, v: i64) -> i64 {
+  if 0 <= x && x < SPL_LEN {
+    spl[x] = v
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+# the lexical context of the content so far (G_CTX): 0 code, 1 a string, 2 a character literal, 3 a line comment,
+# 4 a block comment, 5 a raw string (its end is approximated by )" ). A splice in a literal or a comment is local
+# unless a splice of a token context triggers the rewrite (FTLC's needs_splice, which a literal does not set)
+fn track(c: i64) -> i64 {
+  let ctx = gl[G_CTX]
+  let prev = gl[G_TPREV]
+  if ctx == 0 {
+    if c == 34 {
+      if prev == 82 {
+        gl[G_CTX] = 5
+        gl[G_RSUB] = 1
+        gl[G_RDLN] = 0
+        gl[G_RMS] = -1
       } else {
-        gl[G_N] = gl[G_N] + got
+        gl[G_CTX] = 1
+      }
+    } else if c == 39 {
+      if is_digit(prev) == 0 {
+        gl[G_CTX] = 2
+      }
+    } else if c == 47 && prev == 47 {
+      gl[G_CTX] = 3
+    } else if c == 42 && prev == 47 {
+      gl[G_CTX] = 4
+      gl[G_TPREV] = 0
+      return 0
+    }
+  } else if ctx == 1 || ctx == 2 {
+    if gl[G_ESC] == 1 {
+      gl[G_ESC] = 0
+    } else if c == 92 {
+      gl[G_ESC] = 1
+    } else if c == 10 || (ctx == 1 && c == 34) || (ctx == 2 && c == 39) {
+      gl[G_CTX] = 0
+    }
+  } else if ctx == 3 {
+    if c == 10 {
+      gl[G_CTX] = 0
+    }
+  } else if ctx == 4 {
+    if c == 47 && prev == 42 {
+      gl[G_CTX] = 0
+    }
+  } else {
+    raw_track(c)
+  }
+  gl[G_TPREV] = c
+  return 0
+}
+
+# a raw string (G_CTX 5): its delimiter (up to 16 bytes in rdelim, read until the ( ) and its body, which ends at
+# )delimiter" (G_RMS counts the bytes of the delimiter matched after a ) so far, -1 for none)
+fn rdl_put(i: i64, c: i64) -> i64 {
+  if 0 <= i && i < 16 {
+    rdelim[i] = u8(c & 255)
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn rdl_get(i: i64) -> i64 {
+  if 0 <= i && i < 16 {
+    return i64(rdelim[i])
+  }
+  fail(3)
+  return 0
+}
+
+fn raw_track(c: i64) -> i64 {
+  if gl[G_RSUB] == 1 {
+    let n = gl[G_RDLN]
+    if c == 40 {
+      gl[G_RSUB] = 2
+      gl[G_RMS] = -1
+    } else {
+      if c == 32 || c == 41 || c == 92 || c == 9 || c == 10 || n >= 16 {
+        fail(3)
+      }
+      rdl_put(n, c)
+      gl[G_RDLN] = n + 1
+    }
+    return 0
+  }
+  let st = gl[G_RMS]
+  let n = gl[G_RDLN]
+  if st == -1 {
+    if c == 41 {
+      gl[G_RMS] = 0
+    }
+  } else if st < n {
+    if rdl_get(st) == c {
+      gl[G_RMS] = st + 1
+    } else if c == 41 {
+      gl[G_RMS] = 0
+    } else {
+      gl[G_RMS] = -1
+    }
+  } else {
+    if c == 34 {
+      gl[G_CTX] = 0
+    } else if c == 41 {
+      gl[G_RMS] = 0
+    } else {
+      gl[G_RMS] = -1
+    }
+  }
+  return 0
+}
+
+# a content byte c (not held back): it is written to the window, or staged while a group of splices is open
+fn emit_content(c: i64) -> i64 {
+  track(c)
+  let nu = gl[G_NUNRES]
+  if 0 < nu {
+    let nr = gl[G_NREC]
+    var j = nr - nu
+    while j < nr {
+      if join_ok(spl_get(5 * j + 2), c) == 1 {
+        spl_set(5 * j + 1, 1)
+      }
+      j += 1
+    }
+    gl[G_NUNRES] = 0
+  }
+  if gl[G_GOPEN] == 1 {
+    let g = gl[G_GN]
+    grp_put(g, c)
+    gl[G_GN] = g + 1
+    if c == 34 && gl[G_PREVC] == 82 {
+      gl[G_GRAW] = 1
+    }
+    gl[G_PREVC] = c
+    if c == 10 {
+      finish_group(1)
+    }
+  } else {
+    put_win(c)
+    gl[G_PREVC] = c
+  }
+  return 0
+}
+
+# the held bytes (a backslash, blanks, maybe a carriage return) are not a splice: they are content
+fn release_hold() -> i64 {
+  let hn = gl[G_HN]
+  var i = 0
+  gl[G_HN] = 0
+  gl[G_STATE] = 0
+  while i < hn {
+    emit_content(hold_get(i))
+    i += 1
+  }
+  return 0
+}
+
+# a backslash is held back; the byte before it is in G_PREV, its context in G_CTX
+fn start_hold() -> i64 {
+  gl[G_HN] = 0
+  gl[G_HA] = gl[G_PREV]
+  gl[G_HCTX] = gl[G_CTX]
+  gl[G_STATE] = 1
+  hold_put(0, 92)
+  gl[G_HN] = 1
+  return 0
+}
+
+fn hold_add(c: i64) -> i64 {
+  let hn = gl[G_HN]
+  hold_put(hn, c)
+  gl[G_HN] = hn + 1
+  return 0
+}
+
+# a splice whose held bytes are hold[0..hn) and a newline: it is recorded in the group that is opened. A blank
+# splice in a plain string or character literal is not covered (FTLC reports an error there).
+fn splice_done(hn: i64) -> i64 {
+  let total = hn + 1
+  var sp = 0
+  if 2 < total && !(total == 3 && hold_get(1) == 13) {
+    sp = 1
+  }
+  var main = 0
+  if gl[G_HCTX] == 0 {
+    main = 1
+  }
+  if sp == 1 && main == 0 && gl[G_HCTX] != 3 && gl[G_HCTX] != 4 {
+    fail(3)
+  }
+  if gl[G_GOPEN] == 0 {
+    gl[G_GOPEN] = 1
+    gl[G_GN] = 0
+    gl[G_NREC] = 0
+    gl[G_NUNRES] = 0
+    gl[G_GRAW] = 0
+    gl[G_GTOT] = 0
+  }
+  let nr = gl[G_NREC]
+  if SPL_MAX <= nr {
+    fail(3)
+  }
+  gl[G_GTOT] = gl[G_GTOT] + total
+  if GRP_MAX <= gl[G_GTOT] {
+    fail(3)
+  }
+  spl_set(5 * nr, gl[G_GN])
+  spl_set(5 * nr + 1, sp)
+  spl_set(5 * nr + 2, gl[G_HA])
+  spl_set(5 * nr + 3, total - 1)
+  spl_set(5 * nr + 4, main)
+  gl[G_NREC] = nr + 1
+  gl[G_NUNRES] = gl[G_NUNRES] + 1
+  return 0
+}
+
+# the group of splices ends. A group with a splice that triggers the rewrite (sp or join) is written as FTLC writes
+# it (its content, then the blanks and the newlines of the splices, before the newline that ends the group) when the
+# rewrite is on: G_FILE for an input read twice, else a token-context splice seen so far. The other groups keep their
+# content and mark the byte after each splice. endnl is 1 when the group ends in a newline (the last staged byte).
+fn finish_group(endnl: i64) -> i64 {
+  let body = gl[G_GN] - endnl
+  let nr = gl[G_NREC]
+  var trig = 0
+  var mainsp = 0
+  var tot = 0
+  var j = 0
+  while j < nr {
+    if spl_get(5 * j + 1) == 1 {
+      trig = 1
+      if spl_get(5 * j + 4) == 1 {
+        mainsp = 1
+      }
+    }
+    tot = tot + spl_get(5 * j + 3)
+    j += 1
+  }
+  if mainsp == 1 {
+    gl[G_MAINSEEN] = 1
+  }
+  var on = gl[G_MAINSEEN]
+  if gl[G_MEM] == 1 {
+    on = gl[G_FILE]
+  }
+  var proc = 0
+  if trig == 1 && on == 1 {
+    proc = 1
+  }
+  if proc == 1 && gl[G_GRAW] == 1 {
+    fail(3)
+  }
+  if gl[G_DRY] == 0 {
+    let base0 = gl[G_N] - gl[G_BASE]
+    var i = 0
+    while i < body {
+      put_win(grp_get(i))
+      i += 1
+    }
+    if proc == 1 {
+      var b = 0
+      while b < tot {
+        put_win(32)
+        b += 1
+      }
+      var l = 0
+      while l < nr {
+        put_win(10)
+        l += 1
+      }
+    }
+    if endnl == 1 {
+      put_win(10)
+    }
+    j = 0
+    while j < nr {
+      let k = base0 + spl_get(5 * j)
+      if 0 <= k && k < WIN {
+        let v = i64(mkw[k])
+        if proc == 1 {
+          if (v & MK_TAINT) == 0 {
+            mkw[k] = u8((v + MK_TAINT) & 255)
+          }
+        } else {
+          if (v & 127) >= 127 {
+            fail(3)
+          }
+          mkw[k] = u8((v + 1) & 255)
+        }
+      } else {
+        fail(3)
+      }
+      j += 1
+    }
+  }
+  gl[G_GOPEN] = 0
+  gl[G_GN] = 0
+  gl[G_NREC] = 0
+  gl[G_NUNRES] = 0
+  gl[G_GRAW] = 0
+  gl[G_GTOT] = 0
+  return 0
+}
+
+# one byte of the input through the splice state machine (state 0 none held, 1 a backslash and blanks held, 2 the
+# same ending in a carriage return)
+fn filt_step(c: i64) -> i64 {
+  let st = gl[G_STATE]
+  if st == 0 {
+    if c == 92 {
+      start_hold()
+    } else {
+      emit_content(c)
+    }
+  } else if c == 10 && gl[G_HCTX] == 5 {
+    # a backslash-newline in a raw string is kept, as FTLC keeps it: the held bytes and the newline are content
+    release_hold()
+    emit_content(10)
+  } else if c == 10 {
+    let hn = gl[G_HN]
+    gl[G_HN] = 0
+    gl[G_STATE] = 0
+    splice_done(hn)
+  } else if (c == 32 || c == 9) && st == 1 {
+    hold_add(c)
+  } else if c == 13 && st == 1 {
+    hold_add(c)
+    gl[G_STATE] = 2
+  } else {
+    release_hold()
+    if c == 92 {
+      start_hold()
+    } else {
+      emit_content(c)
+    }
+  }
+  gl[G_PREV] = c
+  return 0
+}
+
+# move the filter on until the window holds FILL_AT bytes (and no group of splices is open) or the input ends. In the
+# first pass (G_DRY) the window does not grow, so the pass goes to the end of the input.
+fn filt_fill() -> i64 {
+  while gl[G_EOF] == 0 && (gl[G_N] - gl[G_BASE] <= FILL_AT || gl[G_DRY] == 1 || gl[G_GOPEN] == 1 || gl[G_STATE] != 0) {
+    let c = raw_byte()
+    if c < 0 {
+      gl[G_EOF] = 1
+      if gl[G_STATE] != 0 {
+        release_hold()
+      }
+      if gl[G_GOPEN] == 1 {
+        finish_group(0)
       }
     } else {
-      fail(4)
+      filt_step(c)
     }
   }
   return 0
@@ -1119,21 +1741,13 @@ fn scan_space(p0: i64) -> i64 {
     let c = byte_at(p)
     if p < gl[G_N] && (c == 32 || c == 9 || c == 11 || c == 12 || c == 13 || c == 10) {
       p += 1
-    } else if p < gl[G_N] && c == 92 && byte_at(p + 1) == 10 {
-      p += 2
     } else if p < gl[G_N] && c == 47 && byte_at(p + 1) == 47 {
       while p < gl[G_N] && byte_at(p) != 10 {
-        if byte_at(p) == 92 && byte_at(p + 1) == 10 {
-          fail(3)
-        }
         p += 1
       }
     } else if p < gl[G_N] && c == 47 && byte_at(p + 1) == 42 {
       p += 2
       while p < gl[G_N] && !(byte_at(p) == 42 && byte_at(p + 1) == 47) {
-        if byte_at(p) == 92 && byte_at(p + 1) == 10 {
-          fail(3)
-        }
         p += 1
       }
       p += 2
@@ -1145,15 +1759,28 @@ fn scan_space(p0: i64) -> i64 {
 }
 
 # the line counter moves over the text [from, to)
+# the marks of the bytes (see filt_fill) are counted too: a local splice adds its lines and starts a new column at the
+# byte after it. Positions below G_MPOS were counted before, so a range that overlaps them is counted once.
 fn count_lines(from: i64, to: i64) -> i64 {
   var i = from
+  if i < gl[G_MPOS] {
+    i = gl[G_MPOS]
+  }
   while i < to {
+    let bumps = mark_at(i) & 127
+    if 0 < bumps {
+      gl[G_LINE] = gl[G_LINE] + bumps
+      gl[G_LSTART] = i
+    }
     if byte_at(i) == 10 {
       gl[G_LINE] = gl[G_LINE] + 1
       gl[G_LSTART] = i + 1
       gl[G_FIRST] = 1
     }
     i += 1
+  }
+  if gl[G_MPOS] < to {
+    gl[G_MPOS] = to
   }
   return 0
 }
@@ -1710,7 +2337,7 @@ fn emit_float(line: i64, col: i64) -> i64 {
 # skip white space and comments, counting the lines; returns the offset of the next token
 fn skip(p: i64) -> i64 {
   let e = scan_space(p)
-  count_lines(p, e)
+  count_lines(p, e + 1)
   return e
 }
 
@@ -1952,6 +2579,14 @@ fn run_string(p: i64) -> i64 {
     let e = raw_end(cs)
     if e < 0 {
       fail(3)
+    }
+    # FTLC keeps a splice inside a raw string; the filter has removed it, so such a literal is not covered
+    var mi = p + 1
+    while mi <= e {
+      if mark_at(mi) != 0 {
+        fail(3)
+      }
+      mi += 1
     }
     let nx = scan_space(e + 1)
     if 0 <= str_head(nx) {
@@ -2369,8 +3004,11 @@ fn assert_call(p: i64, e: i64) -> i64 {
 # lex the whole input; returns 1 when the input is all covered by stages 1 and 2, 0 at the first token that is not
 fn run() -> i64 {
   var p = 0
+  var tst = 0
   var more = 1
   while more == 1 {
+    # the bytes of the previous token (its marks and its lines) are counted before the window moves
+    count_lines(tst, p)
     if 0 < p && byte_at(p) == 92 && byte_at(p + 1) != 117 && byte_at(p + 1) != 85 {
       fail(3)
     }
@@ -2384,6 +3022,7 @@ fn run() -> i64 {
       }
     }
     p = skip(p)
+    tst = p
     if gl[G_EOF] == 0 {
       if gl[G_N] <= p {
         fail(3)
@@ -2471,6 +3110,34 @@ entry fn main() -> i64 {
   gl[G_OUT] = 0
   gl[G_BASE] = 0
   gl[G_EOF] = 0
+  gl[G_MPOS] = 0
+  gl[G_RPOS] = 0
+  gl[G_RN] = 0
+  gl[G_RAWEOF] = 0
+  gl[G_STATE] = 0
+  gl[G_HN] = 0
+  gl[G_HA] = 0
+  gl[G_PREV] = 0
+  gl[G_GOPEN] = 0
+  gl[G_GN] = 0
+  gl[G_NREC] = 0
+  gl[G_NUNRES] = 0
+  gl[G_GRAW] = 0
+  gl[G_PREVC] = 0
+  gl[G_GTOT] = 0
+  gl[G_DRY] = 0
+  gl[G_MEM] = 0
+  gl[G_FILE] = 0
+  filt_reset()
+  load_raw()
+  if gl[G_AR_EOF] == 1 {
+    gl[G_MEM] = 1
+    gl[G_DRY] = 1
+    filt_fill()
+    gl[G_FILE] = gl[G_MAINSEEN]
+    gl[G_DRY] = 0
+    filt_reset()
+  }
   refill(0)
   let ok = run()
   flush()
