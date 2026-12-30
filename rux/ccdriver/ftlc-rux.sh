@@ -140,6 +140,7 @@ ccir-jumpthread
 ccfn-fold_loop_bound_compares
 ccfn-fold_ranged_checks
 ccfn-eliminate_dead_stores
+ccfn-fold_dominated_branches
 ccfn-combine_byte_loads
 ccfn-reassociate_by_height
 ccfn-split_combined_stores
