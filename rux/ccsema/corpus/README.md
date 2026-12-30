@@ -12,6 +12,7 @@ input as `NN_name.ir`. Files are ordered simplest first within each folder.
 - `task9_functions/`: prototypes, function parameters, function pointers and variadic calls (Task 9).
 - `task10_enum_typedef/`: enums, `typedef`, `const` and `volatile` (Task 10).
 - `task11_floats/`: `float` and `double`, arithmetic and conversions (Task 11).
+- `task_init/`: local and global initializer lists for arrays and structs, strings, designators and partial initializers.
 
 Every input defines a helper `f` that `main` calls. Lowering only prints functions reachable from `main`, so a
 function that `main` does not call would be missing from the expected output.
