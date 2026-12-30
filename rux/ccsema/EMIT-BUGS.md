@@ -38,6 +38,25 @@ int main(void) { const int x = 10; int a[x]; return (int)sizeof(a); }
 ```
 
 Rux's `lower` exits 0 with an `Alloca #40` and `Ret 40`; `meta` exits 3.
+The same metadata parser failure happens for a file-scope const bound and for
+constant expressions built from a const variable, although `lower` accepts
+them:
+
+```c
+#include <stdio.h>
+const int ci = 7;
+int arr[ci];
+int main(void) { printf("%d %d\n", ci, (int)sizeof(arr)); return 0; }
+```
+
+```c
+#include <stdio.h>
+static const long cl = 123456789012L;
+char buf[cl / 1000000000L];
+int main(void) { printf("%ld %d\n", cl, (int)sizeof(buf)); return 0; }
+```
+
+FTLC accepts both; Rux `meta` exits 3.
 
 ## main's argc is not initialized by the driver startup
 
