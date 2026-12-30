@@ -1,0 +1,143 @@
+# rux/ccsema/lower_scan.rux: the module ccsema.lower_scan. The temp slots of the value-context && / || / ?: are allocas
+# in the entry block, and irlib can only add instructions to the block being filled, so they are made before the body:
+# this walk, which visits the body in the order lower_stmt and lower_expr visit it, makes one Alloca per such node and
+# stores its id (plus one) in the node's ND_CVAL. conditional_value reads it back (lower_expr.rux, slot_of).
+#
+#   use ccsema.lower_scan
+#   lower_scan::scan_stmt(body)      after the parameter and local allocas, before the Args (lower_func.rux)
+#
+# This is the one place that must mirror the walk: a statement kind that holds an expression adds its case to scan_stmt
+# (a kind it does not know refuses, so a missing case is a refusal, not wrong output).
+
+use ccsema.model
+use irlib.ir
+use ccsema.lower_ctx
+use ccsema.lower_expr
+
+# one temp alloca (an i64 of 8 bytes, FTLC's new_alloca(8, 8)) for node n, id + 1 in its ND_CVAL
+fn alloca_temp(n: i64) -> i64 {
+  let ii = lower_ctx::emit(ir::O_ALLOCA, ir::TY_I64)
+  ir::inst_imm(ii, 8)
+  model::nd_set(n, model::ND_CVAL, ir::inst_get(ii, ir::IN_ID) + 1)
+  return 0
+}
+
+# an expression in value context
+fn scan_value(n: i64) -> i64 {
+  let k = model::nd_kind(n)
+  if k == model::NK_LOGAND || k == model::NK_LOGOR {
+    alloca_temp(n)
+    scan_cond(n)
+    return 0
+  }
+  if k == model::NK_COND {
+    alloca_temp(n)
+    let a = model::nd_first(n)
+    scan_cond(a)
+    let b = model::nd_next(a)
+    scan_value(b)
+    scan_value(model::nd_next(b))
+    return 0
+  }
+  var c = model::nd_first(n)
+  while c >= 0 {
+    scan_value(c)
+    c = model::nd_next(c)
+  }
+  return 0
+}
+
+# an expression in condition context (lower_expr.rux, cond)
+fn scan_cond(n: i64) -> i64 {
+  let k = model::nd_kind(n)
+  if k == model::NK_LOGAND || k == model::NK_LOGOR {
+    scan_cond(model::nd_first(n))
+    scan_cond(model::nd_next(model::nd_first(n)))
+    return 0
+  }
+  if k == model::NK_EQ {
+    let a = model::nd_first(n)
+    let b = model::nd_next(a)
+    if model::nd_kind(b) == model::NK_INT && model::nd_val(b) == 0 && lower_expr::is_cond_like(a) == 1 {
+      scan_cond(a)
+      return 0
+    }
+  }
+  if k == model::NK_INT {
+    return 0
+  }
+  if k == model::NK_COMMA {
+    scan_value(model::nd_first(n))
+    scan_cond(model::nd_next(model::nd_first(n)))
+    return 0
+  }
+  scan_value(n)
+  return 0
+}
+
+# a statement (lower_stmt.rux): every kind it lowers, with the expressions it holds, in the order stmt visits them (a
+# for: its initializer, its condition, its body, its step; a switch: its operand, then its body)
+fn scan_stmt(s: i64) -> i64 {
+  let k = model::nd_kind(s)
+  if k == model::NK_BLOCK {
+    var c = model::nd_first(s)
+    while c >= 0 {
+      scan_stmt(c)
+      c = model::nd_next(c)
+    }
+    return 0
+  }
+  if k == model::NK_DECL || k == model::NK_EXPR || k == model::NK_RETURN {
+    let e = model::nd_first(s)
+    if e >= 0 {
+      scan_value(e)
+    }
+    return 0
+  }
+  # no expression: an empty statement, a jump, a label (a case's value is a constant)
+  if k == model::NK_EMPTY || k == model::NK_BREAK || k == model::NK_CONTINUE || k == model::NK_GOTO || k == model::NK_LABEL || k == model::NK_CASE {
+    return 0
+  }
+  if k == model::NK_IF {
+    let c = model::nd_first(s)
+    scan_cond(c)
+    let t = model::nd_next(c)
+    scan_stmt(t)
+    let e = model::nd_next(t)
+    if e >= 0 {
+      scan_stmt(e)
+    }
+    return 0
+  }
+  if k == model::NK_WHILE || k == model::NK_DOWHILE {
+    let c = model::nd_first(s)
+    scan_cond(c)
+    scan_stmt(model::nd_next(c))
+    return 0
+  }
+  if k == model::NK_FOR {
+    let i = model::nd_first(s)
+    let c = model::nd_next(i)
+    let b = model::nd_next(c)
+    let st = model::nd_next(b)
+    if model::nd_kind(i) != model::NK_EMPTY {
+      scan_stmt(i)
+    }
+    if model::nd_kind(c) != model::NK_EMPTY {
+      scan_cond(c)
+    }
+    scan_stmt(b)
+    if model::nd_kind(st) != model::NK_EMPTY {
+      scan_value(st)
+    }
+    return 0
+  }
+  if k == model::NK_SWITCH {
+    let e = model::nd_first(s)
+    scan_value(e)
+    scan_stmt(model::nd_next(e))
+    return 0
+  }
+  lower_ctx::refuse()
+  return 0
+}

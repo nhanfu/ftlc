@@ -1,4 +1,4 @@
-# ccsema lowering: Task 4 and the function part of Task 9
+# ccsema lowering: Tasks 2 to 5 and the function part of Task 9
 
 `lower.rux` reads a C translation unit on stdin, lowers the functions that `main` reaches to IR and prints them in FTLC's
 text format, byte for byte what `lower-ref` (rux/ccir-ref/lower-ref) prints after `renum.awk` renumbering. Its input is
@@ -11,14 +11,16 @@ Two agents can each add a construct without editing the same file, as long as ea
 
 | module | what it owns | add here |
 |---|---|---|
-| `lower_ctx` | the shared state: the current function and block, the handles (an operand: an IR value or an int constant), the call-argument stack, the emit and operand helpers, `refuse` | new handle kinds, new shared helpers. Don't change a helper's meaning. |
-| `lower_arith` | the binary operators on int: the IR operation of each model kind (`ir_op`), constant folding (`fold`), the instruction (`binary`) | a new operator: a row in `ir_op` and, if it folds, in `fold`. A new type (char, long ...): an `ir_op` row set per type is the next step, see below. |
+| `lower_ctx` | the shared state: the current function and block, the handles (an operand: an IR value or an int constant), the call-argument stack, the emit and operand helpers, the block and branch helpers (`new_block`, `set_block`, `br_to`, `cond_br`), `refuse` | new handle kinds, new shared helpers. Don't change a helper's meaning. |
+| `lower_arith` | the operators on integers: the IR operation of each model kind (`ir_op`: arithmetic, comparisons, and the unsigned forms through `unsigned_op`), constant folding (`fold`), the binary instruction (`binary`), the unary ones (`unary`: Neg, Not) | a new operator: a row in `ir_op` (and in `fold` if it folds), or a case in `unary`. |
+| `lower_types` | the integer types (char .. unsigned long): IR type, memory type, tbaa id, constant values, the conversions (`convert`, `emit_convert`) | a new type or a new conversion rule: here, with a probe against lower-ref |
 | `lower_assign` | variables: `load`, `store` (with the tbaa id), `incdec` | a new kind of lvalue (a member, a pointer deref): its load and store here |
 | `lower_call` | a call by name with its arguments on the stack: `emit` | calls through pointers, varargs: here |
-| `lower_expr` | the one walk over expressions, `expr(n)`: one branch per model kind, the order of evaluation | a new expression kind: a branch here that calls its module |
-| `lower_stmt` | the one walk over statements, `stmt(n)`: one branch per model kind; the control statements (if, loops, switch, case, goto, labels) and `cond` | a new statement kind: a branch here; its blocks and jumps in `lower_flow` |
-| `lower_flow` | the blocks and jumps of a function, made where FTLC makes them (`new_block`, `br`, `cond_br`, `switch_term`, the label, case and jump-scope tables, `end_function`) | a new kind of jump or table here. Block numbers are creation order, so make a block where FTLC does. |
-| `lower_func` | which functions are printed and in which order (FTLC's reach), and how one function is built: the allocas, the Arg and Store of the parameters, the body | a new function feature (prototypes, parameters of other types, globals as their own step) |
+| `lower_expr` | the one walk over expressions, `expr(n)`: one branch per model kind, the order of evaluation; `cond(n, t, f)` (a branch on a condition: && and \|\| make blocks there) and `conditional_value` (the value of && \|\| ?:, through a temp slot) | a new expression kind: a branch in `expr`. A new condition form: a branch in `cond`. The statements that branch (if, loops) call `cond` for their conditions. |
+| `lower_scan` | the pre-pass that makes the temp slots' Allocas before the body (irlib adds only to the block being filled); it mirrors the walk of `lower_stmt` and `lower_expr`, in the same order (a for: init, condition, body, step) | a new statement kind: a case in `scan_stmt`. A kind it does not know refuses. |
+| `lower_stmt` | the one walk over statements, `stmt(n)`: one branch per model kind; the control statements (if, loops, switch, case, goto, labels); `cond` is the condition of an if or a loop (lower_expr's `cond`) | a new statement kind: a branch here; its blocks and tables in `lower_flow` |
+| `lower_flow` | the control-flow tables of a function, made where FTLC makes them (blocks come from `lower_ctx.new_block`): `br` (no jump after a terminator), the cases and the Switch, labels, break and continue targets, `end_function` (a `Ret 0` in an open block) | a new kind of jump or table here. Make a block where FTLC does: block numbers are creation order. |
+| `lower_func` | which functions are printed and in which order (FTLC's reach), and how one function is built: the allocas, the temp slots (`lower_scan`), the Arg and Store of the parameters, the body, the end (`lower_flow::end_function`); then `ir::finish_cfg` (the predecessor lists) | a new function feature (prototypes, parameters of other types, globals as their own step) |
 | `lower.rux` | the program: read, `lower_func::lower_module`, print | nothing, normally |
 
 The order of the evaluation is decided once, in `lower_expr` and `lower_stmt`: the left operand before the right, a call's
@@ -28,42 +30,46 @@ module cycles (an operator module does not call the expression walk).
 
 ## What is lowered now
 
-- int literals and int variables (locals and parameters); declarations with an initializer; assignment (its value is the
-  stored value, not a reload); compound assignment (ccast already expands `x op= e` to `x = x op e`); `++` and `--` as
-  prefix and postfix; the int operators `+ - * / % << >> & | ^` (with constant folding of `+ - *`).
-- calls of functions defined in the unit, with int arguments; expression and return statements; blocks.
-- Functions: `main` and what it reaches, in FTLC's order; int parameters.
+- the integer types char, short, int, long and their unsigned forms (`long long` is long): literals (with their suffix),
+  variables (locals and parameters), declarations with an initializer; assignment (its value is the stored value, not a
+  reload); compound assignment (ccast already expands `x op= e` to `x = x op e`); `++` and `--` as prefix and postfix;
+  the operators `+ - * / % << >> & | ^` (with constant folding of `+ - *`); the comparisons `== != < <= > >=` (unsigned
+  ones by their operands' type); unary `-` and `~`; `!` (a comparison with 0); the comma operator; `&&`, `||` and `?:`;
+  casts (ccast inserts the conversions of arithmetic, assignment, call arguments and return values as `N_CAST` nodes;
+  `lower_types` lowers each one).
+- `&&` and `||` in a condition (`cond`) branch through blocks, as FTLC does; in a value they go through a temp slot
+  (`conditional_value`), with the blocks made in FTLC's order (the three blocks, then the condition's).
+- calls of functions defined in the unit, with integer arguments and results; expression and return statements; blocks.
+- Functions: `main` and what it reaches, in FTLC's order; integer parameters and results.
+- Control flow (Task 5): `if` and `else`, `while`, `do`, `for`, `break`, `continue`, `switch` with `case` and `default`
+  (fallthrough as FTLC), `goto` and labels. A statement after a jump starts a new block, and a function whose last block
+  is open ends in `Ret 0`.
 
-Refused (status 3, nothing printed): other types (char, short, long, unsigned: Task 2), unary operators other than a
-case's negative constant, comparisons, `&&` and `||` as values, `?:` (Task 3), globals, pointers, a unit without `main`.
-Control flow is lowered (Task 5); comparisons are needed by almost every loop and `if`, so until they are, a condition
-with one is refused.
+Refused (status 3, nothing printed): `bool` and other non-integer types, globals, pointers, `void`, a unit without `main`.
 
 ## Control flow (Task 5)
 
-The blocks are numbered in the order FTLC creates them, and the printed block numbers must match, so `lower_flow` makes
-each block where `lower.cpp` does (see the comments there for each statement):
+The blocks are numbered in the order FTLC creates them, and the printed numbers must match, so each block is made where
+`lower.cpp` makes it (`lower_stmt` and `lower_flow`):
 - `if`: the then block, the else block (when there is one), then the join; the condition is in the current block.
 - `while`, `for`, `do`: the body, the latch (the continue target; it holds the test again), then the exit. A `while` or
   `for` tests its condition in the current block first; a `do` enters the body with a Br.
-- `switch`: the exit, one block per `case` or `default` (in source order), then a fresh block for the body. Labels
-  that follow each other with nothing between share the block of the first (FTLC's `case_reps`); a `case` label
-  otherwise starts its own block.
-- A statement that starts after a jump goes in a new block (FTLC's `terminated()` check); a function that ends in an
-  open block gets `Ret 0` (FTLC's `ret_default`), which is how an `if` with two returns ends.
+- `switch`: the exit, one block per `case` or `default` (in source order), then a fresh block for the body. Labels that
+  follow each other with nothing between share the block of the first (FTLC's `case_reps`); a `case` label otherwise
+  starts its own block. The Switch's targets are block ids; `finish_cfg` makes the predecessor lists from them, and
+  skips a case edge that repeats the default's or an earlier case's of the same switch (FTLC links a target once).
+- A statement that starts after a jump goes in a new block (FTLC's `terminated()` check; `lower_flow::terminated`).
 - `goto` and a label: the block of a name is made at its first mention, forward or backward.
-- `&&` and `||` in a condition are jumps (FTLC's `cond`); their value forms are the operators' (Task 3).
+- The predecessor lists are in the order the jumps were made, which `finish_cfg` reads from the instructions in order.
 
 The model's children of the control statements (adapter.rux, `stmt_to_model` and `for_to_model`): an `if` has its
-condition, then, and else; a `while` or `do` its condition and body; a `for` always four: the initializer, the condition,
-the body, the step, with an Empty node for a missing part; a `switch` its operand and body (its cases are found in the
-body, not listed); a `case` its value (its only child; a `default` has none); a `goto` and a `label` their name.
+condition, then, and else; a `while` or `do` its condition and body; a `for` always four: the initializer, the
+condition, the body, the step, with an Empty node for a missing part (the initializer comes first, since it declares
+the names the condition uses); a `switch` its operand and body (its cases are found in the body); a `case` its value (its
+only child; a `default` has none); a `goto` and a `label` their name.
 
 Two changes in rux/ccast make these possible (`stmt.rux`; the printer does not print them): a case's value is in its
 sx; a goto's and a label's name is the identifier token at their sx (its text is tv and tl of the token).
-
-Irlib builds a block's instructions from the index that is next when the block is made. A block made before the jumps
-that reach it gets its first instruction later, so `lower_ctx::emit` sets the block's start at its first instruction.
 
 ## The IR FTLC prints, and the rules it follows
 
@@ -98,16 +104,10 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 
 | folder | same | different | unsupported |
 |---|---|---|---|
-| task2_integers | 1 | 0 | 21 |
-| task3_operators | 5 | 0 | 18 |
-| task4_locals | 14 | 0 | 4 |
-| task5_control | 6 | 0 | 17 |
-
-The task5 files refused are the ones with a comparison (`<`, `>`, `==` ...) in a condition: the operators of Task 3. With the comparison rows of `lower_arith::ir_op` (Eq 31, Ne 32, Slt 33, Sle 34, Sgt 35, Sge 36)
-added locally, all 23 task5 files were the same (the rows are not in the tree; they belong to the operators' task).
-
-The four task4 files refused are 12 (char), 15 (unsigned), 16 (long) and 17 (a `for` loop). The task2 and task3 files are
-mostly other types or operators the lowering does not cover yet.
+| task2_integers | 22 | 0 | 0 |
+| task3_operators | 23 | 0 | 0 |
+| task4_locals | 18 | 0 | 0 |
+| task5_control | 23 | 0 | 0 |
 
 ## Limits to know about
 
@@ -116,5 +116,5 @@ mostly other types or operators the lowering does not cover yet.
   can rely on that; the fix is a marker from ccast on the declaration list.
 - The program uses all 64 arenas: ccast 35, irlib 20, the model 8 (its module words share `scm`), lower_ctx 1. A new arena
   must come from an existing one.
-- Types are int only: the model's symbols and the lowering take TK_INT. The next type adds its size, its tbaa id and its
-  load and store type to `lower_assign` and `lower_func` (alloca size), and its operator types to `lower_arith`.
+- Types: the integer types of `lower_types` (char .. unsigned long). Not yet: `bool`, floating point, pointers.
+- A `?:` or `&&` value of a 64-bit type goes through an 8-byte temp slot typed by its value (`store_temp`, `load_temp`).

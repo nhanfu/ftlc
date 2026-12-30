@@ -1,0 +1,210 @@
+# rux/ccsema/lower_types.rux: the module ccsema.lower_types. The integer types of the model (char, short, int, long and
+# their unsigned forms) as the lowering needs them: the IR type of a value, the memory type and tbaa id of a load or a
+# store, constant values as FTLC prints them, and the conversions between types (FTLC's cast rules, checked against
+# lower-ref on the task2 corpus and on probes).
+#
+#   use ccsema.lower_types
+#   lower_types::ir_ty(tk)                  the IR type of a value of model type tk: i64 for long, i32 otherwise
+#   lower_types::mem_ty(tk), signed(tk), tbaa(tk), bits(tk)     a load or store of tk
+#   lower_types::canon(tk, v)               the constant v as tk holds it (wrapped; a 32 bit value is signed, so -1 for 4294967295u)
+#   lower_types::promote(tk)                the type after integer promotion (char, short and their unsigned forms: int)
+#   lower_types::convert(h, from, to) -> handle     the value of handle h of type from, as type to (a constant is folded)
+#   lower_types::emit_convert(h, from, to)          the same as an instruction, also for a constant (the model's Cast nodes)
+#
+# The conversion rules (the IR forms FTLC prints):
+#   - to a 32 bit type from a 32 bit type: no instruction (int and unsigned share the i32 bits);
+#   - to char or short from a value of a 32 bit or wider type that its range does not cover: SExt8 / ZExt8 / SExt16 /
+#     ZExt16 by the target's signedness; a value whose range the target covers needs none (char to short, uchar to int);
+#   - to 64 bits from i32: SExt when the source is signed, ZExt when it is unsigned;
+#   - from 64 bits to i32: Trunc, then (for char or short) the extension above;
+#   - between two 64 bit types: none.
+# A constant handle is folded: the constant is canon(to, value).
+
+use ccsema.model
+use irlib.ir
+use ccsema.lower_ctx
+
+# the IR type codes of irlib's TYS list (void@i8@i16@i32@i64): i8 = 1, i16 = 2
+const TY_I8 = 1
+const TY_I16 = 2
+
+# the IR operation numbers of FTL_IR_OPS (irlib's OPS list): SExt 59, ZExt 60, Trunc 61, SExt8 62, ZExt8 63, SExt16 64,
+# ZExt16 65
+const OP_SEXT = 59
+const OP_ZEXT = 60
+const OP_TRUNC = 61
+const OP_SEXT8 = 62
+const OP_ZEXT8 = 63
+const OP_SEXT16 = 64
+const OP_ZEXT16 = 65
+
+# 1 when tk is one of the integer types lowered here (char .. unsigned long)
+fn is_int(tk: i64) -> i64 {
+  if model::TK_CHAR <= tk && tk <= model::TK_ULONG {
+    return 1
+  }
+  return 0
+}
+
+# the width of tk in bits (0 for a type that is not an integer type here)
+fn bits(tk: i64) -> i64 {
+  if tk == model::TK_CHAR || tk == model::TK_UCHAR {
+    return 8
+  }
+  if tk == model::TK_SHORT || tk == model::TK_USHORT {
+    return 16
+  }
+  if tk == model::TK_INT || tk == model::TK_UINT {
+    return 32
+  }
+  if tk == model::TK_LONG || tk == model::TK_ULONG {
+    return 64
+  }
+  return 0
+}
+
+# 1 when tk is a signed integer type
+fn signed(tk: i64) -> i64 {
+  if tk == model::TK_CHAR || tk == model::TK_SHORT || tk == model::TK_INT || tk == model::TK_LONG {
+    return 1
+  }
+  return 0
+}
+
+# the IR type of a value of type tk
+fn ir_ty(tk: i64) -> i64 {
+  if bits(tk) == 64 {
+    return ir::TY_I64
+  }
+  return ir::TY_I32
+}
+
+# the memory type of a load or store of tk
+fn mem_ty(tk: i64) -> i64 {
+  let b = bits(tk)
+  if b == 8 {
+    return TY_I8
+  }
+  if b == 16 {
+    return TY_I16
+  }
+  if b == 32 {
+    return ir::TY_I32
+  }
+  return ir::TY_I64
+}
+
+# the tbaa id of a load or store of tk (FTLC: char 0, short 1, int 2, long 3; a parameter's initial store has none)
+fn tbaa(tk: i64) -> i64 {
+  let b = bits(tk)
+  if b == 8 {
+    return 0
+  }
+  if b == 16 {
+    return 1
+  }
+  if b == 32 {
+    return 2
+  }
+  return 3
+}
+
+# the type after integer promotion
+fn promote(tk: i64) -> i64 {
+  if bits(tk) < 32 {
+    return model::TK_INT
+  }
+  return tk
+}
+
+# the constant v as type tk holds it: wrapped to the width; a 32 bit value is printed signed (4294967295u is -1)
+fn canon(tk: i64, v: i64) -> i64 {
+  let b = bits(tk)
+  if b == 64 {
+    return v
+  }
+  if b == 32 {
+    return lower_ctx::wrap32(v)
+  }
+  let half = 1 << (b - 1)
+  let m = v & ((1 << b) - 1)
+  if signed(tk) == 1 && half <= m {
+    return m - 2 * half
+  }
+  return m
+}
+
+# 1 when every value of type from is a value of type to (for a target of 8 or 16 bits)
+fn covered(from: i64, to: i64) -> i64 {
+  if signed(from) == 1 {
+    if signed(to) == 1 && bits(from) <= bits(to) {
+      return 1
+    }
+    return 0
+  }
+  if signed(to) == 1 {
+    if bits(from) < bits(to) {
+      return 1
+    }
+    return 0
+  }
+  if bits(from) <= bits(to) {
+    return 1
+  }
+  return 0
+}
+
+# a unary instruction of operation op on handle h, of IR type ty; returns its handle
+fn unary(op: i64, ty: i64, h: i64) -> i64 {
+  let ii = lower_ctx::emit(op, ty)
+  lower_ctx::add_h(ii, h)
+  return lower_ctx::result(ii)
+}
+
+# the extension of an i32 value to the width of tk (8 or 16 bits), by tk's signedness
+fn narrow(h: i64, tk: i64) -> i64 {
+  if bits(tk) == 8 {
+    if signed(tk) == 1 {
+      return unary(OP_SEXT8, ir::TY_I32, h)
+    }
+    return unary(OP_ZEXT8, ir::TY_I32, h)
+  }
+  if signed(tk) == 1 {
+    return unary(OP_SEXT16, ir::TY_I32, h)
+  }
+  return unary(OP_ZEXT16, ir::TY_I32, h)
+}
+
+# the handle h (a value of type from) as a value of type to; a constant is folded
+fn convert(h: i64, src_tk: i64, dst_tk: i64) -> i64 {
+  if lower_ctx::h_is_num(h) == 1 {
+    return lower_ctx::h_num(canon(dst_tk, lower_ctx::h_val(h)))
+  }
+  return emit_convert(h, src_tk, dst_tk)
+}
+
+# the conversion of h to type to as an instruction, also for a constant (FTLC keeps the Cast of a shift count that the
+# parser built around a literal: `x >> 2` with a long x gives `SExt 2`)
+fn emit_convert(h: i64, src_tk: i64, dst_tk: i64) -> i64 {
+  let fb = bits(src_tk)
+  let tb = bits(dst_tk)
+  if fb == 64 && tb == 64 {
+    return h
+  }
+  if tb == 64 {
+    if signed(src_tk) == 1 {
+      return unary(OP_SEXT, ir::TY_I64, h)
+    }
+    return unary(OP_ZEXT, ir::TY_I64, h)
+  }
+  var cur = h
+  if fb == 64 {
+    cur = unary(OP_TRUNC, ir::TY_I32, h)
+  } else if tb == 32 || covered(src_tk, dst_tk) == 1 {
+    return h
+  }
+  if tb == 32 {
+    return cur
+  }
+  return narrow(cur, dst_tk)
+}

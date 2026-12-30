@@ -1,16 +1,23 @@
-# rux/ccsema/lower/arith.rux: the module ccsema.lower_arith. The binary operators on int values: which IR operation each
+# rux/ccsema/lower/arith.rux: the module ccsema.lower_arith. The operators on integer values: which IR operation each
 # model kind lowers to, the constant folding that FTLC does, and the instruction. To add an operator: a row in ir_op
-# (and in fold if it folds); the order of the operands is the caller's (expr.rux evaluates the left side first).
+# (and in fold if it folds), or a case in unary; the order of the operands is the caller's (expr.rux evaluates the left
+# side first).
 #
 #   use ccsema.lower_arith
-#   lower_arith::binary(NK_ADD, a, b) -> handle            a and b are handles (ctx.rux)
+#   lower_arith::binary(NK_ADD, a, b, tk) -> handle        a and b are handles (ctx.rux) of type tk (lower_types.rux)
+#   lower_arith::unary(NK_NEG, a, tk) -> handle            the unary operators: Neg, Not
+#   lower_arith::op_type(nk, n) -> model type              the type binary() takes for node n: its operands' type for a
+#                                                          comparison (the result is then int), else the node's type
 #
-# Operation numbers of FTL_IR_OPS (rux/irlib/ir.rux, the OPS list): Sub 10, Mul 11, SDiv 12, SRem 14, And 16, Or 17,
-# Xor 18, Shl 19, Sar 20. Add is ir::O_ADD.
+# The IR type of a comparison's result is i32; its operation is signed or unsigned by the operands' type. Operation
+# numbers of FTL_IR_OPS (rux/irlib/ir.rux, the OPS list): Sub 10, Mul 11, SDiv 12, UDiv 13, SRem 14, URem 15, And 16,
+# Or 17, Xor 18, Shl 19, Sar 20, Shr 21, Neg 29, Not 30, Eq 31, Ne 32, Slt 33, Sle 34, Sgt 35, Sge 36, Ult 37, Ule 38,
+# Ugt 39, Uge 40. Add is ir::O_ADD.
 
 use ccsema.model
 use irlib.ir
 use ccsema.lower_ctx
+use ccsema.lower_types
 
 const OP_SUB = 10
 const OP_MUL = 11
@@ -21,6 +28,14 @@ const OP_OR = 17
 const OP_XOR = 18
 const OP_SHL = 19
 const OP_SAR = 20
+const OP_NEG = 29
+const OP_NOT = 30
+const OP_EQ = 31
+const OP_NE = 32
+const OP_SLT = 33
+const OP_SLE = 34
+const OP_SGT = 35
+const OP_SGE = 36
 
 # the IR operation of the model kind nk for an int binary operator, or -1
 fn ir_op(nk: i64) -> i64 {
@@ -34,30 +49,108 @@ fn ir_op(nk: i64) -> i64 {
   if nk == model::NK_BITAND { return OP_AND }
   if nk == model::NK_BITOR { return OP_OR }
   if nk == model::NK_BITXOR { return OP_XOR }
+  if nk == model::NK_EQ { return OP_EQ }
+  if nk == model::NK_NE { return OP_NE }
+  if nk == model::NK_LT { return OP_SLT }
+  if nk == model::NK_LE { return OP_SLE }
+  if nk == model::NK_GT { return OP_SGT }
+  if nk == model::NK_GE { return OP_SGE }
   return -1
 }
 
-# the value of the operator nk on the constants x and y, folded as FTLC folds it (the four arithmetic operators here;
-# the others refuse, until the task that needs them adds them); the result is wrapped to 32 bits
-fn fold(nk: i64, x: i64, y: i64) -> i64 {
-  if nk == model::NK_ADD { return lower_ctx::wrap32(x + y) }
-  if nk == model::NK_SUB { return lower_ctx::wrap32(x - y) }
-  if nk == model::NK_MUL { return lower_ctx::wrap32(x * y) }
+# 1 for a comparison (its result is a condition: a branch on it needs no zero test)
+fn is_compare(nk: i64) -> i64 {
+  if nk == model::NK_EQ || nk == model::NK_NE || nk == model::NK_LT || nk == model::NK_LE || nk == model::NK_GT || nk == model::NK_GE {
+    return 1
+  }
+  return 0
+}
+
+# the model type that binary() takes for node n of kind nk: the operands' type for a comparison, else the node's type
+fn op_type(nk: i64, n: i64) -> i64 {
+  if is_compare(nk) == 1 {
+    return model::nd_ty(model::nd_first(n))
+  }
+  return model::nd_ty(n)
+}
+
+# the value of the operator nk on the constants x and y of type tk, folded as FTLC folds it (the four arithmetic operators
+# here; the others refuse, until the task that needs them adds them); the result is wrapped to the width of tk
+fn fold(nk: i64, tk: i64, x: i64, y: i64) -> i64 {
+  if nk == model::NK_ADD { return lower_types::canon(tk, x + y) }
+  if nk == model::NK_SUB { return lower_types::canon(tk, x - y) }
+  if nk == model::NK_MUL { return lower_types::canon(tk, x * y) }
   lower_ctx::refuse()
   return 0
 }
 
-# the handle of the binary operator nk applied to a and b (both int, type i32)
-fn binary(nk: i64, a: i64, b: i64) -> i64 {
-  if lower_ctx::h_is_num(a) == 1 && lower_ctx::h_is_num(b) == 1 {
-    return lower_ctx::h_num(fold(nk, lower_ctx::h_val(a), lower_ctx::h_val(b)))
+# the operation of an unsigned operation: divide, remainder, right shift and the ordering comparisons differ from the
+# signed ones (FTL_IR_OPS: UDiv 13, URem 15, Shr 21, Ult 37, Ule 38, Ugt 39, Uge 40); the others are the same
+fn unsigned_op(op: i64) -> i64 {
+  if op == OP_SDIV { return 13 }
+  if op == OP_SREM { return 15 }
+  if op == OP_SAR { return 21 }
+  if op == OP_SLT { return 37 }
+  if op == OP_SLE { return 38 }
+  if op == OP_SGT { return 39 }
+  if op == OP_SGE { return 40 }
+  return op
+}
+
+# the right operand b of the operator nk, of model type from, as the lowering uses it: a shift count is converted to the
+# type tk of the shift (FTLC's Sar on i64 takes an i64 count: `x >> 2` with a long x gets `SExt 2`); the others are used as they are
+fn operand(nk: i64, b: i64, from: i64, tk: i64) -> i64 {
+  if nk == model::NK_SHL || nk == model::NK_SHR {
+    return lower_types::emit_convert(b, from, tk)
   }
-  let op = ir_op(nk)
+  return b
+}
+
+# the handle of the binary operator nk applied to a and b, both of the model type tk (see op_type); the IR type is i64
+# for a 64 bit tk, i32 otherwise, and a comparison's result is i32
+fn binary(nk: i64, a: i64, b: i64, tk: i64) -> i64 {
+  if lower_ctx::h_is_num(a) == 1 && lower_ctx::h_is_num(b) == 1 {
+    return lower_ctx::h_num(fold(nk, tk, lower_ctx::h_val(a), lower_ctx::h_val(b)))
+  }
+  var op = ir_op(nk)
   if op < 0 {
     lower_ctx::refuse()
   }
-  let ii = lower_ctx::emit(op, ir::TY_I32)
+  if lower_types::signed(tk) == 0 {
+    op = unsigned_op(op)
+  }
+  var rty = lower_types::ir_ty(tk)
+  if is_compare(nk) == 1 {
+    rty = ir::TY_I32
+  }
+  let ii = lower_ctx::emit(op, rty)
   lower_ctx::add_h(ii, a)
   lower_ctx::add_h(ii, b)
+  return lower_ctx::result(ii)
+}
+
+# the handle of the unary operator nk (NK_NEG: -a, NK_BITNOT: ~a) on a of type tk; a constant is folded
+fn unary(nk: i64, a: i64, tk: i64) -> i64 {
+  if lower_ctx::h_is_num(a) == 1 {
+    if nk == model::NK_NEG {
+      return lower_ctx::h_num(lower_types::canon(tk, 0 - lower_ctx::h_val(a)))
+    }
+    if nk == model::NK_BITNOT {
+      return lower_ctx::h_num(lower_types::canon(tk, 0 - lower_ctx::h_val(a) - 1))
+    }
+    lower_ctx::refuse()
+  }
+  var op = -1
+  if nk == model::NK_NEG {
+    op = OP_NEG
+  }
+  if nk == model::NK_BITNOT {
+    op = OP_NOT
+  }
+  if op < 0 {
+    lower_ctx::refuse()
+  }
+  let ii = lower_ctx::emit(op, lower_types::ir_ty(tk))
+  lower_ctx::add_h(ii, a)
   return lower_ctx::result(ii)
 }

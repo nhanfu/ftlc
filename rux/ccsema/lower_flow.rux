@@ -1,26 +1,19 @@
-# rux/ccsema/lower/flow.rux: the module ccsema.lower_flow. The blocks of a function and the jumps between them, made as
-# FTLC makes them (lower.cpp: new_block, br, cond_br, link, switch_term, label_block, jump_scopes_, ret_default). Block
-# numbers are the order of creation, so every block is made where FTLC makes it; a predecessor is listed in the order
-# its jump was made (FTLC's link). Statements are walked in lower_stmt.rux; this module only makes the blocks and jumps.
+# rux/ccsema/lower/flow.rux: the module ccsema.lower_flow. The control-flow tables of a function, made as FTLC makes them
+# (lower.cpp: new_block, br, switch_term, label_block, jump_scopes_, case_reps, ret_default). Block numbers are the order
+# of creation, so each block is made where FTLC makes it. The jumps themselves are lower_ctx's (br_to, cond_br), and the
+# predecessor lists are irlib's (ir::finish_cfg, which also reads a Switch's targets); this module makes no edges.
 #
 #   use ccsema.lower_flow
-#   lower_flow::begin_function()         resets the tables of the function (edges, labels, cases, jump scopes)
-#   lower_flow::new_block() -> bi        a block of the current function (its absolute index in irlib)
-#   lower_flow::set_block(bi)            the current block
+#   lower_flow::begin_function()         resets the tables of the function (labels, cases, jump scopes)
 #   lower_flow::terminated() -> 1 or 0   the current block ends in a terminator (FTLC's terminated())
-#   lower_flow::br(bi)                   Br to bi, unless the current block is terminated
-#   lower_flow::cond_br(h, t, f)         CondBr on the handle h to t, else f
-#   lower_flow::switch_term(h, n, dflt)  Switch on h to the n targets set by sort_push, else dflt
-#   lower_flow::end_function()           a Ret 0 if the current block is open; then the predecessors of every block
+#   lower_flow::br(bi)                   Br to bi, unless the current block is terminated (FTLC's br)
+#   lower_flow::case_add / case_* and sort_push / switch_term   the cases of a switch and its dispatch
+#   lower_flow::label_block(off, n)      the block of a label (made at its first mention)
+#   lower_flow::js_push / js_pop / js_brk / js_cont            the break and continue targets
+#   lower_flow::end_function()           Ret 0 if the current block is open (FTLC's ret_default)
 #
-# The tables (in lw of lower_ctx, at the regions below; the words are FW_*):
-#   edges     every jump, from and to, in the order made; a block's predecessors are its edges, in that order
-#   labels    a label name (its text in the model) and its block; a goto or label makes the block at first mention
-#   cases     a case node, its own block, its block for the dispatch (rep, FTLC's case_reps), and whether it is default
-#   jump scopes  the break and the continue target of each enclosing loop or switch (-1 for no continue)
-#   sort      the (value, target) pairs of a switch, sorted by value (FTLC's stable_sort)
-#
-# A table that overflows refuses (status 3), so the lowering never writes past its region.
+# The tables are regions of lw (lower_ctx), after the regions of lower_ctx; the words are FW_*. A table that overflows
+# refuses (status 3), so the lowering never writes past its region.
 
 use ccsema.model
 use irlib.ir
@@ -28,47 +21,34 @@ use ccsema.lower_ctx
 
 # the words of lw that these tables use (lower_ctx uses 0..7)
 const FW_NJS = 8
-const FW_NEDGE = 9
 const FW_NLBL = 10
 const FW_NCASE = 11
 const FW_PEND = 12
 
-# the regions of lw (after WORKB + RMAX of lower_ctx, which ends at 1808)
+# the regions of lw (lower_ctx's regions end before 1808, the first is at 1808 for the jump scopes)
 const JSMAX = 16
 const JSB = 1808
 const CMAX = 64
 const CASEB = 1840
 const LMAX = 64
 const LABB = 2160
-const EMAX = 512
-const EDGEB = 2352
 const SMAX = 64
 const SORTB = 3376
 
-# the operations of the IR that a block ends with, and the comparisons (Eq .. Uge: 31 .. 40, FTLC's OPS list)
+# the comparison operations of the IR (Eq .. Uge: 31 .. 40, FTLC's OPS list) and Ne, which a zero test uses
 const OP_EQ = 31
 const OP_NE = 32
 const OP_UGE = 40
 
 fn begin_function() -> i64 {
   lower_ctx::wset(FW_NJS, 0)
-  lower_ctx::wset(FW_NEDGE, 0)
   lower_ctx::wset(FW_NLBL, 0)
   lower_ctx::wset(FW_NCASE, 0)
   lower_ctx::wset(FW_PEND, -1)
   return 0
 }
 
-fn new_block() -> i64 {
-  return ir::blk_new(lower_ctx::wget(lower_ctx::W_FI))
-}
-
-fn set_block(bi: i64) -> i64 {
-  lower_ctx::wset(lower_ctx::W_BI, bi)
-  return 0
-}
-
-# the id of block bi in its function (the number that the printer shows as bN)
+# the id of block bi in its function (the number the printer shows as bN)
 fn bid(bi: i64) -> i64 {
   return ir::blk_get(bi, ir::BK_ID)
 }
@@ -87,52 +67,11 @@ fn terminated() -> i64 {
   return 0
 }
 
-# the jump edge from block from to block to (FTLC's link)
-fn link(from: i64, to: i64) -> i64 {
-  let ne = lower_ctx::wget(FW_NEDGE)
-  if ne < 0 || EMAX <= ne {
-    lower_ctx::refuse()
-  }
-  lower_ctx::rset(EDGEB, 2 * ne, from)
-  lower_ctx::rset(EDGEB, 2 * ne + 1, to)
-  lower_ctx::wset(FW_NEDGE, ne + 1)
-  return 0
-}
-
-# 1 when the last edge into block to comes from block from (FTLC's preds.back() == cur)
-fn last_from(to: i64, from: i64) -> i64 {
-  var e = lower_ctx::wget(FW_NEDGE) - 1
-  while e >= 0 {
-    if lower_ctx::rget(EDGEB, 2 * e + 1) == to {
-      if lower_ctx::rget(EDGEB, 2 * e) == from {
-        return 1
-      }
-      return 0
-    }
-    e = e - 1
-  }
-  return 0
-}
-
 fn br(to: i64) -> i64 {
   if terminated() == 1 {
     return 0
   }
-  let cur = lower_ctx::wget(lower_ctx::W_BI)
-  let ii = lower_ctx::emit(ir::O_BR, -1)
-  ir::inst_set(ii, ir::IN_TARGET0, bid(to))
-  link(cur, to)
-  return 0
-}
-
-fn cond_br(h: i64, t: i64, f: i64) -> i64 {
-  let cur = lower_ctx::wget(lower_ctx::W_BI)
-  let ii = lower_ctx::emit(ir::O_CONDBR, -1)
-  lower_ctx::add_h(ii, h)
-  ir::inst_set(ii, ir::IN_TARGET0, bid(t))
-  ir::inst_set(ii, ir::IN_TARGET1, bid(f))
-  link(cur, t)
-  link(cur, f)
+  lower_ctx::br_to(to)
   return 0
 }
 
@@ -152,6 +91,15 @@ fn case_add(n: i64, own: i64, dflt: i64) -> i64 {
   return 0
 }
 
+# the number of case entries, and the node of entry k (entries are made in the order of the body)
+fn case_count() -> i64 {
+  return lower_ctx::wget(FW_NCASE)
+}
+
+fn case_node(k: i64) -> i64 {
+  return lower_ctx::rget(CASEB, 5 * k)
+}
+
 # the entry of case node n in the table, or refuse
 fn case_at(n: i64) -> i64 {
   var k = 0
@@ -163,15 +111,6 @@ fn case_at(n: i64) -> i64 {
   }
   lower_ctx::refuse()
   return 0
-}
-
-# the number of case entries, and the node of entry k (entries are made in the order of the body)
-fn case_count() -> i64 {
-  return lower_ctx::wget(FW_NCASE)
-}
-
-fn case_node(k: i64) -> i64 {
-  return lower_ctx::rget(CASEB, 5 * k)
 }
 
 fn case_own(n: i64) -> i64 {
@@ -197,9 +136,9 @@ fn case_target(n: i64) -> i64 {
   return lower_ctx::rget(CASEB, 5 * k + 1)
 }
 
-# a (value, target) pair for the dispatch, kept sorted by value (a stable insertion)
+# a (value, target) pair for the dispatch, kept sorted by value (a stable insertion); entry 0 of SORTB is the count
 fn sort_push(lo: i64, t: i64) -> i64 {
-  var k = lower_ctx::rget(SORTB, 0)
+  let k = lower_ctx::rget(SORTB, 0)
   if k < 0 || SMAX <= k {
     lower_ctx::refuse()
   }
@@ -224,22 +163,16 @@ fn sort_clear() -> i64 {
   return 0
 }
 
-# the switch on h: its cases are the pairs of sort_push (sorted), the default is block dflt
+# the Switch on h: its cases are the pairs of sort_push (sorted), the default is block dflt. Its targets are block ids;
+# finish_cfg makes the predecessor lists from them.
 fn switch_term(h: i64, dflt: i64) -> i64 {
-  let cur = lower_ctx::wget(lower_ctx::W_BI)
   let ii = lower_ctx::emit(ir::O_SWITCH, -1)
   lower_ctx::add_h(ii, h)
-  link(cur, dflt)
   let cb = ir::gl_get(ir::G_NCASE)
   let n = sort_count()
   var k = 0
   while k < n {
-    let lo = lower_ctx::rget(SORTB, 2 * k + 2)
-    let t = lower_ctx::rget(SORTB, 2 * k + 3)
-    if last_from(t, cur) == 0 {
-      link(cur, t)
-    }
-    ir::add_case(lo, lo, bid(t))
+    ir::add_case(lower_ctx::rget(SORTB, 2 * k + 2), lower_ctx::rget(SORTB, 2 * k + 2), bid(lower_ctx::rget(SORTB, 2 * k + 3)))
     k = k + 1
   }
   ir::inst_set(ii, ir::IN_SW_DEFAULT, bid(dflt))
@@ -265,7 +198,7 @@ fn label_block(off: i64, n: i64) -> i64 {
   if m < 0 || LMAX <= m {
     lower_ctx::refuse()
   }
-  let b = new_block()
+  let b = lower_ctx::new_block()
   lower_ctx::rset(LABB, 3 * m, off)
   lower_ctx::rset(LABB, 3 * m + 1, n)
   lower_ctx::rset(LABB, 3 * m + 2, b)
@@ -321,26 +254,6 @@ fn end_function() -> i64 {
   if terminated() == 0 {
     let ii = lower_ctx::emit(ir::O_RET, -1)
     lower_ctx::add_h(ii, lower_ctx::h_num(0))
-  }
-  let fi = lower_ctx::wget(lower_ctx::W_FI)
-  let b0 = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
-  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
-  let ne = lower_ctx::wget(FW_NEDGE)
-  var b = b0
-  while b < b0 + nb {
-    let pb = ir::gl_get(ir::G_NPRED)
-    var cnt = 0
-    var e = 0
-    while e < ne {
-      if lower_ctx::rget(EDGEB, 2 * e + 1) == b {
-        ir::pred_add(bid(lower_ctx::rget(EDGEB, 2 * e)))
-        cnt = cnt + 1
-      }
-      e = e + 1
-    }
-    ir::blk_set(b, ir::BK_PRED_BEGIN, pb)
-    ir::blk_set(b, ir::BK_NPREDS, cnt)
-    b = b + 1
   }
   return 0
 }
