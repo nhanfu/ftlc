@@ -1,12 +1,12 @@
 # A C/C++ preprocessor in Rux: what exists and what is missing
 
-The preprocessor is written: `examples/ftlc/pp/pp.rux`, with the module `parts/core.rux` and its parts. `ruxc` proves it,
+The preprocessor is written: `rux/pp/pp.rux`, with the module `parts/core.rux` and its parts. `ruxc` proves it,
 so its indexes are checked at build time. It is a module because only a module has parts, and parts share arenas without
 passing them as parameters; one file would be over the limit of 2000 lines.
 
 ## Goal
 
-Write the preprocessor as a standalone Rux program in `examples/ftlc/pp/`: source files in, preprocessed text
+Write the preprocessor as a standalone Rux program in `rux/pp/`: source files in, preprocessed text
 out, compared byte for byte with what FTLC prints with `-E`.
 
 ## What the standard library already has
@@ -55,9 +55,9 @@ reported as an error, not cut: `bytes::push` returns 0 and drops the byte when t
 ## The preprocessor
 
 ```sh
-rux/build/ruxc examples/ftlc/pp/pp.rux pp
+rux/build/ruxc rux/pp/pp.rux pp
 pp [--predef FILE] [-I DIR] [-D NAME[=VALUE]] FILE
-sh examples/ftlc/pp/check.sh FTLC pp [FILE...]     # compare with FTLC -E, byte for byte
+sh rux/pp/check.sh FTLC pp [FILE...]     # compare with FTLC -E, byte for byte
 ```
 
 `--predef` takes the output of `FTLC -E -dM` for an empty file of the same language; `check.sh` makes it at each run, so

@@ -1,6 +1,6 @@
 #!/bin/sh
 # run.sh [-v] [-s] [FTLC] [PP]: compare the Rux preprocessor PP with `FTLC -E` on every .c and .cpp of this directory
-# (the headers of inc/ are only included). FTLC defaults to $FTLC, PP to rux/build/ruxc's build of pp.rux (built here
+# (the headers of inc/ are only included). FTLC defaults to $FTLC, PP to $RUL_LANG/rux/build/ruxc's build of pp.rux (built here
 # into $TMPDIR when PP is not given). -v prints the diff of each disagreement; -s also runs the open-source headers
 # listed in system.txt (read only, under /usr/include). Each file is in one of these kinds:
 #   same        both succeed, the output is byte for byte the same
@@ -10,7 +10,7 @@
 #   both-error  both fail (not a disagreement)
 # Exit status 0 when there is no diff, ftlc-error or pp-error.
 D=$(cd "$(dirname "$0")" && pwd)
-R=$(cd "$D/../../../.." && pwd)
+R=${RUL_LANG:-}
 V=; SYS=
 while [ $# -gt 0 ]; do
   case $1 in
@@ -28,7 +28,8 @@ if [ -n "$2" ]; then
   P=$(realpath "$2") || exit 2
 else
   P=$W/pp
-  timeout 600 "$R/rux/build/ruxc" --lib="$R/examples/ftlc/pp" "$R/examples/ftlc/pp/pp.rux" "$P" || { echo "run.sh: building pp.rux failed" >&2; exit 2; }
+  [ -n "$R" ] || { echo "run.sh: give PP, or set RUL_LANG to the built Rux checkout" >&2; exit 2; }
+  timeout 600 "$R/rux/build/ruxc" --lib="$D/.." "$D/../pp.rux" "$P" || { echo "run.sh: building pp.rux failed" >&2; exit 2; }
 fi
 export FTLC_NOCACHE=1
 : > "$W/e.c"; : > "$W/e.cpp"

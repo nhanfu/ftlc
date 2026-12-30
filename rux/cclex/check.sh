@@ -5,7 +5,7 @@
 # The .expected files are the reference output; `REF=path/to/refdump check.sh` also checks that the reference
 # still gives them. Scratch files go to $TMPDIR (set it to a private directory).
 here=$(cd "$(dirname "$0")" && pwd)
-root=$(cd "$here/../../.." && pwd)
+root=${RUL_LANG:?set RUL_LANG to the Rux checkout (rul-lang), built with bash rux/bootstrap.sh}
 scratch=${TMPDIR:-/tmp}/cclex-check.$$
 mkdir -p "$scratch" || exit 1
 trap 'rm -rf "$scratch"' EXIT

@@ -2,7 +2,7 @@
 // src/unity.cpp, unmodified) run on one file, printing one line per token:
 //   kind <TAB> spelling <TAB> line <TAB> col <TAB> value
 // The FTLC driver's main is renamed so this file provides main instead. Build it with
-// examples/ftlc/cclex/ref/build.sh, which passes the FTLC source tree as FTLC_SRC.
+// rux/cclex/ref/build.sh, which passes the FTLC source tree as FTLC_SRC.
 #define main ftlc_driver_main
 #include "unity.cpp"
 #undef main
