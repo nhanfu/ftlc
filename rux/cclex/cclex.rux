@@ -217,6 +217,10 @@ const G_AR_EOF = 69
 const G_RSUB = 70
 const G_RDLN = 71
 const G_RMS = 72
+const G_UDL = 73
+const G_NLEN = 74
+const G_UDLS = 75
+const G_UDLE = 76
 const ARMAX = 4194304
 
 # the raw input: the first ARMAX bytes are kept in allraw. An input that ends within them is read twice (see main):
@@ -1068,6 +1072,13 @@ fn punct(p: i64) -> i64 {
     } else if d == 58 {
       k = T_LBRACK
       n = 2
+      if e == 58 {
+        let f = byte_at(p + 3)
+        if f != 58 && f != 62 {
+          k = T_LT
+          n = 1
+        }
+      }
     } else if d == 37 {
       k = T_LBRACE
       n = 2
@@ -1448,10 +1459,15 @@ fn put_int_spelling() -> i64 {
 }
 
 # scan an integer literal at p (a digit); sets G_VAL, G_SUF and G_LEN; returns 0 for anything stage 2 does not
-# cover (a float, an invalid digit, a suffix that is not a C++ one)
+# cover (a float, an invalid digit, a suffix that is not a C++ one). A decimal value above 2^64-1 saturates (FTLC does).
+# A literal that FTLC reads with a user-defined suffix is split (G_UDL): 1 for a suffix, or a hex e, followed by + - or
+# . (the integer is G_NLEN bytes, the identifier is the source at G_UDLS..G_UDLE); 2 for a decimal or octal digit
+# followed by a quote and a letter (the integer includes the quote, the identifier runs over letters, digits, _ and ').
 fn scan_int(p: i64) -> i64 {
   var i = p
   var r = 10
+  gl[G_UDL] = 0
+  gl[G_SUF] = 0
   let c0 = byte_at(p)
   if c0 == 48 && (byte_at(p + 1) == 120 || byte_at(p + 1) == 88) {
     r = 16
@@ -1470,19 +1486,51 @@ fn scan_int(p: i64) -> i64 {
     i = p + 1
   }
   var v = 0
+  var sat = 0
   var more = 1
   while more == 1 {
     let c = byte_at(i)
     if c == 39 && 0 <= digit_of(byte_at(i + 1), r) {
       i += 1
     } else if 0 <= digit_of(c, r) {
-      v = v * r + digit_of(c, r)
+      let d = digit_of(c, r)
+      if r == 10 {
+        if sat == 0 && (v < 0 || 1844674407370955161 < v || (v == 1844674407370955161 && 5 < d)) {
+          sat = 1
+        }
+        if sat == 1 {
+          v = -1
+        } else {
+          v = v * 10 + d
+        }
+      } else {
+        v = v * r + d
+      }
       i += 1
     } else if r == 8 && (c == 56 || c == 57) {
       return 0
     } else {
       more = 0
     }
+  }
+  if byte_at(i) == 39 {
+    if r != 8 && r != 10 {
+      return 0
+    }
+    if is_letter(byte_at(i + 1)) == 0 {
+      return 0
+    }
+    var e = i + 1
+    while is_letter(byte_at(e)) == 1 || is_digit(byte_at(e)) == 1 || byte_at(e) == 39 {
+      e += 1
+    }
+    gl[G_UDL] = 2
+    gl[G_NLEN] = i + 1 - p
+    gl[G_UDLS] = i + 1
+    gl[G_UDLE] = e
+    gl[G_VAL] = v
+    gl[G_LEN] = e - p
+    return 1
   }
   let c = byte_at(i)
   if c == 46 || (r != 16 && (c == 101 || c == 69)) || (r == 16 && (c == 112 || c == 80)) {
@@ -1491,6 +1539,7 @@ fn scan_int(p: i64) -> i64 {
   var u = 0
   var l = 0
   var ll = 0
+  let sfx = i
   more = 1
   while more == 1 {
     let k = byte_at(i)
@@ -1515,12 +1564,35 @@ fn scan_int(p: i64) -> i64 {
       more = 0
     }
   }
+  let c2 = byte_at(i)
+  let lastc = byte_at(sfx - 1)
+  var hexe = 0
+  if r == 16 && (lastc == 101 || lastc == 69) {
+    hexe = 1
+  }
+  var udl = 0
+  if u + l + ll > 0 && (c2 == 43 || c2 == 45 || c2 == 46) {
+    udl = 1
+  }
+  if u + l + ll == 0 && hexe == 1 && (c2 == 43 || c2 == 45) {
+    udl = 1
+  }
+  if udl == 1 {
+    gl[G_UDL] = 1
+    gl[G_NLEN] = sfx - p
+    gl[G_UDLS] = sfx
+    gl[G_UDLE] = i + 1
+    gl[G_VAL] = v
+    gl[G_LEN] = i + 1 - p
+    return 1
+  }
   if is_letter(byte_at(i)) == 1 || is_digit(byte_at(i)) == 1 {
     return 0
   }
   gl[G_VAL] = v
   gl[G_SUF] = u + 2 * l + 4 * ll
   gl[G_LEN] = i - p
+  gl[G_NLEN] = i - p
   return 1
 }
 
@@ -1636,6 +1708,7 @@ fn escape_at(i: i64) -> i64 {
 # U). Sets G_VAL, G_KIND (T_CHAR or T_INT), G_PRE and G_LEN. Returns 0 for anything stage 2 does not cover (an empty
 # literal, a non-ASCII byte, a universal character name, a multi-character literal with a prefix).
 fn scan_char(p: i64, pre: i64) -> i64 {
+  gl[G_SUF] = 0
   var q = p
   if pre == 1 {
     q = p + 2
@@ -1717,6 +1790,54 @@ fn emit_literal(kind: i64, line: i64, col: i64) -> i64 {
   put_num(gl[G_VAL])
   put(10)
   return 0
+}
+
+# an integer token at p: emit_literal, or for a split literal (G_UDL) the integer and the identifier FTLC makes of the
+# user-defined suffix, both at the column of the integer
+fn emit_int_part(p: i64, line: i64, col: i64) -> i64 {
+  if gl[G_UDL] == 0 {
+    emit_literal(T_INT, line, col)
+    return 0
+  }
+  put_name(T_INT)
+  put(9)
+  put_input(p, gl[G_NLEN])
+  put(9)
+  put_num(line)
+  put(9)
+  put_num(col)
+  put(9)
+  put_num(gl[G_VAL])
+  put(10)
+  put_name(T_IDENT)
+  put(9)
+  put(111)
+  put(112)
+  put(101)
+  put(114)
+  put(97)
+  put(116)
+  put(111)
+  put(114)
+  put(34)
+  put(34)
+  put_input(gl[G_UDLS], gl[G_UDLE] - gl[G_UDLS])
+  put(9)
+  put_num(line)
+  put(9)
+  put_num(col)
+  put(9)
+  put(45)
+  put(10)
+  return 0
+}
+
+# a literal must not be followed by a letter: FTLC makes a user-defined literal of it (not covered here)
+fn lit_end_ok(p: i64) -> i64 {
+  if is_letter(byte_at(p)) == 1 {
+    return 0
+  }
+  return 1
 }
 
 # the kind of a prefix of a character literal: 1 for u8, 2 for L, u or U, 0 for none; n bytes at from
@@ -3044,6 +3165,9 @@ fn run() -> i64 {
       if 0 <= str_head(p) {
         p = run_string(p)
         gl[G_FIRST] = 0
+        if lit_end_ok(p) == 0 {
+          return 0
+        }
       } else if is_letter(c) == 1 || (c == 92 && (byte_at(p + 1) == 117 || byte_at(p + 1) == 85)) {
         let e = ident_end(p)
         let nxt = byte_at(e)
@@ -3056,6 +3180,9 @@ fn run() -> i64 {
           }
           emit_literal(gl[G_KIND], gl[G_TLINE], gl[G_TCOL])
           p = p + gl[G_LEN]
+          if lit_end_ok(p) == 0 {
+            return 0
+          }
         } else if nxt == 34 {
           return 0
         } else {
@@ -3077,7 +3204,7 @@ fn run() -> i64 {
           if scan_int(p) == 0 {
             return 0
           }
-          emit_literal(T_INT, gl[G_TLINE], gl[G_TCOL])
+          emit_int_part(p, gl[G_TLINE], gl[G_TCOL])
         }
         p = p + gl[G_LEN]
       } else if c == 39 {
@@ -3086,6 +3213,9 @@ fn run() -> i64 {
         }
         emit_literal(gl[G_KIND], gl[G_TLINE], gl[G_TCOL])
         p = p + gl[G_LEN]
+        if lit_end_ok(p) == 0 {
+          return 0
+        }
       } else if c == 34 {
         return 0
       } else {
