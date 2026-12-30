@@ -152,3 +152,33 @@ int main(void) { int twice(int); return twice(5); }
 FTLC and Rux `lower` both emit the call (`lower` matches `lower-ref`); Rux
 `meta` and the driver exit 3.  A multi-file test using `extern int puts(...)`
 inside a block hits the same driver failure.
+
+## Global and static float constant expressions are refused by `meta.rux`
+
+`lower` evaluates floating-point constant initializers, but the driver's
+metadata evaluator does not fold float expressions and exits 3:
+
+```c
+double d = 2.0 * 3.5 + 1.0;
+float f = 1.5f / 0.5f;
+int main(void) { return (int)(d + f); }
+```
+
+FTLC and Rux `lower` both accept the program; Rux `meta` and the driver exit 3.
+The same happens for a static local `static double d = 1.5 * 2.0;`.
+
+## Global function pointer to a libc function is not dispatched
+
+A function pointer initialized from an external function (like `puts`) is
+stored as an id, but the call's dispatcher has no arm for an undefined
+function, so the call is skipped:
+
+```c
+#include <stdio.h>
+int (*fp)(const char *) = puts;
+int main(void) { fp("hi"); return 0; }
+```
+
+FTLC prints `hi`; Rux prints nothing and exits 0.  The same limitation applies
+to any function pointer whose target is not defined in the same translation
+unit.
