@@ -14,7 +14,7 @@ trap 'rm -rf "$scratch"' EXIT
 [ -x "$bin" ] || { echo "FAIL no executable: $bin"; exit 1; }
 timeout 900 "$ruxc" "$here/ccfull.rux" "$scratch/ccfull" > "$scratch/build.log" 2>&1 || { echo "FAIL build rux/ccfull/ccfull.rux"; cat "$scratch/build.log"; exit 1; }
 same=0; diff=0; refbad=0; plain_same=0; plain_diff=0
-for dir in "$here/../ccir/tests" "$here/../ccir-ref/tests"; do
+for dir in "$here/../ccir/tests" "$here/../ccir-ref/tests" "$here/tests"; do
   for src in "$dir"/*.c; do
     [ -f "$src" ] || continue
     for p in lvn eliminate_dead_code; do
