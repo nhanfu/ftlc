@@ -1,0 +1,206 @@
+# rux/ccsema/adapter.rux: the module ccsema.adapter. It reads the tree that rux/ccparse/decl/decl.rux prints (ccparse's
+# format, see rux/ccparse/ref/dump.cpp) and builds the typed AST in ccsema.model. This is the only place that knows the
+# format; when rux/ccast replaces rux/ccparse, only this file changes.
+#
+#   use ccsema.adapter
+#   adapter::read_tree()     # reads stdin; 0 when the tree was read, 3 when it is not in the format (nothing built)
+#
+# The format: a line `func NAME` for each function, then its body, two spaces of indentation per depth. Each other
+# line is `KIND`, `KIND WORD`, `KIND : TYPE` or `KIND WORD : TYPE`, where WORD is a decimal number (the value of an
+# Int) or a name (Var x), and TYPE is a word of the type names (int, ptr, struct ...). A line that does not fit ends the
+# read with status 3.
+#
+# Each `func NAME` is declared as a symbol (SYK_FUNC, at file scope); its body is in a scope that is pushed after the
+# declaration and popped at the next function or at the end.
+
+use ccsema.model
+
+# the node of the last line at each depth (the parent of the next line one level deeper)
+arena stk: i64 len 64
+
+# 1 for a letter, a digit or an underscore
+fn is_word(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  if 65 <= c && c <= 90 {
+    return 1
+  }
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if c == 95 {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the token src[s..e) starts like a number (a digit or a minus sign)
+fn starts_num(s: i64) -> i64 {
+  let c = model::src_at(s)
+  if c == 45 || (48 <= c && c <= 57) {
+    return 1
+  }
+  return 0
+}
+
+# 1 when src[s..e) is a decimal number of 1 to 18 digits with an optional minus sign
+fn tok_is_num(s: i64, e: i64) -> i64 {
+  var i = s
+  var digits = 0
+  var ok = 1
+  if i < e && model::src_at(i) == 45 {
+    i = i + 1
+  }
+  while i < e {
+    let c = model::src_at(i)
+    if 48 <= c && c <= 57 {
+      digits = digits + 1
+    } else {
+      ok = 0
+    }
+    i = i + 1
+  }
+  if digits == 0 || 18 < digits {
+    ok = 0
+  }
+  return ok
+}
+
+# the value of a token for which tok_is_num is 1
+fn tok_val(s: i64, e: i64) -> i64 {
+  var i = s
+  var neg = 0
+  var v = 0
+  if i < e && model::src_at(i) == 45 {
+    neg = 1
+    i = i + 1
+  }
+  while i < e {
+    v = v * 10 + (model::src_at(i) - 48)
+    i = i + 1
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+# read the tree on stdin into the model; 0 on success, 3 when the input is not in the format
+fn read_tree() -> i64 {
+  model::reset()
+  model::src_read()
+  let srcn = model::gl_get(model::G_SRCN)
+  var p = 0
+  var top = -1
+  var inbody = 0
+  while p < srcn {
+    var ind = 0
+    while p < srcn && model::src_at(p) == 32 {
+      p = p + 1
+      ind = ind + 1
+    }
+    if ind % 2 != 0 {
+      return 3
+    }
+    let depth = ind / 2
+    if depth > top + 1 || depth >= 64 {
+      return 3
+    }
+    # the kind word
+    let k0 = p
+    while p < srcn && is_word(model::src_at(p)) == 1 {
+      p = p + 1
+    }
+    let kind = model::kind_by_name(k0, p - k0)
+    if kind < 0 {
+      return 3
+    }
+    # an optional word: a number (the value) or a name
+    var toff = 0
+    var tlen = 0
+    var hasv = 0
+    var val = 0
+    if model::src_at(p) == 32 && model::src_at(p + 1) != 58 {
+      p = p + 1
+      let s = p
+      while p < srcn && model::src_at(p) != 32 && model::src_at(p) != 10 {
+        p = p + 1
+      }
+      if p == s {
+        return 3
+      }
+      if tok_is_num(s, p) == 1 {
+        hasv = 1
+        val = tok_val(s, p)
+      } else {
+        if starts_num(s) == 1 {
+          return 3
+        }
+        toff = s
+        tlen = p - s
+      }
+    }
+    # an optional type word after " : "
+    var tyo = 0
+    var tyl = 0
+    if model::src_at(p) == 32 && model::src_at(p + 1) == 58 && model::src_at(p + 2) == 32 {
+      p = p + 3
+      tyo = p
+      while p < srcn && model::src_at(p) != 10 && model::src_at(p) != 32 {
+        p = p + 1
+      }
+      tyl = p - tyo
+      if tyl == 0 {
+        return 3
+      }
+    }
+    if p < srcn && model::src_at(p) != 10 {
+      return 3
+    }
+    p = p + 1
+    # the parent is the last node at depth - 1
+    var parent = -1
+    if 0 < depth {
+      parent = stk[(depth - 1) & 63]
+    }
+    var fsym = -1
+    if kind == model::NK_FUNC {
+      if depth != 0 || tlen == 0 || hasv == 1 {
+        return 3
+      }
+      if inbody == 1 {
+        model::scope_pop()
+      }
+      fsym = model::sym_declare(toff, tlen, model::SYK_FUNC, -1)
+      if fsym < 0 {
+        return 3
+      }
+      model::scope_push()
+      inbody = 1
+    }
+    let n = model::nd_add(parent, kind, toff, tlen)
+    if n < 0 {
+      return 3
+    }
+    if hasv == 1 {
+      model::nd_set_val(n, val)
+    }
+    if 0 < tyl {
+      let t = model::ty_named(tyo, tyl)
+      if t < 0 {
+        return 3
+      }
+      model::nd_set_ty(n, t)
+    }
+    if kind == model::NK_FUNC {
+      model::nd_set_sym(n, fsym)
+    }
+    stk[depth & 63] = n
+    top = depth
+  }
+  if inbody == 1 {
+    model::scope_pop()
+  }
+  return 0
+}
