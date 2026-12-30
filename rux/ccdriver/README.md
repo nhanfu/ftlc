@@ -40,7 +40,7 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 `rux/ccfn-*` or `rux/ccir-*` directory:
 
 ```
-ccir-constants ccfn-lower_bit_builtins ccfn-lower_mem_builtins
+ccir-constants ccir-mem2reg ccfn-lower_bit_builtins ccfn-lower_mem_builtins
 ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
 ccfn-fold_known_compares ccfn-eliminate_dead_code ccfn-fold_ranged_checks
 ccir-tailrec ccfn-hoist_loop_invariants ccfn-thread_constant_branches
@@ -71,10 +71,10 @@ non-zero (its documented unsupported input shape) is skipped and the IR is
 left as it was; if `ccemit` rejects the final optimised IR, the driver retries
 without the passes so compilation still succeeds with the `-O0` IR.
 
-### Left out
+### Backend note
 
-- `ccir-mem2reg`: `promote_allocas` introduces `Phi` instructions that
-  `ccemit` does not support; see `PASS-BUGS.md`.
+- `ccir-mem2reg` uses `promote_allocas`; when that would introduce `Phi`
+  values, which `ccemit` does not support, it keeps the function unchanged.
 
 `ccir-ref` is a reference harness directory, not an IR pass program.
 

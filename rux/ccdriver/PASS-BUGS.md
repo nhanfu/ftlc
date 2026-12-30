@@ -7,12 +7,6 @@ when they are left out of the pipeline.
 
 ## Wrong passes (left out)
 
-## Backend incompatibility (left out)
-
-- `ccir-mem2reg` (`rux/ccir-mem2reg/ccir-mem2reg.rux`, `promote_allocas`):
-  introduces `Phi` values; `ccemit` rejects them with exit 3, e.g. on
-  `rux/ccdriver/tests/05_branch.c`.
-
 ## Included passes that skip some inputs
 
 These passes are in the `-O1` list; when they exit non-zero the driver keeps
