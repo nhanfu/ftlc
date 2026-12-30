@@ -42,24 +42,27 @@ int f(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7,
 int main(void) { return f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17); }
 ```
 
-## `rux/ccsema`: variadic calls with a non-literal format pack arguments
+## `rux/ccsema`: variadic calls other than literal-format `printf` pack arguments
 
-Calls to a variadic function whose format is not a string literal are lowered
-as a hidden packed byte array rather than C varargs:
+Calls to a variadic function that `pf.rux` does not rewrite are lowered as a
+hidden packed byte array rather than C varargs. This affects `printf` with a
+non-literal format and every other variadic libc function (`snprintf`,
+`fprintf` with arguments, ...), even when their format is a literal:
 
 ```c
-int printf(const char *fmt, ...);
+#include <stdio.h>
 int main(void) {
-  char *f = "%d %d\n";
-  printf(f, 1, 2);
+  char b[32];
+  int n = snprintf(b, 32, "%d %d", 12, 34);
+  printf("%d [%s]\n", n, b);
   return 0;
 }
 ```
 
-`lower` emits stores of the values into an `Alloca` and then
-`Call @printf %format, %array`; `pf.rux` only rewrites literal-format calls to
-fixed-signature stubs, and `ccemit` sees a malformed two-argument `printf`, so
-the program prints garbage rather than `1 2`.
+Expected `5 [12 34]`; `lower` emits stores of the values into an `Alloca` and
+then `Call @snprintf %buf, 32, %format, %array`; `pf.rux` only rewrites
+literal-format `printf` calls to fixed-signature stubs, so the program prints
+garbage (`15 [8647072 8652569]` at `-O0`, different garbage at `-O1`).
 
 ## `rux/ccast` parser used by `meta.rux`: compound literal in static/global initializer
 
@@ -79,3 +82,38 @@ int main(void) { return g->x * 10 + g->y; }
 ```
 
 Both compile with `lower` alone; only `meta.rux` fails (driver exit 3).
+
+## `rux/ccast`: `LL`/`ULL` integer literal suffixes are rejected
+
+Integer constants with the `LL` or `ULL` suffix fail in both `lower` and
+`meta.rux` with exit 3, while `L`/`UL` work:
+
+```c
+#include <stdint.h>
+int main(void) { int64_t c = 9223372036854775807LL; return (int)c; }
+```
+
+(`4294967296LL` and `0x7fffffffffffffffLL` fail too; `9223372036854775807L`
+parses.)  The `int64_t` test uses `INT64_MAX` and `INT64_C`, whose glibc
+expansions use `L`, so it avoids this parser fault.
+
+## `rux/ccast`: glibc C23 `_Generic` string macros are rejected
+
+Because the predefined macros advertise `__STDC_VERSION__ 202311L`, glibc's
+`string.h` defines `strchr`, `strrchr`, `strstr`, `memchr` and `strpbrk` as
+`_Generic` macros (`__glibc_const_generic`).  `rux/ccast` has no `_Generic`
+expression support, so programs using either form fail in `lower` and `meta`
+with exit 3:
+
+```c
+#include <string.h>
+int main(void) {
+  char a[8];
+  strcpy(a, "hello");
+  char *p = strchr(a, 'e');
+  return p != 0;
+}
+```
+
+The string-header test avoids these five functions and uses the remaining
+`string.h` APIs directly.
