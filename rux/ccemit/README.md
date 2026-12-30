@@ -91,6 +91,11 @@ that same source.
 - Calls to `@printf` use the literal format string (through its `StrAddr`) to
   choose integer vs floating-point argument registers for bare numeric
   constants, and `%al` is set to the number of vector registers used.
+- External function declarations with floating-point parameters are supplied
+  by the driver as `fsig=<hex name>:<type codes>` module metadata (codes
+  `d`=double, `s`=float, `i`=integer/pointer), so bare numeric literal
+  arguments to calls such as `sqrt(2.0)` or `pow(2.0, 3.0)` are passed in
+  `xmm` registers at the right width.
 - Calls to the lowering's `__ftl_fnptr_call<sig>` names without a definition
   are dispatched by comparing the trailing function id against the
   `fnid=<id>:<hex name>:<hex key>` metadata tokens on the `; module` line and

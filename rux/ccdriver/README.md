@@ -82,7 +82,11 @@ without the passes so compilation still succeeds with the `-O0` IR.
 
 - `#define` object and function-like macros.
 - `#include "local.h"` (the directory of the source file is also passed as
-  `-I` so angle includes of local headers work).
+  `-I` so angle includes of local headers work), and standard system headers
+  (`stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`,
+  `math.h`): the driver runs `pp` with `rux/ccast/inc/predef-c.txt`,
+  `rux/ccast/inc` before the two x86-64 Linux system include directories, and
+  links with `-lc -lm`.
 - The C subset implemented by `rux/ccsema/lower` (arithmetic including
   `float`/`double`, locals, control flow, functions, pointers/arrays,
   enums/typedef/const/volatile, structs/unions when the lowering provides
@@ -93,10 +97,14 @@ without the passes so compilation still succeeds with the `-O0` IR.
   matching the lowering's global indices (`GLOB_BASE`) and string ordinals
   (`STR_BASE`). `ccemit` turns the referenced ones into data/rodata sections.
 - Calls to C library functions, in particular `putchar`, `abs`, `exit` and
-  `printf`. Linking is dynamic:
+  `printf`. External `extern` globals such as `stdin`/`stdout`/`stderr` are
+  left as undefined references for the dynamic linker instead of being emitted
+  as zeroed local `.bss` objects. External function declarations with
+  floating-point parameters also provide argument-type metadata for literal
+  arguments in the plain IR. Linking is dynamic:
 
   ```sh
-  ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o OUT start.o unit.o -lc
+  ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o OUT start.o unit.o -lc -lm
   ```
 
   `rux/ccemit/start.s` calls C library `exit` with `main`'s result so buffered
@@ -152,7 +160,7 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 63 programs (63 x 2 optimisation levels = 126 checks) cover return values,
+The 70 programs (70 x 2 optimisation levels = 140 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -166,7 +174,10 @@ nine include larger programs for function-pointer tables and struct members,
 16 mixed parameters, 64-bit-wide mixed-function-pointer calls, struct return
 and parameter passing, switch fallthrough, constant-folded integer and
 floating conversions, negative zero, string relocations with addends, and
-float-containing structs; stdout and exit status are compared with FTLC.
+float-containing structs; the last seven include and exercise the system
+headers `stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`
+and `math.h` (including libc globals and `-lm`); stdout and exit status are
+compared with FTLC.
 
 ## Benchmarks
 
