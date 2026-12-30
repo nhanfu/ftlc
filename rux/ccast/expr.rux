@@ -16,6 +16,7 @@ use ccast.tok
 use ccast.ast
 use ccast.sym
 use ccast.cty
+use ccast.fnum
 
 
 # the type of the node m
@@ -40,18 +41,57 @@ fn conv(e: i64, t: i64) -> i64 {
   if st == t {
     return e
   }
+  let ek = ast::kind_of(e)
   if cty::ty_is_int(t) == 1 {
-    if ast::kind_of(e) == ast::N_INT && cty::ty_is_int(st) == 1 {
+    if ek == ast::N_INT && cty::ty_is_int(st) == 1 {
       ast::nv_set(e, cty::ty_wrap(ast::nv_get(e), t))
       ast::nt_set(e, t)
       return e
+    }
+    if ek == ast::N_FLOAT && cty::ty_is_float(st) == 1 {
+      var nb = 64
+      if t == cty::TY_CHAR || t == cty::TY_UCHAR {
+        nb = 8
+      } else if t == cty::TY_SHORT || t == cty::TY_USHORT {
+        nb = 16
+      } else if t == cty::TY_INT || t == cty::TY_UINT {
+        nb = 32
+      }
+      let v = fnum::fp_to_int(ast::nv_get(e), nb, cty::ty_unsigned(t))
+      let f = ast::new_node(ast::N_INT, cty::ty_wrap(v, t), 0, -1)
+      ast::nt_set(f, t)
+      return f
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, e)
+    ast::nt_set(c, t)
+    return c
+  }
+  if cty::ty_is_float(t) == 1 {
+    if ek == ast::N_INT && cty::ty_is_int(st) == 1 {
+      var f32 = 0
+      if t == cty::TY_FLOAT {
+        f32 = 1
+      }
+      let bits = fnum::int_to_bits(ast::nv_get(e), cty::ty_unsigned(st), f32)
+      let f = ast::new_node(ast::N_FLOAT, bits, 0, -1)
+      ast::nt_set(f, t)
+      return f
+    }
+    if ek == ast::N_FLOAT && cty::ty_is_float(st) == 1 {
+      var bits = ast::nv_get(e)
+      if t == cty::TY_FLOAT && st != cty::TY_FLOAT {
+        bits = fnum::round_f32(bits)
+      }
+      let f = ast::new_node(ast::N_FLOAT, bits, 0, -1)
+      ast::nt_set(f, t)
+      return f
     }
     let c = ast::new_node(ast::N_CAST, 0, 0, e)
     ast::nt_set(c, t)
     return c
   }
   if cty::ty_is_ptr(t) == 1 {
-    if ast::kind_of(e) == ast::N_INT {
+    if ek == ast::N_INT {
       ast::nt_set(e, t)
       return e
     }
@@ -277,10 +317,13 @@ fn make_bin(k: i64, a: i64, b: i64) -> i64 {
     let r = conv(b, cty::TY_ULONG)
     return arith_node(k, l, r, cty::TY_INT)
   }
-  if cty::ty_is_int(ta) == 0 || cty::ty_is_int(tb) == 0 {
+  if cty::ty_is_arith(ta) == 0 || cty::ty_is_arith(tb) == 0 {
     tok::fail(3)
   }
   if k == ast::N_SHL || k == ast::N_SHR {
+    if cty::ty_is_int(ta) == 0 || cty::ty_is_int(tb) == 0 {
+      tok::fail(3)
+    }
     let t = cty::ty_promote(ta)
     let l = conv(a, t)
     # FTLC converts the count to int (a long count gets a Cast to int; an int count gets none)
@@ -288,6 +331,9 @@ fn make_bin(k: i64, a: i64, b: i64) -> i64 {
     return arith_node(k, l, r, t)
   }
   let t = cty::ty_common(ta, tb)
+  if cty::ty_is_float(t) == 1 && (k == ast::N_REM || k == ast::N_BITAND || k == ast::N_BITOR || k == ast::N_BITXOR) {
+    tok::fail(3)
+  }
   let l = conv(a, t)
   let r = conv(b, t)
   if is_compare(k) == 1 {
@@ -297,7 +343,10 @@ fn make_bin(k: i64, a: i64, b: i64) -> i64 {
 }
 # the node of the unary kind k (N_NEG, N_BITNOT) on a: the operand is promoted, a constant is folded
 fn make_unary(k: i64, a: i64) -> i64 {
-  if cty::ty_is_int(ty_of(a)) == 0 {
+  if cty::ty_is_arith(ty_of(a)) == 0 {
+    tok::fail(3)
+  }
+  if k == ast::N_BITNOT && cty::ty_is_int(ty_of(a)) == 0 {
     tok::fail(3)
   }
   let t = cty::ty_promote(ty_of(a))
@@ -308,6 +357,11 @@ fn make_unary(k: i64, a: i64) -> i64 {
       v = 0 - ast::nv_get(x) - 1
     }
     let c = ast::new_node(ast::N_INT, cty::ty_wrap(v, t), 0, -1)
+    ast::nt_set(c, t)
+    return c
+  }
+  if ast::kind_of(x) == ast::N_FLOAT && k == ast::N_NEG {
+    let c = ast::new_node(ast::N_FLOAT, fnum::neg_bits(ast::nv_get(x)), 0, -1)
     ast::nt_set(c, t)
     return c
   }
@@ -564,6 +618,25 @@ fn parse_primary() -> i64 {
     ast::nt_set(m, literal_type(tok::tsf_get(p), tok::tv_get(p)))
     return m
   }
+  if k == tok::K_FNUM {
+    tok::advance()
+    let off = tok::tv_get(p)
+    let len = tok::tl_get(p)
+    fnum::src_begin()
+    var i = 0
+    while i < len {
+      fnum::src_put(tok::src_get(off + i))
+      i += 1
+    }
+    let bits = fnum::parse()
+    var ft = cty::TY_DOUBLE
+    if fnum::is_f32() == 1 {
+      ft = cty::TY_FLOAT
+    }
+    let m = ast::new_node(ast::N_FLOAT, bits, 0, -1)
+    ast::nt_set(m, ft)
+    return m
+  }
   if k == tok::K_ID {
     tok::advance()
     if tok::mode_has(tok::MODE_SYM) == 0 {
@@ -593,7 +666,7 @@ fn parse_primary() -> i64 {
       ast::nt_set(v, yt)
       return v
     }
-    if yki == sym::SY_OBJ && (cty::ty_is_ptr(yt) == 1 || cty::ty_is_array(yt) == 1) {
+    if yki == sym::SY_OBJ && (cty::ty_is_ptr(yt) == 1 || cty::ty_is_array(yt) == 1 || cty::ty_is_float(yt) == 1) {
       let v = ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
       ast::nt_set(v, yt)
       return v
@@ -804,6 +877,10 @@ fn parse_unary() -> i64 {
       ast::nv_set(a, cty::ty_wrap(0 - ast::nv_get(a), ty_of(a)))
       return a
     }
+    if ast::kind_of(a) == ast::N_FLOAT {
+      ast::nv_set(a, fnum::neg_bits(ast::nv_get(a)))
+      return a
+    }
     return make_unary(ast::N_NEG, a)
   }
   if k == tok::K_PLUS {
@@ -931,7 +1008,7 @@ fn parse_cond() -> i64 {
     b = decay(b)
     d = decay(d)
     var t = -1
-    if cty::ty_is_int(ty_of(b)) == 1 && cty::ty_is_int(ty_of(d)) == 1 {
+    if cty::ty_is_arith(ty_of(b)) == 1 && cty::ty_is_arith(ty_of(d)) == 1 {
       t = cty::ty_common(ty_of(b), ty_of(d))
     } else if cty::ty_is_ptr(ty_of(b)) == 1 && cty::ty_is_ptr(ty_of(d)) == 1 {
       if ty_of(b) != ty_of(d) {

@@ -1,12 +1,13 @@
-# rux/ccsema/lower_types.rux: the module ccsema.lower_types. The integer types of the model (char, short, int, long and
-# their unsigned forms) as the lowering needs them: the IR type of a value, the memory type and tbaa id of a load or a
-# store, constant values as FTLC prints them, and the conversions between types (FTLC's cast rules, checked against
-# lower-ref on the task2 corpus and on probes).
+# rux/ccsema/lower_types.rux: the module ccsema.lower_types. The scalar types of the model (char, short, int, long
+# and their unsigned forms, float and double) as the lowering needs them: the IR type of a value, the memory type and
+# tbaa id of a load or a store, constant values as FTLC prints them, and the conversions between types (FTLC's cast
+# rules, checked against lower-ref on the task2 corpus and on probes).
 #
 #   use ccsema.lower_types
-#   lower_types::ir_ty(tk)                  the IR type of a value of model type tk: i64 for long and pointers, i32 otherwise
+#   lower_types::ir_ty(tk)                  the value IR type of tk: f64 for float and double, i64 for long/pointers, i32 otherwise
+#   lower_types::abi_ty(tk)                 the ABI IR type (parameters, calls, returns): f32 for float, ir_ty otherwise
 #   lower_types::mem_ty(tk), signed(tk), tbaa(tk), bits(tk)     a load or store of tk
-#   lower_types::is_ptr(tk), is_array(tk), is_scalar(tk)        the derived types: pointers (i64, tbaa 6) and arrays
+#   lower_types::is_float(tk), is_ptr(tk), is_array(tk), is_scalar(tk)   the scalar and derived types
 #   lower_types::canon(tk, v)               the constant v as tk holds it (wrapped; a 32 bit value is signed, so -1 for 4294967295u)
 #   lower_types::promote(tk)                the type after integer promotion (char, short and their unsigned forms: int)
 #   lower_types::convert(h, from, to) -> handle     the value of handle h of type from, as type to (a constant is folded)
@@ -18,19 +19,28 @@
 #     ZExt16 by the target's signedness; a value whose range the target covers needs none (char to short, uchar to int);
 #   - to 64 bits from i32: SExt when the source is signed, ZExt when it is unsigned;
 #   - from 64 bits to i32: Trunc, then (for char or short) the extension above;
-#   - between two 64 bit types: none.
+#   - between two 64 bit types: none;
+#   - to float/double: SIToF/UIToF (float goes through f32 and FExt, and from u32 goes through ZExt i64 then SIToF);
+#   - from float/double: FToSI (unsigned int and long use the 64 bit forms; the long form splits off 2^63);
+#   - double to float: FRound32; float to double: no instruction (both values are F64).
 # A constant handle is folded: the constant is canon(to, value).
 
 use ccsema.model
 use irlib.ir
 use ccsema.lower_ctx
+use ccast.fnum
 
-# the IR type codes of irlib's TYS list (void@i8@i16@i32@i64): i8 = 1, i16 = 2
+# the IR type codes of irlib's TYS list (void@i8@i16@i32@i64@f64@v2f64@f32): i8 = 1, i16 = 2
 const TY_I8 = 1
 const TY_I16 = 2
+const TY_F64 = 5
+const TY_F32 = 7
 
-# the IR operation numbers of FTL_IR_OPS (irlib's OPS list): SExt 59, ZExt 60, Trunc 61, SExt8 62, ZExt8 63, SExt16 64,
-# ZExt16 65
+# the IR operation numbers of FTL_IR_OPS (irlib's OPS list)
+const OP_AND = 16
+const OP_OR = 17
+const OP_SAR = 20
+const OP_FSUB = 42
 const OP_SEXT = 59
 const OP_ZEXT = 60
 const OP_TRUNC = 61
@@ -38,10 +48,27 @@ const OP_SEXT8 = 62
 const OP_ZEXT8 = 63
 const OP_SEXT16 = 64
 const OP_ZEXT16 = 65
+const OP_SITOF = 66
+const OP_UITOF = 67
+const OP_FTOSI = 68
+const OP_FROUND32 = 69
+const OP_FEXT = 70
+const OP_FTRUNC = 71
+
+# the double bits of 9223372036854775808.0 (2^63), used by the unsigned long conversion
+const F64_2P63 = 4890909195324358656
 
 # 1 when tk is one of the integer types lowered here (char .. unsigned long)
 fn is_int(tk: i64) -> i64 {
   if model::TK_CHAR <= tk && tk <= model::TK_ULONG {
+    return 1
+  }
+  return 0
+}
+
+# 1 when tk is float or double
+fn is_float(tk: i64) -> i64 {
+  if tk == model::TK_FLOAT || tk == model::TK_DOUBLE {
     return 1
   }
   return 0
@@ -63,15 +90,15 @@ fn is_array(tk: i64) -> i64 {
   return 0
 }
 
-# 1 when tk is a scalar type lowered as a value: an integer or a pointer
+# 1 when tk is a scalar type lowered as a value: an integer, a float or a pointer
 fn is_scalar(tk: i64) -> i64 {
-  if is_int(tk) == 1 || is_ptr(tk) == 1 {
+  if is_int(tk) == 1 || is_ptr(tk) == 1 || is_float(tk) == 1 {
     return 1
   }
   return 0
 }
 
-# the width of tk in bits (0 for a type that is not an integer, pointer or array type here)
+# the width of tk in bits (0 for a type that is not an integer, float, pointer or array type here)
 fn bits(tk: i64) -> i64 {
   if is_ptr(tk) == 1 {
     return 64
@@ -82,18 +109,29 @@ fn bits(tk: i64) -> i64 {
   if tk == model::TK_SHORT || tk == model::TK_USHORT {
     return 16
   }
-  if tk == model::TK_INT || tk == model::TK_UINT {
+  if tk == model::TK_INT || tk == model::TK_UINT || tk == model::TK_FLOAT {
     return 32
   }
-  if tk == model::TK_LONG || tk == model::TK_ULONG {
+  if tk == model::TK_LONG || tk == model::TK_ULONG || tk == model::TK_DOUBLE {
     return 64
   }
   return 0
 }
 
-# 1 when tk is a signed integer type (a pointer is unsigned)
+# 1 when tk is a signed integer type or a float (a pointer is unsigned; a float load is printed with the signed flag)
 fn signed(tk: i64) -> i64 {
+  if is_float(tk) == 1 {
+    return 1
+  }
   if tk == model::TK_CHAR || tk == model::TK_SHORT || tk == model::TK_INT || tk == model::TK_LONG {
+    return 1
+  }
+  return 0
+}
+
+# 1 when tk is an unsigned integer type
+fn unsigned(tk: i64) -> i64 {
+  if tk == model::TK_UCHAR || tk == model::TK_USHORT || tk == model::TK_UINT || tk == model::TK_ULONG {
     return 1
   }
   return 0
@@ -104,14 +142,34 @@ fn ir_ty(tk: i64) -> i64 {
   if is_ptr(tk) == 1 {
     return ir::TY_I64
   }
+  if is_float(tk) == 1 {
+    return TY_F64
+  }
   if bits(tk) == 64 {
     return ir::TY_I64
   }
   return ir::TY_I32
 }
 
+# the ABI IR type of tk: a float argument, parameter or result is f32; double and float values are f64 otherwise
+fn abi_ty(tk: i64) -> i64 {
+  if tk == model::TK_FLOAT {
+    return TY_F32
+  }
+  if tk == model::TK_DOUBLE {
+    return TY_F64
+  }
+  return ir_ty(tk)
+}
+
 # the memory type of a load or store of tk
 fn mem_ty(tk: i64) -> i64 {
+  if tk == model::TK_FLOAT {
+    return TY_F32
+  }
+  if tk == model::TK_DOUBLE {
+    return TY_F64
+  }
   if is_ptr(tk) == 1 {
     return ir::TY_I64
   }
@@ -128,9 +186,15 @@ fn mem_ty(tk: i64) -> i64 {
   return ir::TY_I64
 }
 
-# the tbaa id of a load or store of tk (FTLC: char 0, short 1, int 2, long 3, pointer 6; a parameter's initial store
-# has none)
+# the tbaa id of a load or store of tk (FTLC: char 0, short 1, int 2, long 3, float 4, double 5, pointer 6; a
+# parameter's initial store has none)
 fn tbaa(tk: i64) -> i64 {
+  if tk == model::TK_FLOAT {
+    return 4
+  }
+  if tk == model::TK_DOUBLE {
+    return 5
+  }
   if is_ptr(tk) == 1 {
     return 6
   }
@@ -149,7 +213,7 @@ fn tbaa(tk: i64) -> i64 {
 
 # the type after integer promotion
 fn promote(tk: i64) -> i64 {
-  if is_ptr(tk) == 1 {
+  if is_ptr(tk) == 1 || is_float(tk) == 1 {
     return tk
   }
   if bits(tk) < 32 {
@@ -160,7 +224,7 @@ fn promote(tk: i64) -> i64 {
 
 # the constant v as type tk holds it: wrapped to the width; a 32 bit value is printed signed (4294967295u is -1)
 fn canon(tk: i64, v: i64) -> i64 {
-  if is_ptr(tk) == 1 {
+  if is_ptr(tk) == 1 || is_float(tk) == 1 {
     return v
   }
   let b = bits(tk)
@@ -205,6 +269,14 @@ fn unary(op: i64, ty: i64, h: i64) -> i64 {
   return lower_ctx::result(ii)
 }
 
+# a binary instruction of operation op on handles a and b, of IR type ty; returns its handle
+fn binary(op: i64, ty: i64, a: i64, b: i64) -> i64 {
+  let ii = lower_ctx::emit(op, ty)
+  lower_ctx::add_h(ii, a)
+  lower_ctx::add_h(ii, b)
+  return lower_ctx::result(ii)
+}
+
 # the extension of an i32 value to the width of tk (8 or 16 bits), by tk's signedness
 fn narrow(h: i64, tk: i64) -> i64 {
   if bits(tk) == 8 {
@@ -213,10 +285,13 @@ fn narrow(h: i64, tk: i64) -> i64 {
     }
     return unary(OP_ZEXT8, ir::TY_I32, h)
   }
-  if signed(tk) == 1 {
-    return unary(OP_SEXT16, ir::TY_I32, h)
+  if bits(tk) == 16 {
+    if signed(tk) == 1 {
+      return unary(OP_SEXT16, ir::TY_I32, h)
+    }
+    return unary(OP_ZEXT16, ir::TY_I32, h)
   }
-  return unary(OP_ZEXT16, ir::TY_I32, h)
+  return h
 }
 
 # the handle h (a value of type from) as a value of type to; a constant is folded
@@ -225,7 +300,37 @@ fn convert(h: i64, src_tk: i64, dst_tk: i64) -> i64 {
     lower_ctx::refuse()
   }
   if lower_ctx::h_is_num(h) == 1 {
-    return lower_ctx::h_num(canon(dst_tk, lower_ctx::h_val(h)))
+    let v = lower_ctx::h_val(h)
+    if is_float(dst_tk) == 1 {
+      var uns = 0
+      var iv = v
+      if is_int(src_tk) == 1 && unsigned(src_tk) == 1 {
+        uns = 1
+        if bits(src_tk) < 64 {
+          iv = v & ((1 << bits(src_tk)) - 1)
+        }
+      }
+      var f32 = 0
+      if dst_tk == model::TK_FLOAT {
+        f32 = 1
+      }
+      return lower_ctx::h_fnum(fnum::int_to_bits(iv, uns, f32))
+    }
+    return lower_ctx::h_num(canon(dst_tk, v))
+  }
+  if lower_ctx::h_is_fnum(h) == 1 {
+    if is_float(dst_tk) == 1 {
+      var b = lower_ctx::h_val(h)
+      if dst_tk == model::TK_FLOAT && src_tk != model::TK_FLOAT {
+        b = fnum::round_f32(b)
+      }
+      return lower_ctx::h_fnum(b)
+    }
+    if is_int(dst_tk) == 1 {
+      let nb = bits(dst_tk)
+      let v = fnum::fp_to_int(lower_ctx::h_val(h), nb, unsigned(dst_tk))
+      return lower_ctx::h_num(canon(dst_tk, v))
+    }
   }
   return emit_convert(h, src_tk, dst_tk)
 }
@@ -235,6 +340,66 @@ fn convert(h: i64, src_tk: i64, dst_tk: i64) -> i64 {
 fn emit_convert(h: i64, src_tk: i64, dst_tk: i64) -> i64 {
   if is_scalar(src_tk) == 0 || is_scalar(dst_tk) == 0 {
     lower_ctx::refuse()
+  }
+  if is_float(dst_tk) == 1 {
+    if is_float(src_tk) == 1 {
+      if dst_tk == model::TK_FLOAT && src_tk != model::TK_FLOAT {
+        return unary(OP_FROUND32, TY_F64, h)
+      }
+      return h
+    }
+    if is_int(src_tk) == 0 {
+      lower_ctx::refuse()
+    }
+    if dst_tk == model::TK_FLOAT {
+      var f = 0
+      if unsigned(src_tk) == 1 {
+        if bits(src_tk) <= 32 {
+          let z = unary(OP_ZEXT, ir::TY_I64, h)
+          f = unary(OP_SITOF, TY_F32, z)
+        } else {
+          f = unary(OP_UITOF, TY_F32, h)
+        }
+      } else {
+        f = unary(OP_SITOF, TY_F32, h)
+      }
+      return unary(OP_FEXT, TY_F64, f)
+    }
+    if unsigned(src_tk) == 1 {
+      if bits(src_tk) <= 32 {
+        let z = unary(OP_ZEXT, ir::TY_I64, h)
+        return unary(OP_SITOF, TY_F64, z)
+      }
+      return unary(OP_UITOF, TY_F64, h)
+    }
+    return unary(OP_SITOF, TY_F64, h)
+  }
+  if is_float(src_tk) == 1 {
+    if is_int(dst_tk) == 0 {
+      lower_ctx::refuse()
+    }
+    let db = bits(dst_tk)
+    let du = unsigned(dst_tk)
+    if db <= 32 && (du == 0 || db < 32) {
+      let i = unary(OP_FTOSI, ir::TY_I32, h)
+      return narrow(i, dst_tk)
+    }
+    var i = unary(OP_FTOSI, ir::TY_I64, h)
+    if db == 64 && du == 1 {
+      let sub = binary(OP_FSUB, TY_F64, h, lower_ctx::h_fnum(F64_2P63))
+      let hi = unary(OP_FTOSI, ir::TY_I64, sub)
+      let big = binary(OP_SAR, ir::TY_I64, i, lower_ctx::h_num(63))
+      let andh = binary(OP_AND, ir::TY_I64, hi, big)
+      i = binary(OP_OR, ir::TY_I64, i, andh)
+    }
+    if db == 64 {
+      return i
+    }
+    if db == 32 {
+      return unary(OP_TRUNC, ir::TY_I32, i)
+    }
+    let t = unary(OP_TRUNC, ir::TY_I32, i)
+    return narrow(t, dst_tk)
   }
   let fb = bits(src_tk)
   let tb = bits(dst_tk)
