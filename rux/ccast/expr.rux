@@ -18,21 +18,22 @@ use ccast.sym
 use ccast.cty
 use ccast.fnum
 use ccast.initlist
+use ccast.glob
 
 # the extra arguments of one call, on a stack of slots in exa (the count is tok's S_EXN)
 arena exa: i64 len 1024
 
 # the abstract declarator stack of type_at: at most 4 nested rows of 32 words (op count, then kind/arg pairs)
-arena tda: i64 len 256
+arena tda: i64 len 4096
 const TA_ROW = 32
 const TA_DEPTH = 4
 
 fn tda_get(i: i64) -> i64 {
-  return tda[i & 255]
+  return tda[i & 4095]
 }
 
 fn tda_set(i: i64, v: i64) -> i64 {
-  tda[i & 255] = v
+  tda[i & 4095] = v
   return 0
 }
 
@@ -489,10 +490,54 @@ fn make_unary(k: i64, a: i64) -> i64 {
   ast::nt_set(m, t)
   return m
 }
+# append the decimal digits of v to the generated-name area
+fn name_put_num(v0: i64) -> i64 {
+  var x = v0
+  if x == 0 {
+    tok::name_put(48)
+    return 0
+  }
+  var p = 1000000000
+  var started = 0
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      tok::name_put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# the name of the global object of a compound literal in a static or global initializer
+fn clit_global_name() -> i64 {
+  let noff = tok::name_begin()
+  tok::name_put(95)
+  tok::name_put(95)
+  tok::name_put(102)
+  tok::name_put(116)
+  tok::name_put(108)
+  tok::name_put(95)
+  tok::name_put(99)
+  tok::name_put(108)
+  tok::name_put(105)
+  tok::name_put(116)
+  let n = tok::st_get((tok::S_CLITN))
+  tok::st_set((tok::S_CLITN), n + 1)
+  name_put_num(n)
+  return noff
+}
+
 # ---- abstract declarators in a type name (cast, sizeof, compound literal)
 # The op rows of the declarator stack: 0 PTR, 1 ARRAY (count as arg). They are applied in the same order as decl.rux.
 const TA_PTR = 1
 const TA_ARRAY = 2
+const TA_FUNC = 3
+const TA_SHIFT = 2048
+const TDFB = 256
+const TDFROW = 20
+const TDFSP = 255
 
 fn tda_opn(d: i64) -> i64 {
   return tda_get((d & 3) * TA_ROW)
@@ -543,6 +588,84 @@ fn tda_reverse(d: i64, a: i64, b: i64) -> i64 {
 }
 
 # the array and function suffixes of an abstract declarator starting at token q
+# the base type name beginning at p, as 1 + type + TA_SHIFT * next_token, or -1
+fn type_base_at(p: i64) -> i64 {
+  var q = p
+  var base = -1
+  var words = 0
+  var more = 1
+  while more == 1 {
+    let k = tok::tk_get(q)
+    if k == tok::K_KW {
+      let w = tok::tv_get(q)
+      if 1 <= w && w <= 10 {
+        if base >= 0 {
+          return -1
+        }
+        if words == 0 {
+          cty::spec_clear()
+        }
+        cty::spec_word(w)
+        words = 1
+        q += 1
+      } else if w == tok::KW_CONST || w == tok::KW_VOLATILE || w == tok::KW_RESTRICT {
+        q += 1
+      } else if w == 35 && base < 0 && words == 0 {
+        let q2 = q + 1
+        if tok::tk_get(q2) == tok::K_ID {
+          let y = sym::sym_find_kind(tok::tv_get(q2), tok::tl_get(q2), sym::SY_ENUMTAG)
+          if y >= 0 {
+            base = sym::yt_get(y)
+            q = q2 + 1
+          } else {
+            return -1
+          }
+        } else {
+          return -1
+        }
+      } else if (w == 24 || w == 36) && base < 0 && words == 0 {
+        let q2 = q + 1
+        if tok::tk_get(q2) == tok::K_ID {
+          let y = sym::sym_find_kind(tok::tv_get(q2), tok::tl_get(q2), sym::SY_STRUCTTAG)
+          if y >= 0 {
+            base = sym::yt_get(y)
+            q = q2 + 1
+          } else {
+            return -1
+          }
+        } else {
+          return -1
+        }
+      } else {
+        more = 0
+      }
+    } else if k == tok::K_ID {
+      if base < 0 && words == 0 {
+        let y = sym::sym_find_type(tok::tv_get(q), tok::tl_get(q))
+        if y >= 0 {
+          base = sym::yt_get(y)
+          q += 1
+        } else {
+          more = 0
+        }
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  var t = base
+  if words == 1 {
+    t = cty::spec_type()
+  }
+  if t < 0 {
+    return -1
+  }
+  return 1 + t + TA_SHIFT * q
+}
+
+# the array and function suffixes of an abstract declarator starting at token q
 fn tact_suffixes(d: i64, q0: i64) -> i64 {
   var q = q0
   var more = 1
@@ -577,6 +700,63 @@ fn tact_suffixes(d: i64, q0: i64) -> i64 {
       }
       q += 1
       tda_add(d, TA_ARRAY, cnt)
+    } else if tok::tk_get(q) == tok::K_LP {
+      # a function suffix: (parameter-type-list)
+      q += 1
+      let sp = tda_get(TDFSP)
+      if sp < 0 || sp >= 190 {
+        tok::fail(3)
+      }
+      tda_set(TDFSP, sp + 1)
+      let rb = TDFB + sp * TDFROW
+      var np = 0
+      var variadic = 0
+      var noproto = 0
+      if tok::tk_get(q) == tok::K_RP {
+        noproto = 1
+        q += 1
+      } else if tok::tk_get(q) == tok::K_KW && tok::tv_get(q) == tok::KW_VOID && tok::tk_get(q + 1) == tok::K_RP {
+        q += 2
+      } else {
+        var params_more = 1
+        while params_more == 1 {
+          if tok::tk_get(q) == tok::K_ELLIPSIS {
+            variadic = 1
+            q += 1
+            params_more = 0
+          } else {
+            let pr = type_part_at(q, d + 1)
+            if pr < 0 {
+              tok::fail(3)
+            }
+            var pt = (pr - 1) % TA_SHIFT
+            q = (pr - 1) / TA_SHIFT
+            if cty::ty_is_array(pt) == 1 {
+              pt = cty::ty_ptr(cty::ty_base(pt))
+            } else if cty::ty_is_func(pt) == 1 {
+              pt = cty::ty_ptr(pt)
+            }
+            if np >= 16 {
+              tok::fail(3)
+            }
+            tda_set(rb + 3 + np, pt)
+            np += 1
+            if tok::tk_get(q) == tok::K_COMMA {
+              q += 1
+            } else {
+              params_more = 0
+            }
+          }
+        }
+        if tok::tk_get(q) != tok::K_RP {
+          tok::fail(3)
+        }
+        q += 1
+      }
+      tda_set(rb, np)
+      tda_set(rb + 1, variadic)
+      tda_set(rb + 2, noproto)
+      tda_add(d, TA_FUNC, sp)
     } else {
       more = 0
     }
@@ -630,105 +810,73 @@ fn tact_ops(d: i64, q0: i64) -> i64 {
   return q
 }
 
-# a type name in a cast or sizeof at position p: type words (int, long, ...), qualifiers, typedef names, enum tags
-# and an abstract declarator (stars, arrays, parenthesized declarators), then `)`. Returns 1 + type handle +
-# 1024 * token count (0 when there is no type name). The type words are counted in cty for cty::spec_type.
-fn type_at(p: i64) -> i64 {
-  var q = p
-  var base = -1
-  var words = 0
-  var more = 1
-  while more == 1 {
-    let k = tok::tk_get(q)
-    if k == tok::K_KW {
-      let w = tok::tv_get(q)
-      if 1 <= w && w <= 10 {
-        if base >= 0 {
-          return 0
-        }
-        if words == 0 {
-          cty::spec_clear()
-        }
-        cty::spec_word(w)
-        words = 1
-        q += 1
-      } else if w == tok::KW_CONST || w == tok::KW_VOLATILE || w == tok::KW_RESTRICT {
-        q += 1
-      } else if w == 35 && base < 0 && words == 0 {
-        let q2 = q + 1
-        if tok::tk_get(q2) == tok::K_ID {
-          let y = sym::sym_find_kind(tok::tv_get(q2), tok::tl_get(q2), sym::SY_ENUMTAG)
-          if y >= 0 {
-            base = sym::yt_get(y)
-            q = q2 + 1
-          } else {
-            return 0
-          }
-        } else {
-          return 0
-        }
-      } else if (w == 24 || w == 36) && base < 0 && words == 0 {
-        let q2 = q + 1
-        if tok::tk_get(q2) == tok::K_ID {
-          let y = sym::sym_find_kind(tok::tv_get(q2), tok::tl_get(q2), sym::SY_STRUCTTAG)
-          if y >= 0 {
-            base = sym::yt_get(y)
-            q = q2 + 1
-          } else {
-            return 0
-          }
-        } else {
-          return 0
-        }
-      } else {
-        more = 0
+fn tact_apply(d: i64, t0: i64) -> i64 {
+  var t = t0
+  let nop = tda_opn(d)
+  var i = 0
+  while i < nop {
+    let op = tda_opk(d, i)
+    let arg = tda_opa(d, i)
+    if op == TA_PTR {
+      t = cty::ty_ptr(t)
+    } else if op == TA_ARRAY {
+      t = cty::ty_array(t, arg)
+    } else if op == TA_FUNC {
+      let rb = TDFB + arg * TDFROW
+      let np = tda_get(rb)
+      let variadic = tda_get(rb + 1)
+      let noproto = tda_get(rb + 2)
+      var k = 0
+      while k < np {
+        cty::ty_func_put(k, tda_get(rb + 3 + k))
+        k += 1
       }
-    } else if k == tok::K_ID {
-      if base < 0 && words == 0 {
-        let y = sym::sym_find_type(tok::tv_get(q), tok::tl_get(q))
-        if y >= 0 {
-          base = sym::yt_get(y)
-          q += 1
-        } else {
-          more = 0
-        }
-      } else {
-        more = 0
-      }
+      t = cty::ty_func_make(t, np, variadic, noproto)
     } else {
-      more = 0
+      tok::fail(3)
     }
+    i += 1
   }
-  var t = base
-  if words == 1 {
-    t = cty::spec_type()
+  return t
+}
+
+# a type name starting at p without the closing ')': 1 + type + TA_SHIFT * next_token, or -1
+fn type_part_at(p: i64, depth: i64) -> i64 {
+  if depth < 0 || TA_DEPTH <= depth {
+    return -1
   }
-  if t < 0 {
+  let rb = type_base_at(p)
+  if rb < 0 {
+    return -1
+  }
+  var t = (rb - 1) % TA_SHIFT
+  var q = (rb - 1) / TA_SHIFT
+  while tok::tk_get(q) == tok::K_KW && (tok::tv_get(q) == tok::KW_CONST || tok::tv_get(q) == tok::KW_VOLATILE || tok::tv_get(q) == tok::KW_RESTRICT) {
+    q += 1
+  }
+  let k0 = tok::tk_get(q)
+  if k0 == tok::K_STAR || k0 == tok::K_LBRACKET || k0 == tok::K_LP {
+    q = tact_ops(depth, q)
+    t = tact_apply(depth, t)
+  }
+  return 1 + t + TA_SHIFT * q
+}
+
+fn type_at_core(p: i64) -> i64 {
+  let rb = type_base_at(p)
+  if rb < 0 {
     return 0
   }
-  # the abstract declarator after the base type: stars, arrays, or a grouped declarator
-  var q2 = q
-  while tok::tk_get(q2) == tok::K_KW && (tok::tv_get(q2) == tok::KW_CONST || tok::tv_get(q2) == tok::KW_VOLATILE || tok::tv_get(q2) == tok::KW_RESTRICT) {
-    q2 += 1
+  var t = (rb - 1) % TA_SHIFT
+  var q = (rb - 1) / TA_SHIFT
+  while tok::tk_get(q) == tok::K_KW && (tok::tv_get(q) == tok::KW_CONST || tok::tv_get(q) == tok::KW_VOLATILE || tok::tv_get(q) == tok::KW_RESTRICT) {
+    q += 1
   }
-  var qe = q2
+  var qe = q
   let k0 = tok::tk_get(qe)
-  if k0 == tok::K_STAR || k0 == tok::K_LBRACKET || (k0 == tok::K_LP && (tok::tk_get(qe + 1) == tok::K_STAR || tok::tk_get(qe + 1) == tok::K_LP)) {
+  if k0 == tok::K_STAR || k0 == tok::K_LBRACKET || k0 == tok::K_LP {
     qe = tact_ops(0, qe)
-    let nop = tda_opn(0)
-    var i = 0
-    while i < nop {
-      let op = tda_opk(0, i)
-      let arg = tda_opa(0, i)
-      if op == TA_PTR {
-        t = cty::ty_ptr(t)
-      } else if op == TA_ARRAY {
-        t = cty::ty_array(t, arg)
-      } else {
-        tok::fail(3)
-      }
-      i += 1
-    }
+    t = tact_apply(0, t)
   }
   if tok::tk_get(qe) != tok::K_RP {
     return 0
@@ -739,6 +887,17 @@ fn type_at(p: i64) -> i64 {
   }
   return 1 + t + 1024 * cnt
 }
+
+# a type name in a cast or sizeof at position p: type words (int, long, ...), qualifiers, typedef names, enum tags
+# and an abstract declarator (stars, arrays, function parameter lists, parenthesized declarators), then `)`. Returns
+# 1 + type handle + 1024 * token count (0 when there is no type name).
+fn type_at(p: i64) -> i64 {
+  let sp0 = tda_get(TDFSP)
+  let r = type_at_core(p)
+  tda_set(TDFSP, sp0)
+  return r
+}
+
 # 1 when the variable node e names a const object (a use of it cannot be assigned or incremented)
 fn const_var(e: i64) -> i64 {
   if ast::kind_of(e) != ast::N_VAR {
@@ -1523,6 +1682,22 @@ fn parse_unary() -> i64 {
           }
           rhs = conv(first, t)
         }
+        let gi = tok::st_get((tok::S_GINIT))
+        if gi == 1 {
+          let noff = clit_global_name()
+          let nlen = tok::name_len(noff)
+          glob::g_add(noff, nlen, t, 0)
+          let v = ast::new_node(ast::N_VAR, noff, nlen, -1)
+          ast::nt_set(v, t)
+          return v
+        }
+        if gi == 2 {
+          let noff = clit_global_name()
+          let nlen = tok::name_len(noff)
+          let v = ast::new_node(ast::N_VAR, noff, nlen, -1)
+          ast::nt_set(v, t)
+          return v
+        }
         let id = new_temp_id()
         let lhs = temp_var_node(t, id)
         let res = temp_var_node(t, id)
@@ -1582,6 +1757,8 @@ fn parse_cond() -> i64 {
       if tb != td {
         tok::fail(3)
       }
+      t = tb
+    } else if cty::ty_is_struct(tb) == 1 && tb == td {
       t = tb
     } else if cty::ty_is_ptr(tb) == 1 && ast::kind_of(d) == ast::N_INT && ast::nv_get(d) == 0 {
       t = tb

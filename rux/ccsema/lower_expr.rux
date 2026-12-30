@@ -356,6 +356,125 @@ fn incdec_expr(n: i64, post: i64) -> i64 {
   return nw
 }
 
+# FTLC's call-argument order: when two side effects or a side effect and a memory load make the order observable, a
+# call with scalar arguments evaluates them right to left and keeps the results for the call operands
+fn e_has_side_effect(e: i64) -> i64 {
+  let k = model::nd_kind(e)
+  if k == model::NK_CALL || k == model::NK_ASSIGN || k == model::NK_PREINC || k == model::NK_POSTINC {
+    return 1
+  }
+  var c = model::nd_first(e)
+  while c >= 0 {
+    if e_has_side_effect(c) == 1 {
+      return 1
+    }
+    c = model::nd_next(c)
+  }
+  return 0
+}
+
+fn e_loads_memory(e: i64) -> i64 {
+  let k = model::nd_kind(e)
+  if k == model::NK_VAR {
+    let s = model::nd_sym(e)
+    if s >= 0 && model::sy_get(s, model::SY_GLOBAL) == 1 {
+      return 1
+    }
+    return 0
+  }
+  if k == model::NK_ADDROF {
+    return 0
+  }
+  if k == model::NK_DEREF {
+    let a = model::nd_first(e)
+    if a >= 0 && model::nd_kind(a) != model::NK_ADDROF {
+      return 1
+    }
+  }
+  var c = model::nd_first(e)
+  while c >= 0 {
+    if e_loads_memory(c) == 1 {
+      return 1
+    }
+    c = model::nd_next(c)
+  }
+  return 0
+}
+
+fn e_effects_need_order(args: i64) -> i64 {
+  var effects = 0
+  var loads = 0
+  var a = args
+  while a >= 0 {
+    if e_has_side_effect(a) == 1 {
+      effects = effects + 1
+      if effects >= 2 {
+        return 1
+      }
+    } else if e_loads_memory(a) == 1 {
+      loads = 1
+    }
+    if effects >= 1 && loads == 1 {
+      return 1
+    }
+    a = model::nd_next(a)
+  }
+  return 0
+}
+
+fn e_scalar_temp(e: i64) -> i64 {
+  let k = model::nd_kind(e)
+  if k == model::NK_INITLIST {
+    return 0
+  }
+  let t = model::nd_ty(e)
+  if model::ty_is_struct(t) == 1 || lower_types::is_array(t) == 1 {
+    return 0
+  }
+  var c = model::nd_first(e)
+  while c >= 0 {
+    if e_scalar_temp(c) == 0 {
+      return 0
+    }
+    c = model::nd_next(c)
+  }
+  return 1
+}
+
+fn e_all_scalar(args: i64) -> i64 {
+  var a = args
+  while a >= 0 {
+    if e_scalar_temp(a) == 0 {
+      return 0
+    }
+    a = model::nd_next(a)
+  }
+  return 1
+}
+
+fn e_arg_count(args: i64) -> i64 {
+  var n = 0
+  var a = args
+  while a >= 0 {
+    n = n + 1
+    a = model::nd_next(a)
+  }
+  return n
+}
+
+fn e_arg_at(args: i64, idx: i64) -> i64 {
+  var a = args
+  var k = 0
+  while a >= 0 {
+    if k == idx {
+      return a
+    }
+    k = k + 1
+    a = model::nd_next(a)
+  }
+  return -1
+}
+
 # a call: each argument is evaluated and pushed in order, then the call takes them from the stack. A struct return
 # carries a hidden pointer to a temp slot as its first argument; a struct argument that is not already a call
 # temporary is copied into its own temp slot and its address is passed.
@@ -370,31 +489,60 @@ fn call_expr(n: i64) -> i64 {
     }
     lower_ctx::arg_push(lower_ctx::h_ref(retslot))
   }
-  var a = model::nd_first(n)
-  while a >= 0 {
-    var h = expr(a)
-    let at = model::nd_ty(a)
-    if lower_types::is_struct(at) == 1 && model::nd_kind(a) != model::NK_CALL {
-      let slot = lower_ctx::amap_get(2 * a + 1)
-      if slot < 0 {
-        lower_ctx::refuse()
+  let args = model::nd_first(n)
+  if e_effects_need_order(args) == 1 && e_all_scalar(args) == 1 {
+    let na = e_arg_count(args)
+    let base_args = lower_ctx::arg_top()
+    var idx = na
+    while idx > 0 {
+      idx = idx - 1
+      let a = e_arg_at(args, idx)
+      var h = expr(a)
+      let at = model::nd_ty(a)
+      if at == model::TK_FLOAT {
+        let ti = lower_ctx::emit(OP_FTRUNC, TY_F32)
+        lower_ctx::add_h(ti, h)
+        h = lower_ctx::result(ti)
       }
-      let dst = lower_ctx::h_ref(slot)
-      var tb = lower_types::uniform_tbaa(at)
-      if tb < 0 {
-        tb = 0
+      lower_ctx::arg_push(h)
+    }
+    var lo = 0
+    var hi = na - 1
+    while lo < hi {
+      let hl = lower_ctx::arg_at(base_args + lo)
+      let hh = lower_ctx::arg_at(base_args + hi)
+      lower_ctx::arg_set(base_args + lo, hh)
+      lower_ctx::arg_set(base_args + hi, hl)
+      lo = lo + 1
+      hi = hi - 1
+    }
+  } else {
+    var a = args
+    while a >= 0 {
+      var h = expr(a)
+      let at = model::nd_ty(a)
+      if lower_types::is_struct(at) == 1 && model::nd_kind(a) != model::NK_CALL {
+        let slot = lower_ctx::amap_get(2 * a + 1)
+        if slot < 0 {
+          lower_ctx::refuse()
+        }
+        let dst = lower_ctx::h_ref(slot)
+        var tb = lower_types::uniform_tbaa(at)
+        if tb < 0 {
+          tb = 0
+        }
+        lower_struct::copy(dst, h, model::ty_size(at), tb)
+        h = dst
       }
-      lower_struct::copy(dst, h, model::ty_size(at), tb)
-      h = dst
+      # a float parameter takes an f32 argument: FTLC converts a float value (an f64) with FTrunc
+      if at == model::TK_FLOAT {
+        let ti = lower_ctx::emit(OP_FTRUNC, TY_F32)
+        lower_ctx::add_h(ti, h)
+        h = lower_ctx::result(ti)
+      }
+      lower_ctx::arg_push(h)
+      a = model::nd_next(a)
     }
-    # a float parameter takes an f32 argument: FTLC converts a float value (an f64) with FTrunc
-    if at == model::TK_FLOAT {
-      let ti = lower_ctx::emit(OP_FTRUNC, TY_F32)
-      lower_ctx::add_h(ti, h)
-      h = lower_ctx::result(ti)
-    }
-    lower_ctx::arg_push(h)
-    a = model::nd_next(a)
   }
   let r = lower_call::emit(model::nd_txt_off(n), model::nd_txt_len(n), base, rty)
   if lower_types::is_struct(rty) == 1 {
@@ -422,6 +570,9 @@ fn store_temp(slot: i64, h: i64, tk: i64) -> i64 {
   if lower_types::is_float(tk) == 1 {
     mt = TY_F64
   }
+  if lower_types::is_struct(tk) == 1 || lower_types::is_array(tk) == 1 {
+    mt = ir::TY_I64
+  }
   ir::inst_mem(ii, mt, 0, lower_ctx::TBAA_NONE)
   ir::op_add_ref(ii, slot)
   lower_ctx::add_h(ii, h)
@@ -429,11 +580,16 @@ fn store_temp(slot: i64, h: i64, tk: i64) -> i64 {
 }
 
 fn load_temp(slot: i64, tk: i64) -> i64 {
-  let ii = lower_ctx::emit(ir::O_LOAD, lower_types::ir_ty(tk))
+  var ity = lower_types::ir_ty(tk)
   var mt = lower_types::mem_ty(tk)
   if lower_types::is_float(tk) == 1 {
     mt = TY_F64
   }
+  if lower_types::is_struct(tk) == 1 || lower_types::is_array(tk) == 1 {
+    ity = ir::TY_I64
+    mt = ir::TY_I64
+  }
+  let ii = lower_ctx::emit(ir::O_LOAD, ity)
   # FTLC loads the temp slot as long (signed i64) or int (signed i32), even for unsigned and pointer values
   ir::inst_mem(ii, mt, 1, lower_ctx::TBAA_NONE)
   ir::op_add_ref(ii, slot)
