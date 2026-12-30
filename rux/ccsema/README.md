@@ -19,6 +19,8 @@ Files:
 - `min/`: Task 1, `int main(void){return E;}` to IR text, built on this module and on `rux/irlib` (see `min/README.md`).
 - `lower_*.rux` and `lower/`: the lowering of Task 4 and the function part of Task 9 (see `lower/README.md`): one module per
   construct, and the program `lower/lower.rux`.
+- `lower_init.rux`: the lowering of globals, string literals and local initializer lists (Task 8); the model symbol's
+  `SY_GID` is its FTLC global index and a string node carries its FTLC string index and bytes.
 - `layout.rux`: the module `ccsema.layout`. Sizes, alignments and member offsets of the struct and union types, on top of
   `ccsema.model` (each struct is a model record). It does not change `model.rux`.
 - `layout_tool.rux`: the program that reads struct text and prints the laid-out struct entries.

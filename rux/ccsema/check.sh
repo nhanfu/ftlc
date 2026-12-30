@@ -56,8 +56,8 @@ reject() {
 }
 reject 'int main(void) { return 1 +; }' 'syntax error'
 reject 'int main(void) { return y; }' 'undeclared name'
-reject 'float f = 1.0;' 'floating literal at file scope'
-reject 'int main(void) { return "a"[0]; }' 'string literal'
+reject 'struct S { int x; };' 'struct type'
+reject 'int main(void) { struct S s; return 0; }' 'struct declaration'
 
 # the symbol table, scopes and constructors
 timeout 900 "$ruxc" --lib="$rux" "$here/selftest.rux" "$scratch/selftest" > "$scratch/build.log" 2>&1 || { echo "FAIL build selftest.rux"; cat "$scratch/build.log"; exit 2; }

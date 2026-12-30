@@ -23,13 +23,14 @@
 # every name table lives here. kn_char(x) reads byte x of the kind names; kn_init fills kat and klen.
 
 
-arena src: u8 len 65536
+# input bytes 0..65535; decoded string bytes 65536..196607; generated names 196608..262143
+arena src: u8 len 262144
 arena tk: i64 len 4096
 arena tv: i64 len 4096
 arena tl: i64 len 4096
-# the suffix of a number (K_NUM): 1 for u, 2 for l, 4 for a literal that is not decimal
+# the suffix of a number (K_NUM): 1 for u, 2 for l, 4 for a literal that is not decimal; K_STR: the string ordinal
 arena tsf: i64 len 4096
-arena st: i64 len 16
+arena st: i64 len 32
 arena kat: i64 len 128
 arena klen: i64 len 128
 arena wat: i64 len 128
@@ -54,16 +55,35 @@ fn klen_set(i: i64, v: i64) -> i64 {
 }
 
 fn src_get(i: i64) -> i64 {
-  return i64(src[i & 65535])
+  return i64(src[i & 262143])
 }
 
 fn st_get(i: i64) -> i64 {
-  return st[i & 15]
+  return st[i & 31]
 }
 
 fn st_set(i: i64, v: i64) -> i64 {
-  st[i & 15] = v
+  st[i & 31] = v
   return 0
+}
+
+# the offset where the next generated name starts, and its bytes
+fn name_begin() -> i64 {
+  return st_get((S_NBG))
+}
+
+fn name_put(c: i64) -> i64 {
+  let p = st_get((S_NBG))
+  if p < 196608 || p >= 262144 {
+    fail(4)
+  }
+  src[p & 262143] = u8(c & 255)
+  st_set((S_NBG), p + 1)
+  return 0
+}
+
+fn name_len(off: i64) -> i64 {
+  return st_get((S_NBG)) - off
 }
 
 fn tk_get(i: i64) -> i64 {
@@ -158,6 +178,8 @@ const K_RBRACE = 47
 const K_SEMI = 48
 # a floating literal: tv is the start of its spelling in src and tl its length
 const K_FNUM = 49
+# a string literal: tv is the start of its decoded bytes in src, tl their length, tsf its ordinal
+const K_STR = 50
 # an identifier that is a keyword of C (sizeof, int, return, ...): never a variable or a function
 const K_KW = 45
 const NKW = 40
@@ -183,6 +205,13 @@ const S_RTY = 12
 const S_SWH = 13
 const S_SWT = 14
 const S_SWIN = 15
+# string literals: their count, the next decoded byte, the next generated-name byte, the static-local counter and the
+# node of the last parsed initializer (decl.rux)
+const S_NSTR = 16
+const S_SBG = 17
+const S_NBG = 18
+const S_STC = 19
+const S_INIT = 20
 fn fail(code: i64) -> i64 {
   sys_exit(code)
   return 0
@@ -304,6 +333,34 @@ fn esc_val(c: i64) -> i64 {
     return c
   }
   fail(3)
+  return 0
+}
+# an escape in a string literal (the simple C escapes)
+fn esc_str_val(c: i64) -> i64 {
+  if c == 97 {
+    return 7
+  }
+  if c == 98 {
+    return 8
+  }
+  if c == 102 {
+    return 12
+  }
+  if c == 118 {
+    return 11
+  }
+  if c == 63 {
+    return 63
+  }
+  return esc_val(c)
+}
+fn strb_put(c: i64) -> i64 {
+  let p = st_get((S_SBG))
+  if p < 65536 || p >= 196608 {
+    fail(4)
+  }
+  src[p & 262143] = u8(c & 255)
+  st_set((S_SBG), p + 1)
   return 0
 }
 fn is_digit(c: i64) -> i64 {
@@ -679,6 +736,45 @@ fn lex() -> i64 {
       tl_set(t, j + 1 - i)
       st_set((S_TN), t + 1)
       i = j + 1
+    } else if c == 34 {
+      let t = st_get((S_TN))
+      if t >= MAXTOK {
+        fail(3)
+      }
+      let start = st_get((S_SBG))
+      var j = i + 1
+      var more = 1
+      while more == 1 {
+        if j >= n {
+          fail(3)
+        }
+        let d = src_get(j)
+        if d == 34 {
+          more = 0
+          j += 1
+        } else if d == 10 {
+          fail(3)
+        } else if d == 92 {
+          j += 1
+          if j >= n {
+            fail(3)
+          }
+          strb_put(esc_str_val(src_get(j)))
+          j += 1
+        } else {
+          strb_put(d)
+          j += 1
+        }
+      }
+      let end = st_get((S_SBG))
+      let ord = st_get((S_NSTR))
+      st_set((S_NSTR), ord + 1)
+      tk_set(t, K_STR)
+      tv_set(t, start)
+      tl_set(t, end - start)
+      tsf_set(t, ord)
+      st_set((S_TN), t + 1)
+      i = j
     } else if c == 32 {
       i += 1
     } else {
@@ -761,7 +857,7 @@ const KW_CONST = 25
 const KW_VOLATILE = 29
 data names {
   KW = "sizeof@int@long@char@short@unsigned@signed@void@double@float@_Bool@bool@return@if@else@while@for@do@switch@case@default@break@continue@goto@struct@const@static@extern@inline@volatile@register@true@false@auto@typedef@enum@union"
-  KN = "Int@Var@Add@Sub@Mul@Div@Rem@Neg@Shl@Shr@Lt@Le@Gt@Ge@Eq@Ne@BitAnd@BitOr@BitXor@BitNot@LogAnd@LogOr@Assign@Cond@Comma@PreInc@PostInc@Call@Cast@Block@Expr@If@While@DoWhile@For@Return@Break@Continue@Empty@Else@Step@Decl@Switch@Case@Goto@Label@int@uint@char@uchar@short@ushort@long@ulong@other@long@ulong@ptr@array@func@Deref@AddrOf@Float@float@double"
+  KN = "Int@Var@Add@Sub@Mul@Div@Rem@Neg@Shl@Shr@Lt@Le@Gt@Ge@Eq@Ne@BitAnd@BitOr@BitXor@BitNot@LogAnd@LogOr@Assign@Cond@Comma@PreInc@PostInc@Call@Cast@Block@Expr@If@While@DoWhile@For@Return@Break@Continue@Empty@Else@Step@Decl@Switch@Case@Goto@Label@int@uint@char@uchar@short@ushort@long@ulong@other@long@ulong@ptr@array@func@Deref@AddrOf@Float@float@double@Str@InitList"
 }
 # the offset of the kind names in names, after the keywords
 const KN_OFF = 226
