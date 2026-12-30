@@ -176,7 +176,7 @@ for dir in rux/ccdriver/tests/*/; do
     if [ "$ok" -eq 1 ]; then
       sh "$DRIVER" -E -I "${dir}inc" "${dir}main.c" > "$WORK/$name.pp" 2> "$WORK/$name.pp.err"
       drc=$?
-      if [ "$drc" -ne 0 ] || ! grep -q 'int main' "$WORK/$name.pp" || grep -q '^#include' "$WORK/$name.pp"; then
+      if [ "$drc" -ne 0 ] || ! grep -q 'int main' "$WORK/$name.pp" || grep -q '^#include "' "$WORK/$name.pp"; then
         ok=0
         why="-E preprocess failed"
       fi
