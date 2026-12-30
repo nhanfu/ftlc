@@ -1,0 +1,1685 @@
+# rux/cclisting/cclisting.rux: the machine code listing of FTLC (src/driver/asm_listing.cpp, option -S) as a program.
+#
+#   cclisting < INPUT > LISTING
+#
+# The input is described in README.md (the lines asmlisting 1, H, N, E and D). The listing is the text that the -S
+# option of FTLC writes. The reference is ref/listing.cpp, which runs AsmListing::make of FTLC on the same input.
+#
+# Stage 1 covers: the symbols of the dump (the F and O lines), the functions that the input names, their instructions,
+# the branches to functions and to the labels inside them, the operands that name an object or a string of the ELF file
+# (absolute and rip-relative), and the .nops padding. Not yet (the program ends with status 3, it never guesses):
+# an indirect jump (a jump table, or a jump through a register), a number of 64 bits or more, two function symbols or
+# two object symbols at one address (where the listing would depend on the order of the sort), a function symbol after
+# the first code line of the dump, and an address of a listed function that no function symbol covers.
+#
+# Exit status: 0 the listing was written; 2 the input is malformed (the line is named on stderr); 3 valid input that
+# this program does not support yet; 4 an arena is too small; 1 a read or write error.
+#
+# Memory is in fixed arenas. Every index into an arena is checked before it is used, so the proof needs no run-time
+# check. The input is read into one byte arena, followed by the strings that are built for the names of the functions
+# and for the operands of each line; the strings of one line are dropped when the line has been written.
+
+cap STDIO|DIVERGE
+
+# the input, then the strings that are built after it
+arena tx: u8 slot 0 len 16777216
+# the bytes of the ELF file (the E lines)
+arena img: u8 slot 1 len 1048576
+# the listing, written at the end
+arena outb: u8 slot 2 len 8388608
+# the text built for one symbol or one string
+arena tmp: u8 slot 3 len 16384
+# global state, see the G_ constants
+arena g: i64 slot 4 len 64
+# the function and object symbols, 8 fields each (see E_): the functions from 0, the objects from 32768
+arena ent: i64 slot 5 len 65536
+# the listed functions, 4 fields each (see LF_)
+arena lfs: i64 slot 6 len 2048
+# the instructions of the listed functions, 3 fields each (see I_)
+arena ins: i64 slot 7 len 196608
+# the addresses of the labels, in order
+arena lab: i64 slot 8 len 16384
+# the names that the input gives, 2 fields each: the start and the length in tx
+arena nms: i64 slot 9 len 2048
+# the start and the length of each keyword (2 per keyword) and of each message (2 per message)
+arena tbl: i64 slot 10 len 256
+# one byte, for stderr
+arena ebuf: u8 slot 11 len 1
+
+const TXCAP = 16777216
+const INCAP = 8388608
+const IMGCAP = 1048576
+const OUTCAP = 8388608
+const TMPCAP = 16384
+const ENTCAP = 65536
+const MAXF = 4096
+const MAXO = 4096
+const OBJBASE = 32768
+const MAXL = 512
+const MAXI = 65536
+const MAXLAB = 16384
+const MAXN = 1024
+const MSGBASE = 128
+
+const G_N = 0
+const G_LINE = 1
+const G_IMG = 2
+const G_HS = 3
+const G_HL = 4
+const G_NF = 5
+const G_NO = 6
+const G_NL = 7
+const G_NI = 8
+const G_NLAB = 9
+const G_NN = 10
+const G_TXN = 11
+const G_OUT = 12
+const G_NAMED = 13
+const G_KEEP = 14
+const G_SINK = 15
+const G_TL = 16
+const G_HV = 17
+const G_OFF = 18
+const G_RS = 19
+const G_RL = 20
+const G_CUR = 21
+const G_MS = 22
+const G_ML = 23
+const G_OPS = 24
+const G_OPL = 25
+const G_NMS = 26
+const G_NML = 27
+const G_TGT = 28
+const G_OS = 29
+const G_OL = 30
+const G_SS = 31
+const G_SL = 32
+const G_PA = 33
+const G_PS = 34
+
+# the sinks of the output: 0 the text (tx), 1 the temporary text (tmp), 2 the listing (outb)
+const SINK_TX = 0
+const SINK_TMP = 1
+const SINK_OUT = 2
+
+# the fields of a symbol (ent), of a listed function (lfs) and of an instruction (ins)
+const E_ADDR = 0
+const E_SIZE = 1
+const E_NS = 2
+const E_NL = 3
+const E_DS = 4
+const E_DL = 5
+const E_TIE = 6
+const LF_S = 0
+const LF_L = 1
+const LF_FIRST = 2
+const LF_CNT = 3
+const I_ADDR = 0
+const I_TS = 1
+const I_TL = 2
+
+# the keywords (the entries 0 to 51 of data group KW, separated by |), by number
+const K_PFX_LAST = 17
+const K_REX = 18
+const K_JMP = 19
+const K_CALL = 20
+const K_LOOP = 21
+const K_XBEGIN = 22
+const K_LEA = 23
+const K_NOP = 24
+const K_NOPW = 25
+const K_NOPL = 26
+const K_JMPQ = 27
+const K_CALLQ = 28
+const K_RIP = 30
+const K_LT = 31
+const K_CMT = 32
+const K_PLUS0X = 33
+const K_0X = 34
+const K_O = 35
+const K_F = 36
+const K_J = 37
+const K_HASH = 39
+const K_NOPS = 40
+const K_DOTL = 41
+const K_TEXT = 42
+const K_GLOBL = 43
+const K_TYPE = 44
+const K_FUNC = 45
+const K_SIZE = 46
+const K_SUBTX = 47
+const K_HEADER = 50
+const K_STAR = 49
+
+# the messages (MSGS, separated by |), by number
+const M_PREFIX = 0
+const M_COLON = 1
+const M_NOTDUMP = 2
+const M_BADLINE = 3
+const M_CAP = 4
+const M_INDIRECT = 5
+const M_SMALLELF = 6
+const M_SHARED = 7
+const M_LATEFN = 8
+const M_BIG = 9
+const M_NOFN = 10
+const M_READ = 11
+const M_WRITE = 12
+const M_BADHEX = 13
+const M_NOELF = 14
+
+# the keywords, separated by |: the operand and comment texts of the listing, and the words of the dump
+data kw {
+  KW = "lock|rep|repz|repnz|repe|repne|notrack|data16|addr32|bnd|cs|ds|es|fs|gs|ss|xacquire|xrelease|rex|jmp|call|loop|xbegin|lea|nop|nopw|nopl|jmpq|callq|*0x|(%rip)| <|  # |+0x|0x| O | F |j|>|# |.nops|.L|.text|.globl|.type|, @function|.size|, .-| |*|asmlisting 1"
+}
+
+# the messages, separated by |
+data msgs {
+  MSGS = "asmlisting: line |: |input is not an asmlisting 1 file|malformed input line|input or output too large|indirect jump not supported yet|ELF file of less than 64 bytes not supported yet|two symbols of one kind at one address not supported yet|function symbol after the code not supported yet|a number of 64 bits or more not supported yet|a listed function has no function symbol|read error|write error|hexadecimal digit not allowed|input has no ELF file"
+}
+
+fn fail(code: i64, k: i64) -> i64 {
+  msg_err(M_PREFIX)
+  num_err(g[G_LINE])
+  msg_err(M_COLON)
+  msg_err(k)
+  errc(10)
+  sys_exit(code)
+  return 0
+}
+
+fn errc(c: i64) -> i64 {
+  ebuf[0] = u8(c & 255)
+  let w = sys_write(2, ebuf, 0, 1)
+  return 0
+}
+
+fn msg_err(k: i64) -> i64 {
+  var i = 0
+  let at = tbl_get(MSGBASE + 2 * k)
+  let n = tbl_get(MSGBASE + 2 * k + 1)
+  while i < n {
+    errc(tab_byte(1, at + i))
+    i += 1
+  }
+  return 0
+}
+
+fn num_err(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      errc(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# the tables of the keywords (w = 0) and of the messages (w = 1): the start and the length of each entry in tbl
+fn tab_len(w: i64) -> i64 {
+  if w == 0 {
+    return "KW.len"
+  }
+  return "MSGS.len"
+}
+
+fn tab_byte(w: i64, i: i64) -> i64 {
+  if w == 0 {
+    if 0 <= i && i < "KW.len" {
+      return i64(kw[i])
+    }
+    return 0
+  }
+  if 0 <= i && i < "MSGS.len" {
+    return i64(msgs[i])
+  }
+  return 0
+}
+
+fn tab_init(w: i64, base: i64) -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = tab_len(w)
+  while i < n {
+    if tab_byte(w, i) == 124 {
+      tbl_set(base + 2 * k, at)
+      tbl_set(base + 2 * k + 1, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  tbl_set(base + 2 * k, at)
+  tbl_set(base + 2 * k + 1, i - at)
+  return k + 1
+}
+
+fn tables_init() -> i64 {
+  let nk = tab_init(0, 0)
+  let nm = tab_init(1, MSGBASE)
+  if nk > 64 || nm > 32 {
+    sys_exit(4)
+  }
+  return 0
+}
+
+fn tbl_get(i: i64) -> i64 {
+  if 0 <= i && i < 256 {
+    return tbl[i]
+  }
+  return 0
+}
+
+fn tbl_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 256 {
+    tbl[i] = v
+  } else {
+    sys_exit(4)
+  }
+  return 0
+}
+
+fn kwpos(k: i64) -> i64 {
+  return tbl_get(2 * k)
+}
+
+fn kwlen(k: i64) -> i64 {
+  return tbl_get(2 * k + 1)
+}
+
+# the output: put writes one byte to the sink in g[G_SINK]
+fn put(c: i64) -> i64 {
+  let sk = g[G_SINK]
+  if sk == SINK_TMP {
+    let t = g[G_TL]
+    if 0 <= t && t < TMPCAP {
+      tmp[t] = u8(c & 255)
+      g[G_TL] = t + 1
+    } else {
+      fail(4, M_CAP)
+    }
+  } else if sk == SINK_OUT {
+    let m = g[G_OUT]
+    if 0 <= m && m < OUTCAP {
+      outb[m] = u8(c & 255)
+      g[G_OUT] = m + 1
+    } else {
+      fail(4, M_CAP)
+    }
+  } else {
+    let n = g[G_TXN]
+    if 0 <= n && n < TXCAP {
+      tx[n] = u8(c & 255)
+      g[G_TXN] = n + 1
+    } else {
+      fail(4, M_CAP)
+    }
+  }
+  return 0
+}
+
+fn put_range(s: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(tx_get(s + i))
+    i += 1
+  }
+  return 0
+}
+
+fn put_kw(k: i64) -> i64 {
+  var i = 0
+  let p = kwpos(k)
+  let n = kwlen(k)
+  while i < n {
+    put(tab_byte(0, p + i))
+    i += 1
+  }
+  return 0
+}
+
+fn put_num(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn put_hexl(v: i64) -> i64 {
+  var sh = 60
+  var started = 0
+  while 0 <= sh {
+    let d = (v >> sh) & 15
+    if d != 0 || started == 1 || sh == 0 {
+      if d < 10 {
+        put(48 + d)
+      } else {
+        put(87 + d)
+      }
+      started = 1
+    }
+    sh -= 4
+  }
+  return 0
+}
+
+fn isalnum(c: i64) -> i64 {
+  if (48 <= c && c <= 57) || (65 <= c && c <= 90) || (97 <= c && c <= 122) {
+    return 1
+  }
+  return 0
+}
+
+# the name as FTLC's quoted() writes it: quoted unless it is made of letters, digits, _ . and $
+fn put_quoted(s: i64, n: i64) -> i64 {
+  var plain = 1
+  var i = 0
+  while i < n {
+    let c = tx_get(s + i)
+    if isalnum(c) == 0 && c != 95 && c != 46 && c != 36 {
+      plain = 0
+    }
+    i += 1
+  }
+  if plain == 1 {
+    put_range(s, n)
+    return 0
+  }
+  put(34)
+  i = 0
+  while i < n {
+    let c = tx_get(s + i)
+    if c == 34 || c == 92 {
+      put(92)
+    }
+    put(c)
+    i += 1
+  }
+  put(34)
+  return 0
+}
+
+# the symbol as FTLC's sym_text() writes it: the quoted name, and +0x and the offset when it is not 0
+fn put_sym(s: i64, n: i64, off: i64) -> i64 {
+  put_quoted(s, n)
+  if off != 0 {
+    put_kw(K_PLUS0X)
+    put_hexl(off)
+  }
+  return 0
+}
+
+fn tx_get(i: i64) -> i64 {
+  if 0 <= i && i < TXCAP {
+    return i64(tx[i])
+  }
+  return 0
+}
+
+fn img_get(i: i64) -> i64 {
+  if 0 <= i && i < g[G_IMG] && i < IMGCAP {
+    return i64(img[i])
+  }
+  return 0
+}
+
+# the little endian number of n bytes at offset off of the ELF file
+fn le_at(off: i64, n: i64) -> i64 {
+  var v = 0
+  var i = n - 1
+  while 0 <= i {
+    v = v * 256 + img_get(off + i)
+    i -= 1
+  }
+  return v
+}
+
+fn ent_get(base: i64, k: i64, f: i64) -> i64 {
+  let i = base + 8 * k + f
+  if 0 <= i && i < ENTCAP {
+    return ent[i]
+  }
+  return 0
+}
+
+fn ent_set(base: i64, k: i64, f: i64, v: i64) -> i64 {
+  let i = base + 8 * k + f
+  if 0 <= i && i < ENTCAP {
+    ent[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn lf_get(k: i64, f: i64) -> i64 {
+  let i = 4 * k + f
+  if 0 <= i && i < 2048 {
+    return lfs[i]
+  }
+  return 0
+}
+
+fn lf_set(k: i64, f: i64, v: i64) -> i64 {
+  let i = 4 * k + f
+  if 0 <= i && i < 2048 {
+    lfs[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn ins_get(k: i64, f: i64) -> i64 {
+  let i = 3 * k + f
+  if 0 <= i && i < 3 * MAXI {
+    return ins[i]
+  }
+  return 0
+}
+
+fn ins_set(k: i64, f: i64, v: i64) -> i64 {
+  let i = 3 * k + f
+  if 0 <= i && i < 3 * MAXI {
+    ins[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn lab_get(k: i64) -> i64 {
+  if 0 <= k && k < MAXLAB {
+    return lab[k]
+  }
+  return 0
+}
+
+fn lab_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < MAXLAB {
+    lab[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn nms_get(k: i64, f: i64) -> i64 {
+  let i = 2 * k + f
+  if 0 <= i && i < 2 * MAXN {
+    return nms[i]
+  }
+  return 0
+}
+
+fn nms_set(k: i64, f: i64, v: i64) -> i64 {
+  let i = 2 * k + f
+  if 0 <= i && i < 2 * MAXN {
+    nms[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+# the keyword k (kw entry) at [s, s + n): mode 0 is equal, 1 starts with, 2 ends with
+fn kw_cmp(s: i64, n: i64, k: i64, mode: i64) -> i64 {
+  let len = kwlen(k)
+  let p = kwpos(k)
+  if mode == 0 {
+    if n != len {
+      return 0
+    }
+  } else if n < len {
+    return 0
+  }
+  var from = 0
+  if mode == 2 {
+    from = n - len
+  }
+  var i = 0
+  while i < len {
+    if tx_get(s + from + i) != tab_byte(0, p + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn kw_find(s: i64, n: i64, k: i64) -> i64 {
+  let len = kwlen(k)
+  var i = 0
+  while i + len <= n {
+    if kw_cmp(s + i, n - i, k, 1) == 1 {
+      return i
+    }
+    i += 1
+  }
+  return -1
+}
+
+fn kw_rfind(s: i64, n: i64, k: i64) -> i64 {
+  var i = n - kwlen(k)
+  while 0 <= i {
+    if kw_cmp(s + i, n - i, k, 1) == 1 {
+      return i
+    }
+    i -= 1
+  }
+  return -1
+}
+
+fn range_eq(a: i64, al: i64, b: i64, bl: i64) -> i64 {
+  if al != bl {
+    return 0
+  }
+  var i = 0
+  while i < al {
+    if tx_get(a + i) != tx_get(b + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn names_has(s: i64, n: i64) -> i64 {
+  var j = 0
+  while j < g[G_NN] {
+    if range_eq(nms_get(j, 0), nms_get(j, 1), s, n) == 1 {
+      return 1
+    }
+    j += 1
+  }
+  return 0
+}
+
+fn listed_has(s: i64, n: i64) -> i64 {
+  var j = 0
+  while j < g[G_NL] {
+    if range_eq(lf_get(j, LF_S), lf_get(j, LF_L), s, n) == 1 {
+      return 1
+    }
+    j += 1
+  }
+  return 0
+}
+
+fn hexd(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  return -1
+}
+
+# FTLC's hex(): the lowercase hexadecimal number at [s, s + n), with an optional 0x. The value goes to G_HV, and
+# when it is not a number the value of the digits read so far does (as in FTLC, where the reference is passed on)
+fn hex_parse(s: i64, n: i64) -> i64 {
+  var p = s
+  var len = n
+  if kw_cmp(s, n, K_0X, 1) == 1 {
+    p = s + 2
+    len = n - 2
+  }
+  if len == 0 || len > 16 {
+    return 0
+  }
+  if len == 16 && hexd(tx_get(p)) >= 8 {
+    fail(3, M_BIG)
+  }
+  g[G_HV] = 0
+  var i = 0
+  while i < len {
+    let d = hexd(tx_get(p + i))
+    if d < 0 {
+      return 0
+    }
+    g[G_HV] = g[G_HV] * 16 + d
+    i += 1
+  }
+  return 1
+}
+
+# FTLC's sym_ref(): "<name>" or "<name+0xOFF>" at [s, s + n). G_NMS and G_NML are the name, G_OFF the offset
+fn sym_ref(s: i64, n: i64) -> i64 {
+  if n < 3 || tx_get(s) != 60 || tx_get(s + n - 1) != 62 {
+    return 0
+  }
+  let is = s + 1
+  let il = n - 2
+  g[G_OFF] = 0
+  g[G_NMS] = is
+  g[G_NML] = il
+  let p = kw_rfind(is, il, K_PLUS0X)
+  if p >= 0 {
+    g[G_HV] = 0
+    let ok = hex_parse(is + p + 3, il - p - 3)
+    g[G_OFF] = g[G_HV]
+    if ok == 1 {
+      g[G_NML] = p
+    }
+  }
+  return 1
+}
+
+# FTLC's split(): the mnemonic (with the prefixes such as lock or rep) to G_MS and G_ML, the operands to G_OPS and G_OPL
+fn split(s: i64, n: i64) -> i64 {
+  var end = 0
+  var more = 1
+  while more == 1 {
+    var sp = end
+    while sp < n && tx_get(s + sp) != 32 {
+      sp += 1
+    }
+    if sp >= n {
+      end = n
+      more = 0
+    } else {
+      var pre = 0
+      if word_pfx(s + end, sp - end) == 1 {
+        pre = 1
+      }
+      end = sp
+      if pre == 0 {
+        more = 0
+      } else {
+        end = sp + 1
+      }
+    }
+  }
+  g[G_MS] = s
+  g[G_ML] = end
+  var o = end
+  while o < n && tx_get(s + o) == 32 {
+    o += 1
+  }
+  g[G_OPS] = s + o
+  g[G_OPL] = n - o
+  return 0
+}
+
+fn word_pfx(s: i64, n: i64) -> i64 {
+  if kw_cmp(s, n, K_REX, 1) == 1 {
+    return 1
+  }
+  var k = 0
+  while k <= K_PFX_LAST {
+    if kw_cmp(s, n, k, 0) == 1 {
+      return 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+# FTLC's branch_target(): a jump or call to "ADDR <sym>", the address to G_TGT
+fn branch_target(s: i64, n: i64) -> i64 {
+  if kw_find(s, n, K_CMT) >= 0 {
+    return 0
+  }
+  split(s, n)
+  let ms = g[G_MS]
+  let ml = g[G_ML]
+  let os = g[G_OPS]
+  let ol = g[G_OPL]
+  let lt = kw_find(os, ol, K_LT)
+  if lt < 0 {
+    return 0
+  }
+  if tx_get(os + ol - 1) != 62 {
+    return 0
+  }
+  if kw_cmp(ms, ml, K_J, 1) == 0 && kw_cmp(ms, ml, K_CALL, 1) == 0 && kw_cmp(ms, ml, K_LOOP, 1) == 0 && kw_cmp(ms, ml, K_XBEGIN, 1) == 0 {
+    return 0
+  }
+  g[G_HV] = 0
+  if hex_parse(os, lt) == 0 {
+    return 0
+  }
+  g[G_TGT] = g[G_HV]
+  return 1
+}
+
+# the sort of the symbols at base (by address), and the tie flag of the ones that share an address with another
+fn ent_swap(base: i64, a: i64, b: i64) -> i64 {
+  var f = 0
+  while f < 8 {
+    let t = ent_get(base, a, f)
+    ent_set(base, a, f, ent_get(base, b, f))
+    ent_set(base, b, f, t)
+    f += 1
+  }
+  return 0
+}
+
+fn ent_sort(base: i64, cnt: i64) -> i64 {
+  var i = 1
+  while i < cnt {
+    var j = i
+    while 0 < j && ent_get(base, j - 1, E_ADDR) > ent_get(base, j, E_ADDR) {
+      ent_swap(base, j - 1, j)
+      j -= 1
+    }
+    i += 1
+  }
+  var k = 0
+  while k < cnt {
+    ent_set(base, k, E_TIE, 0)
+    k += 1
+  }
+  k = 0
+  while k + 1 < cnt {
+    if ent_get(base, k, E_ADDR) == ent_get(base, k + 1, E_ADDR) {
+      ent_set(base, k, E_TIE, 1)
+      ent_set(base, k + 1, E_TIE, 1)
+    }
+    k += 1
+  }
+  return 0
+}
+
+# the last symbol at or before address a (FTLC's upper_bound), or -1; G_OFF is the offset from it
+fn ent_find(base: i64, cnt: i64, a: i64) -> i64 {
+  var lo = 0
+  var hi = cnt
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if ent_get(base, mid, E_ADDR) <= a {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if lo == 0 {
+    return -1
+  }
+  let k = lo - 1
+  g[G_OFF] = a - ent_get(base, k, E_ADDR)
+  return k
+}
+
+# FTLC's fn_at(): the function symbol that covers the address, or -1
+fn fn_find(a: i64) -> i64 {
+  let k = ent_find(0, g[G_NF], a)
+  if k >= 0 && ent_get(0, k, E_TIE) == 1 {
+    fail(3, M_SHARED)
+  }
+  return k
+}
+
+# FTLC's name_functions(): the functions sorted by address; a name that occurs more than once gets .N
+fn name_functions() -> i64 {
+  ent_sort(0, g[G_NF])
+  var k = 0
+  while k < g[G_NF] {
+    var cnt = 1
+    var j = 0
+    while j < k {
+      if range_eq(ent_get(0, j, E_NS), ent_get(0, j, E_NL), ent_get(0, k, E_NS), ent_get(0, k, E_NL)) == 1 {
+        cnt += 1
+      }
+      j += 1
+    }
+    if cnt > 1 {
+      let st = g[G_TXN]
+      put_range(ent_get(0, k, E_NS), ent_get(0, k, E_NL))
+      put(46)
+      put_num(cnt)
+      ent_set(0, k, E_DS, st)
+      ent_set(0, k, E_DL, g[G_TXN] - st)
+    }
+    k += 1
+  }
+  return 0
+}
+
+# the symbol k at base: its address and size are G_PA and G_PS
+fn push_sym(base: i64, k: i64, ns: i64, nl: i64) -> i64 {
+  ent_set(base, k, E_ADDR, g[G_PA])
+  ent_set(base, k, E_SIZE, g[G_PS])
+  ent_set(base, k, E_NS, ns)
+  ent_set(base, k, E_NL, nl)
+  ent_set(base, k, E_DS, ns)
+  ent_set(base, k, E_DL, nl)
+  return 0
+}
+
+# a symbol line of the dump: "ADDR  g  F .text  SIZE NAME" (F for a function, O for an object)
+fn sym_line(s: i64, e: i64) -> i64 {
+  var tab = -1
+  var i = s
+  while i < e && tab < 0 {
+    if tx_get(i) == 9 {
+      tab = i
+    }
+    i += 1
+  }
+  if tab < 0 {
+    return 0
+  }
+  var isf = 0
+  var iso = 0
+  if kw_find(s, e - s, K_F) >= 0 {
+    isf = 1
+  }
+  if kw_find(s, e - s, K_O) >= 0 {
+    iso = 1
+  }
+  if isf == 0 && iso == 0 {
+    return 0
+  }
+  var sp = s
+  while sp < e && tx_get(sp) != 32 {
+    sp += 1
+  }
+  var addr_ok = hex_parse(s, sp - s)
+  let addr = g[G_HV]
+  let rs = tab + 1
+  var rsp = rs
+  while rsp < e && tx_get(rsp) != 32 {
+    rsp += 1
+  }
+  if rsp >= e {
+    return 1
+  }
+  var size_ok = hex_parse(rs, rsp - rs)
+  let size = g[G_HV]
+  if addr_ok == 1 && size_ok == 1 {
+    if isf == 1 {
+      if g[G_NAMED] == 1 {
+        fail(3, M_LATEFN)
+      }
+      if g[G_NF] >= MAXF {
+        fail(4, M_CAP)
+      }
+      g[G_PA] = addr
+      g[G_PS] = size
+      push_sym(0, g[G_NF], rsp + 1, e - rsp - 1)
+      g[G_NF] = g[G_NF] + 1
+    } else {
+      if g[G_NO] >= MAXO {
+        fail(4, M_CAP)
+      }
+      g[G_PA] = addr
+      g[G_PS] = size
+      push_sym(OBJBASE, g[G_NO], rsp + 1, e - rsp - 1)
+      g[G_NO] = g[G_NO] + 1
+    }
+  }
+  return 1
+}
+
+# a label line of the dump: "ADDR <name>:", which starts a function; the function is kept when the input names it
+fn label_line(s: i64, e: i64) -> i64 {
+  if e - s <= 3 || tx_get(e - 1) != 58 {
+    return 0
+  }
+  var sp = s
+  while sp < e && tx_get(sp) != 32 {
+    sp += 1
+  }
+  if sp >= e {
+    return 0
+  }
+  if hex_parse(s, sp - s) == 0 {
+    return 0
+  }
+  let addr = g[G_HV]
+  if g[G_NAMED] == 0 {
+    name_functions()
+    g[G_NAMED] = 1
+  }
+  var keep = 0
+  if sym_ref(sp + 1, e - 1 - sp - 1) == 1 {
+    if g[G_OFF] == 0 && names_has(g[G_NMS], g[G_NML]) == 1 {
+      keep = 1
+    }
+  }
+  g[G_KEEP] = keep
+  if keep == 1 {
+    let k = fn_find(addr)
+    if k < 0 {
+      fail(3, M_NOFN)
+    }
+    if g[G_NL] >= MAXL {
+      fail(4, M_CAP)
+    }
+    let j = g[G_NL]
+    lf_set(j, LF_S, ent_get(0, k, E_DS))
+    lf_set(j, LF_L, ent_get(0, k, E_DL))
+    lf_set(j, LF_FIRST, g[G_NI])
+    lf_set(j, LF_CNT, 0)
+    g[G_NL] = j + 1
+    g[G_CUR] = j
+  }
+  return 1
+}
+
+# an instruction line of a kept function: "  ADDR:\tTEXT"
+fn insn_line(s: i64, e: i64) -> i64 {
+  var c = -1
+  var i = s
+  while i + 1 < e && c < 0 {
+    if tx_get(i) == 58 && tx_get(i + 1) == 9 {
+      c = i
+    }
+    i += 1
+  }
+  if c < 0 {
+    return 0
+  }
+  var a = s
+  while a < c && tx_get(a) == 32 {
+    a += 1
+  }
+  if hex_parse(a, c - a) == 0 {
+    return 0
+  }
+  let k = g[G_NI]
+  if k >= MAXI {
+    fail(4, M_CAP)
+  }
+  ins_set(k, I_ADDR, g[G_HV])
+  ins_set(k, I_TS, c + 2)
+  ins_set(k, I_TL, e - c - 2)
+  g[G_NI] = k + 1
+  let cur = g[G_CUR]
+  lf_set(cur, LF_CNT, lf_get(cur, LF_CNT) + 1)
+  return 0
+}
+
+fn dump_line(s: i64, e: i64) -> i64 {
+  if sym_line(s, e) == 1 {
+    return 0
+  }
+  if label_line(s, e) == 1 {
+    return 0
+  }
+  if g[G_KEEP] == 1 {
+    insn_line(s, e)
+  }
+  return 0
+}
+
+fn hex_elf(s: i64, e: i64) -> i64 {
+  if (e - s) % 2 != 0 {
+    fail(2, M_BADHEX)
+  }
+  var i = s
+  while i < e {
+    let hi = hexd(tx_get(i))
+    let lo = hexd(tx_get(i + 1))
+    if hi < 0 || lo < 0 {
+      fail(2, M_BADHEX)
+    }
+    let m = g[G_IMG]
+    if 0 <= m && m < IMGCAP {
+      img[m] = u8((hi * 16 + lo) & 255)
+      g[G_IMG] = m + 1
+    } else {
+      fail(4, M_CAP)
+    }
+    i += 2
+  }
+  return 0
+}
+
+fn parse_line(s: i64, e: i64, k: i64) -> i64 {
+  if k == 1 {
+    if kw_cmp(s, e - s, K_HEADER, 0) == 0 {
+      fail(2, M_NOTDUMP)
+    }
+    return 0
+  }
+  if e - s < 2 || tx_get(s + 1) != 32 {
+    fail(2, M_BADLINE)
+  }
+  let t = tx_get(s)
+  let ps = s + 2
+  if t == 72 {
+    g[G_HS] = ps
+    g[G_HL] = e - ps
+  } else if t == 78 {
+    if g[G_NN] >= MAXN {
+      fail(4, M_CAP)
+    }
+    nms_set(g[G_NN], 0, ps)
+    nms_set(g[G_NN], 1, e - ps)
+    g[G_NN] = g[G_NN] + 1
+  } else if t == 69 {
+    hex_elf(ps, e)
+  } else if t == 68 {
+    dump_line(ps, e)
+  } else {
+    fail(2, M_BADLINE)
+  }
+  return 0
+}
+
+fn read_input() -> i64 {
+  var more = 1
+  while more == 1 {
+    let n = g[G_N]
+    if 0 <= n && n <= INCAP - 65536 {
+      let got = sys_read(0, tx, n, 65536)
+      if got < 0 {
+        fail(1, M_READ)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        g[G_N] = n + got
+      }
+    } else {
+      fail(4, M_CAP)
+    }
+  }
+  return 0
+}
+
+fn parse_all() -> i64 {
+  var ls = 0
+  var lineno = 0
+  while ls < g[G_N] {
+    var le = ls
+    while le < g[G_N] && tx_get(le) != 10 {
+      le += 1
+    }
+    lineno += 1
+    g[G_LINE] = lineno
+    parse_line(ls, le, lineno)
+    ls = le + 1
+  }
+  return 0
+}
+
+# the byte at address a of the ELF file (FTLC's bytes_at for one byte), or -1
+fn addr_byte(a: i64) -> i64 {
+  if g[G_IMG] < 64 {
+    return -1
+  }
+  let phoff = le_at(32, 8)
+  let phnum = le_at(56, 2)
+  var k = 0
+  while k < phnum && phoff + 56 * (k + 1) <= g[G_IMG] {
+    let ph = phoff + 56 * k
+    let typ = le_at(ph, 4)
+    let off = le_at(ph + 8, 8)
+    let vaddr = le_at(ph + 16, 8)
+    let filesz = le_at(ph + 32, 8)
+    if typ == 1 && vaddr <= a && a - vaddr + 1 <= filesz && off + (a - vaddr) + 1 <= g[G_IMG] {
+      return img_get(off + a - vaddr)
+    }
+    k += 1
+  }
+  return -1
+}
+
+# FTLC's object_at(): the object symbol that covers address a, written to tmp; returns its length (0: none)
+fn obj_text(a: i64) -> i64 {
+  let k = ent_find(OBJBASE, g[G_NO], a)
+  if k < 0 {
+    return 0
+  }
+  let sz = ent_get(OBJBASE, k, E_SIZE)
+  var span = sz
+  if span < 1 {
+    span = 1
+  }
+  if a >= ent_get(OBJBASE, k, E_ADDR) + span {
+    return 0
+  }
+  if ent_get(OBJBASE, k, E_TIE) == 1 {
+    fail(3, M_SHARED)
+  }
+  let sk = g[G_SINK]
+  g[G_SINK] = SINK_TMP
+  g[G_TL] = 0
+  put_sym(ent_get(OBJBASE, k, E_NS), ent_get(OBJBASE, k, E_NL), g[G_OFF])
+  g[G_SINK] = sk
+  return g[G_TL]
+}
+
+fn copy_tmp() -> i64 {
+  var i = 0
+  while i < g[G_TL] && i < TMPCAP {
+    put(i64(tmp[i]))
+    i += 1
+  }
+  return 0
+}
+
+# FTLC's string_at(): the C string at address a in quoted form, written to tmp; returns its length (0: none)
+fn string_text(a: i64) -> i64 {
+  let sk = g[G_SINK]
+  g[G_SINK] = SINK_TMP
+  g[G_TL] = 0
+  put(34)
+  var n = 0
+  var res = 0
+  while res == 0 && n < 200 {
+    let c = addr_byte(a + n)
+    if c < 0 {
+      res = 2
+    } else if c == 0 {
+      if n == 0 {
+        res = 2
+      } else {
+        put(34)
+        res = 1
+      }
+    } else if n == 60 {
+      put(34)
+      put(46)
+      put(46)
+      put(46)
+      res = 1
+    } else if c == 10 {
+      put(92)
+      put(110)
+    } else if c == 9 {
+      put(92)
+      put(116)
+    } else if c == 34 || c == 92 {
+      put(92)
+      put(c)
+    } else if 32 <= c && c < 127 {
+      put(c)
+    } else if c < 128 {
+      res = 2
+    } else {
+      put(c)
+    }
+    n += 1
+  }
+  if res != 1 {
+    res = 2
+  }
+  g[G_SINK] = sk
+  if res == 2 {
+    return 0
+  }
+  return g[G_TL]
+}
+
+# the number that starts at operand position k (an 0x number after $, a comma or the start), or -1; the end is returned
+fn num_end(os: i64, ol: i64, k: i64) -> i64 {
+  if kw_cmp(os + k, ol - k, K_0X, 1) == 0 {
+    return -1
+  }
+  if k > 0 && tx_get(os + k - 1) != 36 && tx_get(os + k - 1) != 44 {
+    return -1
+  }
+  var e = k + 2
+  while e < ol {
+    let c = tx_get(os + e)
+    var xd = 0
+    if 65 <= c && c <= 70 {
+      xd = 1
+    }
+    if hexd(c) < 0 && xd == 0 {
+      return e
+    }
+    e += 1
+  }
+  return e
+}
+
+# FTLC's name_addresses(): the operands with the object symbols, to G_OS and G_OL
+fn addr_ops(os: i64, ol: i64) -> i64 {
+  let start = g[G_TXN]
+  if le_at(16, 2) == 3 {
+    put_range(os, ol)
+  } else {
+    var k = 0
+    while k < ol {
+      let e = num_end(os, ol, k)
+      if e < 0 {
+        put(tx_get(os + k))
+        k += 1
+      } else {
+        g[G_HV] = 0
+        let ok = hex_parse(os + k, e - k)
+        let v = g[G_HV]
+        var done = 0
+        if ok == 1 && v >= 65536 {
+          if obj_text(v) > 0 {
+            copy_tmp()
+            done = 1
+          }
+        }
+        if done == 0 {
+          put_range(os + k, e - k)
+        }
+        k = e
+      }
+    }
+  }
+  g[G_OS] = start
+  g[G_OL] = g[G_TXN] - start
+  return 0
+}
+
+# the strings of the operands (the C strings at the addresses that no object covers), to G_SS and G_SL
+fn addr_strs(os: i64, ol: i64) -> i64 {
+  let start = g[G_TXN]
+  if le_at(16, 2) != 3 {
+    var k = 0
+    while k < ol {
+      let e = num_end(os, ol, k)
+      if e < 0 {
+        k += 1
+      } else {
+        g[G_HV] = 0
+        let ok = hex_parse(os + k, e - k)
+        let v = g[G_HV]
+        var has_sym = 0
+        if ok == 1 && v >= 65536 {
+          if obj_text(v) > 0 {
+            has_sym = 1
+          }
+        }
+        if has_sym == 0 && v >= 65536 {
+          if string_text(v) > 0 {
+            if g[G_TXN] > start {
+              put(32)
+            }
+            copy_tmp()
+          }
+        }
+        k = e
+      }
+    }
+  }
+  g[G_SS] = start
+  g[G_SL] = g[G_TXN] - start
+  return 0
+}
+
+# FTLC's rewrite(): one instruction text, written to tx at the end; G_RS and G_RL are the line
+fn rewrite(ts: i64, tl: i64) -> i64 {
+  var n = tl
+  var has = 0
+  var cs = 0
+  var cl = 0
+  let h = kw_find(ts, tl, K_CMT)
+  if h >= 0 {
+    has = 1
+    cs = ts + h + 4
+    cl = tl - h - 4
+    n = h
+  }
+  while 0 < n && tx_get(ts + n - 1) == 32 {
+    n -= 1
+  }
+  split(ts, n)
+  let ms = g[G_MS]
+  let ml = g[G_ML]
+  let os = g[G_OPS]
+  let ol = g[G_OPL]
+  let start = g[G_TXN]
+  if branch_target(ts, n) == 1 {
+    let tgt = g[G_TGT]
+    var rl = ml
+    if kw_cmp(ms, ml, K_JMPQ, 0) == 1 || kw_cmp(ms, ml, K_CALLQ, 0) == 1 {
+      rl = ml - 1
+    }
+    put_range(ms, rl)
+    let li = lab_find(tgt)
+    if li >= 0 {
+      put(9)
+      put_kw(K_DOTL)
+      put_num(li + 1)
+    } else {
+      let k = fn_find(tgt)
+      put(9)
+      if k < 0 {
+        var fl = 0
+        while fl < ol && tx_get(os + fl) != 32 {
+          fl += 1
+        }
+        put_range(os, fl)
+      } else {
+        put_sym(ent_get(0, k, E_DS), ent_get(0, k, E_DL), g[G_OFF])
+      }
+    }
+    g[G_RS] = start
+    g[G_RL] = g[G_TXN] - start
+    return 0
+  }
+  addr_ops(os, ol)
+  var o_s = g[G_OS]
+  var o_l = g[G_OL]
+  if kw_find(o_s, o_l, K_STAR) >= 0 && kw_cmp(ms, ml, K_JMP, 1) == 1 {
+    fail(3, M_INDIRECT)
+  }
+  addr_strs(os, ol)
+  let ss = g[G_SS]
+  let sl = g[G_SL]
+  var c_s = 0
+  var c_l = 0
+  if has == 1 && cl > 0 {
+    var sp = -1
+    var i = 0
+    while i < cl && sp < 0 {
+      if tx_get(cs + i) == 32 {
+        sp = i
+      }
+      i += 1
+    }
+    var spn = cl
+    if sp >= 0 {
+      spn = sp
+    }
+    let rip = kw_find(o_s, o_l, K_RIP)
+    var tflag = 0
+    if le_at(16, 2) == 3 && kw_cmp(ms, ml, K_LEA, 1) == 1 {
+      g[G_HV] = 0
+      if hex_parse(cs, spn) == 1 {
+        let to = g[G_HV]
+        if obj_text(to) == 0 {
+          if string_text(to) > 0 {
+            tflag = 1
+          }
+        }
+      }
+    }
+    var rewrote = 0
+    if tflag == 0 && sp >= 0 && rip >= 0 {
+      if sym_ref(cs + sp + 1, cl - sp - 1) == 1 {
+        let cns = g[G_NMS]
+        let cnl = g[G_NML]
+        let coff = g[G_OFF]
+        var b = rip
+        while 0 < b {
+          let c = tx_get(o_s + b - 1)
+          if c == 44 || c == 32 || c == 36 {
+            break
+          }
+          b -= 1
+        }
+        let nst = g[G_TXN]
+        put_range(o_s, b)
+        put_sym(cns, cnl, coff)
+        put_range(o_s + rip, o_l - rip)
+        o_s = nst
+        o_l = g[G_TXN] - nst
+        rewrote = 1
+      }
+    }
+    if rewrote == 0 {
+      let cst = g[G_TXN]
+      var got = 0
+      if hex_parse(cs, spn) == 1 {
+        let at = g[G_HV]
+        if string_text(at) > 0 {
+          copy_tmp()
+          got = 1
+        }
+      }
+      if got == 0 {
+        put_kw(K_0X)
+        put_range(cs, cl)
+      }
+      c_s = cst
+      c_l = g[G_TXN] - cst
+    }
+  }
+  let fs = g[G_TXN]
+  put_range(ms, ml)
+  if o_l > 0 {
+    put(9)
+    put_range(o_s, o_l)
+  }
+  if c_l > 0 || sl > 0 {
+    put(9)
+    put_kw(K_HASH)
+    if c_l > 0 {
+      put_range(c_s, c_l)
+    }
+    if sl > 0 {
+      if c_l > 0 {
+        put(32)
+      }
+      put_range(ss, sl)
+    }
+  }
+  g[G_RS] = fs
+  g[G_RL] = g[G_TXN] - fs
+  return 0
+}
+
+# the position of address a in the sorted labels, or -1
+fn lab_find(a: i64) -> i64 {
+  var lo = 0
+  var hi = g[G_NLAB]
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if lab_get(mid) < a {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if lo < g[G_NLAB] && lab_get(lo) == a {
+    return lo
+  }
+  return -1
+}
+
+fn lab_add(a: i64) -> i64 {
+  var lo = 0
+  var hi = g[G_NLAB]
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if lab_get(mid) < a {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  if lo < g[G_NLAB] && lab_get(lo) == a {
+    return 0
+  }
+  let n = g[G_NLAB]
+  if n >= MAXLAB {
+    fail(4, M_CAP)
+  }
+  var i = n
+  while lo < i {
+    lab_set(i, lab_get(i - 1))
+    i -= 1
+  }
+  lab_set(lo, a)
+  g[G_NLAB] = n + 1
+  return 0
+}
+
+# the checks of the instructions and the labels: the functions that the input names are listed, their trailing nop
+# instructions are dropped, and a jump through a register or a table is refused
+fn prepare() -> i64 {
+  var j = 0
+  while j < g[G_NL] {
+    let first = lf_get(j, LF_FIRST)
+    var cnt = lf_get(j, LF_CNT)
+    var k = first
+    while k < first + cnt {
+      let ts = ins_get(k, I_TS)
+      let tl = ins_get(k, I_TL)
+      if kw_cmp(ts, tl, K_JMP, 1) == 1 && kw_find(ts, tl, K_STAR) >= 0 {
+        fail(3, M_INDIRECT)
+      }
+      k += 1
+    }
+    while 0 < cnt {
+      let last = first + cnt - 1
+      if kw_cmp(ins_get(last, I_TS), ins_get(last, I_TL), K_NOP, 1) == 1 {
+        cnt -= 1
+      } else {
+        break
+      }
+    }
+    lf_set(j, LF_CNT, cnt)
+    j += 1
+  }
+  return 0
+}
+
+fn collect_labels() -> i64 {
+  var j = 0
+  while j < g[G_NL] {
+    let first = lf_get(j, LF_FIRST)
+    let cnt = lf_get(j, LF_CNT)
+    var k = first
+    while k < first + cnt {
+      if branch_target(ins_get(k, I_TS), ins_get(k, I_TL)) == 1 {
+        let tgt = g[G_TGT]
+        let fk = fn_find(tgt)
+        if fk >= 0 && g[G_OFF] != 0 {
+          if listed_has(ent_get(0, fk, E_DS), ent_get(0, fk, E_DL)) == 1 {
+            lab_add(tgt)
+          }
+        }
+      }
+      k += 1
+    }
+    j += 1
+  }
+  return 0
+}
+
+# the listing: the header, then each listed function (FTLC's make() of asm_listing.cpp)
+fn emit() -> i64 {
+  g[G_SINK] = SINK_OUT
+  put_range(g[G_HS], g[G_HL])
+  put(10)
+  put(9)
+  put_kw(K_TEXT)
+  put(10)
+  var j = 0
+  while j < g[G_NL] {
+    let ns = lf_get(j, LF_S)
+    let nl = lf_get(j, LF_L)
+    let first = lf_get(j, LF_FIRST)
+    let cnt = lf_get(j, LF_CNT)
+    put(10)
+    put(9)
+    put_kw(K_GLOBL)
+    put(9)
+    put_quoted(ns, nl)
+    put(10)
+    put(9)
+    put_kw(K_TYPE)
+    put(9)
+    put_quoted(ns, nl)
+    put_kw(K_FUNC)
+    put(10)
+    put_quoted(ns, nl)
+    put(58)
+    put(10)
+    var k = 0
+    while k < cnt {
+      let idx = first + k
+      let addr = ins_get(idx, I_ADDR)
+      let ts = ins_get(idx, I_TS)
+      let tl = ins_get(idx, I_TL)
+      let li = lab_find(addr)
+      if li >= 0 {
+        put_kw(K_DOTL)
+        put_num(li + 1)
+        put(58)
+        put(10)
+      }
+      split(ts, tl)
+      let ms = g[G_MS]
+      let ml = g[G_ML]
+      if kw_cmp(ms, ml, K_NOP, 2) == 1 || kw_cmp(ms, ml, K_NOPW, 2) == 1 || kw_cmp(ms, ml, K_NOPL, 2) == 1 {
+        var cn = 1
+        if k + 1 < cnt {
+          cn = ins_get(idx + 1, I_ADDR) - addr
+        }
+        put(9)
+        put_kw(K_NOPS)
+        put(9)
+        put_num(cn)
+        put(10)
+      } else {
+        g[G_SINK] = SINK_TX
+        let mark = g[G_TXN]
+        rewrite(ts, tl)
+        let rs = g[G_RS]
+        let rl = g[G_RL]
+        g[G_SINK] = SINK_OUT
+        put(9)
+        put_range(rs, rl)
+        put(10)
+        g[G_TXN] = mark
+      }
+      k += 1
+    }
+    put(9)
+    put_kw(K_SIZE)
+    put(9)
+    put_quoted(ns, nl)
+    put_kw(K_SUBTX)
+    put_quoted(ns, nl)
+    put(10)
+    j += 1
+  }
+  g[G_SINK] = SINK_TX
+  return 0
+}
+
+fn flush_out() -> i64 {
+  let n = g[G_OUT]
+  var off = 0
+  while 0 <= off && off < n && n <= OUTCAP {
+    let w = sys_write(1, outb, off, n - off)
+    if w <= 0 || n - off < w {
+      fail(1, M_WRITE)
+    }
+    off += w
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  tables_init()
+  g[G_SINK] = SINK_TX
+  read_input()
+  g[G_TXN] = g[G_N]
+  if g[G_N] == 0 {
+    fail(2, M_NOTDUMP)
+  }
+  parse_all()
+  if g[G_IMG] == 0 {
+    fail(2, M_NOELF)
+  }
+  if g[G_IMG] < 64 {
+    fail(3, M_SMALLELF)
+  }
+  ent_sort(OBJBASE, g[G_NO])
+  prepare()
+  collect_labels()
+  emit()
+  g[G_SINK] = SINK_OUT
+  flush_out()
+  sys_exit(0)
+  return 0
+}
