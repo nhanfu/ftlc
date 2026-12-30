@@ -30,6 +30,23 @@ if [ "$#" -eq 0 ]; then
   set -- "$here"/task*/*.c
 fi
 
+rux=$(cd "$here/../.." && pwd)
+ruxc=${RUXC:-${RUL_LANG:+$RUL_LANG/rux/build/ruxc}}
+[ -n "$ruxc" ] || ruxc=/home/nhanjs/projects/rul-wt/ruxc-fast/rux/build/ruxc
+pp=${PP:-}
+need_pp=0
+for s in "$@"; do
+  if [ -f "$s" ] && grep -q '^[[:space:]]*#include' "$s"; then need_pp=1; fi
+done
+if [ "$need_pp" -eq 1 ] && [ -z "$pp" ]; then
+  pp="$scratch/pp"
+  if ! timeout 900 "$ruxc" --lib="$rux" "$rux/pp/pp.rux" "$pp" > "$scratch/pp.build" 2>&1; then
+    echo "run.sh: building pp failed" >&2; cat "$scratch/pp.build" >&2; exit 2
+  fi
+fi
+pp_inc="$rux/ccast/inc"
+pp_predef="$pp_inc/predef-c.txt"
+
 same=0; diff=0; unsup=0
 for src in "$@"; do
   exp="${src%.c}.ir"
@@ -37,11 +54,18 @@ for src in "$@"; do
   if [ ! -f "$exp" ]; then
     echo "DIFF $name: no expected file $exp"; diff=$((diff + 1)); continue
   fi
+  inp="$src"
+  if grep -q '^[[:space:]]*#include' "$src"; then
+    inp="$scratch/pre.c"
+    if ! timeout "$tmo" "$pp" --predef "$pp_predef" -I "$(dirname "$src")" -I "$pp_inc" -I /usr/include/x86_64-linux-gnu -I /usr/include "$src" 2> "$scratch/pperr" | sed '/^#/d' > "$inp"; then
+      echo "DIFF $name: preprocess failed: $(head -c 120 "$scratch/pperr")"; diff=$((diff + 1)); continue
+    fi
+  fi
   out="$scratch/out"; err="$scratch/err"
   if [ "$mode" = stdin ]; then
-    timeout "$tmo" "$prog" < "$src" > "$out" 2> "$err"
+    timeout "$tmo" "$prog" < "$inp" > "$out" 2> "$err"
   else
-    timeout "$tmo" "$prog" "$src" > "$out" 2> "$err"
+    timeout "$tmo" "$prog" "$inp" > "$out" 2> "$err"
   fi
   rc=$?
   if [ "$rc" -eq 3 ]; then
