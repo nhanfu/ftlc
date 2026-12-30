@@ -171,7 +171,13 @@ int main() {
             file = in.substr(as, l2 - as);
             set_diag_file(file.c_str());
         } else if (cmd == "color") {
-            fail(3, lineno, "unsupported feature");
+            std::size_t w = as;
+            while (w < l2 && in[w] != ' ' && in[w] != '\t') ++w;
+            std::string v = in.substr(as, w - as);
+            if (v == "never") { cmode = ColorMode::Never; diag_set_color(cmode); }
+            else if (v == "always") { cmode = ColorMode::Always; diag_set_color(cmode); }
+            else if (v == "auto") fail(3, lineno, "unsupported feature");
+            else fail(2, lineno, "bad input");
         } else if (cmd == "source" || cmd == "source-noeol") {
             if (g) fail(2, lineno, "directive outside a diagnostic");
             bool noeol = cmd == "source-noeol";
