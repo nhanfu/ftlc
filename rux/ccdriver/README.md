@@ -113,9 +113,9 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 21 programs cover return values, `#define`, local `#include` (macros
+The 22 programs cover return values, `#define`, local `#include` (macros
 and a header function), arithmetic, branches, loops, calls/recursion,
 pointers, switch, integer widths, `putchar`/`abs`/`exit` (including a
 `void exit` declaration), globals, static locals, string literals,
-`float`/`double`, more than six arguments and `printf` (including a
+`float`/`double`, more than six arguments, initializers and `printf` (including a
 floating-point argument, which exercises `%al`), with stdout comparison.
