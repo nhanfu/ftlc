@@ -1,10 +1,18 @@
-# rux/ccfn-simplify_cfg/simplify_cfg.rux: FTLC's simplify_cfg pass (src/ir/simplify.cpp) on the IR text, with the facts
-# of the full format (IRREF_FULL=1, see rux/ccir-ref/README.md).  The parser and the printer are those of
-# rux/ccfull/ccfull.rux (the plain format is printed); the pass is the one of the earlier port, moved to the flat
-# records of ccfull.  Block counts include the Const instructions (FTLC counts them), so the rules that test "one
-# instruction" follow FTLC.
+# rux/ccfn-simplify_cfg/simplify_cfg.rux: FTLC's simplify_cfg pass (src/ir/simplify.cpp) on the IR text, read with the
+# facts of the full format (IRREF_FULL=1, see rux/ccir-ref/README.md).  The parser and the printer are those of
+# rux/ccfull/ccfull.rux, which prints the plain format.  The facts give the Const instructions of each block (FTLC
+# counts them when it asks whether a block has one instruction), the Switch cases and the phi positions.
 #
 #   IRREF_FULL=1 irpass-ref simplify_cfg FILE.c --before | simplify_cfg > plain.ir
+#
+# Ported: fold_constant_branches (a CondBr or a Switch on a number takes its branch; the CondBr whose targets are the
+# same_successor pair folds to one target; a Switch whose cases go to the same_successor of its default loses them;
+# bool_returns: a CondBr on an int compare whose targets return 0 and 1 becomes a Ret of the compare), remove_unreachable,
+# the merge of a block into its only successor when that successor has one predecessor (its phis become their
+# operand), and the bypass of an empty Br block.
+#
+# Still exit 3 (no output): a CondBr on a call whose targets both return a number, a number operand that is not
+# decimal, and the shapes the pass does not expect (a block without a terminator, an unknown instruction).
 #
 # Exit status: 0 the pass ran and the output was written; 3 not supported (no output); 4 an arena is too small;
 # 1 a read or write error.
@@ -2306,6 +2314,7 @@ arena mrg: i64 slot 27 len 1048576
 
 const G_CHG = 20
 const G_NMRG = 21
+const G_CURF = 22
 const MRG_MAX = 131072
 const MG_ID = 0
 const MG_KIND = 1
@@ -2854,8 +2863,8 @@ fn fold_fn(bb: i64, nb: i64) -> i64 {
             gl[G_CHG] = 1
             folded = 1
           }
-          if folded == 0 && ret_num_block(t0) == 1 && ret_num_block(t1) == 1 {
-            fail(3)
+          if folded == 0 {
+            bool_fold(bi, t, t0, t1)
           }
         } else {
           fail(3)
@@ -2866,6 +2875,258 @@ fn fold_fn(bb: i64, nb: i64) -> i64 {
       }
     }
     k = k + 1
+  }
+  return 0
+}
+
+# bool_returns (src/ir/simplify.cpp): a CondBr on an int compare whose two successors return 0 and 1 (the values 0
+# and 1 of the return type) becomes a Ret of the condition (inverted when the first successor returns 0).  Returns 1
+# when the block changed.  The new instructions go before the terminator, as FTLC's IRBuilder puts them.
+const O_XOR = 18
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_UGE = 40
+const O_ZEXT = 60
+const O_TRUNC = 61
+const TY_I32 = 3
+const TY_I64 = 4
+
+# the inverse of an int compare (FTLC's inverted_compare)
+fn inv_cmp(op: i64) -> i64 {
+  if op == O_EQ {
+    return O_NE
+  }
+  if op == O_NE {
+    return O_EQ
+  }
+  if op == O_SLT {
+    return O_SGE
+  }
+  if op == O_SGE {
+    return O_SLT
+  }
+  if op == O_SLE {
+    return O_SGT
+  }
+  if op == O_SGT {
+    return O_SLE
+  }
+  if op == O_ULT {
+    return O_UGE
+  }
+  if op == O_UGE {
+    return O_ULT
+  }
+  if op == O_ULE {
+    return O_UGT
+  }
+  if op == O_UGT {
+    return O_ULE
+  }
+  fail(3)
+  return 0
+}
+
+# the value 0 or 1 that block x returns (bool_returns' k): -1 when x is not a Ret of such a constant
+fn ret_bit(x: i64, rty: i64) -> i64 {
+  let tx = term_ix(x) & 131071
+  if insts[(tx) * 32 + IN_OP] != O_RET || insts[(tx) * 32 + IN_NOPS] != 1 {
+    return 0 - 1
+  }
+  let n = blks[(x & 32767) * 8 + BK_NINSTS]
+  if 2 < n {
+    return 0 - 1
+  }
+  let ro = insts[(tx) * 32 + IN_OP_BEGIN] & 262143
+  if n == 2 {
+    let first = blks[(x & 32767) * 8 + BK_INST_BEGIN] & 131071
+    if ops[(ro) * 8 + OP_DEF] != first {
+      return 0 - 1
+    }
+  }
+  if ops[(ro) * 8 + OP_KIND] != K_NUM || ops[(ro) * 8 + OP_CST] != 1 {
+    return 0 - 1
+  }
+  let d = ops[(ro) * 8 + OP_DEF] & 131071
+  if insts[(d) * 32 + IN_TY] != rty {
+    return 0 - 1
+  }
+  let v = num_val(ops[(ro) * 8 + OP_OFF], ops[(ro) * 8 + OP_LEN])
+  if v == 0 || v == 1 {
+    return v
+  }
+  return 0 - 1
+}
+
+# a new instruction record at index ii: the fields are zero, the callee and the table are absent
+fn new_inst(ii: i64, id: i64, ty: i64, op: i64) -> i64 {
+  var f = 0
+  while f < 28 {
+    insts[((ii) & 131071) * 32 + (f & 31)] = 0
+    f = f + 1
+  }
+  insts[((ii) & 131071) * 32 + IN_CALLEE_ATTRS] = 0 - 1
+  insts[((ii) & 131071) * 32 + IN_CALLEE_RET] = 0 - 1
+  insts[((ii) & 131071) * 32 + IN_TABLE] = 0 - 1
+  insts[((ii) & 131071) * 32 + IN_ID] = id
+  insts[((ii) & 131071) * 32 + IN_TY] = ty
+  insts[((ii) & 131071) * 32 + IN_OP] = op
+  return 0
+}
+
+# the operands of the new instruction ii are the records ob, ob + 1, ... (n of them)
+fn set_ops(ii: i64, ob: i64, n: i64) -> i64 {
+  insts[((ii) & 131071) * 32 + IN_OP_BEGIN] = ob
+  insts[((ii) & 131071) * 32 + IN_NOPS] = n
+  return 0
+}
+
+# the operand record o is a reference to the value of instruction d (id idv)
+fn set_ref(o: i64, idv: i64, d: i64) -> i64 {
+  ops[((o) & 262143) * 8 + OP_KIND] = K_REF
+  ops[((o) & 262143) * 8 + OP_VAL] = idv
+  ops[((o) & 262143) * 8 + OP_OFF] = 0
+  ops[((o) & 262143) * 8 + OP_LEN] = 0
+  ops[((o) & 262143) * 8 + OP_PRED] = 0 - 1
+  ops[((o) & 262143) * 8 + OP_CST] = 0
+  ops[((o) & 262143) * 8 + OP_DEF] = d
+  return 0
+}
+
+fn bool_fold(bi: i64, t: i64, t0: i64, t1: i64) -> i64 {
+  let fi = gl[G_CURF] & 4095
+  let rty = fns[(fi & 4095) * 16 + FN_RET_TY]
+  if rty < 1 || 4 < rty {
+    return 0
+  }
+  let cond = insts[((t) & 131071) * 32 + IN_OP_BEGIN] & 262143
+  let c = ops[(cond) * 8 + OP_DEF] & 131071
+  let cop = insts[(c) * 32 + IN_OP]
+  if cop == O_CALL {
+    if ret_num_block(t0) == 1 && ret_num_block(t1) == 1 {
+      fail(3)
+    }
+    return 0
+  }
+  if not_int_cmp(cop) == 1 || insts[(c) * 32 + IN_TY] != TY_I32 {
+    return 0
+  }
+  let a = ret_bit(t0, rty)
+  let d = ret_bit(t1, rty)
+  if a < 0 || d < 0 || a == d {
+    return 0
+  }
+  # the new instructions: the condition (inverted, or xored with 1), then the widening or narrowing to the type
+  let bb = blks[(bi & 32767) * 8 + BK_INST_BEGIN]
+  let n = blks[(bi & 32767) * 8 + BK_NINSTS]
+  let newb = gl[G_NINST]
+  var w = 0
+  var last = c
+  var lastid = insts[(c) * 32 + IN_ID]
+  var fid = fns[(fi & 4095) * 16 + FN_NEXT_ID]
+  var nops = gl[G_NOPS]
+  if NINST < newb + n + 3 || NOPS < nops + 6 {
+    fail(4)
+  }
+  var j = 0
+  while j < n - 1 {
+    copy_inst((bb + j) & 131071, (newb + w) & 131071)
+    w = w + 1
+    j = j + 1
+  }
+  if a == 0 {
+    let ni = newb + w
+    if 31 <= cop && cop <= 40 {
+      new_inst(ni, fid, TY_I32, inv_cmp(cop))
+      set_ops(ni, nops, 2)
+      let cb0 = insts[((c) & 131071) * 32 + IN_OP_BEGIN] & 262143
+      copy_op(cb0, nops)
+      copy_op(cb0 + 1, nops + 1)
+      nops = nops + 2
+    } else {
+      new_inst(ni, fid, TY_I32, O_XOR)
+      set_ops(ni, nops, 2)
+      let tx = gl[G_N]
+      if 0 <= tx && tx < INMAX - 1 {
+        inp[tx] = u8(49)
+        gl[G_N] = tx + 1
+      } else {
+        fail(4)
+      }
+      set_ref(nops, lastid, c)
+      ops[((nops + 1) & 262143) * 8 + OP_KIND] = K_NUM
+      ops[((nops + 1) & 262143) * 8 + OP_VAL] = 0
+      ops[((nops + 1) & 262143) * 8 + OP_OFF] = tx
+      ops[((nops + 1) & 262143) * 8 + OP_LEN] = 1
+      ops[((nops + 1) & 262143) * 8 + OP_PRED] = 0 - 1
+      ops[((nops + 1) & 262143) * 8 + OP_CST] = 0
+      ops[((nops + 1) & 262143) * 8 + OP_DEF] = 0 - 1
+      nops = nops + 2
+    }
+    last = ni & 131071
+    lastid = fid
+    fid = fid + 1
+    w = w + 1
+  }
+  if rty != TY_I32 {
+    let ni = newb + w
+    if rty == TY_I64 {
+      new_inst(ni, fid, TY_I64, O_ZEXT)
+      set_ops(ni, nops, 1)
+    } else {
+      new_inst(ni, fid, rty, O_TRUNC)
+      set_ops(ni, nops, 1)
+    }
+    set_ref(nops, lastid, last)
+    nops = nops + 1
+    last = ni & 131071
+    lastid = fid
+    fid = fid + 1
+    w = w + 1
+  }
+  let tn = newb + w
+  copy_inst((bb + n - 1) & 131071, tn & 131071)
+  insts[((tn) & 131071) * 32 + IN_OP] = O_RET
+  insts[((tn) & 131071) * 32 + IN_NOPS] = 1
+  insts[((tn) & 131071) * 32 + IN_OP_BEGIN] = nops
+  set_ref(nops, lastid, last)
+  nops = nops + 1
+  w = w + 1
+  blks[(bi & 32767) * 8 + BK_INST_BEGIN] = newb
+  blks[(bi & 32767) * 8 + BK_NINSTS] = w
+  gl[G_NINST] = newb + w
+  gl[G_NOPS] = nops
+  fns[(fi & 4095) * 16 + FN_NEXT_ID] = fid
+  pred_remove(t0, bi)
+  pred_remove(t1, bi)
+  gl[G_CHG] = 1
+  return 1
+}
+
+# 1 when the op is neither an int compare nor a float compare
+fn not_int_cmp(op: i64) -> i64 {
+  if 31 <= op && op <= 40 {
+    return 0
+  }
+  if 53 <= op && op <= 58 {
+    return 0
+  }
+  return 1
+}
+
+# the operand record src is copied to the record dst
+fn copy_op(src: i64, dst: i64) -> i64 {
+  var f = 0
+  while f < 8 {
+    ops[((dst) & 262143) * 8 + (f & 7)] = ops[((src) & 262143) * 8 + (f & 7)]
+    f = f + 1
   }
   return 0
 }
@@ -3330,6 +3591,7 @@ fn simplify_fn(fi: i64) -> i64 {
     k = k + 1
   }
   gl[G_CHG] = 0
+  gl[G_CURF] = fi
   fold_fn(bb, nb)
   remove_unreach(bb, nb)
   merge_fn(bb, nb)
