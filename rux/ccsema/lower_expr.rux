@@ -10,6 +10,7 @@
 # stored value, not a reload), ++ and -- (assign.rux), and calls (call.rux). Other kinds refuse (status 3).
 
 use ccsema.model
+use irlib.ir
 use ccsema.lower_ctx
 use ccsema.lower_arith
 use ccsema.lower_assign
@@ -47,6 +48,123 @@ fn call_expr(n: i64) -> i64 {
   return lower_call::emit(model::nd_txt_off(n), model::nd_txt_len(n), base)
 }
 
+# ---- conditions and the value of && || ?: (FTLC's cond and conditional_value, lower.cpp:2396 and 3319)
+
+# the temp slot (the Alloca made by lower_scan) of a value-context && / || / ?: node: its id, stored as id + 1 in ND_CVAL
+fn slot_of(n: i64) -> i64 {
+  let s = model::nd_get(n, model::ND_CVAL)
+  if s <= 0 {
+    lower_ctx::refuse()
+  }
+  return s - 1
+}
+
+# the value of a temp slot (no tbaa: FTLC's own temp accesses carry none)
+fn store_temp(slot: i64, h: i64) -> i64 {
+  let ii = lower_ctx::emit(ir::O_STORE, -1)
+  ir::inst_mem(ii, ir::TY_I32, 0, lower_ctx::TBAA_NONE)
+  ir::op_add_ref(ii, slot)
+  lower_ctx::add_h(ii, h)
+  return 0
+}
+
+fn load_temp(slot: i64) -> i64 {
+  let ii = lower_ctx::emit(ir::O_LOAD, ir::TY_I32)
+  ir::inst_mem(ii, ir::TY_I32, 1, lower_ctx::TBAA_NONE)
+  ir::op_add_ref(ii, slot)
+  return lower_ctx::result(ii)
+}
+
+# 1 for a node a condition is made of directly: a comparison, && or ||
+fn is_cond_like(n: i64) -> i64 {
+  let k = model::nd_kind(n)
+  if k == model::NK_LOGAND || k == model::NK_LOGOR || lower_arith::is_compare(k) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# branch to t when n is nonzero and to f when it is zero; the blocks are made by the caller, in FTLC's order
+fn cond(n: i64, t: i64, f: i64) -> i64 {
+  let k = model::nd_kind(n)
+  if k == model::NK_LOGAND {
+    let mid = lower_ctx::new_block()
+    cond(model::nd_first(n), mid, f)
+    lower_ctx::set_block(mid)
+    cond(model::nd_next(model::nd_first(n)), t, f)
+    return 0
+  }
+  if k == model::NK_LOGOR {
+    let mid = lower_ctx::new_block()
+    cond(model::nd_first(n), t, mid)
+    lower_ctx::set_block(mid)
+    cond(model::nd_next(model::nd_first(n)), t, f)
+    return 0
+  }
+  if k == model::NK_EQ {
+    let a = model::nd_first(n)
+    let b = model::nd_next(a)
+    if model::nd_kind(b) == model::NK_INT && model::nd_val(b) == 0 && is_cond_like(a) == 1 {
+      cond(a, f, t)
+      return 0
+    }
+  }
+  if k == model::NK_INT {
+    if model::nd_val(n) != 0 {
+      lower_ctx::br_to(t)
+    } else {
+      lower_ctx::br_to(f)
+    }
+    return 0
+  }
+  if k == model::NK_COMMA {
+    expr(model::nd_first(n))
+    cond(model::nd_next(model::nd_first(n)), t, f)
+    return 0
+  }
+  let h = expr(n)
+  if lower_ctx::h_is_num(h) == 1 {
+    lower_ctx::refuse()
+  }
+  if lower_arith::is_compare(k) == 1 {
+    lower_ctx::cond_br(h, t, f)
+    return 0
+  }
+  let z = lower_arith::binary(model::NK_NE, h, lower_ctx::h_num(0))
+  lower_ctx::cond_br(z, t, f)
+  return 0
+}
+
+# the value of a value-context && / || / ?: : the blocks are made in FTLC's order, the value goes through its temp slot
+fn conditional_value(n: i64) -> i64 {
+  let slot = slot_of(n)
+  let t = lower_ctx::new_block()
+  let f = lower_ctx::new_block()
+  let join = lower_ctx::new_block()
+  if model::nd_kind(n) == model::NK_COND {
+    let a = model::nd_first(n)
+    let b = model::nd_next(a)
+    let c = model::nd_next(b)
+    cond(a, t, f)
+    lower_ctx::set_block(t)
+    store_temp(slot, expr(b))
+    lower_ctx::br_to(join)
+    lower_ctx::set_block(f)
+    store_temp(slot, expr(c))
+    lower_ctx::br_to(join)
+  } else {
+    cond(n, t, f)
+    lower_ctx::set_block(t)
+    store_temp(slot, lower_ctx::h_num(1))
+    lower_ctx::br_to(join)
+    lower_ctx::set_block(f)
+    store_temp(slot, lower_ctx::h_num(0))
+    lower_ctx::br_to(join)
+  }
+  lower_ctx::set_block(join)
+  return load_temp(slot)
+}
+
 fn expr(n: i64) -> i64 {
   # only int is lowered (Task 4); a char, long or unsigned value, or a cast, is refused until its task
   if model::nd_ty(n) != model::TK_INT {
@@ -63,6 +181,16 @@ fn expr(n: i64) -> i64 {
     let a = expr(model::nd_first(n))
     let b = expr(model::nd_next(model::nd_first(n)))
     return lower_arith::binary(k, a, b)
+  }
+  if k == model::NK_NEG || k == model::NK_BITNOT {
+    return lower_arith::unary(k, expr(model::nd_first(n)))
+  }
+  if k == model::NK_LOGAND || k == model::NK_LOGOR || k == model::NK_COND {
+    return conditional_value(n)
+  }
+  if k == model::NK_COMMA {
+    expr(model::nd_first(n))
+    return expr(model::nd_next(model::nd_first(n)))
   }
   if k == model::NK_ASSIGN {
     return assign_expr(n)
