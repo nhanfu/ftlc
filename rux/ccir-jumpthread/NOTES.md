@@ -22,6 +22,10 @@ the `--emit-ir` text, runs the pass on each function, and prints the text again.
 - The same-constant condition fold in the main loop of
   `thread_decided_branches` (`become_const` when all preds decide the same
   value).
+- `thread_whole` for partial threading (with computed dominators, dominated-use
+  rewriting, `keep_preds`, and `rehome`).  A whole-block thread (which needs
+  unreachable-block removal) and a use that needs a new phi instruction exit
+  with status 3, because new instruction ids are not in the text.
 
 Constants omitted by `print.cpp` are represented as synthetic `Const`/`FConst`
 values.  Their type is inferred from the using instruction and operand
@@ -44,9 +48,10 @@ The IR text does not contain the information below; the pass does not guess.
   limits.  This part is not run.
 - Sinking of decision work into successors (`sunk`): same missing `next_id` and
   hidden-constant block contents.
-- `thread_whole`, `forwardable_phi_edge`, the back-edge dominator special case,
-  `Switch` decision blocks, `pinned_on_edge` and `remove_unreachable`: not
-  ported.  An edge whose removal would leave the decision block with no
+- Whole-block `thread_whole` removal (`remove_unreachable`), a
+  `thread_whole` use needing a new phi, `forwardable_phi_edge`, `Switch`
+  decision blocks and `pinned_on_edge`: not ported (whole/new-phi cases exit
+  3).  An edge whose removal would leave the decision block with no
   predecessor is left unthreaded, so no block is orphaned.
 - New instructions are never created, so the missing hidden ids never have to
   be guessed.
