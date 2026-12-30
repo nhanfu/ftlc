@@ -110,3 +110,30 @@ int main(void) {
 
 FTLC exits 1; Rux exits with a segmentation fault (139).  The lowering matches
 FTLC's id representation; the external call boundary needs an address/thunk.
+
+## Static assertion is refused by `meta.rux`
+
+The lowering accepts `_Static_assert` and `static_assert` at file scope and
+inside functions, but the driver's metadata parser has no case for it and
+exits 3:
+
+```c
+_Static_assert(sizeof(int) == 4, "int");
+int main(void) { static_assert(sizeof(short) == 2, "short"); return 0; }
+```
+
+FTLC compiles and runs this; Rux `lower` succeeds, `meta` and the driver exit 3.
+
+## External struct return ABI (`div` / `ldiv`)
+
+A call to a libc function returning a small struct by value uses the hidden
+sret pointer convention, but libc returns the two words in registers:
+
+```c
+#include <stdlib.h>
+int main(void) { div_t q = div(17, 5); return q.quot * 10 + q.rem; }
+```
+
+FTLC exits 32; Rux exits 0 (the returned struct is garbage).  `lower` emits
+exactly the same `Call @div %slot, 17, 5` IR as `lower-ref`; the backend call
+boundary needs to match the external ABI.
