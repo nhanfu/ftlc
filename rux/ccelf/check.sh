@@ -13,6 +13,8 @@ WORK=$(mktemp -d "$TMPDIR/ccelf-check.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 "$RUL_LANG/rux/build/ruxc" rux/ccelf/ccelf.rux "$WORK/ccelf" || { echo "FAIL build"; exit 1; }
+"$RUL_LANG/rux/build/ruxc" rux/ccasm/ccasm.rux "$WORK/ccasm" || { echo "FAIL ccasm build"; exit 1; }
+"$WORK/ccasm" < rux/ccemit/start.s > "$WORK/start.obj" || { echo "FAIL ccasm start"; exit 1; }
 
 pass=0
 fail=0
@@ -195,7 +197,6 @@ _start:
   xorl %edi, %edi
   syscall
 EOF
-  "$RUL_LANG/rux/build/ruxc" rux/ccasm/ccasm.rux "$WORK/ccasm" || return 1
   "$WORK/ccasm" < "$WORK/ca1.s" > "$WORK/ca1.obj" || return 1
   "$WORK/ccasm" < "$WORK/ca2.s" > "$WORK/ca2.obj" || return 1
   as -o "$WORK/ca_start.o" "$WORK/ca_start.s" || return 1
@@ -207,6 +208,104 @@ EOF
   "$WORK/ca2.exe"; got=$?
   [ "$got" -eq 7 ] || { echo "FAIL ccasm dynamic: exit $got, expected 7"; return 1; }
   return 0
+}
+
+pipeline_program() {
+  local name opt dir pd ccobjs ldobjs i src base got want incopt
+  name=$1
+  opt=$2
+  dir=$3
+  shift 3
+  pd="$WORK/pipe/$name"
+  mkdir -p "$pd" || return 1
+  ccobjs=""
+  ldobjs=""
+  incopt=""
+  if [ -d "$dir/inc" ]; then incopt="-I $dir/inc"; fi
+  i=0
+  for src in "$@"; do
+    i=$((i + 1))
+    base="$pd/u$i"
+    if ! RUL_LANG="$RUL_LANG" TMPDIR="$TMPDIR" sh rux/ccdriver/ftlc-rux.sh $opt -S $incopt "$src" -o "$base.s" > "$base.driver.log" 2>&1; then
+      echo "FAIL pipeline $name: driver -S $src"
+      return 1
+    fi
+    if ! "$WORK/ccasm" < "$base.s" > "$base.obj" 2> "$base.asm.err"; then
+      echo "FAIL pipeline $name: ccasm $src: $(cat "$base.asm.err")"
+      return 1
+    fi
+    if ! as -o "$base.o" "$base.s" 2> "$base.as.err"; then
+      echo "FAIL pipeline $name: as $src"
+      return 1
+    fi
+    ccobjs="$ccobjs $base.obj"
+    ldobjs="$ldobjs $base.o"
+  done
+  if ! "$WORK/ccelf" -o "$pd/cc.exe" "$WORK/start.obj" $ccobjs -lc -lm 2> "$pd/cc.link.err"; then
+    echo "FAIL pipeline $name: ccelf link: $(cat "$pd/cc.link.err")"
+    return 1
+  fi
+  if ! ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$pd/ld.exe" "$WORK/start.o" $ldobjs -lc -lm 2> "$pd/ld.link.err"; then
+    echo "FAIL pipeline $name: ld link"
+    return 1
+  fi
+  "$pd/cc.exe" </dev/null > "$pd/cc.out" 2> "$pd/cc.err"
+  got=$?
+  "$pd/ld.exe" </dev/null > "$pd/ld.out" 2> "$pd/ld.err"
+  want=$?
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL pipeline $name: exit $got, expected $want"
+    return 1
+  fi
+  if ! cmp -s "$pd/cc.out" "$pd/ld.out"; then
+    echo "FAIL pipeline $name: stdout differs"
+    return 1
+  fi
+  if ! cmp -s "$pd/cc.err" "$pd/ld.err"; then
+    echo "FAIL pipeline $name: stderr differs"
+    return 1
+  fi
+  return 0
+}
+
+pipeline_test() {
+  local total bad f dir base tag opt src
+  total=0
+  bad=0
+  for f in rux/ccdriver/tests/*.c rux/ccemit/tests/*.c; do
+    [ -e "$f" ] || continue
+    dir=$(dirname "$f")
+    base=$(basename "$f" .c)
+    tag=$(printf '%s' "$dir" | tr '/ ' '__')_$base
+    for opt in -O0 -O1; do
+      total=$((total + 1))
+      if ! pipeline_program "${tag}${opt}" "$opt" "$dir" "$f"; then
+        bad=$((bad + 1))
+      fi
+    done
+  done
+  for dir in rux/ccdriver/tests/*/; do
+    [ -d "$dir" ] || continue
+    [ -f "$dir/main.c" ] || continue
+    base=$(basename "$dir")
+    set --
+    for src in "$dir"*.c; do
+      [ -e "$src" ] || continue
+      set -- "$@" "$src"
+    done
+    for opt in -O0 -O1; do
+      total=$((total + 1))
+      if ! pipeline_program "${base}${opt}" "$opt" "$dir" "$@"; then
+        bad=$((bad + 1))
+      fi
+    done
+  done
+  if [ "$bad" -eq 0 ]; then
+    echo "pipeline: $total programs match as+ld"
+    return 0
+  fi
+  echo "pipeline: $bad of $total programs differ"
+  return 1
 }
 
 if static_test; then
@@ -241,6 +340,13 @@ fi
 if ccasm_input_test; then
   pass=$((pass + 1))
   echo "ok ccasm input"
+else
+  fail=$((fail + 1))
+fi
+
+if pipeline_test; then
+  pass=$((pass + 1))
+  echo "ok pipeline"
 else
   fail=$((fail + 1))
 fi
