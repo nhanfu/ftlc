@@ -19,6 +19,16 @@ use ccast.decl
 use ccast.stmt
 use ccsema.model
 
+# 1 when rux/ccast keeps the callee's name on a call: N_CALL nv = the start of the name in ccast's source, nl = its
+# length. Until then a call is refused (status 3). ccast is not edited by this module's owner.
+const CCAST_CALL_NAME = 0
+# 1 when rux/ccast keeps the name of a declaration without an initializer: S_DECL sx = an N_VAR node that names it.
+# Until then such a declaration is refused (status 3).
+const CCAST_DECL_NAME = 0
+# 1 when rux/ccast keeps the step of ++ and --: N_PREINC and N_POSTINC nv = 1 for ++ and -1 for --. Until then an
+# increment or decrement is refused (status 3), since the two cannot be told apart.
+const CCAST_STEP = 0
+
 # the model kind of a ccast expression kind (N_*), or -1 when the model has no kind for it
 fn expr_nk(k: i64) -> i64 {
   if k == ast::N_INT { return model::NK_INT }
@@ -80,7 +90,8 @@ fn copy_src(off: i64, n: i64) -> i64 {
   return s
 }
 
-# the expression m of ccast as the last child of model node parent; returns the model node
+# the expression m of ccast as the last child of model node parent; returns the model node. A name is copied into the
+# model and resolved to its symbol (-1 when it is not declared, for instance a global variable).
 fn expr_to_model(m: i64, parent: i64) -> i64 {
   let k = ast::nk_get(m)
   let mk = expr_nk(k)
@@ -93,13 +104,31 @@ fn expr_to_model(m: i64, parent: i64) -> i64 {
     toff = copy_src(ast::nv_get(m), ast::nl_get(m))
     tlen = ast::nl_get(m)
   }
+  if k == ast::N_PREINC || k == ast::N_POSTINC {
+    if CCAST_STEP == 0 {
+      tok::fail(3)
+    }
+  }
+  if k == ast::N_CALL {
+    if CCAST_CALL_NAME == 0 {
+      tok::fail(3)
+    }
+    toff = copy_src(ast::nv_get(m), ast::nl_get(m))
+    tlen = ast::nl_get(m)
+  }
   let n = model::nd_add(parent, mk, toff, tlen)
   if n < 0 {
     tok::fail(3)
   }
   model::nd_set_ty(n, model::TK_INT)
+  if k == ast::N_VAR {
+    model::nd_set_sym(n, model::sym_lookup(toff, tlen))
+  }
   if k == ast::N_INT {
     model::nd_set_val(n, ast::nv_get(m))
+  }
+  if k == ast::N_PREINC || k == ast::N_POSTINC {
+    model::nd_set_step(n, ast::nv_get(m))
   }
   # the arguments of a call are the chain of nx from na; the other kinds have up to three children a, b, c
   if k == ast::N_CALL {
@@ -125,16 +154,79 @@ fn expr_to_model(m: i64, parent: i64) -> i64 {
   return n
 }
 
+# 1 when the block m is the wrapper of a declaration list (rux/ccast's local_decl): its items are all declarations.
+# Such a block does not open a scope; the declarations belong to the enclosing one.
+fn is_decl_wrapper(m: i64) -> i64 {
+  var it = ast::sl_get(m)
+  if it < 0 {
+    return 0
+  }
+  while it >= 0 {
+    if ast::sk_get(it) != ast::S_DECL {
+      return 0
+    }
+    it = ast::snx_get(it)
+  }
+  return 1
+}
+
+# a declaration: its symbol is declared in the current scope before its initializer is converted (so the name in
+# the initializer is the new variable). The Decl node carries the symbol in ND_SYM.
+fn decl_to_model(m: i64, parent: i64) -> i64 {
+  let e = ast::se_get(m)
+  var nv = 0
+  var nl = 0
+  if e >= 0 {
+    let lhs = ast::na_get(e)
+    if ast::nk_get(lhs) != ast::N_VAR {
+      tok::fail(3)
+    }
+    nv = ast::nv_get(lhs)
+    nl = ast::nl_get(lhs)
+  } else {
+    if CCAST_DECL_NAME == 0 {
+      tok::fail(3)
+    }
+    let v = ast::sx_get(m)
+    nv = ast::nv_get(v)
+    nl = ast::nl_get(v)
+  }
+  let off = copy_src(nv, nl)
+  let sym = model::sym_declare(off, nl, model::SYK_VAR, model::TK_INT)
+  if sym < 0 {
+    tok::fail(3)
+  }
+  let n = model::nd_add(parent, model::NK_DECL, 0, 0)
+  if n < 0 {
+    tok::fail(3)
+  }
+  model::nd_set_sym(n, sym)
+  if e >= 0 {
+    expr_to_model(e, n)
+  }
+  return n
+}
+
 # the statement m of ccast as the last child of model node parent: its expression, its initializer, its body, then its
-# items (the order of ccast's print_stmt; the else and the step are not in the unit tree, as in ccast's unit program)
+# items (the order of ccast's print_stmt; the else and the step are not in the unit tree, as in ccast's unit program).
+# A block opens a scope, except a declaration wrapper.
 fn stmt_to_model(m: i64, parent: i64) -> i64 {
-  let mk = stmt_nk(ast::sk_get(m))
+  let k = ast::sk_get(m)
+  if k == ast::S_DECL {
+    return decl_to_model(m, parent)
+  }
+  let mk = stmt_nk(k)
   if mk < 0 {
     tok::fail(3)
   }
   let n = model::nd_add(parent, mk, 0, 0)
   if n < 0 {
     tok::fail(3)
+  }
+  var scoped = 0
+  if k == ast::S_BLOCK && is_decl_wrapper(m) == 0 {
+    model::scope_push()
+    scoped = 1
   }
   let e = ast::se_get(m)
   if e >= 0 {
@@ -153,11 +245,14 @@ fn stmt_to_model(m: i64, parent: i64) -> i64 {
     stmt_to_model(it, n)
     it = ast::snx_get(it)
   }
+  if scoped == 1 {
+    model::scope_pop()
+  }
   return n
 }
 
-# the body of the function of the symbol sym: a `func` node at the file scope, its body under it; the parameters are
-# in scope while the body is parsed. Returns the function node.
+# the body of the function of the symbol sym: a `func` node at the file scope, its parameters (declared in a scope of
+# their own, in order, as the symbols first, first+1, ...), then its body under it. Returns the function node.
 fn define_body(sym: i64) -> i64 {
   tok::advance()
   let body = ast::new_stmt(ast::S_BLOCK)
@@ -174,6 +269,25 @@ fn define_body(sym: i64) -> i64 {
   }
   model::nd_set_sym(f, s)
   model::scope_push()
+  let np = sym::yp_get(sym)
+  var first = 0
+  var k = 0
+  while k < np {
+    let ps = sym + 1 + k
+    let plen = sym::yn_get(ps)
+    if plen == 0 {
+      tok::fail(3)
+    }
+    let p = model::sym_declare(copy_src(sym::ys_get(ps), plen), plen, model::SYK_PARAM, model::TK_INT)
+    if p < 0 {
+      tok::fail(3)
+    }
+    if k == 0 {
+      first = p
+    }
+    k = k + 1
+  }
+  model::fn_set_params(f, first, np)
   stmt_to_model(body, f)
   model::scope_pop()
   sym::sym_reset(sym + 1)

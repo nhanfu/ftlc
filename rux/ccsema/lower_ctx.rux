@@ -1,0 +1,209 @@
+# rux/ccsema/lower/ctx.rux: the module ccsema.lower_ctx. The state that the lowering modules share, and the few helpers
+# every one of them uses. Nothing here decides what a construct lowers to; that is in the modules named in README.md.
+#
+#   use ccsema.lower_ctx
+#
+# The state is one arena, lw, with these regions (all indices are masked to the arena):
+#   words W_*          the current function and block, the handle count, the call-argument count, the return flag,
+#                      the number of roots, the sizes of the order and work lists
+#   handles            a handle is an operand value of the expression being lowered: a reference to an IR value (kind 0,
+#                      its value id) or an int constant (kind 1, its value). Two words each. Handles are reset at the
+#                      start of each statement (h_reset), since no statement is nested in an expression.
+#   call arguments     a stack of handles: a call pushes its arguments, then pops them back to its base (arg_pop_to)
+#   roots, seen, order, work   used by func.rux to find the functions and the order in which FTLC prints them
+#
+# A refused construct ends the program with status 3 (refuse), before anything is printed.
+
+use ccsema.model
+use irlib.ir
+
+arena lw: i64 len 4096
+
+const W_FI = 0
+const W_BI = 1
+const W_NH = 2
+const W_NARG = 3
+const W_RET = 4
+const W_NROOT = 5
+const W_NORD = 6
+const W_NWORK = 7
+
+const HB = 16
+const HMAX = 512
+const ARGB = 1040
+const ARGMAX = 512
+const ROOTB = 1552
+const RMAX = 64
+const SEENB = 1616
+const ORDB = 1680
+const WORKB = 1744
+
+# the type of a load and a store of an int variable, and the tbaa id of such accesses (the ones FTLC prints as !t2)
+const TBAA_INT = 2
+const TBAA_NONE = 0
+
+fn wget(i: i64) -> i64 {
+  return lw[i & 4095]
+}
+
+fn wset(i: i64, v: i64) -> i64 {
+  lw[i & 4095] = v
+  return 0
+}
+
+# the region r of lw at index i (r is a base constant above; i is the offset in it, masked to the arena)
+fn rget(base: i64, i: i64) -> i64 {
+  return lw[(base + i) & 4095]
+}
+
+fn rset(base: i64, i: i64, v: i64) -> i64 {
+  lw[(base + i) & 4095] = v
+  return 0
+}
+
+# the program cannot lower this input: exit with status 3 (nothing has been printed yet)
+fn refuse() -> i64 {
+  sys_exit(3)
+  return 0
+}
+
+# ---- the current function and block
+
+fn set_cur(fi: i64, bi: i64) -> i64 {
+  wset(W_FI, fi)
+  wset(W_BI, bi)
+  return 0
+}
+
+# ---- handles
+
+fn h_reset() -> i64 {
+  wset(W_NH, 0)
+  return 0
+}
+
+fn h_new(kind: i64, val: i64) -> i64 {
+  let n = wget(W_NH)
+  if n < 0 || HMAX <= n {
+    refuse()
+  }
+  wset(W_NH, n + 1)
+  rset(HB, 2 * n, kind)
+  rset(HB, 2 * n + 1, val)
+  return n
+}
+
+# a handle for the IR value with id id
+fn h_ref(id: i64) -> i64 {
+  return h_new(0, id)
+}
+
+# a handle for the int constant v
+fn h_num(v: i64) -> i64 {
+  return h_new(1, v)
+}
+
+fn h_is_num(h: i64) -> i64 {
+  if rget(HB, 2 * h) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# the id (for a reference) or the value (for a constant) of the handle h
+fn h_val(h: i64) -> i64 {
+  return rget(HB, 2 * h + 1)
+}
+
+# ---- emitting
+
+# a new instruction with operation op and type ty in the current block; returns its index in irlib
+fn emit(op: i64, ty: i64) -> i64 {
+  return ir::inst_new(wget(W_FI), wget(W_BI), op, ty)
+}
+
+# the decimal of int v as text in the irlib text area; returns its offset (its length is ir::text_len of that offset)
+fn num_text(v: i64) -> i64 {
+  let s = ir::text_begin()
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  if x == 0 {
+    ir::text_put(48)
+    return s
+  }
+  var p = 1000000000
+  var started = 0
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      ir::text_put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return s
+}
+
+# the operand of instruction ii for the handle h: a number as its text, a reference as its value id
+fn add_h(ii: i64, h: i64) -> i64 {
+  if h_is_num(h) == 1 {
+    let off = num_text(h_val(h))
+    ir::op_add_num(ii, off, ir::text_len(off))
+  } else {
+    ir::op_add_ref(ii, h_val(h))
+  }
+  return 0
+}
+
+# the handle of the value that instruction ii defines
+fn result(ii: i64) -> i64 {
+  return h_ref(ir::inst_get(ii, ir::IN_ID))
+}
+
+# a copy of the model's name at off (length n) in the irlib text area; returns its offset
+fn ir_name(off: i64, n: i64) -> i64 {
+  let s = ir::text_begin()
+  var i = 0
+  while i < n {
+    ir::text_put(model::src_at(off + i))
+    i = i + 1
+  }
+  return s
+}
+
+# wrap x to a 32 bit two's complement int
+fn wrap32(x: i64) -> i64 {
+  let m = x & 4294967295
+  if 2147483648 <= m {
+    return m - 4294967296
+  }
+  return m
+}
+
+# ---- call arguments: a stack of handles in lw
+
+fn arg_top() -> i64 {
+  return wget(W_NARG)
+}
+
+fn arg_push(h: i64) -> i64 {
+  let n = wget(W_NARG)
+  if n < 0 || ARGMAX <= n {
+    refuse()
+  }
+  rset(ARGB, n, h)
+  wset(W_NARG, n + 1)
+  return 0
+}
+
+fn arg_at(i: i64) -> i64 {
+  return rget(ARGB, i)
+}
+
+fn arg_pop_to(base: i64) -> i64 {
+  wset(W_NARG, base)
+  return 0
+}

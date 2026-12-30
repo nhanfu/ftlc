@@ -6,12 +6,19 @@ expression nodes, and the dump that prints them. Written under `rux/ccsema/` onl
 
 Files:
 - `model.rux`: the module `ccsema.model` (storage, types, symbols, scopes, nodes, text, the dump). Calls are `model::NAME`.
+  Added for the lowering: a symbol's `SY_SLOT` (its stack slot), a function's parameters (`fn_first_param`,
+  `fn_nparams`), an increment node's step (`nd_step`). A name is printed in the dump for a variable and a function only.
 - `adapter.rux`: the module `ccsema.adapter`. Parses a C translation unit with the parser in `rux/ccast` and builds the
-  model's AST from it (`adapter::read_unit`). This is the only file that knows ccast's node layout.
+  model's AST from it (`adapter::read_unit`): the parameters and declarations as symbols, each variable resolved to its
+  symbol. This is the only file that knows ccast's node layout. Three constants (`CCAST_CALL_NAME`, `CCAST_DECL_NAME`,
+  `CCAST_STEP`) refuse the constructs whose names or steps ccast does not keep yet (lower/README.md lists the changes).
 - `tree.rux`: the program. Reads a C file on stdin, annotates the integer literals, prints the tree and the tables.
+  The tree output has the names of variables and functions only, as ccparse's dump does.
 - `selftest.rux`: the program that drives the constructors, scopes and symbol table, which `tree.rux` does not use.
 - `check.sh`: the test (below).
 - `min/`: Task 1, `int main(void){return E;}` to IR text, built on this module and on `rux/irlib` (see `min/README.md`).
+- `lower_*.rux` and `lower/`: the lowering of Task 4 and the function part of Task 9 (see `lower/README.md`): one module per
+  construct, and the program `lower/lower.rux`.
 
 ## Build and run
 
@@ -103,14 +110,16 @@ Output
 - Four inputs the parser must refuse: status 3 and nothing printed.
 - `selftest` must print the values worked out by hand.
 
-Last run: 75 corpus files matched the expected trees, 89 unsupported, 4 refused, the self-test passed, 0 failed.
+Last run with the committed ccast (the three CCAST flags off): 58 corpus files matched the expected trees, 107 unsupported
+(calls, bare declarations and increments are refused until ccast keeps them), 4 refused, the self-test passed, 0 failed. With
+the three ccast changes applied in a scratch copy: all 75 match, 89 unsupported.
 
 ## Limits and rules
 
 - Rux limits: at most 4 parameters per function and 48 record fields; `&&` and `||` evaluate both sides. Records are 16
   words wide; every index is masked to its arena.
-- The program that uses these modules has about 58 of the 64 arenas of a program (ccast 28, irlib 20, the model 9,
-  the adapter 1). A new module that adds arenas must check this.
+- The lowering program uses 59 of the 64 arenas (ccast 28, irlib 20, the model 9, the adapter 1, lower_ctx 1). A new module
+  that adds arenas must check this; share an existing one first.
 - Only the module's own functions write its arrays. Tasks that need more state add their own module and call these
   functions.
 - Not done here: qualifiers (`TQ_*` exist, nothing sets them), struct and union members, function parameters as symbols,

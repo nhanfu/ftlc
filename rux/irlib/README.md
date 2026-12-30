@@ -117,6 +117,17 @@ instruction `inst_new(fi, bi, op, ty)` followed by its operands `op_add_num(ii, 
 instructions of a block in order, and each operand added right after its instruction (the functions fail with status 4
 otherwise). Parameters are not built yet. The reader (`read_all`) is unchanged.
 
+More builder calls (added for the ccsema lowering):
+
+- `fn_param(fi, ty)`: a parameter of type `ty` (appended to the function's parameter list, up to 32767).
+- `inst_imm(ii, v)`: the immediate `v` of instruction `ii` (an `Alloca`'s size, an `Arg`'s index).
+- `inst_mem(ii, memty, signed, tbaa)`: the memory form of a load or store: its access type, sign, and tbaa id (`!tN`;
+  0 prints no tbaa).
+- `inst_callee(ii, off, len)`: the callee name of a `Call` (printed as `@name`).
+- `TY_I64 = 4` is the type of an `Alloca` address; `TY_I32 = 3` is the int type.
+- `text_begin()`, `text_put(c)`, `text_len(off)`: write a string into the text area (the names and number texts the
+  printer reads); `op_add_num` takes its offset from here.
+
 ## Files
 
 - `ir.rux`: the module (reader, data layout, printer, accessors, editing functions).
