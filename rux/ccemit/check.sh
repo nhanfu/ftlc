@@ -60,7 +60,7 @@ for f in rux/ccemit/tests/*.c; do
   fi
 
   if [ "$ok" -eq 1 ]; then
-    ld -o "$WORK/$name" "$WORK/start.o" "$WORK/$name.o" 2>"$WORK/$name.ld.err"
+    ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$WORK/$name" "$WORK/start.o" "$WORK/$name.o" -lc 2>"$WORK/$name.ld.err"
     rc=$?
     if [ "$rc" -ne 0 ]; then
       ok=0
@@ -70,7 +70,7 @@ for f in rux/ccemit/tests/*.c; do
 
   got=""
   if [ "$ok" -eq 1 ]; then
-    "$WORK/$name"
+    "$WORK/$name" > "$WORK/$name.got" 2>"$WORK/$name.run.err"
     got=$?
   fi
 
@@ -82,7 +82,7 @@ for f in rux/ccemit/tests/*.c; do
       ok=0
       why="ftlc expected build exited $rc"
     else
-      "$WORK/$name.exp"
+      "$WORK/$name.exp" > "$WORK/$name.want" 2>"$WORK/$name.exp.err"
       want=$?
     fi
   fi
@@ -90,6 +90,11 @@ for f in rux/ccemit/tests/*.c; do
   if [ "$ok" -eq 1 ] && [ "$got" -ne "$want" ]; then
     ok=0
     why="exit $got, expected $want"
+  fi
+
+  if [ "$ok" -eq 1 ] && ! cmp -s "$WORK/$name.got" "$WORK/$name.want"; then
+    ok=0
+    why="stdout differs"
   fi
 
   if [ "$ok" -eq 1 ]; then

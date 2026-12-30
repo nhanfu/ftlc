@@ -21,14 +21,19 @@ written, because the module is validated before emission); `4` an arena is too
 small; `1` an output write failed.
 
 `check.sh` builds the program, lowers every `tests/*.c` with `lower-ref`, emits,
-assembles with `as`, links with `ld` and `start.s`, runs the result, and compares
-its exit status with the program built by the FTLC reference binary:
+assembles with `as`, links with `ld`, `start.s` and the C library, runs the
+result, and compares its exit status and stdout with the program built by the
+FTLC reference binary:
 
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
 TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-cg1 \
 sh rux/ccemit/check.sh
 ```
+
+`start.s` calls `exit` instead of making the exit syscall, so the C library
+flushes buffered output before the process exits. Linking uses
+`-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`.
 
 ## What works
 
@@ -46,6 +51,9 @@ sh rux/ccemit/check.sh
   byte, halfword, word and quadword widths, with signed and unsigned loads.
 - `Arg` and `Call` with up to six integer arguments, following the System V
   register order `rdi, rsi, rdx, rcx, r8, r9`; integer results in `rax`.
+  Direct calls to names not defined in the module are allowed too (for the C
+  library: `putchar`, `abs`, `exit`, ...); they are resolved by the linker.
+  For an internal call the argument count must match the definition.
 - `Copy` and `Select` (both are simple to handle and are accepted).
 - Stack frames are 16-byte aligned at calls; `%rbp` is the only preserved
   register used.
@@ -57,8 +65,8 @@ sh rux/ccemit/check.sh
 - Globals and strings: `GlobalAddr`, `StrAddr`, and modules with data sections.
 - `Phi`, `Syscall`, `MemCopy`, `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`,
   `MulHU`, `Rotl`, `Bswap`, `Clz`, `Ctz`, `Popcnt`, and all other unlisted ops.
-- Calls with more than six arguments, calls to functions not defined in the
-  module, variadic calls, and functions with more than six parameters.
+- Calls with more than six arguments, variadic calls, and functions with more
+  than six parameters.
 - `Alloca` with a non-positive size.
 - `Null` operands.
 - Function names that are not plain C-like identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
