@@ -1,11 +1,30 @@
 #!/bin/sh
-# ftlc-rux.sh FILE.c -o OUT [-O0|-O1]: compile one C file through the Rux pipeline
-# (rux/pp | rux/ccsema/lower/lower.rux | IR passes at -O1 | rux/ccemit), then as and ld.
+# ftlc-rux.sh: a C compiler driver for the Rux pipeline.
+#
+#   ftlc-rux.sh [options] FILE...
+#
+# Inputs may be .c sources, .s assembly files or .o objects. Without -c,
+# -S or -E the inputs are compiled and linked into one program (a.out by
+# default). Options:
+#   -c            compile to .o files, do not link
+#   -S            compile to .s assembly files, do not assemble or link
+#   -E            preprocess only
+#   -o FILE       output path (or basename output for a single input)
+#   -I DIR        add an include directory
+#   -D NAME[=V]   define a macro
+#   -U NAME       undefine a macro
+#   -O0           unoptimised (default)
+#   -O1..-O3, -O  run the IR optimisation passes and --regalloc
+#   -l NAME / -lNAME  link a library
+#   -L DIR / -LDIR    add a library search directory
+#
+# The compiler stages are built with $RUL_LANG/rux/build/ruxc --lib=rux;
+# no host C compiler is used. Only as and ld are invoked externally.
 
 set -u
 
 usage() {
-  echo "usage: ftlc-rux.sh FILE.c -o OUT [-O0|-O1]" >&2
+  echo "usage: ftlc-rux.sh [-c|-S|-E] [-o OUT] [-O0|-O1|-O2|-O3] [-I DIR] [-D NAME[=VALUE]] [-U NAME] [-l LIB] [-L DIR] FILE..." >&2
   exit 2
 }
 
@@ -15,37 +34,93 @@ RUXC="$RUL_LANG/rux/build/ruxc"
 TMPDIR=${TMPDIR:-/tmp}
 BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
 
-FILE=
+mkdir -p "$BUILD" "$TMPDIR" || exit 2
+WORK=$(mktemp -d "$TMPDIR/ftlc-rux.XXXXXX") || exit 2
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+: > "$WORK/inputs"
+: > "$WORK/pp.opts"
+: > "$WORK/libs"
+: > "$WORK/libdirs"
+: > "$WORK/objects"
+
+MODE=link
 OUT=
-OPT=-O0
+OPT_LEVEL=0
+
 while [ $# -gt 0 ]; do
   case $1 in
-    -O0) OPT=-O0; shift ;;
-    -O1) OPT=-O1; shift ;;
+    -c) MODE=compile; shift ;;
+    -S) MODE=asm; shift ;;
+    -E) MODE=pre; shift ;;
     -o)
       [ $# -ge 2 ] || usage
       OUT=$2
       shift 2
       ;;
-    -o*)
-      OUT=${1#-o}
-      shift
+    -o*) OUT=${1#-o}; shift ;;
+    -O0) OPT_LEVEL=0; shift ;;
+    -O) OPT_LEVEL=1; shift ;;
+    -O1|-O2|-O3|-Os|-Oz|-Ofast|-Og) OPT_LEVEL=1; shift ;;
+    -O*) OPT_LEVEL=1; shift ;;
+    -I)
+      [ $# -ge 2 ] || usage
+      printf '%s\n' "-I$2" >> "$WORK/pp.opts"
+      shift 2
       ;;
-    -*)
-      usage
+    -I*) printf '%s\n' "$1" >> "$WORK/pp.opts"; shift ;;
+    -D)
+      [ $# -ge 2 ] || usage
+      printf '%s\n' "-D$2" >> "$WORK/pp.opts"
+      shift 2
       ;;
-    *)
-      [ -z "$FILE" ] || usage
-      FILE=$1
-      shift
+    -D*) printf '%s\n' "$1" >> "$WORK/pp.opts"; shift ;;
+    -U)
+      [ $# -ge 2 ] || usage
+      printf '%s\n' "-U$2" >> "$WORK/pp.opts"
+      shift 2
       ;;
+    -U*) printf '%s\n' "$1" >> "$WORK/pp.opts"; shift ;;
+    -l)
+      [ $# -ge 2 ] || usage
+      printf '%s\n' "-l$2" >> "$WORK/libs"
+      shift 2
+      ;;
+    -l*) printf '%s\n' "$1" >> "$WORK/libs"; shift ;;
+    -L)
+      [ $# -ge 2 ] || usage
+      printf '%s\n' "-L$2" >> "$WORK/libdirs"
+      shift 2
+      ;;
+    -L*) printf '%s\n' "$1" >> "$WORK/libdirs"; shift ;;
+    -std)
+      [ $# -ge 2 ] || usage
+      printf '%s\n' "-std=$2" >> "$WORK/pp.opts"
+      shift 2
+      ;;
+    -std=*|-ansi) printf '%s\n' "$1" >> "$WORK/pp.opts"; shift ;;
+    -g|-w|-pipe|-pedantic|-pedantic-errors|-pthread|-static|-s|-ffreestanding|-fno-builtin|\
+    -Wall|-Wextra|-Werror|-W*) shift ;;
+    -f*) shift ;;
+    --) shift
+        while [ $# -gt 0 ]; do
+          printf '%s\n' "$1" >> "$WORK/inputs"
+          shift
+        done
+        ;;
+    -*) usage ;;
+    *) printf '%s\n' "$1" >> "$WORK/inputs"; shift ;;
   esac
 done
-[ -n "$FILE" ] && [ -n "$OUT" ] || usage
 
-mkdir -p "$BUILD" "$TMPDIR" || exit 2
+NINPUTS=$(wc -l < "$WORK/inputs")
+[ "$NINPUTS" -gt 0 ] || usage
+if [ -n "$OUT" ] && [ "$NINPUTS" -gt 1 ] && [ "$MODE" != "link" ]; then
+  echo "ftlc-rux.sh: cannot specify -o with -$MODE and multiple input files" >&2
+  exit 2
+fi
 
 is_stale() {
+  local bin
   bin=$1
   shift
   [ -x "$bin" ] || return 0
@@ -53,6 +128,7 @@ is_stale() {
 }
 
 build_prog() {
+  local name src bin tmp
   name=$1
   src=$2
   shift 2
@@ -67,11 +143,18 @@ build_prog() {
   fi
 }
 
-build_prog pp "$ROOT/rux/pp/pp.rux" "$ROOT/rux/pp"
-build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib"
-build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux"
-build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast"
-build_prog pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux"
+ensure_pp() {
+  build_prog pp "$ROOT/rux/pp/pp.rux" "$ROOT/rux/pp"
+}
+
+ensure_compiler() {
+  ensure_pp
+  build_prog pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux"
+  build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib"
+  build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux"
+  build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast"
+  build_prog va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux"
+}
 
 pass_src() {
   case $1 in
@@ -82,27 +165,29 @@ pass_src() {
 }
 
 build_pass() {
+  local name src
   name=$1
   src=$(pass_src "$name") || exit 2
   build_prog "p_$name" "$src" "$(dirname "$src")" "$ROOT/rux/irlib"
 }
 
 run_pass() {
+  local pname src BUILD_PASS_TMP rc
   pname=$1
   src=$(pass_src "$pname") || exit 2
   build_pass "$pname"
-  tmp="$WORK/pass.$pname.ir"
+  BUILD_PASS_TMP="$U/pass.$pname.ir"
   rc=0
   if grep -q '^use irlib.ir' "$src" || grep -q 'irref-full\|W_IRREF\|G_FULL' "$src"; then
-    { cat "$WORK/unit.meta" "$WORK/unit.ir"; } | "$BUILD/p_$pname" > "$tmp" || rc=$?
+    { cat "$U/unit.meta" "$U/unit.ir"; } | "$BUILD/p_$pname" > "$BUILD_PASS_TMP" || rc=$?
   else
-    "$BUILD/p_$pname" < "$WORK/unit.ir" > "$tmp" || rc=$?
+    "$BUILD/p_$pname" < "$U/unit.ir" > "$BUILD_PASS_TMP" || rc=$?
   fi
   if [ "$rc" -ne 0 ]; then
-    rm -f "$tmp"
+    rm -f "$BUILD_PASS_TMP"
     return 0
   fi
-  mv "$tmp" "$WORK/unit.ir" || exit 2
+  mv "$BUILD_PASS_TMP" "$U/unit.ir" || exit 2
   return 0
 }
 
@@ -169,54 +254,243 @@ ccir-switch
 EOF_PASSES
 }
 
-START_OBJ="$BUILD/start.o"
-if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
-  tmp="$START_OBJ.tmp.$$"
-  if ! as -o "$tmp" "$ROOT/rux/ccemit/start.s"; then
-    rm -f "$tmp"
-    exit 2
+run_pp() {
+  local src out rename a
+  src=$1
+  out=$2
+  rename=$3
+  set --
+  while IFS= read -r a; do
+    [ -n "$a" ] || continue
+    set -- "$@" "$a"
+  done < "$WORK/pp.opts"
+  if [ "$rename" = 1 ]; then
+    set -- "$@" "-Dmain=__rux_user_main"
   fi
-  mv "$tmp" "$START_OBJ" || exit 2
-fi
-
-WORK=$(mktemp -d "$TMPDIR/ftlc-rux.XXXXXX") || exit 2
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
-
-fail() {
-  rc=$1
-  rm -f "$OUT"
-  exit "$rc"
+  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
+    -I "$(dirname "$src")" "$@" \
+    -I "$ROOT/rux/ccast/inc" \
+    -I /usr/include/x86_64-linux-gnu -I /usr/include \
+    "$src" > "$out"
 }
 
-srcdir=$(dirname "$FILE")
-"$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
-  -I "$srcdir" -I "$ROOT/rux/ccast/inc" \
-  -I /usr/include/x86_64-linux-gnu -I /usr/include \
-  "$FILE" > "$WORK/unit.i" || fail $?
-sed '/^#/d' "$WORK/unit.i" > "$WORK/unit.c" || fail $?
-"$BUILD/pf" < "$WORK/unit.c" > "$WORK/unit.pf.c" || fail $?
-"$BUILD/lower" < "$WORK/unit.pf.c" > "$WORK/unit.raw.ir" || fail $?
-sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$WORK/unit.raw.ir" > "$WORK/unit.ir" || fail 2
-"$BUILD/meta" < "$WORK/unit.c" > "$WORK/unit.meta" || fail $?
-cp "$WORK/unit.ir" "$WORK/unit.orig.ir" || fail 2
-if [ "$OPT" = "-O1" ]; then
-  for p in $(opt_passes); do
-    run_pass "$p" || fail $?
-  done
-fi
-CEMIT_FLAGS=
-if [ "$OPT" = "-O1" ]; then
-  CEMIT_FLAGS=--regalloc
-fi
-cat "$WORK/unit.meta" "$WORK/unit.ir" > "$WORK/unit.full.ir" || fail 2
-if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" 2>/dev/null; then
-  if [ "$OPT" = "-O1" ] && ! cmp -s "$WORK/unit.ir" "$WORK/unit.orig.ir"; then
-    cat "$WORK/unit.meta" "$WORK/unit.orig.ir" > "$WORK/unit.full.ir" || fail 2
-    "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
-  else
-    "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
+UNIT_N=0
+U=
+
+compile_to_asm() {
+  local src asm_out base stem dst i np st name CEMIT_FLAGS
+  src=$1
+  asm_out=$2
+  UNIT_N=$((UNIT_N + 1))
+  U="$WORK/u$UNIT_N"
+  mkdir -p "$U" || return 2
+
+  ensure_compiler
+
+  case $src in
+    *.c|*.S) run_pp "$src" "$U/unit.i" 1 || return $? ;;
+    *.i) cp "$src" "$U/unit.i" || return 2 ;;
+    *) echo "ftlc-rux.sh: cannot compile $src" >&2; return 2 ;;
+  esac
+
+  sed '/^#/d' "$U/unit.i" > "$U/unit.c" || return 2
+  "$BUILD/pf" < "$U/unit.c" > "$U/unit.pf.c" || return $?
+  "$BUILD/meta" < "$U/unit.c" > "$U/unit.meta" || return $?
+
+  tr ' ' '\n' < "$U/unit.meta" | sed -n 's/^fndef=//p' > "$U/fndefs" || return 2
+  {
+    while IFS=: read -r np st name; do
+      [ -n "$name" ] || continue
+      printf 'int %s();\n' "$name"
+    done < "$U/fndefs"
+    printf 'int main(void) {'
+    while IFS=: read -r np st name; do
+      [ -n "$name" ] || continue
+      printf ' %s();' "$name"
+    done < "$U/fndefs"
+    printf ' return 0; }\n'
+  } > "$U/synth.c" || return 2
+  { cat "$U/synth.c"; printf '\n'; cat "$U/unit.pf.c"; } > "$U/lower.c" || return 2
+
+  "$BUILD/lower" < "$U/lower.c" > "$U/raw.ir" || return $?
+  sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$U/raw.ir" > "$U/renamed.ir" || return 2
+  awk '
+    /^func main\(/ { skip = 1; next }
+    skip == 1 { if ($0 == "}") { skip = 0 } next }
+    { print }
+  ' "$U/renamed.ir" | sed '/./,$!d' > "$U/nomain.ir" || return 2
+  sed 's/__rux_user_main/main/g' "$U/nomain.ir" > "$U/unit.ir" || return 2
+  cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
+
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    for p in $(opt_passes); do
+      run_pass "$p" || return $?
+    done
   fi
+
+  "$BUILD/va" < "$U/unit.ir" > "$U/unit.va.ir" || return $?
+  mv "$U/unit.va.ir" "$U/unit.ir" || return 2
+  CEMIT_FLAGS=
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    CEMIT_FLAGS=--regalloc
+  fi
+  cat "$U/unit.meta" "$U/unit.ir" > "$U/unit.full.ir" || return 2
+  if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.full.ir" > "$U/unit.s" 2>/dev/null; then
+    if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$U/unit.ir" "$U/unit.orig.ir"; then
+      "$BUILD/va" < "$U/unit.orig.ir" > "$U/unit.orig.va.ir" || return $?
+      cat "$U/unit.meta" "$U/unit.orig.va.ir" > "$U/unit.full.ir" || return 2
+      "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.full.ir" > "$U/unit.s" || return $?
+    else
+      "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.full.ir" > "$U/unit.s" || return $?
+    fi
+  fi
+  cp "$U/unit.s" "$asm_out" || return 2
+  return 0
+}
+
+assemble_to_obj() {
+  local src obj
+  src=$1
+  obj=$2
+  as -o "$obj" "$src" || return $?
+}
+
+ensure_start() {
+  local tmp
+  START_OBJ="$BUILD/start.o"
+  if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
+    tmp="$START_OBJ.tmp.$$"
+    if ! as -o "$tmp" "$ROOT/rux/ccemit/start.s"; then
+      rm -f "$tmp"
+      exit 2
+    fi
+    mv "$tmp" "$START_OBJ" || exit 2
+  fi
+}
+
+OUT_OPEN=
+if [ "$MODE" = "pre" ] && [ -z "$OUT" ]; then
+  OUT_OPEN=1
 fi
-as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?
-ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$START_OBJ" "$WORK/unit.o" -lc -lm || fail $?
+
+case $MODE in
+  pre)
+    ensure_pp
+    while IFS= read -r src; do
+      [ -n "$src" ] || continue
+      case $src in
+        *.c|*.S)
+          if [ -n "$OUT_OPEN" ]; then
+            run_pp "$src" "$WORK/pre.i" 0 || exit $?
+            cat "$WORK/pre.i" || exit 2
+          else
+            run_pp "$src" "$OUT" 0 || exit $?
+          fi
+          ;;
+        *)
+          if [ -n "$OUT_OPEN" ]; then
+            cat "$src" || exit 2
+          else
+            cp "$src" "$OUT" || exit 2
+          fi
+          ;;
+      esac
+    done < "$WORK/inputs"
+    exit 0
+    ;;
+  asm)
+    while IFS= read -r src; do
+      [ -n "$src" ] || continue
+      base=$(basename "$src")
+      stem=${base%.*}
+      case $src in
+        *.c|*.S)
+          if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.s"; fi
+          compile_to_asm "$src" "$dst" || exit $?
+          ;;
+        *)
+          if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.s"; fi
+          cp "$src" "$dst" || exit 2
+          ;;
+      esac
+    done < "$WORK/inputs"
+    exit 0
+    ;;
+  compile)
+    while IFS= read -r src; do
+      [ -n "$src" ] || continue
+      base=$(basename "$src")
+      stem=${base%.*}
+      if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.o"; fi
+      tmpobj="$WORK/asm-$stem.o"
+      case $src in
+        *.c|*.S)
+          compile_to_asm "$src" "$WORK/asm-$stem.s" || exit $?
+          assemble_to_obj "$WORK/asm-$stem.s" "$dst" || exit $?
+          ;;
+        *.s)
+          assemble_to_obj "$src" "$dst" || exit $?
+          ;;
+        *.o|*.a)
+          if [ "$src" != "$dst" ]; then cp "$src" "$dst" || exit 2; fi
+          ;;
+        *)
+          echo "ftlc-rux.sh: cannot compile $src" >&2
+          exit 2
+          ;;
+      esac
+    done < "$WORK/inputs"
+    exit 0
+    ;;
+esac
+
+# link mode
+if [ -z "$OUT" ]; then
+  OUT=a.out
+fi
+: > "$WORK/objects"
+n=0
+while IFS= read -r src; do
+  [ -n "$src" ] || continue
+  n=$((n + 1))
+  case $src in
+    *.c|*.S)
+      obj="$WORK/link-$n.o"
+      compile_to_asm "$src" "$WORK/link-$n.s" || exit $?
+      assemble_to_obj "$WORK/link-$n.s" "$obj" || exit $?
+      printf '%s\n' "$obj" >> "$WORK/objects"
+      ;;
+    *.s)
+      obj="$WORK/link-$n.o"
+      assemble_to_obj "$src" "$obj" || exit $?
+      printf '%s\n' "$obj" >> "$WORK/objects"
+      ;;
+    *.o|*.a)
+      printf '%s\n' "$src" >> "$WORK/objects"
+      ;;
+    *)
+      echo "ftlc-rux.sh: cannot link $src" >&2
+      exit 2
+      ;;
+  esac
+done < "$WORK/inputs"
+
+ensure_start
+
+set -- "$START_OBJ"
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  set -- "$@" "$a"
+done < "$WORK/objects"
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  set -- "$@" "$a"
+done < "$WORK/libdirs"
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  set -- "$@" "$a"
+done < "$WORK/libs"
+set -- "$@" -lc -lm
+
+ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$@" || exit $?
 exit 0

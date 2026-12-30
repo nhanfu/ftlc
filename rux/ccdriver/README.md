@@ -1,14 +1,18 @@
-# ccdriver: compile one C file through the Rux pipeline
+# ccdriver: compile and link C programs through the Rux pipeline
 
-`ftlc-rux.sh` drives the Rux parts end to end:
+`ftlc-rux.sh` is a C compiler driver for the Rux parts:
 
 ```
-C source -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
-         -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccemit -> as -> ld
+C sources -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
+          -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccdriver/va.rux
+          -> rux/ccemit -> as -> ld
 ```
 
+Several `.c` files are compiled to separate objects and linked into one
+program. `-c` produces a `.o` per source, `-S` produces assembly, `-E` runs only
+the preprocessor, and `.o`, `.s` and `.a` inputs are accepted when linking.
 No host C/C++ compiler is invoked. The only external tools are `as` and `ld`
-(plus `sed` for the tiny text fixups described below).
+(plus `sed` and `awk` for the small source/IR fixups described below).
 
 ## Usage
 
@@ -17,13 +21,34 @@ From the repository root:
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
 TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
-rux/ccdriver/ftlc-rux.sh FILE.c -o OUT [-O0|-O1]
+rux/ccdriver/ftlc-rux.sh [options] FILE...
 ```
 
-`FILE.c` and `OUT` may be relative or absolute. `-O0` is the default; `-O1`
-runs the ported IR passes listed below between lowering and `ccemit`. Exit
-status is 0 on success; otherwise the failing stage's status is returned (for
-example 3 when the lowering or `ccemit` refuses the input).
+Supported options:
+
+- `-o FILE`: output path (a program name for linking, `.o` for `-c`, `.s` for
+  `-S`, preprocessed text for `-E`; output files default to `a.out`, or the
+  input basename with `.o`/`.s`). With `-c`/`-S`/`-E` and several inputs the
+  outputs are written beside the current directory and `-o` is refused.
+- `-c`: compile `.c` sources to `.o` objects without linking; `.s` files are
+  assembled and `.o`/`.a` inputs are copied.
+- `-S`: compile `.c` sources to `.s` assembly without assembling or linking.
+- `-E`: preprocess only, to standard output unless `-o` is given.
+- `-I DIR` / `-IDIR`: add an include directory (the source file's directory
+  and `rux/ccast/inc` still come first, before the system directories).
+- `-D NAME[=VALUE]` / `-DNAME[=VALUE]`: define a preprocessor macro.
+- `-U NAME` / `-UNAME`: undefine a preprocessor macro.
+- `-O0` (default), `-O1`, `-O2`, `-O3`: `-O0` uses the plain lowering with no
+  passes; `-O1` and above run the ported IR passes listed below and `ccemit
+  --regalloc`.
+- `-l NAME` / `-lNAME` and `-L DIR` / `-LDIR`: add link libraries and search
+  directories before the default `-lc -lm`.
+
+Exit status is 0 on success; otherwise the failing stage's status is returned
+(for example 3 when the lowering or `ccemit` refuses the input, 2 for a bad
+command line). The preprocessor, lowering and emitter are built in separate
+per-object jobs of the same translation unit, so `-c` objects can be linked
+later by another driver invocation.
 
 ## Build caching
 
@@ -116,6 +141,40 @@ without the passes so compilation still succeeds with the `-O0` IR.
   helper calls are renamed back to `@printf`, `ccemit` types the arguments
   from the literal format (so integer-valued floating constants are still
   passed in `xmm` registers), and the linker resolves libc `printf`.
+  Calls to the other variadic libc functions (`fprintf`, `sprintf`,
+  `snprintf`, `scanf`, `fscanf`, `sscanf`, `open`, ...) keep FTLC's packed
+  argument array in the lowered IR; `va.rux` rewrites each one to standard
+  System V arguments by loading the packed slots (using the store type to
+  choose integer/pointer versus `double`) and appending them to the call.
+  User-defined variadic functions are left on FTLC's packed convention, which
+  their lowered definition expects.
+
+## Multi-file lowering and symbol visibility
+
+`rux/ccsema/lower` requires a `main` definition and only lowers the functions
+reachable from it (see `LOWER-BUGS.md`). To compile ordinary translation
+units, and to emit every function defined in a unit even when `main` does not
+call it, the driver:
+
+1. preprocesses with `-Dmain=__rux_user_main`;
+2. asks `meta.rux` for the list of defined functions (with parameter counts
+   and static flags) in the `fndef=` tokens on the `; module` line;
+3. prepends old-style declarations `int name();` and a synthetic `main` that
+   calls every defined function with no arguments, lowers the unit, removes the
+   synthetic `main` function from the IR, and renames `__rux_user_main` back to
+   `main`.
+
+Old-style declarations let the synthetic calls reach functions of any
+signature (including struct-by-value parameters) while the lowered definitions
+keep their real signatures. The synthetic `main` never reaches `ccemit`.
+
+Static file-scope variables, static locals and static functions are emitted as
+local symbols (no `.globl`) by `ccemit`, so two translation units may both use
+a static name such as `hidden` or `helper` without a link collision. Metadata
+carries the static flag in the global `local=` field and in `fsig=<hex>:z`
+tokens for static functions. Defined globals are emitted even when no function
+in their own unit references them, so an `extern` declaration in another unit
+links; `extern` declarations with no definition are still left undefined.
 
 ## Driver-side fixups for neighboring modules
 
@@ -137,6 +196,8 @@ drives do not handle these shapes yet:
    a numbered helper name and adds a matching fixed-signature prototype (no
    function body). Calls are renamed to `@printf` after lowering; `ccemit`
    uses the format string to recover the argument types for the ABI.
+   `va.rux` handles every other variadic libc call from the lowered packed
+   array before `ccemit`, and leaves user-defined variadic functions packed.
 3. The plain lowering text carries globals and strings through side-channel
    `; global`, `; data`, `; reloc` and `; string` lines emitted by `meta.rux`.
    `meta.rux` also puts a `fnid=<id>:<hex name>:<hex key>` token on the
@@ -152,8 +213,11 @@ in `LOWER-BUGS.md`.
 `check.sh` compiles every `tests/*.c` at both `-O0` and `-O1` with
 `ftlc-rux.sh` and with the FTLC reference binary (`FTLC_NOCACHE=1
 /tmp/claude-1000/s/215139395683/scratchpad/ftlc-base/build/stage2`), compares
-exit status and stdout, prints `ccdriver: N passed, M failed` as the last line
-and exits 1 on any failure:
+exit status and stdout, and then does the same for each project directory under
+`tests/*/` (all its `.c` files and optional `inc/` headers). For a project it
+also checks the separate `-c` object build and link, the `-S` assembly build and
+link, and that `-E` expands the local header. It prints `ccdriver: N passed, M
+failed` as the last line and exits 1 on any failure:
 
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
@@ -161,7 +225,8 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 70 programs (70 x 2 optimisation levels = 140 checks) cover return values,
+The 75 single-file programs plus the `project_multi` project (three `.c` files
+and a shared header, 76 x 2 optimisation levels = 152 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -177,8 +242,16 @@ and parameter passing, switch fallthrough, constant-folded integer and
 floating conversions, negative zero, string relocations with addends, and
 float-containing structs; the last seven include and exercise the system
 headers `stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`
-and `math.h` (including libc globals and `-lm`); stdout and exit status are
-compared with FTLC.
+and `math.h` (including libc globals and `-lm`); the last two exercise
+variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
+`sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
+`char *` and more than six arguments; the last three exercise a `const int`
+array bound, `argc`/`argv` startup values, and function-pointer dispatch with
+a prefix-named function; `project_multi` exercises several translation units,
+a shared local header, `extern` globals/arrays/strings and function
+declarations across files, a by-value struct parameter crossed with pointers,
+and colliding `static` global/function names in different files, including
+separate `-c` and `-S` builds; stdout and exit status are compared with FTLC.
 
 ## Benchmarks
 

@@ -1,0 +1,618 @@
+# Rewrites packed FTLC variadic calls to external libc functions into standard
+# System V calls: the packed argument array becomes explicit loads passed as
+# the trailing arguments. User variadic functions (defined in this module)
+# keep the packed convention, which their lowering expects.
+cap STDIO|DIVERGE
+
+const INMAX = 2097152
+const INMASK = 2097151
+const OUTMAX = 2097152
+const OUTMASK = 2097151
+const NV = 262144
+const VMASK = 262143
+const NSTORE = 2048
+const SMASK = 2047
+const NFN = 8192
+const FMASK = 8191
+
+const VW_N = 0
+const VW_OUT = 1
+const VW_NFN = 2
+const VW_SCNT = 3
+const VW_MAXID = 4
+
+arena vin: u8 slot 0 len 2097152
+arena vout: u8 slot 1 len 2097152
+arena vw: i64 slot 2 len 32
+arena vfn: i64 slot 3 len 8192
+arena vk: i64 slot 4 len 262144
+arena vb: i64 slot 5 len 262144
+arena vo: i64 slot 6 len 262144
+arena vsb: i64 slot 7 len 2048
+arena vso: i64 slot 8 len 2048
+arena vsf: i64 slot 9 len 2048
+arena vlid: i64 slot 10 len 64
+
+data vd {
+  V_VARNAMES = "fprintf sprintf snprintf dprintf asprintf scanf fscanf sscanf open openat open64 openat64 fcntl ioctl syscall execl execlp execle err errx warn warnx syslog mq_open __printf_chk __fprintf_chk __sprintf_chk __snprintf_chk __asprintf_chk __dprintf_chk __open_2 __openat_2 __isoc99_scanf __isoc99_fscanf __isoc99_sscanf"
+  V_FUNC = "func "
+  V_CALL = "Call @"
+  V_EQ = " = "
+  V_ALLOCA = "Alloca "
+  V_ADD = "Add "
+  V_STORE = "Store."
+  V_ADD_EQ = " = Add "
+  V_LOAD_I = " = Load.i64 "
+  V_LOAD_F = " = Load.f64 "
+  V_COLON_I = ":i64"
+  V_COLON_F = ":f64"
+  V_I64_LIT = "i64"
+  V_F64_LIT = "f64"
+  V_PCT = "%"
+  V_COMMA = ", "
+  V_SPACE = " "
+  V_NL = "\n"
+  V_INDENT = "  %"
+  V_ADD_MID = " = Add %"
+  V_LOADS_MID = " = Load."
+  V_COMMA_PCT = ", %"
+  V_SPACE_PCT = " %"
+}
+
+fn vch(i: i64) -> i64 {
+  if 0 <= i && i < len(vd) {
+    return i64(vd[i & 65535])
+  }
+  return 0
+}
+
+fn gch(i: i64) -> i64 {
+  if 0 <= i && i < INMAX {
+    return i64(vin[i & INMASK])
+  }
+  return 0
+}
+
+fn oput(c: i64) -> i64 {
+  let n = vw[VW_OUT]
+  if n < 0 || OUTMAX <= n {
+    sys_exit(4)
+  }
+  vout[n & OUTMASK] = u8(c & 255)
+  vw[VW_OUT] = n + 1
+  return 0
+}
+
+fn ocopy(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e {
+    oput(gch(p))
+    p = p + 1
+  }
+  return 0
+}
+
+fn olit(lo: i64, ln: i64) -> i64 {
+  var i = 0
+  while i < ln {
+    oput(vch(lo + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn onum(v: i64) -> i64 {
+  var x = v
+  if x == 0 {
+    oput(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      oput(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn is_dig(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn parse_u(p: i64, e: i64) -> i64 {
+  var q = p
+  var v = 0
+  while q < e && is_dig(gch(q)) == 1 {
+    v = v * 10 + (gch(q) - 48)
+    q = q + 1
+  }
+  return v
+}
+
+fn num_end(p: i64, e: i64) -> i64 {
+  var q = p
+  while q < e && is_dig(gch(q)) == 1 {
+    q = q + 1
+  }
+  return q
+}
+
+fn first_ns(i: i64, e: i64) -> i64 {
+  var q = i
+  while q < e && (gch(q) == 32 || gch(q) == 9 || gch(q) == 13) {
+    q = q + 1
+  }
+  return q
+}
+
+fn line_end(i: i64, e: i64) -> i64 {
+  var p = i
+  while p < e && gch(p) != 10 {
+    p = p + 1
+  }
+  return p
+}
+
+fn lit_at(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  if e - s < ln {
+    return 0
+  }
+  var i = 0
+  while i < ln {
+    if gch(s + i) != vch(lo + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn find_lit(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  var i = s
+  while i + ln <= e {
+    if lit_at(i, e, lo, ln) == 1 {
+      return i
+    }
+    i = i + 1
+  }
+  return 0 - 1
+}
+
+fn is_rest_space(s: i64, e: i64) -> i64 {
+  var i = s
+  while i < e {
+    let c = gch(i)
+    if c != 32 && c != 9 && c != 13 {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn read_all() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, vin, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      more = 0
+    }
+  }
+  vw[VW_N] = n
+  return 0
+}
+
+fn collect_funcs(n: i64) -> i64 {
+  var i = 0
+  var cnt = 0
+  while i < n {
+    let e = line_end(i, n)
+    if lit_at(i, e, "V_FUNC.off", "V_FUNC.len") == 1 {
+      var p = i + 5
+      let s = p
+      while p < e && gch(p) != 40 {
+        p = p + 1
+      }
+      if p > s && p < e && cnt < 4096 {
+        vfn[(2 * cnt) & FMASK] = s
+        vfn[(2 * cnt + 1) & FMASK] = p - s
+        cnt = cnt + 1
+      }
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  vw[VW_NFN] = cnt
+  return 0
+}
+
+fn is_defined(off: i64, len: i64) -> i64 {
+  let n = vw[VW_NFN]
+  var k = 0
+  while k < n {
+    let so = vfn[(2 * k) & FMASK]
+    let sl = vfn[(2 * k + 1) & FMASK]
+    if sl == len {
+      var ok = 1
+      var j = 0
+      while j < len && ok == 1 {
+        if gch(so + j) != gch(off + j) {
+          ok = 0
+        }
+        j = j + 1
+      }
+      if ok == 1 {
+        return 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn is_variadic_name(off: i64, len: i64) -> i64 {
+  let base = "V_VARNAMES.off"
+  let n = "V_VARNAMES.len"
+  var p = 0
+  while p < n {
+    while p < n && vch(base + p) == 32 {
+      p = p + 1
+    }
+    let s = p
+    while p < n && vch(base + p) != 32 {
+      p = p + 1
+    }
+    let l = p - s
+    if l == len {
+      var ok = 1
+      var j = 0
+      while j < l && ok == 1 {
+        if vch(base + s + j) != gch(off + j) {
+          ok = 0
+        }
+        j = j + 1
+      }
+      if ok == 1 {
+        return 1
+      }
+    }
+  }
+  return 0
+}
+
+fn scan_maxid(fs: i64, fe: i64) -> i64 {
+  var maxid = 0 - 1
+  var p = fs
+  while p < fe {
+    if gch(p) == 37 && p + 1 < fe && is_dig(gch(p + 1)) == 1 {
+      let v = parse_u(p + 1, fe)
+      if v > maxid {
+        maxid = v
+      }
+    }
+    p = p + 1
+  }
+  vw[VW_MAXID] = maxid
+  return 0
+}
+
+fn new_id() -> i64 {
+  let id = vw[VW_MAXID] + 1
+  vw[VW_MAXID] = id
+  return id
+}
+
+fn add_store(base: i64, off: i64, fl: i64) -> i64 {
+  let cnt = vw[VW_SCNT]
+  var j = 0
+  var found = 0
+  while j < cnt && j < NSTORE {
+    if vsb[j & SMASK] == base && vso[j & SMASK] == off {
+      vsf[j & SMASK] = fl
+      found = 1
+    }
+    j = j + 1
+  }
+  if found == 0 && cnt < NSTORE {
+    vsb[cnt & SMASK] = base
+    vso[cnt & SMASK] = off
+    vsf[cnt & SMASK] = fl
+    vw[VW_SCNT] = cnt + 1
+  }
+  return 0
+}
+
+fn scan_meta(fs: i64, fe: i64) -> i64 {
+  vw[VW_SCNT] = 0
+  var i = fs
+  while i < fe {
+    let le = line_end(i, fe)
+    let q = first_ns(i, le)
+    if q < le && gch(q) == 37 {
+      let id = parse_u(q + 1, le)
+      if id < NV {
+        vk[id & VMASK] = vk[id & VMASK]
+        vk[id & VMASK] = 0
+        let eq = find_lit(q, le, "V_EQ.off", "V_EQ.len")
+        if eq >= 0 {
+          let os = eq + 3
+          if lit_at(os, le, "V_ALLOCA.off", "V_ALLOCA.len") == 1 {
+            vk[id & VMASK] = 1
+          } else if lit_at(os, le, "V_ADD.off", "V_ADD.len") == 1 {
+            var p = os + 4
+            if p < le && gch(p) == 37 {
+              let base = parse_u(p + 1, le)
+              var r = p
+              while r < le && gch(r) != 44 {
+                r = r + 1
+              }
+              if r + 1 < le {
+                var s = r + 1
+                while s < le && (gch(s) == 32 || gch(s) == 9) {
+                  s = s + 1
+                }
+                if s < le && is_dig(gch(s)) == 1 {
+                  let off = parse_u(s, le)
+                  vk[id & VMASK] = 2
+                  vb[id & VMASK] = base
+                  vo[id & VMASK] = off
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if lit_at(q, le, "V_STORE.off", "V_STORE.len") == 1 {
+      var fl = 0
+      if q + 6 < le && gch(q + 6) == 102 {
+        fl = 1
+      }
+      var p = q + 1
+      while p < le && gch(p) != 32 && gch(p) != 9 {
+        p = p + 1
+      }
+      while p < le && (gch(p) == 32 || gch(p) == 9) {
+        p = p + 1
+      }
+      if p < le && gch(p) == 37 {
+        let a = parse_u(p + 1, le)
+        if a < NV {
+          let k = vk[a & VMASK]
+          if k == 1 {
+            add_store(a, 0, fl)
+          } else if k == 2 {
+            let base = vb[a & VMASK]
+            let off = vo[a & VMASK]
+            if base < NV && vk[base & VMASK] == 1 {
+              add_store(base, off, fl)
+            }
+          }
+        }
+      }
+    }
+    if le < fe {
+      i = le + 1
+    } else {
+      i = fe
+    }
+  }
+  return 0
+}
+
+fn emit_load_slot(slot: i64, base: i64, allocid: i64) -> i64 {
+  var fl = 0
+  let cnt = vw[VW_SCNT]
+  var j = 0
+  while j < cnt && j < NSTORE {
+    if vsb[j & SMASK] == allocid && vso[j & SMASK] == slot * 8 {
+      if vsf[j & SMASK] == 1 {
+        fl = 1
+      }
+    }
+    j = j + 1
+  }
+  let aid = new_id()
+  let lid = new_id()
+  olit("V_INDENT.off", "V_INDENT.len")
+  onum(aid)
+  olit("V_COLON_I.off", "V_COLON_I.len")
+  olit("V_ADD_MID.off", "V_ADD_MID.len")
+  onum(base)
+  olit("V_COMMA.off", "V_COMMA.len")
+  onum(slot * 8)
+  olit("V_NL.off", "V_NL.len")
+  olit("V_INDENT.off", "V_INDENT.len")
+  onum(lid)
+  if fl == 1 {
+    olit("V_COLON_F.off", "V_COLON_F.len")
+    olit("V_LOADS_MID.off", "V_LOADS_MID.len")
+    olit("V_F64_LIT.off", "V_F64_LIT.len")
+    olit("V_SPACE_PCT.off", "V_SPACE_PCT.len")
+  } else {
+    olit("V_COLON_I.off", "V_COLON_I.len")
+    olit("V_LOADS_MID.off", "V_LOADS_MID.len")
+    olit("V_I64_LIT.off", "V_I64_LIT.len")
+    olit("V_SPACE_PCT.off", "V_SPACE_PCT.len")
+  }
+  onum(aid)
+  olit("V_NL.off", "V_NL.len")
+  vlid[slot & 63] = lid
+  return 0
+}
+
+fn try_call(ls: i64, le: i64, nx: i64) -> i64 {
+  let ca = find_lit(ls, le, "V_CALL.off", "V_CALL.len")
+  if ca < 0 {
+    return 0
+  }
+  let noff = ca + 6
+  var ne = noff
+  while ne < le && gch(ne) != 32 && gch(ne) != 9 && gch(ne) != 13 {
+    ne = ne + 1
+  }
+  if ne <= noff || is_variadic_name(noff, ne - noff) == 0 {
+    return 0
+  }
+  if is_defined(noff, ne - noff) == 1 {
+    return 0
+  }
+  if ne >= le || gch(ne) != 32 {
+    return 0
+  }
+  var p = ne + 1
+  var lp = 0 - 1
+  while p < le {
+    if gch(p) == 37 && p + 1 < le && is_dig(gch(p + 1)) == 1 {
+      lp = p
+    }
+    p = p + 1
+  }
+  if lp < 0 {
+    return 0
+  }
+  let al = parse_u(lp + 1, le)
+  let ldend = num_end(lp + 1, le)
+  if is_rest_space(ldend, le) == 0 {
+    return 0
+  }
+  if al >= NV || vk[al & VMASK] != 1 {
+    return 0
+  }
+  var keep = lp
+  var had = 0
+  if lp >= ne + 2 && gch(lp - 2) == 44 && gch(lp - 1) == 32 {
+    keep = lp - 2
+    had = 1
+  } else if lp >= ne + 1 && gch(lp - 1) == 32 {
+    keep = lp - 1
+    had = 0
+  } else {
+    return 0
+  }
+  var maxs = 0 - 1
+  let cnt = vw[VW_SCNT]
+  var j = 0
+  while j < cnt && j < NSTORE {
+    if vsb[j & SMASK] == al && (vso[j & SMASK] % 8) == 0 {
+      let s = vso[j & SMASK] / 8
+      if s > maxs {
+        maxs = s
+      }
+    }
+    j = j + 1
+  }
+  var nslots = 0
+  if maxs >= 0 {
+    nslots = maxs + 1
+  }
+  if nslots > 32 {
+    nslots = 32
+  }
+  var s = 0
+  while s < nslots {
+    emit_load_slot(s, al, al)
+    s = s + 1
+  }
+  ocopy(ls, keep)
+  s = 0
+  while s < nslots {
+    if s == 0 && had == 0 {
+      olit("V_SPACE_PCT.off", "V_SPACE_PCT.len")
+    } else {
+      olit("V_COMMA_PCT.off", "V_COMMA_PCT.len")
+    }
+    onum(vlid[s & 63])
+    s = s + 1
+  }
+  ocopy(ldend, nx)
+  return 1
+}
+
+fn process_func(fs: i64, fe: i64) -> i64 {
+  scan_maxid(fs, fe)
+  scan_meta(fs, fe)
+  var i = fs
+  while i < fe {
+    let le = line_end(i, fe)
+    var nx = le
+    if le < fe && gch(le) == 10 {
+      nx = le + 1
+    }
+    if try_call(i, le, nx) == 0 {
+      ocopy(i, nx)
+    }
+    i = nx
+  }
+  return 0
+}
+
+fn find_func_end(start: i64, n: i64) -> i64 {
+  var i = start
+  while i < n {
+    let e = line_end(i, n)
+    if i < e && gch(i) == 125 {
+      if e < n {
+        return e + 1
+      }
+      return n
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  return n
+}
+
+entry fn main() -> i64 {
+  read_all()
+  let n = vw[VW_N]
+  collect_funcs(n)
+  var i = 0
+  while i < n {
+    let e = line_end(i, n)
+    let nx = i + 0
+    var end_i = nx
+    if e < n {
+      end_i = e + 1
+    } else {
+      end_i = n
+    }
+    if lit_at(i, e, "V_FUNC.off", "V_FUNC.len") == 1 {
+      let fe = find_func_end(end_i, n)
+      process_func(i, fe)
+      i = fe
+    } else {
+      ocopy(i, end_i)
+      i = end_i
+    }
+  }
+  let nb = vw[VW_OUT]
+  if 0 < nb && nb <= OUTMAX {
+    let w = sys_write(1, vout, 0, nb)
+    if w < 0 {
+      sys_exit(1)
+    }
+  }
+  sys_exit(0)
+  return 0
+}
