@@ -41,7 +41,7 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 
 ```
 ccir-constants ccfn-lower_bit_builtins ccfn-lower_mem_builtins
-ccfn-simplify_cfg ccfn-fold_known_compares ccfn-eliminate_dead_code
+ccfn-simplify_cfg ccir-branches ccfn-fold_known_compares ccfn-eliminate_dead_code
 ccfn-fold_ranged_checks ccir-tailrec ccfn-hoist_loop_invariants
 ccfn-thread_constant_branches ccfn-widen_counted_extensions
 ccfn-propagate_equalities ccfn-combine_byte_loads ccfn-combine_byte_stores
@@ -69,9 +69,6 @@ without the passes so compilation still succeeds with the `-O0` IR.
 
 ### Left out
 
-- `ccir-branches`: produces wrong switch results and invalid IR on the tests;
-  see `PASS-BUGS.md` (examples `tests/09_switch.c`,
-  `ccemit/tests/14_switch_negative.c`, `ccemit/tests/19_mixed.c`).
 - `ccfn-fold_constant_branches`: leaves a dangling `Switch` target after
   removing unreachable blocks on `ccemit/tests/13_switch.c`; see `PASS-BUGS.md`.
 - `ccfn-forward_stores_through_joins`, `ccfn-fold_dominated_branches`,

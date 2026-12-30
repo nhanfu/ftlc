@@ -7,14 +7,6 @@ when they are left out of the pipeline.
 
 ## Wrong passes (left out)
 
-- `ccir-branches` (`rux/ccir-branches/ccir-branches.rux`): exits 0 but changes
-  switch semantics or produces IR `ccemit` rejects.
-  - `rux/ccdriver/tests/09_switch.c`: exit 22, expected 135.
-  - `rux/ccemit/tests/13_switch.c`: pass exits 0, `ccemit` exits 3 on its
-    output; expected exit 35.
-  - `rux/ccemit/tests/14_switch_negative.c`: exit 116, expected 105.
-  - `rux/ccemit/tests/19_mixed.c`: exit 197, expected 41.
-
 - `ccfn-fold_constant_branches`
   (`rux/ccfn-fold_constant_branches/fold_constant_branches.rux`): exits 0 but
   emits a dangling successor after removing unreachable blocks.
