@@ -674,6 +674,23 @@ void optimize(Module& m, int level, FunctionSink*) {
     irref_base_prep(m);
     const PassEntry* e = g_entry;
     if (e->prep) e->prep(m);
+    // IRREF_PREP=a,b,c runs these passes first, so that a pass sees the shape it works on.
+    if (const char* list = std::getenv("IRREF_PREP")) {
+        for (const char* at = list; *at;) {
+            const char* end = std::strchr(at, ',');
+            usize len = end ? usize(end - at) : std::strlen(at);
+            const PassEntry* step = nullptr;
+            for (const PassEntry& p : passes)
+                if (std::strlen(p.name) == len && !std::strncmp(p.name, at, len)) step = &p;
+            if (!step) {
+                std::fprintf(stderr, "irpass-ref: unknown pass in IRREF_PREP\n");
+                std::exit(2);
+            }
+            step->run(m);
+            irref_base_prep(m);
+            at += len + (end ? 1 : 0);
+        }
+    }
     if (g_out_mode == 0) {
         std::printf("===== BEFORE %s %s =====\n", g_pass_name, g_source_name);
         print(m, stdout);
@@ -684,6 +701,9 @@ void optimize(Module& m, int level, FunctionSink*) {
     }
     if (g_out_mode != 1) {
         e->run(m);
+        // pipeline.cpp sweeps killed instructions after a pass; the printer would still show them.
+        for (Function* f : m.funcs)
+            if (!f->blocks.empty()) drop_dead(*f);
         if (g_out_mode == 0) std::printf("===== AFTER %s %s =====\n", g_pass_name, g_source_name);
         print(m, stdout);
     }
