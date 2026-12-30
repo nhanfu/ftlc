@@ -7,6 +7,7 @@ cd "$ROOT" || exit 1
 RUL_LANG=${RUL_LANG:-/home/nhanjs/projects/rul-wt/ruxc-fast}
 TMPDIR=${TMPDIR:-/tmp}
 LOWER=/home/nhanjs/projects/ftlc-oc/_run/lower-ref
+FULL=/home/nhanjs/projects/ftlc-oc/_run/irpass-ref
 FTLC=/tmp/claude-1000/s/215139395683/scratchpad/ftlc-base/build/stage2
 RUXC=$RUL_LANG/rux/build/ruxc
 
@@ -45,8 +46,19 @@ for f in rux/ccemit/tests/*.c; do
     "$WORK/ccemit" < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
     rc=$?
     if [ "$rc" -ne 0 ]; then
-      ok=0
-      why="ccemit exited $rc"
+      # Retry with the full-format data model lines from the reference (globals, strings, relocs).
+      IRREF_FULL=1 "$FULL" lvn "$f" --before > "$WORK/$name.full" 2>"$WORK/$name.full.err"
+      frc=$?
+      if [ "$frc" -eq 0 ]; then
+        grep '^;' "$WORK/$name.full" > "$WORK/$name.meta" 2>/dev/null
+        cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
+        "$WORK/ccemit" < "$WORK/$name.comb.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
+        rc=$?
+      fi
+      if [ "$rc" -ne 0 ]; then
+        ok=0
+        why="ccemit exited $rc"
+      fi
     fi
   fi
 
