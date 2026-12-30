@@ -80,10 +80,15 @@ that same source.
   values rounded to binary32; conversion to the single format happens at
   memory and ABI boundaries.
 - Globals and strings: `GlobalAddr` and `StrAddr` against the declarations of
-  the full format; referenced globals get `.data`/`.bss` sections with their
-  initializer bytes and `.quad` relocations, and referenced strings get
-  `.rodata` bytes with a terminating zero. Unreferenced declarations are not
-  emitted. Entries with TLS or lazy-guard flags are refused.
+  the full format; defined globals (everything except `undef=1` externs and the
+  runtime dummy globals 0..6) get `.data`/`.bss` sections with their initializer
+  bytes and `.quad` relocations even when no function in this unit references
+  them, so an `extern` declaration in another object links. Referenced strings
+  get `.rodata` bytes with a terminating zero. Undefined extern declarations
+  are left for the linker. Entries with TLS or lazy-guard flags are refused.
+- Symbol visibility: a global with `local=1` and a static function marked by
+  `fsig=<hexname>:z` metadata are emitted without `.globl`, so colliding
+  `static` names in different objects stay local.
 - `MemCopy` (inline `rep movsb`), `Copy`, `Select`, and `Phi` (lowered to
   predecessor-edge copies, with parallel-move ordering for cycles).
 - With `--regalloc`, local value numbering removes duplicate pure
@@ -127,6 +132,11 @@ that same source.
   stack: `rdi` = `argc`, `rsi` = `argv`, `rdx` = `envp`. Programs whose
   `main` takes `argc`/`argv` now see 1 and the argument vector instead of
   garbage (EMIT-BUGS).
+- Static globals/functions and multi-file symbols: the global metadata key
+  `local=1` and static-function markers `fsig=<hex>:z` suppress `.globl`, and
+  all defined non-runtime globals are emitted, fixing link failures for
+  colliding `static` names and unreferenced exported globals across objects
+  (`rux/ccdriver/tests/project_multi`).
 - Plain IR operands that are bare numeric tokens carry no type. Comparisons
   with two untyped constants, `CondBr`, `Switch` and `Select` conditions, and
   `SIToF` choose the 64-bit form when the token does not fit in a signed

@@ -3,8 +3,9 @@
 The compiler follows `ftlc-rux.sh` -> `rux/ccast`/`rux/ccsema` (`lower`) ->
 `rux/ccemit`. These are current failures that belong to the untouched
 neighboring modules (`rux/ccast`, `rux/ccsema`, `rux/irlib`) or to their
-frontend parsers; the test suite in `rux/ccdriver/tests/` keeps all its 63
-programs passing by avoiding these shapes. The struct-by-value, repeated
+frontend parsers; the test suite in `rux/ccdriver/tests/` keeps all its
+programs passing by avoiding these shapes (the driver works around the
+missing-`main` reachability limit with a synthetic `main`, see README). The struct-by-value, repeated
 function-id, large-literal and nested-designator faults listed in earlier
 revisions now pass and are covered by the corpus and driver tests.
 
@@ -95,3 +96,38 @@ int main(void) {
 
 The string-header test avoids these five functions and uses the remaining
 `string.h` APIs directly.
+
+## `rux/ccsema`: a unit without `main` is refused, and only `main`-reachable functions are lowered
+
+`lower` (and `meta.rux`'s companion lowering model) refuses a translation unit
+that does not define `main`, even for `-c` object compilation, and for a unit
+with `main` it emits only functions reachable from `main`:
+
+```c
+int helper(int x) { return x + 1; }
+```
+
+`lower` exits 3 with no output. FTLC compiles this to an object and links it
+into a multi-file program. The same reachability rule drops an exported
+function in a unit with `main` when `main` does not call it, although another
+translation unit may call it. `rux/ccdriver/ftlc-rux.sh` works around both by
+lowering a synthetic `main` that calls every defined function and then removing
+that function from the IR; the front end itself should lower all externally
+visible definitions for multi-file builds.
+
+## `rux/ccast`/`rux/ccsema`: implicit function declarations are rejected
+
+FTLC accepts a call to a function with no prototype in scope (implicit `int`
+declaration, with a warning), but `rux/ccast` refuses to lower it:
+
+```c
+static int helper(int n) { return n * 2; }
+int main(void) { return helper(3); } /* fine with the definition */
+
+/* in another file, with only this: */
+int main(void) { return geta(); } /* no declaration of geta */
+```
+
+A multi-file translation unit that omits the `int geta(void);` declaration from
+its headers fails in `lower` with exit 3; FTLC builds and runs it. The test
+project declares all cross-file functions in its shared header.
