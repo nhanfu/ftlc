@@ -166,7 +166,10 @@ static bool g_all = false;
 // function that overrides a runtime one is marked user_body (lower.cpp:1075,
 // from Func::user_def, parse_decls.cpp:6743).  Plain user functions have
 // is_runtime == false and user_body == false.
-static bool user_function(const Function& f) { return !f.is_runtime || f.user_body; }
+static bool user_function(const Function& f) {
+    // FTLC instantiates its own __ftl_ helpers into the module without marking them as runtime.
+    return f.user_body || (!f.is_runtime && f.name.c_str() && std::strncmp(f.name.c_str(), "__ftl_", 6) != 0);
+}
 
 }  // namespace
 
