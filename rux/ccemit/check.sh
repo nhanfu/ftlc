@@ -1,0 +1,106 @@
+#!/bin/sh
+set -u
+
+ROOT=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
+cd "$ROOT" || exit 1
+
+RUL_LANG=${RUL_LANG:-/home/nhanjs/projects/rul-wt/ruxc-fast}
+TMPDIR=${TMPDIR:-/tmp}
+LOWER=/home/nhanjs/projects/ftlc-oc/_run/lower-ref
+FTLC=/tmp/claude-1000/s/215139395683/scratchpad/ftlc-base/build/stage2
+RUXC=$RUL_LANG/rux/build/ruxc
+
+WORK=$(mktemp -d "$TMPDIR/ccemit-check.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+passed=0
+failed=0
+
+if ! "$RUXC" --lib="$ROOT/rux" rux/ccemit/ccemit.rux "$WORK/ccemit"; then
+  echo "ccemit: build failed"
+  echo "ccemit: 0 passed, 1 failed"
+  exit 1
+fi
+
+if ! as -o "$WORK/start.o" rux/ccemit/start.s; then
+  echo "ccemit: start.s failed to assemble"
+  echo "ccemit: 0 passed, 1 failed"
+  exit 1
+fi
+
+for f in rux/ccemit/tests/*.c; do
+  [ -e "$f" ] || continue
+  name=$(basename "$f" .c)
+  ok=1
+  why=""
+
+  "$LOWER" "$f" > "$WORK/$name.ir" 2>"$WORK/$name.lower.err"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    ok=0
+    why="lower-ref exited $rc"
+  fi
+
+  if [ "$ok" -eq 1 ]; then
+    "$WORK/ccemit" < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.cc.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ok=0
+      why="ccemit exited $rc"
+    fi
+  fi
+
+  if [ "$ok" -eq 1 ]; then
+    as -o "$WORK/$name.o" "$WORK/$name.s" 2>"$WORK/$name.as.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ok=0
+      why="as exited $rc"
+    fi
+  fi
+
+  if [ "$ok" -eq 1 ]; then
+    ld -o "$WORK/$name" "$WORK/start.o" "$WORK/$name.o" 2>"$WORK/$name.ld.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ok=0
+      why="ld exited $rc"
+    fi
+  fi
+
+  got=""
+  if [ "$ok" -eq 1 ]; then
+    "$WORK/$name"
+    got=$?
+  fi
+
+  want=""
+  if [ "$ok" -eq 1 ]; then
+    FTLC_NOCACHE=1 "$FTLC" -o "$WORK/$name.exp" "$f" >/dev/null 2>"$WORK/$name.ftlc.err"
+    rc=$?
+    if [ "$rc" -ne 0 ]; then
+      ok=0
+      why="ftlc expected build exited $rc"
+    else
+      "$WORK/$name.exp"
+      want=$?
+    fi
+  fi
+
+  if [ "$ok" -eq 1 ] && [ "$got" -ne "$want" ]; then
+    ok=0
+    why="exit $got, expected $want"
+  fi
+
+  if [ "$ok" -eq 1 ]; then
+    passed=$((passed + 1))
+    echo "ok $name ($got)"
+  else
+    failed=$((failed + 1))
+    echo "FAIL $name: $why"
+  fi
+done
+
+echo "ccemit: $passed passed, $failed failed"
+[ "$failed" -eq 0 ] || exit 1
+exit 0
