@@ -1,0 +1,1599 @@
+# rux/ccfn-reduce_counter_products/reduce_counter_products.rux: FTLC's pass reduce_counter_products(Function&)
+# (src/ir/unroll.cpp) and the helpers it needs, run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and
+# prints. The program reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   reduce_counter_products < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-reduce_counter_products/reduce_counter_products.rux OUT
+#
+# What the pass does (FTLC): a loop header with a phi iv (iv = phi [pre: start], [latch: iv + step]) and a
+# multiplication m = scaled(iv) by a constant c (a Mul, or a Shl by 4..62) in the loop body gets a new phi p = start*c
+# with p + step*c on the back edge; each such product is replaced by p (k = 0) or by p + k*c (k != 0, the Mul becomes an
+# Add).  With an exit test on iv the test compares p + step*c against the bound times c, and the uses of iv / next
+# outside the loop get p / pn divided by c (UDiv, or Shr when c is a power of two).
+#
+# Port notes (what is kept the same, and what is refused with exit status 3):
+#   - CFG analysis (successor lists, RPO, dominators, natural loop body) is computed here from the module's blocks
+#     and predecessor lists. The pass changes no edges, so the analysis holds for the whole run.
+#   - FTLC renumbers the blocks in reverse postorder (and drops unreachable blocks) when a candidate exists. The port
+#     exits 3 when a candidate function is not already in that order or has an unreachable block.
+#   - The printed IR has no nsw flag. An i32 phi whose back value is an Add of a constant (the case FTLC decides on nsw)
+#     exits 3; other i32 phis are left alone, as FTLC does.
+#   - Constants are number operands (the text of the number, parsed by numv). In the full format, Const instructions
+#     are in the blocks but not printed; they are skipped. A value operand that names a Const, or a null operand, exits 3.
+#   - Arithmetic on the constants that would overflow i64 exits 3 (FTLC wraps).
+#   - The pass's return value is not printed here (the program prints the module); the pipeline's use of it is not ported.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a function has a
+# shape the port does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays (value ids and block ids are per function; the masks keep each index in its arena)
+arena vmap: i64 slot 0 len 262144      # value id -> instruction index (-1 none)
+arena wanted: i64 slot 1 len 262144    # phi value id -> 1 when wanted (a candidate counter)
+arena repl: i64 slot 2 len 262144      # value id -> replacement value id (-1 none)
+arena idom: i64 slot 3 len 32768       # block id -> immediate dominator (-1 none)
+arena sbeg: i64 slot 4 len 32768       # block id -> first entry of its successors in sux
+arena scount: i64 slot 5 len 32768     # block id -> number of successors
+arena sux: i64 slot 6 len 131072       # successor lists (block ids), FTLC's order
+arena inl: i64 slot 7 len 32768        # block id -> 1 when in the loop body (also the DFS state)
+arena bodyl: i64 slot 8 len 32768      # the loop body: block ids, the header first
+arena lstk: i64 slot 9 len 131072      # loop_body's worklist
+arena pmul: i64 slot 10 len 65536      # products: value id of the Mul / Shl
+arena pk: i64 slot 11 len 65536        # products: k (the constant Add inside the scaled operand)
+arena outo: i64 slot 12 len 262144     # uses outside the loop: operand index
+arena outf: i64 slot 13 len 262144     # uses outside the loop: bit 0 iv (else next), bit 1 a phi
+arena outbk: i64 slot 14 len 262144    # uses outside the loop: block id of the user
+arena made: i64 slot 15 len 65536      # value ids of the UDiv / Shr made for one test
+arena st: i64 slot 16 len 64           # scalar state (the S_ names)
+arena dsb: i64 slot 17 len 32768       # DFS stack: block
+arena dsk: i64 slot 18 len 32768       # DFS stack: next successor index
+arena post: i64 slot 19 len 32768      # DFS postorder
+
+const NVAL = 262144
+const NBLK = 32768
+const NSUX = 131072
+const NPROD = 65536
+const NOUT = 262144
+const NMADE = 65536
+const MAXI = 9223372036854775807
+const MINI = 0 - 9223372036854775807 - 1
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_MUL = 11
+const O_UDIV = 13
+const O_SHL = 19
+const O_SHR = 21
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_UGE = 40
+const O_CONST = 0
+const O_SYSCALL = 75
+
+# the scalar state, in st
+const S_FI = 0
+const S_FB = 1
+const S_NB = 2
+const S_NPROD = 3
+const S_C = 4
+const S_NOUT = 5
+const S_NMADE = 6
+const S_IV = 7
+const S_NEXT = 8
+const S_P = 10
+const S_PN = 11
+const S_SPK = 12
+const S_LATCH = 13
+const S_H = 14
+const S_PRE = 15
+const S_BACK = 16
+const S_NBODY = 17
+const S_INNER = 18
+const S_NSUX = 19
+const S_NNX = 20
+const S_NNK = 21
+const S_STEP = 22
+
+# ---- small accessors (each index is masked or guarded, so it is in its arena)
+
+fn sget(k: i64) -> i64 {
+  return st[(k & 63)]
+}
+
+fn sset(k: i64, v: i64) -> i64 {
+  st[(k & 63)] = v
+  return 0
+}
+
+# the instruction that defines value id (-1 none)
+fn vget(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return vmap[(id) & 262143]
+  }
+  return 0 - 1
+}
+
+fn iop(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP)
+}
+
+fn ity(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn iid(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn ibk(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_BLK)
+}
+
+fn ipos(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_POS)
+}
+
+fn ino(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+fn iob(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn okind(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_KIND)
+}
+
+fn oval(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_VAL)
+}
+
+fn opred(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_PRED)
+}
+
+# the value of the number operand oi (K_NUM): an optional '-', then decimal digits, or 0x and hex digits. A value
+# outside i64 exits 3 (FTLC's literal is an i64 too; the module's own span_int stops at 15 digits).
+fn numv(oi: i64) -> i64 {
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  var neg = 0
+  if 0 < n && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var base = 10
+  if i + 1 < n && ir::inb(off + i) == 48 && ir::inb(off + i + 1) == 120 {
+    base = 16
+    i = i + 2
+  }
+  if i >= n {
+    ir::fail(3)
+  }
+  var v = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    var d = 0 - 1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    }
+    if base == 16 {
+      if 97 <= c && c <= 102 {
+        d = c - 87
+      }
+      if 65 <= c && c <= 70 {
+        d = c - 55
+      }
+    }
+    if d < 0 {
+      ir::fail(3)
+    }
+    # v is accumulated negative for a '-' (so the i64 minimum is reached), else positive
+    if base == 10 {
+      if neg == 1 {
+        if v < (MINI + d) / 10 {
+          ir::fail(3)
+        }
+        v = v * 10 - d
+      } else {
+        if v > (MAXI - d) / 10 {
+          ir::fail(3)
+        }
+        v = v * 10 + d
+      }
+    } else {
+      if neg == 1 {
+        if v < (MINI + d) / 16 {
+          ir::fail(3)
+        }
+        v = v * 16 - d
+      } else {
+        if v > (MAXI - d) / 16 {
+          ir::fail(3)
+        }
+        v = v * 16 + d
+      }
+    }
+    i = i + 1
+  }
+  return v
+}
+
+# the block id (in its function) of instruction ii
+fn lid(ii: i64) -> i64 {
+  return ir::blk_get(ibk(ii), ir::BK_ID)
+}
+
+# 1 when operand oi is the value with id id
+fn refto(oi: i64, id: i64) -> i64 {
+  if 0 <= id && okind(oi) == K_REF && oval(oi) == id {
+    return 1
+  }
+  return 0
+}
+
+# the instruction defining the value of the reference operand oi; exits 3 when there is none
+fn vdef(oi: i64) -> i64 {
+  if okind(oi) == K_REF {
+    let ii = vget(oval(oi))
+    if 0 <= ii {
+      return ii
+    }
+  }
+  ir::fail(3)
+  return 0
+}
+
+# blocks, by block id k of the function in S_FB
+fn babs(k: i64) -> i64 {
+  return sget(S_FB) + k
+}
+
+fn bninst(k: i64) -> i64 {
+  return ir::blk_get(babs(k), ir::BK_NINSTS)
+}
+
+# instruction j of block k
+fn binst(k: i64, j: i64) -> i64 {
+  return ir::blk_inst(babs(k), j)
+}
+
+fn bterm(k: i64) -> i64 {
+  return ir::blk_inst(babs(k), bninst(k) - 1)
+}
+
+fn npred(k: i64) -> i64 {
+  return ir::blk_get(babs(k), ir::BK_NPREDS)
+}
+
+# predecessor j of block k (a block id)
+fn pred(k: i64, j: i64) -> i64 {
+  return ir::pred_get(ir::blk_get(babs(k), ir::BK_PRED_BEGIN) + j)
+}
+
+# successor j of block k (a block id)
+fn succ(k: i64, j: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return sux[(sbeg[k] + j) & 131071]
+  }
+  return 0
+}
+
+fn nsucc(k: i64) -> i64 {
+  return scount[(k & 32767)]
+}
+
+# ---- arithmetic that exits 3 instead of wrapping (FTLC wraps; no such case is ported)
+
+# a * b
+fn mulc(a: i64, b: i64) -> i64 {
+  if a == 0 || b == 0 {
+    return 0
+  }
+  if a == MINI || b == MINI {
+    ir::fail(3)
+  }
+  var pa = a
+  var pb = b
+  var neg = 0
+  if pa < 0 {
+    pa = 0 - pa
+    neg = 1 - neg
+  }
+  if pb < 0 {
+    pb = 0 - pb
+    neg = 1 - neg
+  }
+  if pb == 0 {
+    return 0
+  }
+  if pb < 0 {
+    ir::fail(3)
+  }
+  if pb > 0 {
+    if pa > MAXI / pb {
+      ir::fail(3)
+    }
+  }
+  let r = pa * pb
+  if neg == 1 {
+    return 0 - r
+  }
+  return r
+}
+
+# writes the decimal text of v at the end of the text area; returns its offset (the length is text_len)
+fn put_num(v: i64) -> i64 {
+  if v == MINI {
+    ir::fail(3)
+  }
+  var a = v
+  if a < 0 {
+    a = 0 - a
+  }
+  var p = 1
+  while p <= a / 10 {
+    p = p * 10
+  }
+  let off = ir::text_begin()
+  if v < 0 {
+    ir::text_put(45)
+  }
+  while p > 0 {
+    let d = (a / p) % 10
+    ir::text_put(48 + d)
+    p = p / 10
+  }
+  return off
+}
+
+# the number operand oi takes the value v (in place)
+fn set_num_op(oi: i64, v: i64) -> i64 {
+  let off = put_num(v)
+  ir::op_set(oi, ir::OP_KIND, K_NUM)
+  ir::op_set(oi, ir::OP_VAL, 0)
+  ir::op_set(oi, ir::OP_OFF, off)
+  ir::op_set(oi, ir::OP_LEN, ir::text_len(off))
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# the operand oi refers to the value with id id (in place)
+fn set_ref_op(oi: i64, id: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_REF)
+  ir::op_set(oi, ir::OP_VAL, id)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# a new operand of instruction ii (just inserted, no operands yet): the value id, or the number v
+fn add_ref(ii: i64, id: i64) -> i64 {
+  return ir::op_add_ref(ii, id)
+}
+
+fn add_num(ii: i64, v: i64) -> i64 {
+  let off = put_num(v)
+  return ir::op_add_num(ii, off, ir::text_len(off))
+}
+
+# the value ids of the block's instructions are in vmap: refresh them after block bi (absolute) was rebuilt
+fn refresh_block(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  var j = 0
+  while j < n {
+    let ii = b0 + j
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= id && id < NVAL {
+        vmap[(id) & 262143] = ii
+      }
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# a new instruction of op and type ty at position pos of block bi (absolute) of the function; returns its index
+fn mkinst(bi: i64, pos: i64, op: i64, ty: i64) -> i64 {
+  let ii = ir::insert_inst(sget(S_FI), bi, pos, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  refresh_block(bi)
+  return ii
+}
+
+# the position of the instruction of block bi (absolute) whose operands contain operand oi
+fn owner_pos(bi: i64, oi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  while j < n {
+    let ii = ir::blk_inst(bi, j)
+    if iob(ii) <= oi && oi < iob(ii) + ino(ii) {
+      return j
+    }
+    j = j + 1
+  }
+  ir::fail(4)
+  return 0
+}
+
+# ---- the comparisons (FTLC util.h: mirrored_compare, inverted_compare)
+
+fn is_icmp(op: i64) -> i64 {
+  if O_EQ <= op && op <= O_UGE {
+    return 1
+  }
+  return 0
+}
+
+fn mirror_op(op: i64) -> i64 {
+  if op == O_SLT {
+    return O_SGT
+  }
+  if op == O_SLE {
+    return O_SGE
+  }
+  if op == O_SGT {
+    return O_SLT
+  }
+  if op == O_SGE {
+    return O_SLE
+  }
+  if op == O_ULT {
+    return O_UGT
+  }
+  if op == O_ULE {
+    return O_UGE
+  }
+  if op == O_UGT {
+    return O_ULT
+  }
+  if op == O_UGE {
+    return O_ULE
+  }
+  return op
+}
+
+fn invert_op(op: i64) -> i64 {
+  if op == O_EQ {
+    return O_NE
+  }
+  if op == O_NE {
+    return O_EQ
+  }
+  if op == O_SLT {
+    return O_SGE
+  }
+  if op == O_SLE {
+    return O_SGT
+  }
+  if op == O_SGT {
+    return O_SLE
+  }
+  if op == O_SGE {
+    return O_SLT
+  }
+  if op == O_ULT {
+    return O_UGE
+  }
+  if op == O_ULE {
+    return O_UGT
+  }
+  if op == O_UGT {
+    return O_ULE
+  }
+  if op == O_UGE {
+    return O_ULT
+  }
+  return op
+}
+
+# (imm + plus) + k >= 0, without overflow (the i64 value of imm + 1 is 2^63 when imm is the largest)
+fn nn_ok(imm: i64, plus: i64, k: i64) -> i64 {
+  if plus == 1 && imm == MAXI {
+    return 1
+  }
+  let t = imm + plus
+  if k >= 0 {
+    if t >= 0 {
+      return 1
+    }
+    if t + k >= 0 {
+      return 1
+    }
+    return 0
+  }
+  if k == MINI {
+    return 0
+  }
+  if t >= 0 - k {
+    return 1
+  }
+  return 0
+}
+
+# ---- entered_nonneg (FTLC unroll.cpp): the value v (an instruction) is known >= 0 on entry from block from
+
+# the decision of one conditional branch: decide(cond operand, taken) for the variable x = S_NNX plus k = S_NNK
+fn nn_decide(coi: i64, taken: i64) -> i64 {
+  if okind(coi) != K_REF {
+    return 0
+  }
+  let cd = vdef(coi)
+  let cop = iop(cd)
+  if is_icmp(cop) == 0 || ino(cd) != 2 {
+    return 0
+  }
+  let xid = sget(S_NNX)
+  let o0 = iob(cd)
+  let o1 = iob(cd) + 1
+  var left = 0
+  if refto(o0, xid) == 1 && okind(o1) == K_NUM {
+    left = 1
+  }
+  var right = 0
+  if refto(o1, xid) == 1 && okind(o0) == K_NUM {
+    right = 1
+  }
+  if left == 0 && right == 0 {
+    return 0
+  }
+  var op = cop
+  if left == 0 {
+    op = mirror_op(op)
+  }
+  if taken == 0 {
+    op = invert_op(op)
+  }
+  if op != O_SGT && op != O_SGE {
+    return 0
+  }
+  var mv = 0
+  if left == 1 {
+    mv = numv(o1)
+  } else {
+    mv = numv(o0)
+  }
+  var plus = 0
+  if op == O_SGT {
+    plus = 1
+  }
+  return nn_ok(mv, plus, sget(S_NNK))
+}
+
+# chain_decides(q, b, jumps_between = true, decide)
+fn nn_chain(q0: i64, b0: i64) -> i64 {
+  var q = q0
+  var b = b0
+  var n = 0
+  while n < 4 {
+    let t = bterm(q)
+    if ir::inst_get(t, ir::IN_OP) == ir::O_CONDBR && nsucc(q) == 2 && succ(q, 0) != succ(q, 1) {
+      if succ(q, 0) == b {
+        return nn_decide(ir::inst_get(t, ir::IN_OP_BEGIN) + 0, 1)
+      }
+      return nn_decide(ir::inst_get(t, ir::IN_OP_BEGIN) + 0, 0)
+    }
+    if nsucc(q) != 1 {
+      return 0
+    }
+    if npred(q) != 1 {
+      return 0
+    }
+    b = q
+    q = pred(q, 0)
+    n = n + 1
+  }
+  return 0
+}
+
+# entered_nonneg(from, v): v is the instruction v
+fn entered_nonneg(from: i64, v: i64) -> i64 {
+  if npred(from) != 1 {
+    return 0
+  }
+  var k = 0
+  var x = iid(v)
+  if iop(v) == ir::O_ADD && ino(v) == 2 && okind(iob(v) + 1) == K_NUM {
+    k = numv(iob(v) + 1)
+    if okind(iob(v)) != K_REF {
+      ir::fail(3)
+    }
+    x = oval(iob(v))
+  }
+  sset(S_NNX, x)
+  sset(S_NNK, k)
+  return nn_chain(pred(from, 0), from)
+}
+
+# ---- addressed_every_trip (FTLC unroll.cpp): the loop body has no call, leaves only through the latch, and loads or
+# stores through the address of every product with k = 0 on each trip
+
+fn addressed_every_trip() -> i64 {
+  let latch = sget(S_LATCH)
+  let nb = sget(S_NB)
+  var k = 0
+  while k < nb {
+    if inl[(k & 32767)] == 1 {
+      var s = 0
+      while s < nsucc(k) {
+        let t = succ(k, s)
+        if inl[(t & 32767)] == 0 && k != latch {
+          return 0
+        }
+        s = s + 1
+      }
+      var j = 0
+      while j < bninst(k) {
+        let op = iop(binst(k, j))
+        if op == ir::O_CALL || op == O_SYSCALL {
+          return 0
+        }
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  var q = 0
+  while q < sget(S_NPROD) {
+    if pk[(q & 65535)] == 0 {
+      let mul = vget(pmul[(q & 65535)])
+      let mb = lid(mul)
+      var j = 0
+      while j < bninst(mb) {
+        let a = binst(mb, j)
+        if iop(a) == ir::O_ADD && ino(a) == 2 && (refto(iob(a), iid(mul)) == 1 || refto(iob(a) + 1, iid(mul)) == 1) {
+          let ab = lid(a)
+          var u = 0
+          while u < bninst(ab) {
+            let ui = binst(ab, u)
+            if (iop(ui) == ir::O_LOAD || iop(ui) == ir::O_STORE) && ino(ui) >= 1 && refto(iob(ui), iid(a)) == 1 {
+              if dom(ab, latch) == 1 {
+                return 1
+              }
+            }
+            u = u + 1
+          }
+        }
+        j = j + 1
+      }
+    }
+    q = q + 1
+  }
+  return 0
+}
+
+# ---- dominators (the blocks are in reverse postorder: the block id is the RPO number)
+
+fn dom(a: i64, b: i64) -> i64 {
+  var x = b
+  var n = 0
+  while x != a {
+    let p = idom[(x & 32767)]
+    if p < 0 || p == x || n > NBLK {
+      return 0
+    }
+    x = p
+    n = n + 1
+  }
+  return 1
+}
+
+fn is_back(h: i64, p: i64) -> i64 {
+  if p == h || p > h {
+    return dom(h, p)
+  }
+  return 0
+}
+
+fn inter(a0: i64, b0: i64) -> i64 {
+  var a = a0
+  var b = b0
+  while a != b {
+    while a > b {
+      a = idom[(a & 32767)]
+    }
+    while b > a {
+      b = idom[(b & 32767)]
+    }
+  }
+  return a
+}
+
+# the successors of block k in FTLC's order (a Br: target; a CondBr: true, false; a Switch: default, then each case
+# target not already listed)
+fn add_suc(t: i64) -> i64 {
+  let n = sget(S_NSUX)
+  if n < 0 || NSUX <= n {
+    ir::fail(4)
+  }
+  sux[(n & 131071)] = t
+  sset(S_NSUX, n + 1)
+  return 0
+}
+
+fn switch_suc(ii: i64) -> i64 {
+  let dflt = ir::inst_get(ii, ir::IN_SW_DEFAULT)
+  add_suc(dflt)
+  var cnt = 1
+  let cb = ir::inst_get(ii, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(ii, ir::IN_NCASE)
+  var j = 0
+  while j < nc {
+    let t = ir::case_get(cb + j, ir::CS_SUCC)
+    var again = 0
+    if t == dflt {
+      again = 1
+    }
+    var q = 0
+    while q < j {
+      if ir::case_get(cb + q, ir::CS_SUCC) == t {
+        again = 1
+      }
+      q = q + 1
+    }
+    if again == 0 {
+      add_suc(t)
+      cnt = cnt + 1
+    }
+    j = j + 1
+  }
+  return cnt
+}
+
+# the checks of a candidate function (exit 3 on a shape the port does not handle) and its successor lists
+fn prep_fn() -> i64 {
+  let nb = sget(S_NB)
+  var k = 0
+  while k < nb {
+    let n = bninst(k)
+    if n < 1 {
+      ir::fail(3)
+    }
+    var j = 0
+    while j < n {
+      let ii = binst(k, j)
+      if ipos(ii) != j || ibk(ii) != babs(k) {
+        ir::fail(3)
+      }
+      let op = iop(ii)
+      if op == ir::O_PHI && ino(ii) != npred(k) {
+        ir::fail(3)
+      }
+      var q = 0
+      while q < ino(ii) {
+        let oi = iob(ii) + q
+        if okind(oi) == K_NULL {
+          ir::fail(3)
+        }
+        if okind(oi) == K_REF {
+          if vget(oval(oi)) < 0 {
+            ir::fail(3)
+          }
+          if vget(oval(oi)) >= 0 && iop(vget(oval(oi))) == O_CONST {
+            ir::fail(3)
+          }
+        }
+        if op == ir::O_PHI && opred(oi) != pred(k, q) {
+          ir::fail(3)
+        }
+        q = q + 1
+      }
+      j = j + 1
+    }
+    let last = iop(bterm(k))
+    if last != ir::O_BR && last != ir::O_CONDBR && last != ir::O_SWITCH && last != ir::O_RET && last != ir::O_UNREACHABLE {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  # successors
+  sset(S_NSUX, 0)
+  k = 0
+  while k < nb {
+    let t = bterm(k)
+    let op = iop(t)
+    sbeg[(k) & 32767] = sget(S_NSUX)
+    var cnt = 0
+    if op == ir::O_BR {
+      add_suc(ir::inst_get(t, ir::IN_TARGET0))
+      cnt = 1
+    }
+    if op == ir::O_CONDBR {
+      add_suc(ir::inst_get(t, ir::IN_TARGET0))
+      add_suc(ir::inst_get(t, ir::IN_TARGET1))
+      cnt = 2
+    }
+    if op == ir::O_SWITCH {
+      cnt = switch_suc(t)
+    }
+    scount[(k) & 32767] = cnt
+    k = k + 1
+  }
+  # the blocks must be in reverse postorder, all reachable: a DFS from block 0 along the successors
+  k = 0
+  while k < nb {
+    inl[(k) & 32767] = 0
+    k = k + 1
+  }
+  inl[0] = 1
+  var top = 0
+  dsb[0] = 0
+  dsk[0] = 0
+  var np = 0
+  while top >= 0 {
+    let b = dsb[(top & 32767)]
+    let s = dsk[(top & 32767)]
+    if s < nsucc(b) {
+      dsk[(top & 32767)] = s + 1
+      let t = succ(b, s)
+      if inl[(t & 32767)] == 0 {
+        inl[(t & 32767)] = 1
+        top = top + 1
+        dsb[(top & 32767)] = t
+        dsk[(top & 32767)] = 0
+      }
+    } else {
+      post[(np & 32767)] = b
+      np = np + 1
+      top = top - 1
+    }
+  }
+  if np != nb {
+    ir::fail(3)
+  }
+  k = 0
+  while k < nb {
+    if post[(nb - 1 - k) & 32767] != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  # dominators (iterative, on the reverse postorder)
+  k = 0
+  while k < nb {
+    idom[(k) & 32767] = 0 - 1
+    k = k + 1
+  }
+  idom[0] = 0
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    k = 1
+    while k < nb {
+      var nd = 0 - 1
+      var j = 0
+      while j < npred(k) {
+        let p = pred(k, j)
+        if idom[(p & 32767)] >= 0 {
+          if nd < 0 {
+            nd = p
+          } else {
+            nd = inter(p, nd)
+          }
+        }
+        j = j + 1
+      }
+      if nd != idom[(k & 32767)] {
+        idom[(k) & 32767] = nd
+        changed = 1
+      }
+      k = k + 1
+    }
+  }
+  return 0
+}
+
+# ---- the loop of a header h with latch and pre: the body (FTLC loop_body, the same order) and the innermost test
+
+fn loop_body(h: i64, latch: i64) -> i64 {
+  let nb = sget(S_NB)
+  var k = 0
+  while k < nb {
+    inl[(k) & 32767] = 0
+    k = k + 1
+  }
+  bodyl[0] = h
+  inl[(h & 32767)] = 1
+  var nbody = 1
+  lstk[0] = latch
+  var sp = 1
+  while sp > 0 {
+    sp = sp - 1
+    let x = lstk[(sp & 131071)]
+    if inl[(x & 32767)] == 0 {
+      inl[(x & 32767)] = 1
+      bodyl[(nbody & 32767)] = x
+      nbody = nbody + 1
+      var j = 0
+      while j < npred(x) {
+        let p = pred(x, j)
+        if inl[(p & 32767)] == 0 {
+          lstk[(sp & 131071)] = p
+          sp = sp + 1
+        }
+        j = j + 1
+      }
+    }
+  }
+  sset(S_NBODY, nbody)
+  var inner = 0
+  if nbody <= 16 {
+    inner = 1
+  }
+  var t = 0
+  while t < nbody {
+    let x = bodyl[(t & 32767)]
+    var s = 0
+    while s < nsucc(x) {
+      let sx = succ(x, s)
+      if sx != h && inl[(sx & 32767)] == 1 && dom(sx, x) == 1 {
+        inner = 0
+      }
+      s = s + 1
+    }
+    t = t + 1
+  }
+  sset(S_INNER, inner)
+  return 0
+}
+
+# ---- the candidate counters: the products of phi iv in the body (FTLC's products: same c, k per product)
+
+fn collect(ivid: i64) -> i64 {
+  let latch = sget(S_LATCH)
+  var c = 0
+  var np = 0
+  var t = 0
+  while t < sget(S_NBODY) {
+    let x = bodyl[(t & 32767)]
+    if dom(x, latch) == 1 {
+      var j = 0
+      while j < bninst(x) {
+        let m = binst(x, j)
+        let mc = cscale(m)
+        if mc != 0 {
+          if c == 0 || mc == c {
+            let sx = sphi(m)
+            if 0 <= sx && iid(sx) == ivid && 0 <= iid(m) && repl[(iid(m) & 262143)] < 0 {
+              if mc == MINI {
+                ir::fail(3)
+              }
+              if np >= NPROD {
+                ir::fail(4)
+              }
+              c = mc
+              pmul[(np & 65535)] = iid(m)
+              pk[(np & 65535)] = sget(S_SPK)
+              np = np + 1
+            }
+          }
+        }
+        j = j + 1
+      }
+    }
+    t = t + 1
+  }
+  sset(S_C, c)
+  sset(S_NPROD, np)
+  return 0
+}
+
+# FTLC counter_scale(m): the constant c of a Mul (or 1 << c of a Shl, 4 <= c < 63) on an i64 operand; 0 for none
+fn cscale(m: i64) -> i64 {
+  if ity(m) != TY_I64 || ino(m) != 2 {
+    return 0
+  }
+  if okind(iob(m) + 1) != K_NUM {
+    return 0
+  }
+  let c = numv(iob(m) + 1)
+  if iop(m) == O_MUL {
+    return c
+  }
+  if iop(m) == O_SHL && 4 <= c && c < 63 {
+    return 1 << c
+  }
+  return 0
+}
+
+# FTLC scaled_phi(m, k): the phi under m's operand 0 (through an Add of a constant k and an SExt), or -1; sets S_SPK
+fn sphi(m: i64) -> i64 {
+  sset(S_SPK, 0)
+  if ino(m) < 1 || okind(iob(m)) != K_REF {
+    return 0 - 1
+  }
+  var x = vget(oval(iob(m)))
+  if x < 0 {
+    return 0 - 1
+  }
+  var k = 0
+  if iop(x) == ir::O_ADD && ino(x) == 2 && okind(iob(x) + 1) == K_NUM {
+    k = numv(iob(x) + 1)
+    if okind(iob(x)) != K_REF {
+      return 0 - 1
+    }
+    x = vget(oval(iob(x)))
+    if x < 0 {
+      return 0 - 1
+    }
+  }
+  if iop(x) == O_SEXT && ino(x) >= 1 {
+    if okind(iob(x)) != K_REF {
+      return 0 - 1
+    }
+    x = vget(oval(iob(x)))
+    if x < 0 {
+      return 0 - 1
+    }
+  }
+  sset(S_SPK, k)
+  if iop(x) == ir::O_PHI {
+    return x
+  }
+  return 0 - 1
+}
+
+# the scan of the function: the phis wanted (an iv with an Add of a constant as its back value, under a scaled Mul).
+# Returns 1 when there is a candidate.
+fn scan_wanted() -> i64 {
+  let nb = sget(S_NB)
+  var any = 0
+  var k = 0
+  while k < nb {
+    var j = 0
+    while j < bninst(k) {
+      let m = binst(k, j)
+      if (iop(m) == O_MUL || iop(m) == O_SHL) && cscale(m) != 0 {
+        let x = sphi(m)
+        if 0 <= x && ino(x) == 2 {
+          var q = 0
+          while q < 2 {
+            let o = iob(x) + q
+            if okind(o) == K_REF {
+              let d = vget(oval(o))
+              if 0 <= d && iop(d) == ir::O_ADD && ino(d) == 2 && refto(iob(d), iid(x)) == 1 && okind(iob(d) + 1) == K_NUM {
+                if 0 <= iid(x) && iid(x) < NVAL {
+                  wanted[(iid(x)) & 262143] = 1
+                  any = 1
+                }
+              }
+            }
+            q = q + 1
+          }
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return any
+}
+
+# ---- exit_test (FTLC unroll.cpp): the exit test of the header's latch on iv. Returns the compare's value id, or -1
+# (no test). Sets the uses outside the loop (outo, outf, outbk) and S_NOUT.
+
+fn exit_test() -> i64 {
+  let latch = sget(S_LATCH)
+  let h = sget(S_H)
+  let pre = sget(S_PRE)
+  let c = sget(S_C)
+  let ivid = sget(S_IV)
+  let nxid = sget(S_NEXT)
+  let iv = vget(ivid)
+  let step = sget(S_STEP)
+  if ity(iv) != TY_I64 || step < 1 || step > 65536 || c <= 0 {
+    return 0 - 1
+  }
+  let t = bterm(latch)
+  if iop(t) != ir::O_CONDBR || succ(latch, 0) != h {
+    return 0 - 1
+  }
+  if okind(iob(t)) != K_REF {
+    return 0 - 1
+  }
+  let cmp = vdef(iob(t))
+  var sk = 0
+  if refto(iob(iv), nxid) == 1 {
+    sk = 1
+  }
+  let so = iob(iv) + sk
+  if okind(so) != K_NUM {
+    return 0 - 1
+  }
+  let s0 = numv(so)
+  let cop = iop(cmp)
+  if cop != O_SLT && cop != O_ULT && cop != O_NE {
+    return 0 - 1
+  }
+  if refto(iob(cmp), nxid) == 0 || s0 < 0 {
+    return 0 - 1
+  }
+  let bo = iob(cmp) + 1
+  if okind(bo) == K_REF {
+    let bd = vdef(bo)
+    var c1 = 0
+    if ity(bd) == TY_I64 && inl[(lid(bd) & 32767)] == 0 && cop != O_NE && c <= 65536 {
+      if addressed_every_trip() == 1 {
+        if cop == O_ULT {
+          c1 = 1
+        } else {
+          if entered_nonneg(pre, bd) == 1 {
+            c1 = 1
+          }
+        }
+      }
+    }
+    if c1 == 0 {
+      var kk = 0
+      var zb = bd
+      if iop(bd) == ir::O_ADD && ino(bd) == 2 && okind(iob(bd) + 1) == K_NUM {
+        kk = numv(iob(bd) + 1)
+        if okind(iob(bd)) != K_REF {
+          return 0 - 1
+        }
+        zb = vdef(iob(bd))
+      }
+      if inl[(lid(bd) & 32767)] == 1 || cop == O_NE {
+        return 0 - 1
+      }
+      var zext = 0
+      if iop(zb) == O_ZEXT {
+        zext = 1
+      }
+      var sext = 0
+      if iop(zb) == O_SEXT {
+        sext = 1
+      }
+      if zext == 0 && sext == 0 {
+        return 0 - 1
+      }
+      if okind(iob(zb)) != K_REF {
+        ir::fail(3)
+      }
+      if ity(vdef(iob(zb))) != TY_I32 {
+        return 0 - 1
+      }
+      if cop == O_ULT && (zext == 0 || kk < 0) {
+        return 0 - 1
+      }
+      if kk < 0 - 65536 || kk > 65536 || s0 > 2147483647 || c > 268435456 {
+        return 0 - 1
+      }
+    }
+  } else {
+    let n = numv(bo)
+    if n < 0 {
+      return 0 - 1
+    }
+    if cop == O_NE && (s0 >= n || (n - s0) % step != 0) {
+      return 0 - 1
+    }
+    var mx = n - 1
+    if s0 > mx {
+      mx = s0
+    }
+    if c <= 0 {
+      return 0 - 1
+    }
+    if c > 0 {
+      if mx > (MAXI / 4) / c - step {
+        return 0 - 1
+      }
+    }
+  }
+  # the uses outside the loop, and the uses inside that are not products or the test's own
+  sset(S_NOUT, 0)
+  let cmpid = iid(cmp)
+  var k = 0
+  let nb = sget(S_NB)
+  while k < nb {
+    var j = 0
+    while j < bninst(k) {
+      let ii = binst(k, j)
+      var q = 0
+      while q < ino(ii) {
+        let oi = iob(ii) + q
+        if okind(oi) == K_REF {
+          let v = oval(oi)
+          if v == ivid || v == nxid {
+            if inl[(k & 32767)] == 0 {
+              let n0 = sget(S_NOUT)
+              if n0 >= NOUT {
+                ir::fail(4)
+              }
+              outo[(n0 & 262143)] = oi
+              var fl = 0
+              if v == ivid {
+                fl = fl + 1
+              }
+              if iop(ii) == ir::O_PHI {
+                fl = fl + 2
+              }
+              outf[(n0 & 262143)] = fl
+              outbk[(n0 & 262143)] = k
+              sset(S_NOUT, n0 + 1)
+            } else {
+              var product = 0
+              var pq = 0
+              while pq < sget(S_NPROD) {
+                let mul = vget(pmul[(pq & 65535)])
+                if 0 <= iid(ii) && iid(ii) == pmul[(pq & 65535)] {
+                  product = 1
+                }
+                if 0 <= iid(ii) && refto(iob(mul), iid(ii)) == 1 {
+                  product = 1
+                }
+                pq = pq + 1
+              }
+              var target = nxid
+              if v == ivid {
+                target = nxid
+              } else {
+                target = cmpid
+              }
+              var isself = 0
+              if 0 <= iid(ii) && iid(ii) == target {
+                isself = 1
+              }
+              var isiv = 0
+              if 0 <= iid(ii) && iid(ii) == ivid {
+                isiv = 1
+              }
+              if product == 0 && isself == 0 && isiv == 0 {
+                return 0 - 1
+              }
+            }
+          }
+        }
+        q = q + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return cmpid
+}
+
+# ---- process one phi (FTLC: the loop over the rounds). Returns the number of phis inserted at the header.
+
+fn process_phi(ivid: i64) -> i64 {
+  let ivii = vget(ivid)
+  let back = sget(S_BACK)
+  let h = sget(S_H)
+  let nxoi = iob(ivii) + back
+  if okind(nxoi) != K_REF {
+    return 0
+  }
+  let nxd = vdef(nxoi)
+  let tyiv = ity(ivii)
+  if tyiv != TY_I64 {
+    if tyiv != TY_I32 {
+      return 0
+    }
+    # an i32 counter needs the nsw flag of its step, which the printed IR does not have
+    if iop(nxd) == ir::O_ADD && ino(nxd) == 2 && refto(iob(nxd), ivid) == 1 && okind(iob(nxd) + 1) == K_NUM {
+      ir::fail(3)
+    }
+    return 0
+  }
+  if iop(nxd) != ir::O_ADD || ino(nxd) != 2 || refto(iob(nxd), ivid) == 0 || okind(iob(nxd) + 1) != K_NUM {
+    return 0
+  }
+  let step = numv(iob(nxd) + 1)
+  sset(S_NEXT, iid(nxd))
+  sset(S_STEP, step)
+  sset(S_IV, ivid)
+  var inserted = 0
+  var round = 0
+  while round < 2 {
+    collect(ivid)
+    if sget(S_NPROD) == 0 {
+      break
+    }
+    let c = sget(S_C)
+    var test = 0 - 1
+    if round == 0 {
+      test = exit_test()
+    }
+    if (c & (c - 1)) != 0 && sget(S_NPROD) < 2 && test < 0 {
+      break
+    }
+    if test < 0 && sget(S_INNER) == 0 {
+      break
+    }
+    let ivnow = vget(ivid)
+    let pre = sget(S_PRE)
+    let pb = babs(pre)
+    # the initial value of p: start * c (a constant, or a Mul made in pre)
+    let sop = iob(ivnow) + (1 - back)
+    var init_num = 0
+    var init_v = 0
+    var init_val = 0
+    if okind(sop) == K_NUM {
+      init_num = 1
+      init_v = mulc(numv(sop), c)
+    } else {
+      let sid = oval(sop)
+      let mi = mkinst(pb, ir::blk_get(pb, ir::BK_NINSTS) - 1, O_MUL, TY_I64)
+      add_ref(mi, sid)
+      add_num(mi, c)
+      init_val = iid(mi)
+    }
+    # p = phi [pre: init], [latch: pn] (the operands in the order of the header's predecessors)
+    let hbi = babs(h)
+    let pi = mkinst(hbi, 0, ir::O_PHI, TY_I64)
+    var kk = 0
+    while kk < 2 {
+      var oi = 0
+      if init_num == 1 {
+        oi = add_num(pi, init_v)
+      } else {
+        oi = add_ref(pi, init_val)
+      }
+      ir::op_set(oi, ir::OP_PRED, pred(h, kk))
+      kk = kk + 1
+    }
+    sset(S_P, iid(pi))
+    inserted = inserted + 1
+    # pn = p + step * c, right after the step
+    let d = mulc(step, c)
+    let nxnow = vget(sget(S_NEXT))
+    let pn = mkinst(ibk(nxnow), ipos(nxnow) + 1, ir::O_ADD, TY_I64)
+    add_ref(pn, iid(pi))
+    add_num(pn, d)
+    sset(S_PN, iid(pn))
+    set_ref_op(iob(vget(sget(S_P))) + back, iid(pn))
+    # the products: k = 0 is replaced by p; k != 0 becomes p + k * c
+    var q = 0
+    while q < sget(S_NPROD) {
+      let mid = pmul[(q & 65535)]
+      let mii = vget(mid)
+      if pk[(q & 65535)] != 0 {
+        ir::inst_set(mii, ir::IN_OP, ir::O_ADD)
+        set_ref_op(iob(mii), sget(S_P))
+        set_num_op(iob(mii) + 1, mulc(pk[(q & 65535)], c))
+      } else {
+        repl[(mid & 262143)] = sget(S_P)
+      }
+      q = q + 1
+    }
+    # the exit test: p + step * c against n * c
+    if test >= 0 {
+      let tii = vget(test)
+      let noi = iob(tii) + 1
+      var newref = 0 - 1
+      var newnum = 0
+      if okind(noi) == K_NUM {
+        newnum = mulc(numv(noi), c)
+      } else {
+        let nv = oval(noi)
+        let nm = mkinst(pb, ir::blk_get(pb, ir::BK_NINSTS) - 1, O_MUL, TY_I64)
+        add_ref(nm, nv)
+        add_num(nm, c)
+        newref = iid(nm)
+      }
+      let tnow = vget(test)
+      set_ref_op(iob(tnow), sget(S_PN))
+      if newref < 0 {
+        set_num_op(iob(tnow) + 1, newnum)
+      } else {
+        set_ref_op(iob(tnow) + 1, newref)
+      }
+      # the uses outside the loop: p or pn divided by c
+      sset(S_NMADE, 0)
+      var e = 0
+      while e < sget(S_NOUT) {
+        let oi = outo[(e & 262143)]
+        let fl = outf[(e & 262143)]
+        let owner = outbk[(e & 262143)]
+        let is_iv = fl & 1
+        let is_phi = (fl >> 1) & 1
+        var v = sget(S_PN)
+        if is_iv == 1 {
+          v = sget(S_P)
+        }
+        var xk = owner
+        if is_phi == 1 {
+          xk = opred(oi)
+        }
+        let xbi = babs(xk)
+        var posu = 0 - 1
+        if is_phi == 0 {
+          posu = owner_pos(babs(owner), oi)
+        }
+        var qd = 0 - 1
+        var m = 0
+        while m < sget(S_NMADE) {
+          let dd = vget(made[(m & 65535)])
+          if 0 <= dd && ibk(dd) == xbi && ino(dd) >= 1 && okind(iob(dd)) == K_REF && oval(iob(dd)) == v {
+            if is_phi == 1 || ipos(dd) < posu {
+              qd = dd
+            }
+          }
+          m = m + 1
+        }
+        if qd < 0 {
+          var cpos = posu
+          if is_phi == 1 {
+            cpos = ir::blk_get(xbi, ir::BK_NINSTS) - 1
+          }
+          var op = O_SHR
+          var sh = 0
+          if (c & (c - 1)) != 0 {
+            op = O_UDIV
+            sh = c
+          } else {
+            var tt = c
+            while tt > 1 {
+              tt = tt / 2
+              sh = sh + 1
+            }
+          }
+          let ni = mkinst(xbi, cpos, op, TY_I64)
+          add_ref(ni, v)
+          add_num(ni, sh)
+          if sget(S_NMADE) >= NMADE {
+            ir::fail(4)
+          }
+          made[(sget(S_NMADE) & 65535)] = iid(ni)
+          sset(S_NMADE, sget(S_NMADE) + 1)
+          qd = ni
+        }
+        set_ref_op(oi, iid(qd))
+        e = e + 1
+      }
+    }
+    round = round + 1
+  }
+  return inserted
+}
+
+# ---- one header: each wanted phi of h
+
+fn one_h() -> i64 {
+  let h = sget(S_H)
+  let hbi = babs(h)
+  var hk = 0
+  while hk < ir::blk_get(hbi, ir::BK_NINSTS) && iop(ir::blk_inst(hbi, hk)) == ir::O_PHI {
+    let ivii = ir::blk_inst(hbi, hk)
+    let ivid = iid(ivii)
+    var ins = 0
+    if 0 <= ivid && ivid < NVAL && wanted[(ivid & 262143)] == 1 {
+      ins = process_phi(ivid)
+    }
+    hk = hk + ins + 1
+  }
+  return 0
+}
+
+# the replacements (FTLC's final loop): every operand that is a replaced product now names its phi
+fn final_repl() -> i64 {
+  let nb = sget(S_NB)
+  var k = 0
+  while k < nb {
+    var j = 0
+    while j < bninst(k) {
+      let ii = binst(k, j)
+      var q = 0
+      while q < ino(ii) {
+        let oi = iob(ii) + q
+        if okind(oi) == K_REF {
+          let v = oval(oi)
+          if 0 <= v && v < NVAL && repl[(v) & 262143] >= 0 {
+            set_ref_op(oi, repl[(v) & 262143])
+          }
+        }
+        q = q + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# FTLC reduce_counter_products(Function&) for function fi
+fn reduce_fn(fi: i64) -> i64 {
+  let nb = fn_nblocks(fi)
+  if nb == 0 {
+    return 0
+  }
+  sset(S_FI, fi)
+  sset(S_FB, ir::fn_get(fi, ir::FN_BLOCK_BEGIN))
+  sset(S_NB, nb)
+  var v = 0
+  while v < NVAL {
+    vmap[(v) & 262143] = 0 - 1
+    wanted[(v) & 262143] = 0
+    repl[(v) & 262143] = 0 - 1
+    v = v + 1
+  }
+  var k = 0
+  while k < nb {
+    let bi = babs(k)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var j = 0
+    while j < n {
+      let ii = b0 + j
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if id < 0 || id >= NVAL {
+          ir::fail(4)
+        }
+        vmap[(id) & 262143] = ii
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  if scan_wanted() == 0 {
+    return 0
+  }
+  prep_fn()
+  var h = 0
+  while h < nb {
+    var some = 0
+    let hbi = babs(h)
+    var j = 0
+    while j < ir::blk_get(hbi, ir::BK_NINSTS) && iop(ir::blk_inst(hbi, j)) == ir::O_PHI {
+      let id = iid(ir::blk_inst(hbi, j))
+      if 0 <= id && id < NVAL && wanted[(id & 262143)] == 1 {
+        some = 1
+      }
+      j = j + 1
+    }
+    if some == 1 && npred(h) == 2 {
+      let back = 1 - is_back(h, pred(h, 0))
+      let latch = pred(h, back)
+      let pre = pred(h, 1 - back)
+      if dom(h, latch) == 1 && is_back(h, pre) == 0 && nsucc(pre) == 1 {
+        loop_body(h, latch)
+        sset(S_H, h)
+        sset(S_LATCH, latch)
+        sset(S_PRE, pre)
+        sset(S_BACK, back)
+        one_h()
+      }
+    }
+    h = h + 1
+  }
+  final_repl()
+  return 0
+}
+
+fn fn_nblocks(fi: i64) -> i64 {
+  return ir::fn_get(fi, ir::FN_NBLOCKS)
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    reduce_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
