@@ -12,7 +12,8 @@ Two agents can each add a construct without editing the same file, as long as ea
 | module | what it owns | add here |
 |---|---|---|
 | `lower_ctx` | the shared state: the current function and block, the handles (an operand: an IR value or an int constant), the call-argument stack, the emit and operand helpers, `refuse` | new handle kinds, new shared helpers. Don't change a helper's meaning. |
-| `lower_arith` | the binary operators on int: the IR operation of each model kind (`ir_op`), constant folding (`fold`), the instruction (`binary`) | a new operator: a row in `ir_op` and, if it folds, in `fold`. A new type (char, long ...): an `ir_op` row set per type is the next step, see below. |
+| `lower_arith` | the binary operators: the IR operation of each model kind (`ir_op`), the unsigned forms (`unsigned_op`), constant folding (`fold`), the instruction (`binary`) | a new operator: a row in `ir_op` and, if it folds, in `fold`. |
+| `lower_types` | the integer types (char .. unsigned long): IR type, memory type, tbaa id, constant values, the conversions (`convert`, `emit_convert`) | a new type or a new conversion rule: here, with a probe against lower-ref |
 | `lower_assign` | variables: `load`, `store` (with the tbaa id), `incdec` | a new kind of lvalue (a member, a pointer deref): its load and store here |
 | `lower_call` | a call by name with its arguments on the stack: `emit` | calls through pointers, varargs: here |
 | `lower_expr` | the one walk over expressions, `expr(n)`: one branch per model kind, the order of evaluation | a new expression kind: a branch here that calls its module |
@@ -27,15 +28,17 @@ module cycles (an operator module does not call the expression walk).
 
 ## What is lowered now
 
-- int literals and int variables (locals and parameters); declarations with an initializer; assignment (its value is the
-  stored value, not a reload); compound assignment (ccast already expands `x op= e` to `x = x op e`); `++` and `--` as
-  prefix and postfix; the int operators `+ - * / % << >> & | ^` (with constant folding of `+ - *`).
-- calls of functions defined in the unit, with int arguments; expression and return statements; blocks.
-- Functions: `main` and what it reaches, in FTLC's order; int parameters.
+- the integer types char, short, int, long and their unsigned forms (`long long` is long): literals (with their suffix),
+  variables (locals and parameters), declarations with an initializer; assignment (its value is the stored value, not a
+  reload); compound assignment (ccast already expands `x op= e` to `x = x op e`); `++` and `--` as prefix and postfix;
+  the operators `+ - * / % << >> & | ^` (with constant folding of `+ - *`); casts (ccast inserts the conversions of
+  arithmetic, assignment, call arguments and return values as `N_CAST` nodes; `lower_types` lowers each one).
+- calls of functions defined in the unit, with integer arguments and results; expression and return statements; blocks.
+- Functions: `main` and what it reaches, in FTLC's order; integer parameters and results.
 
-Refused (status 3, nothing printed): other types (char, short, long, unsigned: Task 2), `if`, loops, `switch`, `goto`
-(Task 5), unary minus and the other unary operators, comparisons, `&&`, `||`, `?:` (Task 3), globals, pointers, a
-unit without `main`, a function that does not end in a return, a statement after a return.
+Refused (status 3, nothing printed): `if`, loops, `switch`, `goto` (Task 5), unary minus and the other unary operators,
+comparisons, `&&`, `||`, `?:` (Task 3), globals, pointers, `void` and other non-integer types, a unit without `main`, a
+function that does not end in a return, a statement after a return.
 
 ## The IR FTLC prints, and the rules it follows
 
@@ -70,13 +73,13 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 
 | folder | same | different | unsupported |
 |---|---|---|---|
-| task2_integers | 1 | 0 | 21 |
-| task3_operators | 5 | 0 | 18 |
-| task4_locals | 14 | 0 | 4 |
+| task2_integers | 20 | 0 | 2 |
+| task3_operators | 8 | 0 | 15 |
+| task4_locals | 17 | 0 | 1 |
 | task5_control | 0 | 0 | 23 |
 
-The four task4 files refused are 12 (char), 15 (unsigned), 16 (long) and 17 (a `for` loop). The task2 and task3 files are
-mostly other types or operators the lowering does not cover yet.
+The two task2 files refused are 15 (`<` on unsigned short: a comparison) and 20 (unary minus). The task4 file refused is
+17 (a `for` loop). Task 3 (operators and comparisons) and Task 5 (control flow) are the other agents' work.
 
 ## Limits to know about
 
@@ -85,5 +88,5 @@ mostly other types or operators the lowering does not cover yet.
   can rely on that; the fix is a marker from ccast on the declaration list.
 - The program uses all 64 arenas: ccast 35, irlib 20, the model 8 (its module words share `scm`), lower_ctx 1. A new arena
   must come from an existing one.
-- Types are int only: the model's symbols and the lowering take TK_INT. The next type adds its size, its tbaa id and its
-  load and store type to `lower_assign` and `lower_func` (alloca size), and its operator types to `lower_arith`.
+- Types: the integer types of `lower_types` (char .. unsigned long). Not yet: `bool`, floating point, pointers. The
+  comparisons of unsigned operands need their own IR operations (Ult and the like) in Task 3.
