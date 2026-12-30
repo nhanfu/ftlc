@@ -63,9 +63,49 @@ EOF
   return 0
 }
 
+
+dynamic_test() {
+  cat > "$WORK/d.c" <<'EOF'
+#include <stdio.h>
+int g = 7;
+static int f(int x) { return x * 3; }
+int main(void) {
+  if (stdout == 0 || stderr == 0) return 9;
+  printf("v=%d g=%d\n", f(5), g);
+  puts("ok");
+  fputs("err-line\n", stderr);
+  fflush(stdout);
+  return 4;
+}
+EOF
+  RUL_LANG="$RUL_LANG" TMPDIR="$TMPDIR" sh rux/ccdriver/ftlc-rux.sh -S "$WORK/d.c" -o "$WORK/d.s" > "$WORK/d.log" 2>&1 || return 1
+  as -o "$WORK/d.o" "$WORK/d.s" || return 1
+  "$WORK/ccelf" -o "$WORK/d.cc" "$WORK/start.o" "$WORK/d.o" -lc -lm || return 1
+  ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$WORK/d.ld" "$WORK/start.o" "$WORK/d.o" -lc -lm || return 1
+  "$WORK/d.cc" > "$WORK/d.cc.out" 2> "$WORK/d.cc.err"
+  got=$?
+  "$WORK/d.ld" > "$WORK/d.ld.out" 2> "$WORK/d.ld.err"
+  want=$?
+  if [ "$got" -ne "$want" ]; then
+    echo "FAIL dynamic: exit $got, expected $want"
+    return 1
+  fi
+  cmp -s "$WORK/d.cc.out" "$WORK/d.ld.out" || { echo "FAIL dynamic: stdout differs"; return 1; }
+  cmp -s "$WORK/d.cc.err" "$WORK/d.ld.err" || { echo "FAIL dynamic: stderr differs"; return 1; }
+  return 0
+}
+
 if static_test; then
   pass=$((pass + 1))
   echo "ok static"
+else
+  fail=$((fail + 1))
+fi
+
+as -o "$WORK/start.o" rux/ccemit/start.s || exit 1
+if dynamic_test; then
+  pass=$((pass + 1))
+  echo "ok dynamic"
 else
   fail=$((fail + 1))
 fi
