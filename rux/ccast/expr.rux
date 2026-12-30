@@ -22,20 +22,45 @@ use ccast.cty
 fn ty_of(m: i64) -> i64 {
   return ast::nt_get(m)
 }
-# the value e converted to the integer type t. A constant is retyped (its value wrapped); another node is wrapped in a
-# Cast to t, unless it already has type t
+# decay an array expression to a pointer to its first element: AddrOf with the pointer type of its base
+fn decay(e: i64) -> i64 {
+  let t = ty_of(e)
+  if cty::ty_is_array(t) == 1 {
+    let p = ast::new_node(ast::N_ADDROF, 0, 0, e)
+    ast::nt_set(p, cty::ty_ptr(cty::ty_base(t)))
+    return p
+  }
+  return e
+}
+# the value e converted to the type t. An array is decayed first. A constant converted to an integer or pointer type is
+# retyped (its value wrapped to an integer type); another node is wrapped in a Cast to t, unless it already has type t
 fn conv(e: i64, t: i64) -> i64 {
-  if ty_of(e) == t {
+  e = decay(e)
+  let st = ty_of(e)
+  if st == t {
     return e
   }
-  if ast::kind_of(e) == ast::N_INT {
-    ast::nv_set(e, cty::ty_wrap(ast::nv_get(e), t))
-    ast::nt_set(e, t)
-    return e
+  if cty::ty_is_int(t) == 1 {
+    if ast::kind_of(e) == ast::N_INT && cty::ty_is_int(st) == 1 {
+      ast::nv_set(e, cty::ty_wrap(ast::nv_get(e), t))
+      ast::nt_set(e, t)
+      return e
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, e)
+    ast::nt_set(c, t)
+    return c
   }
-  let c = ast::new_node(ast::N_CAST, 0, 0, e)
-  ast::nt_set(c, t)
-  return c
+  if cty::ty_is_ptr(t) == 1 {
+    if ast::kind_of(e) == ast::N_INT {
+      ast::nt_set(e, t)
+      return e
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, e)
+    ast::nt_set(c, t)
+    return c
+  }
+  tok::fail(3)
+  return -1
 }
 # the value of an integer literal with the suffix bits sfx (tok::tsf_get) and the value v: its type as C gives it
 fn literal_type(sfx: i64, v: i64) -> i64 {
@@ -179,21 +204,90 @@ fn arith_node(k: i64, l: i64, r: i64, t: i64) -> i64 {
   ast::nt_set(m, t)
   return m
 }
+# the pointer arithmetic node p + idx or p - idx: idx is cast to long and multiplied by the size of the base (unless
+# it is 1); the result has the pointer type of p
+fn ptr_offset(k: i64, p: i64, idx: i64) -> i64 {
+  let pt = ty_of(p)
+  var sz = cty::ty_size(cty::ty_base(pt))
+  if sz == 0 {
+    sz = 1
+  }
+  var off = conv(idx, cty::TY_LONG)
+  if sz != 1 {
+    let lit = ast::new_node(ast::N_INT, sz, 0, -1)
+    ast::nt_set(lit, cty::TY_LONG)
+    off = arith_node(ast::N_MUL, off, lit, cty::TY_LONG)
+  }
+  let m = ast::new_bin(k, p, off)
+  ast::nt_set(m, pt)
+  return m
+}
+# the difference of two pointers: (long)l - (long)r, divided by the size of the base when it is not 1
+fn ptr_diff(l: i64, r: i64) -> i64 {
+  let a = conv(l, cty::TY_LONG)
+  let b = conv(r, cty::TY_LONG)
+  let d = arith_node(ast::N_SUB, a, b, cty::TY_LONG)
+  let sz = cty::ty_size(cty::ty_base(ty_of(l)))
+  if sz <= 1 {
+    return d
+  }
+  let lit = ast::new_node(ast::N_INT, sz, 0, -1)
+  ast::nt_set(lit, cty::TY_LONG)
+  return arith_node(ast::N_DIV, d, lit, cty::TY_LONG)
+}
 # the binary node of the kind k on a and b with the conversions of FTLC's sema. && and || give an int with no conversion;
-# a shift converts only the left operand to its promoted type; a comparison converts both to the common type and gives an
-# int; the arithmetic and bit operators convert both to the common type and give it
+# a shift converts only the left operand to its promoted type; pointers and arrays decay; a pointer and an integer add
+# or subtract with the offset scaled; two pointers subtract to a long; a comparison with a pointer casts both to ulong
+# and gives an int; the arithmetic and bit operators convert both to the common type and give it
 fn make_bin(k: i64, a: i64, b: i64) -> i64 {
   if k == ast::N_LOGAND || k == ast::N_LOGOR {
     return ast::new_bin(k, a, b)
   }
+  a = decay(a)
+  b = decay(b)
+  let ta = ty_of(a)
+  let tb = ty_of(b)
+  if k == ast::N_ADD || k == ast::N_SUB {
+    let pa = cty::ty_is_ptr(ta)
+    let pb = cty::ty_is_ptr(tb)
+    if pa == 1 || pb == 1 {
+      if k == ast::N_ADD {
+        if pa == 1 && cty::ty_is_int(tb) == 1 {
+          return ptr_offset(ast::N_ADD, a, b)
+        }
+        if pb == 1 && cty::ty_is_int(ta) == 1 {
+          return ptr_offset(ast::N_ADD, b, a)
+        }
+      } else {
+        if pa == 1 && cty::ty_is_int(tb) == 1 {
+          return ptr_offset(ast::N_SUB, a, b)
+        }
+        if pa == 1 && pb == 1 {
+          return ptr_diff(a, b)
+        }
+      }
+      tok::fail(3)
+    }
+  }
+  if is_compare(k) == 1 && (cty::ty_is_ptr(ta) == 1 || cty::ty_is_ptr(tb) == 1) {
+    if (cty::ty_is_int(ta) == 0 && cty::ty_is_ptr(ta) == 0) || (cty::ty_is_int(tb) == 0 && cty::ty_is_ptr(tb) == 0) {
+      tok::fail(3)
+    }
+    let l = conv(a, cty::TY_ULONG)
+    let r = conv(b, cty::TY_ULONG)
+    return arith_node(k, l, r, cty::TY_INT)
+  }
+  if cty::ty_is_int(ta) == 0 || cty::ty_is_int(tb) == 0 {
+    tok::fail(3)
+  }
   if k == ast::N_SHL || k == ast::N_SHR {
-    let t = cty::ty_promote(ty_of(a))
+    let t = cty::ty_promote(ta)
     let l = conv(a, t)
     # FTLC converts the count to int (a long count gets a Cast to int; an int count gets none)
     let r = conv(b, cty::TY_INT)
     return arith_node(k, l, r, t)
   }
-  let t = cty::ty_common(ty_of(a), ty_of(b))
+  let t = cty::ty_common(ta, tb)
   let l = conv(a, t)
   let r = conv(b, t)
   if is_compare(k) == 1 {
@@ -203,6 +297,9 @@ fn make_bin(k: i64, a: i64, b: i64) -> i64 {
 }
 # the node of the unary kind k (N_NEG, N_BITNOT) on a: the operand is promoted, a constant is folded
 fn make_unary(k: i64, a: i64) -> i64 {
+  if cty::ty_is_int(ty_of(a)) == 0 {
+    tok::fail(3)
+  }
   let t = cty::ty_promote(ty_of(a))
   let x = conv(a, t)
   if ast::kind_of(x) == ast::N_INT {
@@ -219,8 +316,8 @@ fn make_unary(k: i64, a: i64) -> i64 {
   return m
 }
 # whether the tokens from the position p are a type name in a cast or sizeof: type words (int, long, char, short,
-# unsigned, signed), then `)`. It returns the number of words (0 when there is no type name) and leaves the words
-# counted in cty for cty::spec_type
+# unsigned, signed), any stars, then `)`. Returns the number of tokens between the parentheses (0 when there is no type
+# name); fills cty's specifier counts and star count for cty::spec_ptr_type.
 fn type_words_at(p: i64) -> i64 {
   var q = p
   var cnt = 0
@@ -230,7 +327,15 @@ fn type_words_at(p: i64) -> i64 {
     q += 1
     cnt += 1
   }
-  if cnt == 0 || tok::tk_get(q) != tok::K_RP {
+  if cnt == 0 {
+    return 0
+  }
+  while tok::tk_get(q) == tok::K_STAR {
+    cty::spec_star()
+    q += 1
+    cnt += 1
+  }
+  if tok::tk_get(q) != tok::K_RP {
     return 0
   }
   return cnt
@@ -391,9 +496,10 @@ fn parse_primary() -> i64 {
       return -1
     }
     let yki = sym::yk_get(y)
-    if yki == sym::SY_INT {
+    let yt = sym::yt_get(y)
+    if yki == sym::SY_INT || (yki == sym::SY_OBJ && (cty::ty_is_ptr(yt) == 1 || cty::ty_is_array(yt) == 1)) {
       let v = ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
-      ast::nt_set(v, sym::yt_get(y))
+      ast::nt_set(v, yt)
       return v
     }
     if yki == sym::SY_IFUNC || yki == sym::SY_OFUNC {
@@ -414,24 +520,114 @@ fn parse_primary() -> i64 {
   tok::fail(3)
   return -1
 }
-# the postfix operators ++ -- and the call of a function
+# the lvalue check: a variable or a dereference
+fn is_lvalue(e: i64) -> i64 {
+  let k = ast::kind_of(e)
+  if k == ast::N_VAR || k == ast::N_DEREF {
+    return 1
+  }
+  return 0
+}
+# the number of bytes of one element of the pointer type t (1 when the base has no size)
+fn elem_size(t: i64) -> i64 {
+  let sz = cty::ty_size(cty::ty_base(t))
+  if sz == 0 {
+    return 1
+  }
+  return sz
+}
+# `*e`: e decays to a pointer; the dereference of &a is a, as FTLC simplifies it
+fn make_deref(e: i64) -> i64 {
+  e = decay(e)
+  let t = ty_of(e)
+  if cty::ty_is_ptr(t) == 0 {
+    tok::fail(3)
+  }
+  let base = cty::ty_base(t)
+  if base == cty::TY_OTHER {
+    tok::fail(3)
+  }
+  if ast::kind_of(e) == ast::N_ADDROF && ty_of(ast::na_get(e)) == base {
+    return ast::na_get(e)
+  }
+  let d = ast::new_node(ast::N_DEREF, 0, 0, e)
+  ast::nt_set(d, base)
+  return d
+}
+# `&a`: the address of an lvalue; &*p is p, and a comma keeps the left side as a comma expression
+fn make_addrof(a: i64) -> i64 {
+  let k = ast::kind_of(a)
+  if k == ast::N_DEREF {
+    return ast::na_get(a)
+  }
+  if k == ast::N_COMMA {
+    let l = ast::na_get(a)
+    let r = make_addrof(ast::nb_get(a))
+    let m = ast::new_bin(ast::N_COMMA, l, r)
+    ast::nt_set(m, ty_of(r))
+    return m
+  }
+  if k != ast::N_VAR {
+    tok::fail(3)
+  }
+  let t = ty_of(a)
+  if t == cty::TY_OTHER {
+    tok::fail(3)
+  }
+  let p = ast::new_node(ast::N_ADDROF, 0, 0, a)
+  ast::nt_set(p, cty::ty_ptr(t))
+  return p
+}
+# `base[idx]`: either side may be the pointer or array; the result is *(base + idx)
+fn make_index(base: i64, idx: i64) -> i64 {
+  var b = base
+  var i = idx
+  let tb = ty_of(b)
+  let ti = ty_of(i)
+  if (cty::ty_is_ptr(ti) == 1 || cty::ty_is_array(ti) == 1) && cty::ty_is_int(tb) == 1 {
+    b = idx
+    i = base
+  }
+  let tb2 = ty_of(b)
+  if cty::ty_is_ptr(tb2) == 0 && cty::ty_is_array(tb2) == 0 {
+    tok::fail(3)
+  }
+  if cty::ty_is_int(ty_of(i)) == 0 {
+    tok::fail(3)
+  }
+  let sum = make_bin(ast::N_ADD, b, i)
+  if cty::ty_is_ptr(ty_of(sum)) == 0 {
+    tok::fail(3)
+  }
+  return make_deref(sum)
+}
+
+# the postfix operators ++ --, subscript and the call of a function
 fn parse_postfix() -> i64 {
   var e = parse_primary()
   var more = 1
   while more == 1 {
     let k = tok::peek_kind()
     if k == tok::K_INC || k == tok::K_DEC {
-      if ast::kind_of(e) != ast::N_VAR {
+      if is_lvalue(e) == 0 {
         tok::fail(3)
       }
       var step = 1
       if k == tok::K_DEC {
         step = -1
       }
-      tok::advance()
       let t = ty_of(e)
+      if cty::ty_is_ptr(t) == 1 {
+        step = step * elem_size(t)
+      }
+      tok::advance()
       e = ast::new_node(ast::N_POSTINC, step, 0, e)
       ast::nt_set(e, t)
+    } else if k == tok::K_LBRACKET {
+      tok::advance()
+      let idx = parse_expr()
+      tok::expect(tok::K_RBRACKET)
+      e = make_index(e, idx)
     } else if k == tok::K_LP {
       # only a function that can be called (see parse_primary) is the callee; its arguments must match its parameters
       if tok::mode_has(tok::MODE_SYM) == 1 {
@@ -529,7 +725,21 @@ fn parse_unary() -> i64 {
     tok::advance()
     let a = parse_unary()
     let zero = ast::new_node(ast::N_INT, 0, 0, -1)
+    let ta = ty_of(a)
+    if cty::ty_is_ptr(ta) == 1 || cty::ty_is_array(ta) == 1 {
+      return make_bin(ast::N_EQ, a, zero)
+    }
     return ast::new_bin(ast::N_EQ, a, zero)
+  }
+  if k == tok::K_STAR {
+    tok::advance()
+    let a = parse_unary()
+    return make_deref(a)
+  }
+  if k == tok::K_AMP {
+    tok::advance()
+    let a = parse_unary()
+    return make_addrof(a)
   }
   if k == tok::K_TILDE {
     tok::advance()
@@ -543,20 +753,26 @@ fn parse_unary() -> i64 {
     }
     tok::advance()
     let a = parse_unary()
-    if ast::kind_of(a) != ast::N_VAR {
+    if is_lvalue(a) == 0 {
       tok::fail(3)
     }
+    let t = ty_of(a)
+    if cty::ty_is_ptr(t) == 1 {
+      step = step * elem_size(t)
+    }
     let m = ast::new_node(ast::N_PREINC, step, 0, a)
-    ast::nt_set(m, ty_of(a))
+    ast::nt_set(m, t)
     return m
   }
   if tok::at_kw(tok::KW_SIZEOF) == 1 {
     tok::advance()
     var size = 0
-    var sz_type = 0
-    if tok::peek_kind() == tok::K_LP && type_words_at(tok::st_get((tok::S_POS)) + 1) > 0 {
-      let cnt = type_words_at(tok::st_get((tok::S_POS)) + 1)
-      let t = cty::spec_type()
+    var cnt = 0
+    if tok::peek_kind() == tok::K_LP {
+      cnt = type_words_at(tok::st_get((tok::S_POS)) + 1)
+    }
+    if tok::peek_kind() == tok::K_LP && cnt > 0 {
+      let t = cty::spec_ptr_type()
       var i = 0
       while i < cnt + 2 {
         tok::advance()
@@ -571,11 +787,14 @@ fn parse_unary() -> i64 {
     ast::nt_set(c, cty::TY_ULONG)
     return c
   }
-  if k == tok::K_LP && type_words_at(tok::st_get((tok::S_POS)) + 1) > 0 {
-    let cnt = type_words_at(tok::st_get((tok::S_POS)) + 1)
-    let t = cty::spec_type()
+  var pcnt = 0
+  if k == tok::K_LP {
+    pcnt = type_words_at(tok::st_get((tok::S_POS)) + 1)
+  }
+  if k == tok::K_LP && pcnt > 0 {
+    let t = cty::spec_ptr_type()
     var i = 0
-    while i < cnt + 2 {
+    while i < pcnt + 2 {
       tok::advance()
       i += 1
     }
@@ -612,7 +831,19 @@ fn parse_cond() -> i64 {
     }
     tok::advance()
     var d = parse_cond()
-    let t = cty::ty_common(ty_of(b), ty_of(d))
+    b = decay(b)
+    d = decay(d)
+    var t = -1
+    if cty::ty_is_int(ty_of(b)) == 1 && cty::ty_is_int(ty_of(d)) == 1 {
+      t = cty::ty_common(ty_of(b), ty_of(d))
+    } else if cty::ty_is_ptr(ty_of(b)) == 1 && cty::ty_is_ptr(ty_of(d)) == 1 {
+      if ty_of(b) != ty_of(d) {
+        tok::fail(3)
+      }
+      t = ty_of(b)
+    } else {
+      tok::fail(3)
+    }
     b = conv(b, t)
     d = conv(d, t)
     let m = ast::new_node(ast::N_COND, 0, 0, c)
@@ -629,7 +860,7 @@ fn parse_assign() -> i64 {
   let lhs = parse_cond()
   let k = tok::peek_kind()
   if k == tok::K_ASSIGN {
-    if ast::kind_of(lhs) != ast::N_VAR {
+    if is_lvalue(lhs) == 0 {
       tok::fail(3)
     }
     tok::advance()
@@ -640,7 +871,7 @@ fn parse_assign() -> i64 {
   }
   let cn = compound_node(k)
   if cn >= 0 {
-    if ast::kind_of(lhs) != ast::N_VAR {
+    if is_lvalue(lhs) == 0 {
       tok::fail(3)
     }
     tok::advance()
@@ -676,6 +907,10 @@ fn run() -> i64 {
   ast::start(0)
   var root = parse_expr()
   if tok::peek_kind() != tok::K_EOF {
+    tok::fail(3)
+  }
+  # the expression is the value of an int function's return: a pointer is not implicitly converted to int
+  if cty::ty_is_ptr(ty_of(root)) == 1 {
     tok::fail(3)
   }
   root = conv(root, cty::TY_INT)

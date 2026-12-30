@@ -17,24 +17,70 @@ use ccsema.lower_assign
 use ccsema.lower_call
 use ccsema.lower_types
 
-# the value of an assignment: the left side must be a variable; the right side is evaluated, stored, and is the value
+# the address of an lvalue node: a variable's slot, the pointer value of a dereference, or the right side of a comma
+# (whose left side is evaluated first). FTLC's addr (lower.cpp:2506).
+fn addr_node(n: i64) -> i64 {
+  let k = model::nd_kind(n)
+  if k == model::NK_VAR {
+    return lower_assign::slot_handle(model::nd_sym(n))
+  }
+  if k == model::NK_DEREF {
+    return expr(model::nd_first(n))
+  }
+  if k == model::NK_COMMA {
+    let a = model::nd_first(n)
+    expr(a)
+    return addr_node(model::nd_next(a))
+  }
+  lower_ctx::refuse()
+  return 0
+}
+
+# the value of an assignment: the left side is a variable or a dereference; the right side is evaluated, then the
+# left side's address, then the store; the value is the stored value (no reload)
 fn assign_expr(n: i64) -> i64 {
   let lhs = model::nd_first(n)
-  if lhs < 0 || model::nd_kind(lhs) != model::NK_VAR {
+  let k = model::nd_kind(lhs)
+  if k != model::NK_VAR && k != model::NK_DEREF {
+    lower_ctx::refuse()
+  }
+  let tk = model::nd_ty(lhs)
+  if lower_types::is_scalar(tk) == 0 {
     lower_ctx::refuse()
   }
   let rhs = expr(model::nd_next(lhs))
-  lower_assign::store(model::nd_sym(lhs), rhs, lower_assign::tbaa(model::nd_sym(lhs)))
+  let a = addr_node(lhs)
+  lower_assign::store_at(a, tk, rhs)
   return rhs
 }
 
-# ++ or -- of a variable (post 1: the old value is the value)
+# ++ or -- of an lvalue (post 1: the old value is the value); a pointer moves by the step of its node (the size of the
+# base), an integer is promoted, added to and converted back to its own type
 fn incdec_expr(n: i64, post: i64) -> i64 {
   let v = model::nd_first(n)
-  if v < 0 || model::nd_kind(v) != model::NK_VAR {
+  let k = model::nd_kind(v)
+  if k != model::NK_VAR && k != model::NK_DEREF {
     lower_ctx::refuse()
   }
-  return lower_assign::incdec(model::nd_sym(v), model::nd_step(n), post)
+  let tk = model::nd_ty(v)
+  let a = addr_node(v)
+  let old = lower_assign::load_at(a, tk)
+  var nw = 0
+  let step = model::nd_step(n)
+  if lower_types::is_ptr(tk) == 1 {
+    nw = lower_arith::binary(model::NK_ADD, old, lower_ctx::h_num(step), tk)
+  } else if lower_types::is_int(tk) == 1 {
+    let pk = lower_types::promote(tk)
+    let sum = lower_arith::binary(model::NK_ADD, lower_types::convert(old, tk, pk), lower_ctx::h_num(step), pk)
+    nw = lower_types::convert(sum, pk, tk)
+  } else {
+    lower_ctx::refuse()
+  }
+  lower_assign::store_at(a, tk, nw)
+  if post == 1 {
+    return old
+  }
+  return nw
 }
 
 # a call: each argument is evaluated and pushed in order, then the call takes them from the stack
@@ -168,20 +214,38 @@ fn conditional_value(n: i64) -> i64 {
 }
 
 fn expr(n: i64) -> i64 {
-  # only the integer types are lowered (lower_types.rux): char, short, int, long and their unsigned forms
-  if lower_types::is_int(model::nd_ty(n)) == 0 {
-    lower_ctx::refuse()
-  }
+  let t = model::nd_ty(n)
   let k = model::nd_kind(n)
   if k == model::NK_INT {
-    return lower_ctx::h_num(lower_types::canon(model::nd_ty(n), model::nd_val(n)))
+    if lower_types::is_int(t) == 0 && lower_types::is_ptr(t) == 0 {
+      lower_ctx::refuse()
+    }
+    return lower_ctx::h_num(lower_types::canon(t, model::nd_val(n)))
   }
   if k == model::NK_CAST {
     let c = model::nd_first(n)
-    return lower_types::emit_convert(expr(c), model::nd_ty(c), model::nd_ty(n))
+    return lower_types::emit_convert(expr(c), model::nd_ty(c), t)
   }
   if k == model::NK_VAR {
+    if lower_types::is_array(t) == 1 {
+      return addr_node(n)
+    }
+    if lower_types::is_scalar(t) == 0 {
+      lower_ctx::refuse()
+    }
     return lower_assign::load(model::nd_sym(n))
+  }
+  if k == model::NK_DEREF {
+    if lower_types::is_array(t) == 1 {
+      return addr_node(n)
+    }
+    if lower_types::is_scalar(t) == 0 {
+      lower_ctx::refuse()
+    }
+    return lower_assign::load_at(addr_node(n), t)
+  }
+  if k == model::NK_ADDROF {
+    return addr_node(model::nd_first(n))
   }
   if lower_arith::ir_op(k) >= 0 {
     let a = expr(model::nd_first(n))
@@ -190,7 +254,7 @@ fn expr(n: i64) -> i64 {
     return lower_arith::binary(k, a, b, lower_arith::op_type(k, n))
   }
   if k == model::NK_NEG || k == model::NK_BITNOT {
-    return lower_arith::unary(k, expr(model::nd_first(n)), model::nd_ty(n))
+    return lower_arith::unary(k, expr(model::nd_first(n)), t)
   }
   if k == model::NK_LOGAND || k == model::NK_LOGOR || k == model::NK_COND {
     return conditional_value(n)

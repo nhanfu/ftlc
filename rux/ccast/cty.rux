@@ -3,9 +3,12 @@
 #
 #   use ccast.cty
 #
-# A type is a code TY_*. Its name is the kind name at KN_TYPE + code in ccast.ast (int, uint, char, uchar, short,
-# ushort, long, ulong). TY_OTHER marks a non-integer type (void, float, ...); a declaration of it is not an integer.
-# spec_* read the type words of one declaration specifier list; spec_type turns the counts into the code.
+# A type is a handle. The integer types are the codes TY_* 0..10, whose names are at KN_TYPE + code in ccast.ast (int,
+# uint, char, uchar, short, ushort, long, ulong, other, long, ulong). TY_OTHER marks a non-integer type (void, float, ...);
+# a declaration of it is not an integer. Pointer and array types are records in the region of spc after the specifier
+# counts, starting at handle TY_DERIVED = 16, interned by kind, base and count (the same type has the same handle).
+# spec_* read the type words of one declaration specifier list; spec_type turns the counts into the code, and
+# spec_ptr_type applies the stars counted by spec_star to it (for a cast or sizeof type name).
 
 use ccast.tok
 
@@ -26,8 +29,18 @@ const MASK32 = 4294967295
 const TWO32 = 4294967296
 const TWO31 = 2147483648
 
-# counts of the type words of the specifier list being read: int, long, char, short, unsigned, signed
-arena spc: i64 len 8
+# counts of the type words of the specifier list being read: int, long, char, short, unsigned, signed; SP_STAR counts
+# the stars of a type name. The derived type table is a region of spc after the counts: 4 words per type at TB, and the
+# count of derived types in word TC.
+const TY_DERIVED = 16
+const DT_PTR = 11
+const DT_ARRAY = 12
+const TY_MAX = 1024
+const TY_NAME_BASE = 46
+const TY_NAME_PTR = 57
+const TY_NAME_ARRAY = 58
+
+arena spc: i64 len 8192
 const SP_INT = 0
 const SP_LONG = 1
 const SP_CHAR = 2
@@ -35,23 +48,47 @@ const SP_SHORT = 3
 const SP_UNS = 4
 const SP_SIG = 5
 const SP_OTHER = 6
+const SP_STAR = 9
+const TC = 15
+const TB = 16
 
 fn spc_get(i: i64) -> i64 {
-  return spc[i & 7]
+  return spc[i & 8191]
 }
 
 fn spc_set(i: i64, v: i64) -> i64 {
-  spc[i & 7] = v
+  spc[i & 8191] = v
+  return 0
+}
+
+fn trec_get(t: i64, f: i64) -> i64 {
+  return spc[(TB + (((t - TY_DERIVED) & 1023) * 4) + (f & 3)) & 8191]
+}
+
+fn trec_set(t: i64, f: i64, v: i64) -> i64 {
+  spc[(TB + (((t - TY_DERIVED) & 1023) * 4) + (f & 3)) & 8191] = v
+  return 0
+}
+
+# clear the derived type table at the start of a translation unit
+fn ty_reset() -> i64 {
+  spc_set(TC, 0)
   return 0
 }
 
 # empty the counts before a new specifier list
 fn spec_clear() -> i64 {
   var i = 0
-  while i < 8 {
+  while i < 10 {
     spc_set(i, 0)
     i += 1
   }
+  return 0
+}
+
+# count one star of a type name (a cast or sizeof)
+fn spec_star() -> i64 {
+  spc_set(SP_STAR, spc_get(SP_STAR) + 1)
   return 0
 }
 
@@ -133,6 +170,108 @@ fn spec_type() -> i64 {
   return TY_INT
 }
 
+# 1 when t is one of the integer type codes (not TY_OTHER)
+fn ty_is_int(t: i64) -> i64 {
+  if t <= TY_ULLONG && t != TY_OTHER {
+    return 1
+  }
+  return 0
+}
+
+# 1 when t is a pointer type
+fn ty_is_ptr(t: i64) -> i64 {
+  if t >= TY_DERIVED && trec_get(t, 0) == DT_PTR {
+    return 1
+  }
+  return 0
+}
+
+# 1 when t is an array type
+fn ty_is_array(t: i64) -> i64 {
+  if t >= TY_DERIVED && trec_get(t, 0) == DT_ARRAY {
+    return 1
+  }
+  return 0
+}
+
+fn ty_base(t: i64) -> i64 {
+  if t >= TY_DERIVED {
+    return trec_get(t, 1)
+  }
+  return -1
+}
+
+fn ty_count(t: i64) -> i64 {
+  if t >= TY_DERIVED {
+    return trec_get(t, 2)
+  }
+  return -1
+}
+
+fn ty_intern_d(kind: i64, base: i64, count: i64) -> i64 {
+  let n = spc_get(TC)
+  var i = 0
+  while i < n {
+    let t = TY_DERIVED + i
+    if trec_get(t, 0) == kind && trec_get(t, 1) == base && trec_get(t, 2) == count {
+      return t
+    }
+    i += 1
+  }
+  if n < 0 || TY_DERIVED + n >= TY_MAX {
+    tok::fail(3)
+  }
+  let t = TY_DERIVED + n
+  trec_set(t, 0, kind)
+  trec_set(t, 1, base)
+  trec_set(t, 2, count)
+  var sz = 8
+  if kind == DT_ARRAY {
+    if 0 <= count {
+      sz = ty_size(base) * count
+    } else {
+      sz = 0
+    }
+  }
+  trec_set(t, 3, sz)
+  spc_set(TC, n + 1)
+  return t
+}
+
+fn ty_ptr(base: i64) -> i64 {
+  return ty_intern_d(DT_PTR, base, -1)
+}
+
+fn ty_array(base: i64, count: i64) -> i64 {
+  return ty_intern_d(DT_ARRAY, base, count)
+}
+
+# the type of the counts, with the stars of a type name applied
+fn spec_ptr_type() -> i64 {
+  var t = spec_type()
+  var n = spc_get(SP_STAR)
+  while n > 0 {
+    t = ty_ptr(t)
+    n -= 1
+  }
+  return t
+}
+
+# the index in the kind names of the type t (a basic code, ptr or array)
+fn ty_name_index(t: i64) -> i64 {
+  if t <= TY_ULLONG {
+    return TY_NAME_BASE + t
+  }
+  if ty_is_array(t) == 1 {
+    return TY_NAME_ARRAY
+  }
+  if ty_is_ptr(t) == 1 {
+    return TY_NAME_PTR
+  }
+  tok::fail(3)
+  return 0
+}
+
 # whether the type is unsigned
 fn ty_unsigned(t: i64) -> i64 {
   if t == TY_UINT || t == TY_UCHAR || t == TY_USHORT || t == TY_ULONG || t == TY_ULLONG {
@@ -149,7 +288,7 @@ fn ty_is_long(t: i64) -> i64 {
   return 0
 }
 
-# the size in bytes of an integer type
+# the size in bytes of a type
 fn ty_size(t: i64) -> i64 {
   if t == TY_CHAR || t == TY_UCHAR {
     return 1
@@ -159,6 +298,9 @@ fn ty_size(t: i64) -> i64 {
   }
   if t == TY_INT || t == TY_UINT {
     return 4
+  }
+  if t >= TY_DERIVED {
+    return trec_get(t, 3)
   }
   return 8
 }
