@@ -1,0 +1,2412 @@
+# rux/ccfn-simplify_cfg/simplify_cfg.rux: FTLC's simplify_cfg pass (src/ir/simplify.cpp) on the IR text.
+#
+#   simplify_cfg < IR.txt > IR.txt
+#
+# The input is the output of `ftlc --emit-ir` before the pass (the reference is FTLC 0.4.28).  The program parses
+# the module as rux/ccir/ccir.rux does, runs the pass on each function, and prints the result in the same text.
+#
+# Ported: fold_constant_branches (a CondBr or a Switch without cases on a number becomes a Br; a CondBr whose targets
+# are the same_successor pair folds to one target; a Switch without cases is otherwise left alone), remove_unreachable
+# (with block renumbering), the merge of a block into its only successor when that successor has one predecessor (its
+# phis become their operand; a default-only Switch is dropped as FTLC's pop_back does), and the bypass of an empty Br
+# block.
+#
+# Not ported: when a rule that is not ported would apply, the program exits 3 and writes nothing.  That is a Switch
+# with cases, a CondBr on a number whose targets both return a number (bool_returns), and a Phi that is not at the
+# start of its block.
+#
+# Known gap: the text does not print Const or dead instructions, but FTLC counts them when it asks whether a block
+# has one instruction.  The bypass of an empty block can therefore differ from FTLC.  In the FTLC runtime helpers
+# __ftl_flush and __ftl_put_str (in 30_libcdecl.c) FTLC keeps such an empty block and this port bypasses it.
+#
+# Exit status: 0 the pass ran and the output was written; 3 not supported (no output); 4 an arena is too small;
+# 1 a read or write error.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is
+# written); 4 an arena is too small; 1 a read or write error.
+#
+# The format and the supported subset are documented in README.md beside this file.
+
+cap STDIO|DIVERGE
+
+struct FnRec {
+  name_off: i64,
+  name_len: i64,
+  param_begin: i64,
+  nparams: i64,
+  ret_ty: i64,
+  block_begin: i64,
+  nblocks: i64
+}
+
+struct BlkRec {
+  id: i64,
+  pred_begin: i64,
+  npreds: i64,
+  inst_begin: i64,
+  ninsts: i64
+}
+
+struct InstRec {
+  id: i64,
+  ty: i64,
+  op: i64,
+  mem_ty: i64,
+  mem_signed: i64,
+  tbaa: i64,
+  imm: i64,
+  has_imm: i64,
+  heximm: i64,
+  has_hex: i64,
+  callee_off: i64,
+  callee_len: i64,
+  op_begin: i64,
+  nops: i64,
+  target0: i64,
+  target1: i64,
+  sw_default: i64,
+  sw_begin: i64,
+  ncase: i64
+}
+
+# an operand: kind 0 a value %id, kind 1 a number token (off, len), kind 2 <null>; pred is the Phi predecessor id
+struct OpRec {
+  kind: i64,
+  val: i64,
+  off: i64,
+  len: i64,
+  pred: i64
+}
+
+struct CaseRec {
+  lo: i64,
+  hi: i64,
+  succ: i64
+}
+
+# a phi removed by a merge (the id of the phi) and the operand it was replaced by
+struct MrgRec {
+  id: i64,
+  kind: i64,
+  val: i64,
+  off: i64,
+  len: i64
+}
+
+
+# the input text, the output buffer (flushed when nearly full)
+arena inp: u8 slot 0 len 8388608
+arena outb: u8 slot 1 len 1048576
+
+# global state, see the G_ constants
+arena gl: i64 slot 2 len 64
+
+# the parsed module
+arena fns: FnRec slot 3 len 4096
+arena blks: BlkRec slot 4 len 32768
+arena insts: InstRec slot 5 len 131072
+arena ops: OpRec slot 6 len 262144
+arena cases: CaseRec slot 7 len 65536
+arena params: i64 slot 8 len 32768
+arena preds: i64 slot 9 len 131072
+
+# the start and length of each type name in TYS and each op name in OPS (data group d0)
+arena tyoff: i64 slot 10 len 16
+arena tylen: i64 slot 11 len 16
+arena opoff: i64 slot 12 len 128
+arena oplen: i64 slot 13 len 128
+
+# the pass: block id -> global block index + 1 (while the text ids are resolved), 1 while a block is in its function,
+# the reachability marks and the stack of remove_unreachable, the new block number of each block, phi ids and phi
+# instruction indices that a merge removed, and the removed phis
+arena bmap: i64 slot 14 len 32768
+arena blive: i64 slot 15 len 32768
+arena bseen: i64 slot 16 len 32768
+arena bstack: i64 slot 17 len 32768
+arena brank: i64 slot 18 len 32768
+arena deadid: i64 slot 19 len 131072
+arena deadinst: i64 slot 20 len 131072
+arena mrg: MrgRec slot 21 len 131072
+
+const INMAX = 8388608
+const OUTMAX = 1048576
+const FLUSH_AT = 1000000
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NCASE = 65536
+const NPARAM = 32768
+const NPRED = 131072
+const NTY = 11
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+
+# global words
+const G_P = 0
+const G_N = 1
+const G_OUT = 2
+const G_NFUNC = 3
+const G_NBLK = 4
+const G_NINST = 5
+const G_NOPS = 6
+const G_NCASE = 7
+const G_NPARAM = 8
+const G_NPRED = 9
+const G_NTY = 10
+const G_NOP = 11
+const G_NMRG = 12
+const G_CHG = 13
+
+const NID = 131072
+const MRG_MAX = 131072
+
+# the op numbers of FTLC's enum class Op (the order of FTL_IR_OPS in src/ir/ir.h)
+const O_CONST = 0
+const O_FCONST = 1
+const O_ARG = 2
+const O_ALLOCA = 3
+const O_GLOBALADDR = 4
+const O_STRADDR = 5
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_FROUND = 50
+const O_CALL = 74
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VOP = 82
+const O_VMEM = 84
+const O_VCONST = 85
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+# the type names in Ty order, the op names in Op order, and the literal pieces of the format
+data d0 {
+  TYS = "void@i8@i16@i32@i64@f64@v2f64@f32@v128@v256@v512"
+  OPS = "Const@FConst@Arg@Alloca@GlobalAddr@StrAddr@Load@Store@Copy@Add@Sub@Mul@SDiv@UDiv@SRem@URem@And@Or@Xor@Shl@Sar@Shr@MulHS@MulHU@Rotl@Bswap@Clz@Ctz@Popcnt@Neg@Not@Eq@Ne@Slt@Sle@Sgt@Sge@Ult@Ule@Ugt@Uge@FAdd@FSub@FMul@FDiv@FNeg@FSqrt@FFma@FMin@FMax@FRound@FAbs@FCopySign@FEq@FNe@FLt@FLe@FGt@FGe@SExt@ZExt@Trunc@SExt8@ZExt8@SExt16@ZExt16@SIToF@UIToF@FToSI@FRound32@FExt@FTrunc@Bitcast@Select@Call@Syscall@Phi@MemCopy@Splat@VSad@VPack@VLane@VOp@VToInt@VMem@VConst@GOp@Ovf@CallHi@Br@CondBr@Switch@Ret@Unreachable"
+  L_FUNC = "func "
+  L_PAREN = "("
+  L_RPAREN = ")"
+  L_ARROW = ") -> "
+  L_BRACE = " {"
+  L_RETTYPE = " -> "
+  L_PREDS = "  ; preds"
+  L_COMMA = ", "
+  L_COLON = ":"
+  L_ASSIGN = " = "
+  L_AT = " @"
+  L_HASH = " #"
+  L_NULL = "<null>"
+  L_DOT = "."
+  L_BANGT = "!t"
+  L_SMALL_S = "s"
+  L_OPENB = "["
+  L_CLOSEB = "]"
+  L_DEFAULT = ", default b"
+  L_CASE_SEP = ", "
+  L_RANGE = "..."
+  L_CASE_SUFF = ": b"
+  L_BR = " b"
+  L_CBR1 = ", b"
+  L_CBR2 = ", b"
+  L_SPACE = " "
+  L_EMPTY = ""
+  MAXI = "9223372036854775807"
+  MINMAG = "9223372036854775808"
+  MAXU = "18446744073709551615"
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+# the byte of the data group, or 0 outside
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+# the byte of the input, or 0 outside
+fn inb(i: i64) -> i64 {
+  if 0 <= i && i < INMAX && i < gl[G_N] {
+    return i64(inp[i])
+  }
+  return 0
+}
+
+fn at_ch(c: i64) -> i64 {
+  let p = gl[G_P]
+  if 0 <= p && p < INMAX && p < gl[G_N] {
+    if i64(inp[p]) == c {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn expect_ch(c: i64) -> i64 {
+  let p = gl[G_P]
+  if 0 <= p && p < INMAX && p < gl[G_N] {
+    if i64(inp[p]) == c {
+      gl[G_P] = p + 1
+      return 0
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn expect_lit(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    let p = gl[G_P]
+    if 0 <= p && p < INMAX && p < gl[G_N] {
+      if i64(inp[p]) != dch(off + i) {
+        fail(3)
+      }
+      gl[G_P] = p + 1
+    } else {
+      fail(3)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# the name table of TYS and of OPS
+fn tables_init() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "TYS.len" {
+    if dch("TYS.off" + i) == 64 {
+      tyoff[k & 15] = at
+      tylen[k & 15] = i - at
+      k = k + 1
+      at = i + 1
+    }
+    i = i + 1
+  }
+  tyoff[k & 15] = at
+  tylen[k & 15] = i - at
+  gl[G_NTY] = k + 1
+  k = 0
+  at = 0
+  i = 0
+  while i < "OPS.len" {
+    if dch("OPS.off" + i) == 64 {
+      opoff[k & 127] = at
+      oplen[k & 127] = i - at
+      k = k + 1
+      at = i + 1
+    }
+    i = i + 1
+  }
+  opoff[k & 127] = at
+  oplen[k & 127] = i - at
+  gl[G_NOP] = k + 1
+  return 0
+}
+
+fn lookup_ty(off: i64, n: i64) -> i64 {
+  var k = 0
+  while k < gl[G_NTY] {
+    let kk = k & 15
+    if tylen[kk] == n {
+      var i = 0
+      var same = 1
+      while i < n {
+        if dch("TYS.off" + tyoff[kk] + i) != inb(off + i) {
+          same = 0
+        }
+        i = i + 1
+      }
+      if same == 1 {
+        return k
+      }
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn lookup_op(off: i64, n: i64) -> i64 {
+  var k = 0
+  while k < gl[G_NOP] {
+    let kk = k & 127
+    if oplen[kk] == n {
+      var i = 0
+      var same = 1
+      while i < n {
+        if dch("OPS.off" + opoff[kk] + i) != inb(off + i) {
+          same = 0
+        }
+        i = i + 1
+      }
+      if same == 1 {
+        return k
+      }
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn digits_leq(start: i64, n: i64, maxoff: i64, maxn: i64) -> i64 {
+  if n < maxn {
+    return 1
+  }
+  if maxn < n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    let a = inb(start + i)
+    let b = dch(maxoff + i)
+    if a < b {
+      return 1
+    }
+    if a > b {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn parse_i64() -> i64 {
+  var p = gl[G_P]
+  var neg = 0
+  if inb(p) == 45 {
+    neg = 1
+    p = p + 1
+  }
+  let s = p
+  while 48 <= inb(p) && inb(p) <= 57 {
+    p = p + 1
+  }
+  let n = p - s
+  if n <= 0 {
+    fail(3)
+  }
+  var ok = 0
+  if neg == 1 {
+    ok = digits_leq(s, n, "MINMAG.off", 19)
+  } else {
+    ok = digits_leq(s, n, "MAXI.off", 19)
+  }
+  if ok == 0 {
+    fail(3)
+  }
+  var v = 0
+  var i = s
+  while i < p {
+    v = v * 10 + (inb(i) - 48)
+    i = i + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  gl[G_P] = p
+  return v
+}
+
+fn parse_u64() -> i64 {
+  let s = gl[G_P]
+  var p = s
+  while 48 <= inb(p) && inb(p) <= 57 {
+    p = p + 1
+  }
+  let n = p - s
+  if n <= 0 {
+    fail(3)
+  }
+  if digits_leq(s, n, "MAXU.off", 20) == 0 {
+    fail(3)
+  }
+  var v = 0
+  var i = s
+  while i < p {
+    v = v * 10 + (inb(i) - 48)
+    i = i + 1
+  }
+  gl[G_P] = p
+  return v
+}
+
+fn hexdigit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  return 0 - 1
+}
+
+fn parse_hex() -> i64 {
+  var p = gl[G_P]
+  var n = 0
+  var v = 0
+  var more = 1
+  while more == 1 {
+    let d = hexdigit(inb(p))
+    if d < 0 {
+      more = 0
+    } else {
+      p = p + 1
+      n = n + 1
+      if n > 16 {
+        fail(3)
+      }
+      v = v * 16 + d
+    }
+  }
+  if n <= 0 {
+    fail(3)
+  }
+  gl[G_P] = p
+  return v
+}
+
+fn is_tychar(c: i64) -> i64 {
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn is_opchar(c: i64) -> i64 {
+  if 65 <= c && c <= 90 {
+    return 1
+  }
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn is_imm_op(op: i64) -> i64 {
+  if op == O_ARG || op == O_ALLOCA || op == O_GLOBALADDR || op == O_STRADDR {
+    return 1
+  }
+  if op == O_MEMCOPY || op == O_VCONST || op == O_FROUND {
+    return 1
+  }
+  return 0
+}
+
+# the finite grammar of a number token printed by %lld, %llu (operands via %lld / %.17g) or %.17g
+fn valid_num(off: i64, n: i64) -> i64 {
+  if n <= 0 {
+    return 0
+  }
+  var i = 0
+  if inb(off) == 45 {
+    i = 1
+  }
+  if n - i == 3 {
+    let a = inb(off + i)
+    let b = inb(off + i + 1)
+    let c = inb(off + i + 2)
+    if a == 105 && b == 110 && c == 102 {
+      return 1
+    }
+    if a == 110 && b == 97 && c == 110 {
+      return 1
+    }
+  }
+  var digits = 0
+  while i < n && 48 <= inb(off + i) && inb(off + i) <= 57 {
+    i = i + 1
+    digits = digits + 1
+  }
+  if i < n && inb(off + i) == 46 {
+    i = i + 1
+    while i < n && 48 <= inb(off + i) && inb(off + i) <= 57 {
+      i = i + 1
+      digits = digits + 1
+    }
+  }
+  if digits == 0 {
+    return 0
+  }
+  if i < n && (inb(off + i) == 101 || inb(off + i) == 69) {
+    i = i + 1
+    if i < n && (inb(off + i) == 43 || inb(off + i) == 45) {
+      i = i + 1
+    }
+    var ed = 0
+    while i < n && 48 <= inb(off + i) && inb(off + i) <= 57 {
+      i = i + 1
+      ed = ed + 1
+    }
+    if ed == 0 {
+      return 0
+    }
+  }
+  if i != n {
+    return 0
+  }
+  return 1
+}
+
+fn add_operand(kind: i64, val: i64, pred: i64) -> i64 {
+  let idx = gl[G_NOPS]
+  if 0 <= idx && idx < NOPS {
+    ops[idx].kind = kind
+    ops[idx].val = val
+    ops[idx].off = 0
+    ops[idx].len = 0
+    ops[idx].pred = pred
+    gl[G_NOPS] = idx + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn add_number(off: i64, len: i64, pred: i64) -> i64 {
+  let idx = gl[G_NOPS]
+  if 0 <= idx && idx < NOPS {
+    ops[idx].kind = K_NUM
+    ops[idx].val = 0
+    ops[idx].off = off
+    ops[idx].len = len
+    ops[idx].pred = pred
+    gl[G_NOPS] = idx + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn parse_operand(pred: i64) -> i64 {
+  if at_ch(37) == 1 {
+    expect_ch(37)
+    let v = parse_i64()
+    add_operand(K_REF, v, pred)
+    return 0
+  }
+  if at_ch(60) == 1 {
+    expect_lit("L_NULL.off", "L_NULL.len")
+    add_operand(K_NULL, 0, pred)
+    return 0
+  }
+  let s = gl[G_P]
+  var q = s
+  var more = 1
+  while more == 1 {
+    let c = inb(q)
+    if c == 32 || c == 44 || c == 93 || c == 10 || c == 0 {
+      more = 0
+    } else {
+      q = q + 1
+    }
+  }
+  let n = q - s
+  if n <= 0 {
+    fail(3)
+  }
+  if valid_num(s, n) == 0 {
+    fail(3)
+  }
+  gl[G_P] = q
+  add_number(s, n, pred)
+  return 0
+}
+
+fn add_case(lo: i64, hi: i64, succ: i64) -> i64 {
+  let idx = gl[G_NCASE]
+  if 0 <= idx && idx < NCASE {
+    cases[idx].lo = lo
+    cases[idx].hi = hi
+    cases[idx].succ = succ
+    gl[G_NCASE] = idx + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+# 1 when an operand token starts at p (after the space that ends a Call callee name)
+fn operand_begins(p: i64) -> i64 {
+  let c = inb(p)
+  if c == 37 || c == 45 || c == 43 || c == 60 {
+    return 1
+  }
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  let d = inb(p + 3)
+  let delim = d == 32 || d == 44 || d == 10 || d == 0 || d == 93
+  if delim {
+    if c == 105 && inb(p + 1) == 110 && inb(p + 2) == 102 {
+      return 1
+    }
+    if c == 110 && inb(p + 1) == 97 && inb(p + 2) == 110 {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn parse_inst() -> i64 {
+  expect_ch(32)
+  expect_ch(32)
+  var id = 0
+  var ty = 0 - 1
+  if at_ch(37) == 1 {
+    expect_ch(37)
+    id = parse_i64()
+    expect_ch(58)
+    let ts = gl[G_P]
+    var q = ts
+    while is_tychar(inb(q)) == 1 {
+      q = q + 1
+    }
+    let tn = q - ts
+    if tn <= 0 {
+      fail(3)
+    }
+    ty = lookup_ty(ts, tn)
+    if ty < 0 {
+      fail(3)
+    }
+    gl[G_P] = q
+    expect_ch(32)
+    expect_ch(61)
+    expect_ch(32)
+  }
+  let os = gl[G_P]
+  var q = os
+  while is_opchar(inb(q)) == 1 {
+    q = q + 1
+  }
+  let on = q - os
+  if on <= 0 {
+    fail(3)
+  }
+  let opid = lookup_op(os, on)
+  if opid < 0 {
+    fail(3)
+  }
+  if opid == O_CONST || opid == O_FCONST {
+    fail(3)
+  }
+  gl[G_P] = q
+  var mem_ty = 0 - 1
+  var mem_signed = 0
+  var tbaa = 0
+  var imm = 0
+  var has_imm = 0
+  var heximm = 0
+  var has_hex = 0
+  var callee_off = 0
+  var callee_len = 0
+  var t0 = 0
+  var t1 = 0
+  var swd = 0
+  var swb = 0
+  var ncase = 0
+  if opid == O_LOAD || opid == O_STORE {
+    expect_ch(46)
+    if opid == O_LOAD && at_ch(115) == 1 {
+      expect_ch(115)
+      mem_signed = 1
+    }
+    let ts = gl[G_P]
+    var r = ts
+    while is_tychar(inb(r)) == 1 {
+      r = r + 1
+    }
+    let tn = r - ts
+    if tn <= 0 {
+      fail(3)
+    }
+    mem_ty = lookup_ty(ts, tn)
+    if mem_ty < 0 {
+      fail(3)
+    }
+    gl[G_P] = r
+  }
+  if at_ch(33) == 1 {
+    expect_ch(33)
+    expect_ch(116)
+    tbaa = parse_i64()
+    if tbaa <= 0 || 255 < tbaa {
+      fail(3)
+    }
+  }
+  if opid == O_CALL {
+    expect_ch(32)
+    expect_ch(64)
+    let cs = gl[G_P]
+    var r = cs
+    var more = 1
+    while more == 1 {
+      let c = inb(r)
+      if c == 10 || c == 0 {
+        more = 0
+      } else if c == 32 {
+        if operand_begins(r + 1) == 1 || inb(r + 1) == 10 || inb(r + 1) == 0 {
+          more = 0
+        } else {
+          r = r + 1
+        }
+      } else {
+        r = r + 1
+      }
+    }
+    if r - cs <= 0 {
+      fail(3)
+    }
+    callee_off = cs
+    callee_len = r - cs
+    gl[G_P] = r
+  }
+  if is_imm_op(opid) == 1 {
+    expect_ch(32)
+    expect_ch(35)
+    imm = parse_i64()
+    has_imm = 1
+  }
+  let ob = gl[G_NOPS]
+  if opid == O_PHI {
+    if at_ch(10) == 0 {
+      expect_ch(32)
+      var more = 1
+      while more == 1 {
+        expect_ch(91)
+        expect_ch(98)
+        let predid = parse_i64()
+        expect_ch(58)
+        expect_ch(32)
+        parse_operand(predid)
+        expect_ch(93)
+        if at_ch(44) == 1 {
+          expect_ch(44)
+          expect_ch(32)
+        } else {
+          more = 0
+        }
+      }
+    }
+    expect_ch(10)
+  } else if opid == O_BR {
+    expect_ch(32)
+    expect_ch(98)
+    t0 = parse_i64()
+    expect_ch(10)
+  } else if opid == O_CONDBR {
+    expect_ch(32)
+    parse_operand(0)
+    expect_ch(44)
+    expect_ch(32)
+    expect_ch(98)
+    t0 = parse_i64()
+    expect_ch(44)
+    expect_ch(32)
+    expect_ch(98)
+    t1 = parse_i64()
+    expect_ch(10)
+  } else if opid == O_SWITCH {
+    expect_ch(32)
+    parse_operand(0)
+    expect_lit("L_DEFAULT.off", "L_DEFAULT.len")
+    swd = parse_i64()
+    swb = gl[G_NCASE]
+    var more = 1
+    while more == 1 {
+      if at_ch(44) == 1 {
+        expect_ch(44)
+        expect_ch(32)
+        let lo = parse_u64()
+        var hi = lo
+        if at_ch(46) == 1 {
+          expect_lit("L_RANGE.off", "L_RANGE.len")
+          hi = parse_u64()
+        }
+        expect_ch(58)
+        expect_ch(32)
+        expect_ch(98)
+        let succ = parse_i64()
+        add_case(lo, hi, succ)
+      } else {
+        more = 0
+      }
+    }
+    expect_ch(10)
+    ncase = gl[G_NCASE] - swb
+  } else if opid == O_VOP || opid == O_VMEM {
+    expect_ch(32)
+    if at_ch(91) == 1 {
+      expect_ch(91)
+      heximm = parse_hex()
+      expect_ch(93)
+      has_hex = 1
+      expect_ch(10)
+    } else {
+      parse_operand(0)
+      var more = 1
+      while more == 1 {
+        if at_ch(44) == 1 {
+          expect_ch(44)
+          expect_ch(32)
+          parse_operand(0)
+        } else if at_ch(32) == 1 {
+          expect_ch(32)
+          expect_ch(91)
+          heximm = parse_hex()
+          expect_ch(93)
+          has_hex = 1
+          more = 0
+          expect_ch(10)
+        } else {
+          fail(3)
+        }
+      }
+    }
+  } else {
+    if at_ch(10) == 0 {
+      expect_ch(32)
+      parse_operand(0)
+      var more = 1
+      while more == 1 {
+        if at_ch(44) == 1 {
+          expect_ch(44)
+          expect_ch(32)
+          parse_operand(0)
+        } else {
+          more = 0
+        }
+      }
+    }
+    expect_ch(10)
+  }
+  let nops = gl[G_NOPS] - ob
+  let ii = gl[G_NINST]
+  if 0 <= ii && ii < NINST {
+    gl[G_NINST] = ii + 1
+    insts[ii].id = id
+    insts[ii].ty = ty
+    insts[ii].op = opid
+    insts[ii].mem_ty = mem_ty
+    insts[ii].mem_signed = mem_signed
+    insts[ii].tbaa = tbaa
+    insts[ii].imm = imm
+    insts[ii].has_imm = has_imm
+    insts[ii].heximm = heximm
+    insts[ii].has_hex = has_hex
+    insts[ii].callee_off = callee_off
+    insts[ii].callee_len = callee_len
+    insts[ii].op_begin = ob
+    insts[ii].nops = nops
+    insts[ii].target0 = t0
+    insts[ii].target1 = t1
+    insts[ii].sw_default = swd
+    insts[ii].sw_begin = swb
+    insts[ii].ncase = ncase
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn parse_block() -> i64 {
+  expect_ch(98)
+  let id = parse_i64()
+  expect_ch(58)
+  let bi = gl[G_NBLK]
+  if 0 <= bi && bi < NBLK {
+    gl[G_NBLK] = bi + 1
+  } else {
+    fail(4)
+  }
+  let pb = gl[G_NPRED]
+  if at_ch(32) == 1 {
+    expect_lit("L_PREDS.off", "L_PREDS.len")
+    var more = 1
+    while more == 1 {
+      if at_ch(32) == 1 {
+        expect_ch(32)
+        expect_ch(98)
+        let pid = parse_i64()
+        let ai = gl[G_NPRED]
+        if 0 <= ai && ai < NPRED {
+          preds[ai] = pid
+          gl[G_NPRED] = ai + 1
+        } else {
+          fail(4)
+        }
+      } else {
+        more = 0
+      }
+    }
+  }
+  expect_ch(10)
+  let ib = gl[G_NINST]
+  while at_ch(32) == 1 {
+    parse_inst()
+  }
+  let ni = gl[G_NINST] - ib
+  let np = gl[G_NPRED] - pb
+  if 0 <= bi && bi < NBLK {
+    blks[bi].id = id
+    blks[bi].pred_begin = pb
+    blks[bi].npreds = np
+    blks[bi].inst_begin = ib
+    blks[bi].ninsts = ni
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn at_func_close() -> i64 {
+  let p = gl[G_P]
+  if 0 <= p && p < INMAX && p < gl[G_N] {
+    if i64(inp[p]) == 125 {
+      if p + 1 < INMAX && p + 1 < gl[G_N] {
+        if i64(inp[p + 1]) == 10 {
+          return 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+fn parse_function() -> i64 {
+  expect_lit("L_FUNC.off", "L_FUNC.len")
+  var e = gl[G_P]
+  var more = 1
+  while more == 1 {
+    if e < INMAX && e < gl[G_N] && inb(e) != 10 {
+      e = e + 1
+    } else {
+      more = 0
+    }
+  }
+  if e >= gl[G_N] || inb(e) != 10 {
+    fail(3)
+  }
+  let start = gl[G_P]
+  if e - start < 5 {
+    fail(3)
+  }
+  if inb(e - 2) != 32 || inb(e - 1) != 123 {
+    fail(3)
+  }
+  let ret_end = e - 2
+  var q = 0 - 1
+  var i = start
+  while i + 5 < ret_end {
+    if inb(i) == 41 && inb(i + 1) == 32 && inb(i + 2) == 45 && inb(i + 3) == 62 && inb(i + 4) == 32 {
+      q = i
+    }
+    i = i + 1
+  }
+  if q < 0 {
+    fail(3)
+  }
+  var depth = 0
+  var open = 0 - 1
+  var scan = 1
+  var j = q
+  while j >= start && scan == 1 {
+    let c = inb(j)
+    if c == 41 {
+      depth = depth + 1
+    }
+    if c == 40 {
+      depth = depth - 1
+      if depth == 0 {
+        open = j
+        scan = 0
+      }
+    }
+    j = j - 1
+  }
+  if open < 0 {
+    fail(3)
+  }
+  let name_off = start
+  let name_len = open - start
+  if name_len <= 0 {
+    fail(3)
+  }
+  let ret_off = q + 5
+  let ret_len = ret_end - ret_off
+  if ret_len <= 0 {
+    fail(3)
+  }
+  let ret_ty = lookup_ty(ret_off, ret_len)
+  if ret_ty < 0 {
+    fail(3)
+  }
+  var nparams = 0
+  var p = open + 1
+  if p < q {
+    var pm = 1
+    while pm == 1 {
+      let ts = p
+      while p < q && is_tychar(inb(p)) == 1 {
+        p = p + 1
+      }
+      let tn = p - ts
+      if tn <= 0 {
+        fail(3)
+      }
+      let tid = lookup_ty(ts, tn)
+      if tid < 0 {
+        fail(3)
+      }
+      let at = gl[G_NPARAM]
+      if 0 <= at && at < NPARAM {
+        params[at] = tid
+        gl[G_NPARAM] = at + 1
+      } else {
+        fail(4)
+      }
+      nparams = nparams + 1
+      if p < q {
+        if inb(p) != 44 || p + 1 >= q || inb(p + 1) != 32 {
+          fail(3)
+        }
+        p = p + 2
+      } else {
+        pm = 0
+      }
+    }
+  }
+  if p != q {
+    fail(3)
+  }
+  let pb = gl[G_NPARAM] - nparams
+  let fi = gl[G_NFUNC]
+  if 0 <= fi && fi < NFUNC {
+    gl[G_NFUNC] = fi + 1
+  } else {
+    fail(4)
+  }
+  let bb = gl[G_NBLK]
+  gl[G_P] = e + 1
+  while at_func_close() == 0 {
+    parse_block()
+  }
+  expect_ch(125)
+  expect_ch(10)
+  expect_ch(10)
+  let nb = gl[G_NBLK] - bb
+  if 0 <= fi && fi < NFUNC {
+    fns[fi].name_off = name_off
+    fns[fi].name_len = name_len
+    fns[fi].param_begin = pb
+    fns[fi].nparams = nparams
+    fns[fi].ret_ty = ret_ty
+    fns[fi].block_begin = bb
+    fns[fi].nblocks = nb
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn parse_module() -> i64 {
+  while gl[G_P] < gl[G_N] {
+    parse_function()
+  }
+  return 0
+}
+
+# ---- printing
+
+fn flush() -> i64 {
+  let n = gl[G_OUT]
+  if 0 < n && n <= OUTMAX {
+    let w = sys_write(1, outb, 0, n)
+    if w < 0 {
+      fail(1)
+    }
+  }
+  gl[G_OUT] = 0
+  return 0
+}
+
+fn put(c: i64) -> i64 {
+  let n = gl[G_OUT]
+  if FLUSH_AT <= n {
+    flush()
+  }
+  let m = gl[G_OUT]
+  if 0 <= m && m < OUTMAX {
+    outb[m] = u8(c & 255)
+    gl[G_OUT] = m + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn put_lit(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(dch(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn put_input(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(inb(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn put_num(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  var x = v
+  if x < 0 {
+    put(45)
+    if x == 0 - 9223372036854775807 - 1 {
+      put_lit("MINMAG.off", "MINMAG.len")
+      return 0
+    }
+    x = 0 - x
+  }
+  if x == 0 {
+    put(48)
+    return 0
+  }
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# the decimal of an unsigned 64 bit value x (x < 0 as an i64 stands for x + 2^64)
+fn put_u64(x: i64) -> i64 {
+  if 0 <= x {
+    return put_num(x)
+  }
+  let a = (x >> 1) & 9223372036854775807
+  put_num(a / 5)
+  put(48 + (2 * (a % 5) + (x & 1)) % 10)
+  return 0
+}
+
+fn hex_nib(v: i64, k: i64) -> i64 {
+  if 0 <= k && k < 16 {
+    return (v >> (k * 4)) & 15
+  }
+  return 0
+}
+
+fn hex_char(d: i64) -> i64 {
+  if d < 10 {
+    return 48 + d
+  }
+  return 87 + d
+}
+
+fn put_hex(v: i64) -> i64 {
+  if v == 0 {
+    put(48)
+    return 0
+  }
+  var k = 15
+  var started = 0
+  while 0 <= k {
+    let d = hex_nib(v, k)
+    if d != 0 || started == 1 {
+      put(hex_char(d))
+      started = 1
+    }
+    k = k - 1
+  }
+  return 0
+}
+
+fn put_ty(t: i64) -> i64 {
+  if 0 <= t && t < 16 {
+    let at = tyoff[t & 15]
+    let n = tylen[t & 15]
+    var i = 0
+    while i < n {
+      put(dch("TYS.off" + at + i))
+      i = i + 1
+    }
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn put_op(o: i64) -> i64 {
+  if 0 <= o && o < 128 {
+    let at = opoff[o & 127]
+    let n = oplen[o & 127]
+    var i = 0
+    while i < n {
+      put(dch("OPS.off" + at + i))
+      i = i + 1
+    }
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn print_operand(at: i64) -> i64 {
+  if 0 <= at && at < NOPS {
+    let kind = ops[at].kind
+    if kind == K_REF {
+      put(37)
+      put_num(ops[at].val)
+    } else if kind == K_NUM {
+      put_input(ops[at].off, ops[at].len)
+    } else if kind == K_NULL {
+      put_lit("L_NULL.off", "L_NULL.len")
+    } else {
+      fail(3)
+    }
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn print_inst(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+  let op = insts[ii].op
+  let ty = insts[ii].ty
+  put(32)
+  put(32)
+  if ty >= 0 {
+    put(37)
+    put_num(insts[ii].id)
+    put(58)
+    put_ty(ty)
+    put(32)
+    put(61)
+    put(32)
+  }
+  put_op(op)
+  if op == O_LOAD || op == O_STORE {
+    put(46)
+    if op == O_LOAD && insts[ii].mem_signed == 1 {
+      put(115)
+    }
+    put_ty(insts[ii].mem_ty)
+  }
+  if insts[ii].tbaa != 0 {
+    put_lit("L_BANGT.off", "L_BANGT.len")
+    put_num(insts[ii].tbaa)
+  }
+  if op == O_CALL {
+    put(32)
+    put(64)
+    put_input(insts[ii].callee_off, insts[ii].callee_len)
+  }
+  if is_imm_op(op) == 1 {
+    put(32)
+    put(35)
+    put_num(insts[ii].imm)
+  }
+  let ob = insts[ii].op_begin
+  let nops = insts[ii].nops
+  var k = 0
+  while k < nops {
+    if k == 0 {
+      put(32)
+    } else {
+      put_lit("L_COMMA.off", "L_COMMA.len")
+    }
+    let at = ob + k
+    if op == O_PHI {
+      if 0 <= at && at < NOPS {
+        put(91)
+        put(98)
+        put_num(ops[at].pred)
+        put(58)
+        put(32)
+      } else {
+        fail(4)
+      }
+    }
+    print_operand(at)
+    if op == O_PHI {
+      put(93)
+    }
+    k = k + 1
+  }
+  if op == O_VOP || op == O_VMEM {
+    put(32)
+    put(91)
+    put_hex(insts[ii].heximm)
+    put(93)
+  }
+  if op == O_BR {
+    put(32)
+    put(98)
+    put_num(insts[ii].target0)
+  }
+  if op == O_CONDBR {
+    put_lit("L_CBR1.off", "L_CBR1.len")
+    put_num(insts[ii].target0)
+    put_lit("L_CBR2.off", "L_CBR2.len")
+    put_num(insts[ii].target1)
+  }
+  if op == O_SWITCH {
+    put_lit("L_DEFAULT.off", "L_DEFAULT.len")
+    put_num(insts[ii].sw_default)
+    let cb = insts[ii].sw_begin
+    let nc = insts[ii].ncase
+    var j = 0
+    while j < nc {
+      let ci = cb + j
+      if 0 <= ci && ci < NCASE {
+        put_lit("L_CASE_SEP.off", "L_CASE_SEP.len")
+        put_u64(cases[ci].lo)
+        if cases[ci].hi != cases[ci].lo {
+          put_lit("L_RANGE.off", "L_RANGE.len")
+          put_u64(cases[ci].hi)
+        }
+        put_lit("L_CASE_SUFF.off", "L_CASE_SUFF.len")
+        put_num(cases[ci].succ)
+      } else {
+        fail(4)
+      }
+      j = j + 1
+    }
+  }
+  put(10)
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn print_block(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+  put(98)
+  put_num(blks[bi].id)
+  put(58)
+  let np = blks[bi].npreds
+  if 0 < np {
+    put_lit("L_PREDS.off", "L_PREDS.len")
+    let pb = blks[bi].pred_begin
+    var k = 0
+    while k < np {
+      let pi = pb + k
+      if 0 <= pi && pi < NPRED {
+        put(32)
+        put(98)
+        put_num(preds[pi])
+      } else {
+        fail(4)
+      }
+      k = k + 1
+    }
+  }
+  put(10)
+  let ib = blks[bi].inst_begin
+  let ni = blks[bi].ninsts
+  var j = 0
+  while j < ni {
+    print_inst(ib + j)
+    j = j + 1
+  }
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn print_fn(fi: i64) -> i64 {
+  if 0 <= fi && fi < NFUNC {
+  put_lit("L_FUNC.off", "L_FUNC.len")
+  put_input(fns[fi].name_off, fns[fi].name_len)
+  put(40)
+  let np = fns[fi].nparams
+  let pb = fns[fi].param_begin
+  var k = 0
+  while k < np {
+    if k != 0 {
+      put_lit("L_COMMA.off", "L_COMMA.len")
+    }
+    let pi = pb + k
+    if 0 <= pi && pi < NPARAM {
+      put_ty(params[pi])
+    } else {
+      fail(4)
+    }
+    k = k + 1
+  }
+  put(41)
+  put_lit("L_RETTYPE.off", "L_RETTYPE.len")
+  put_ty(fns[fi].ret_ty)
+  put(32)
+  put(123)
+  put(10)
+  let bb = fns[fi].block_begin
+  let nb = fns[fi].nblocks
+  var b = 0
+  while b < nb {
+    print_block(bb + b)
+    b = b + 1
+  }
+  put(125)
+  put(10)
+  put(10)
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn read_input() -> i64 {
+  gl[G_N] = 0
+  var more = 1
+  while more == 1 {
+    let n = gl[G_N]
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got < 0 {
+        fail(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_N] = n + got
+      }
+    } else {
+      fail(4)
+    }
+  }
+  return 0
+}
+
+# ---- the pass: src/ir/simplify.cpp simplify_cfg (see the header for what is ported)
+#
+# While the pass runs, a block is named by its global index in blks (the text id is only used to resolve the
+# references).  The terminator of a block gives its successors: Br (target0), CondBr (target0, target1).  The
+# predecessors of a block are its preds list in the same order as FTLC's Block::preds.  Phi operands carry the
+# predecessor as a block index.  Finally the live blocks are renumbered 0..m-1 and the references are rewritten.
+
+# the block index of the text id id of the function being resolved
+fn blk_of_id(id: i64) -> i64 {
+  if 0 <= id && id < NBLK {
+    let v = bmap[id & 32767]
+    if v != 0 {
+      return v - 1
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# the instruction index of the terminator of block bi
+fn term_ix(bi: i64) -> i64 {
+  let n = blks[bi & 32767].ninsts
+  if 0 < n {
+    return blks[bi & 32767].inst_begin + n - 1
+  }
+  fail(3)
+  return 0
+}
+
+# the number of successors of block bi
+fn nsucc(bi: i64) -> i64 {
+  let t = term_ix(bi) & 131071
+  let op = insts[t].op
+  if op == O_BR {
+    if 0 <= insts[t].target0 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_CONDBR {
+    return 2
+  }
+  if op == O_SWITCH {
+    return 1
+  }
+  if op == O_RET || op == O_UNREACHABLE {
+    return 0
+  }
+  fail(3)
+  return 0
+}
+
+# the k-th successor of block bi (k is 0 or 1)
+fn succ_of(bi: i64, k: i64) -> i64 {
+  let t = term_ix(bi) & 131071
+  if insts[t].op == O_CONDBR && k == 1 {
+    return insts[t].target1
+  }
+  return insts[t].target0
+}
+
+fn pred_get(bi: i64, k: i64) -> i64 {
+  return preds[(blks[bi & 32767].pred_begin + k) & 131071]
+}
+
+fn pred_set(bi: i64, k: i64, v: i64) -> i64 {
+  preds[(blks[bi & 32767].pred_begin + k) & 131071] = v
+  return 0
+}
+
+# append p to the predecessors of bi (the list is copied to the end of the arena)
+fn pred_push(bi: i64, p: i64) -> i64 {
+  let n = blks[bi & 32767].npreds
+  let pb = blks[bi & 32767].pred_begin
+  let nb0 = gl[G_NPRED]
+  if NPRED < nb0 + n + 1 {
+    fail(4)
+  }
+  var k = 0
+  while k < n {
+    preds[(nb0 + k) & 131071] = preds[(pb + k) & 131071]
+    k = k + 1
+  }
+  preds[(nb0 + n) & 131071] = p
+  blks[bi & 32767].pred_begin = nb0
+  blks[bi & 32767].npreds = n + 1
+  gl[G_NPRED] = nb0 + n + 1
+  return 0
+}
+
+# every predecessor entry of bi that is from becomes to
+fn pred_replace(bi: i64, from: i64, to: i64) -> i64 {
+  let n = blks[bi & 32767].npreds
+  var k = 0
+  while k < n {
+    if pred_get(bi, k) == from {
+      pred_set(bi, k, to)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the operand k of the phi ii is removed (the phi's operands move down)
+fn phi_erase(ii: i64, k: i64) -> i64 {
+  let ob = insts[ii & 131071].op_begin
+  let n = insts[ii & 131071].nops
+  if k < 0 || n <= k {
+    fail(3)
+  }
+  var j = k
+  while j + 1 < n {
+    let a = (ob + j) & 262143
+    let b = (ob + j + 1) & 262143
+    ops[a].kind = ops[b].kind
+    ops[a].val = ops[b].val
+    ops[a].off = ops[b].off
+    ops[a].len = ops[b].len
+    ops[a].pred = ops[b].pred
+    j = j + 1
+  }
+  insts[ii & 131071].nops = n - 1
+  return 0
+}
+
+# remove_pred: the first entry pr of the predecessors of bi is removed, and the phi operand at its index
+fn pred_remove(bi: i64, pr: i64) -> i64 {
+  let n = blks[bi & 32767].npreds
+  var k = 0
+  var found = 0 - 1
+  while k < n {
+    if found < 0 && pred_get(bi, k) == pr {
+      found = k
+    }
+    k = k + 1
+  }
+  if found < 0 {
+    return 0
+  }
+  var j = found
+  while j + 1 < n {
+    pred_set(bi, j, pred_get(bi, j + 1))
+    j = j + 1
+  }
+  blks[bi & 32767].npreds = n - 1
+  let ib = blks[bi & 32767].inst_begin
+  let ni = blks[bi & 32767].ninsts
+  var seen_other = 0
+  var q = 0
+  while q < ni {
+    let ii = (ib + q) & 131071
+    if insts[ii].op == O_PHI {
+      if seen_other == 1 {
+        fail(3)
+      }
+      phi_erase(ii, found)
+    } else {
+      seen_other = 1
+    }
+    q = q + 1
+  }
+  return 0
+}
+
+# the successors of the terminator of p that are e become s
+fn repl_targets(p: i64, e: i64, s: i64) -> i64 {
+  let t = term_ix(p) & 131071
+  let op = insts[t].op
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH {
+    if insts[t].target0 == e {
+      insts[t].target0 = s
+    }
+  }
+  if op == O_CONDBR {
+    if insts[t].target1 == e {
+      insts[t].target1 = s
+    }
+  }
+  return 0
+}
+
+# 1 when block x returns a number (only a Ret with a number operand)
+fn ret_num_block(x: i64) -> i64 {
+  let t = term_ix(x) & 131071
+  if insts[t].op == O_RET && insts[t].nops == 1 && ops[insts[t].op_begin & 262143].kind == K_NUM {
+    return 1
+  }
+  return 0
+}
+
+# the value of a number token (an integer): 1 when it has a nonzero digit
+fn nonzero_num(off: i64, n: i64) -> i64 {
+  var i = 0
+  var v = 0
+  while i < n {
+    let c = inb(off + i)
+    if 49 <= c && c <= 57 {
+      v = 1
+    } else if c != 48 && c != 45 {
+      fail(3)
+    }
+    i = i + 1
+  }
+  return v
+}
+
+# the index of the first predecessor entry p of bi, or -1
+fn pred_index(bi: i64, p: i64) -> i64 {
+  let n = blks[bi & 32767].npreds
+  var k = 0
+  while k < n {
+    if pred_get(bi, k) == p {
+      return k
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+# same_value on two operands: the same value id, or the same number text (a Const prints as its number), or null
+fn same_op(a: i64, c: i64) -> i64 {
+  let ka = ops[a & 262143].kind
+  let kc = ops[c & 262143].kind
+  if ka != kc {
+    return 0
+  }
+  if ka == K_REF {
+    if ops[a & 262143].val == ops[c & 262143].val {
+      return 1
+    }
+    return 0
+  }
+  if ka == K_NULL {
+    return 1
+  }
+  let la = ops[a & 262143].len
+  if la != ops[c & 262143].len {
+    return 0
+  }
+  var i = 0
+  while i < la {
+    if inb(ops[a & 262143].off + i) != inb(ops[c & 262143].off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# phis_agree: the phis of s have the same operand for the predecessors p and q
+fn phis_agree(s: i64, p: i64, q: i64) -> i64 {
+  let kp = pred_index(s, p)
+  let kq = pred_index(s, q)
+  if kp < 0 || kq < 0 {
+    return 0
+  }
+  let ib = blks[s & 32767].inst_begin
+  let ni = blks[s & 32767].ninsts
+  var j = 0
+  var seen_other = 0
+  while j < ni {
+    let ii = (ib + j) & 131071
+    if insts[ii].op == O_PHI {
+      if seen_other == 1 {
+        fail(3)
+      }
+      if insts[ii].nops <= kp || insts[ii].nops <= kq {
+        fail(3)
+      }
+      let ob = insts[ii].op_begin
+      if same_op((ob + kp) & 262143, (ob + kq) & 262143) == 0 {
+        return 0
+      }
+    } else {
+      seen_other = 1
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+# same_successor (src/ir/switch.cpp): the blocks x and d reach the same successor with the same values
+fn same_succ(b: i64, x: i64, d: i64) -> i64 {
+  if x == d {
+    return 1
+  }
+  var sx = 0 - 1
+  if blks[x & 32767].ninsts == 1 && insts[term_ix(x) & 131071].op == O_BR {
+    sx = insts[term_ix(x) & 131071].target0
+  }
+  var sd = 0 - 1
+  if blks[d & 32767].ninsts == 1 && insts[term_ix(d) & 131071].op == O_BR {
+    sd = insts[term_ix(d) & 131071].target0
+  }
+  if 0 <= sx && sx == d && d != b {
+    return phis_agree(d, x, b)
+  }
+  if 0 <= sd && sd == x && x != b {
+    return phis_agree(x, d, b)
+  }
+  if 0 <= sx && sx == sd && sx != x && sx != d {
+    return phis_agree(sx, x, d)
+  }
+  if blks[x & 32767].ninsts != 1 || blks[d & 32767].ninsts != 1 {
+    return 0
+  }
+  let a = term_ix(x) & 131071
+  let c = term_ix(d) & 131071
+  if insts[a].op != O_RET || insts[c].op != O_RET || insts[a].nops != insts[c].nops {
+    return 0
+  }
+  var j = 0
+  while j < insts[a].nops {
+    if same_op((insts[a].op_begin + j) & 262143, (insts[c].op_begin + j) & 262143) == 0 {
+      return 0
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+# fold_constant_branches: a CondBr on a number becomes a Br; the other CondBr shapes that the pass would change are
+# not ported (exit 3)
+fn fold_fn(bb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 {
+      let t = term_ix(bi) & 131071
+      let op = insts[t].op
+      if op == O_SWITCH {
+        if insts[t].ncase != 0 || insts[t].nops != 1 {
+          fail(3)
+        }
+        if ops[insts[t].op_begin & 262143].kind == K_NUM {
+          insts[t].op = O_BR
+          insts[t].nops = 0
+          gl[G_CHG] = 1
+        }
+      }
+      if op == O_CONDBR {
+        if insts[t].nops != 1 {
+          fail(3)
+        }
+        let cond = insts[t].op_begin & 262143
+        let ck = ops[cond].kind
+        let t0 = insts[t].target0
+        let t1 = insts[t].target1
+        if ck == K_NUM {
+          let v = nonzero_num(ops[cond].off, ops[cond].len)
+          var keep = t1
+          var other = t0
+          if v == 1 {
+            keep = t0
+            other = t1
+          }
+          pred_remove(other, bi)
+          insts[t].op = O_BR
+          insts[t].target0 = keep
+          insts[t].nops = 0
+          gl[G_CHG] = 1
+        } else if ck == K_REF {
+          var pre = 0
+          if blks[t0 & 32767].ninsts == 1 || blks[t1 & 32767].ninsts == 1 || t0 == t1 {
+            pre = 1
+          }
+          var folded = 0
+          if pre == 1 && same_succ(bi, t0, t1) == 1 {
+            var x = 0
+            if blks[t0 & 32767].ninsts == 1 && nsucc(t0) == 1 && succ_of(t0, 0) == t1 {
+              x = 1
+            }
+            var keep = t0
+            var other = t1
+            if x == 1 {
+              keep = t1
+              other = t0
+            }
+            pred_remove(other, bi)
+            insts[t].op = O_BR
+            insts[t].target0 = keep
+            insts[t].nops = 0
+            gl[G_CHG] = 1
+            folded = 1
+          }
+          if folded == 0 && ret_num_block(t0) == 1 && ret_num_block(t1) == 1 {
+            fail(3)
+          }
+        } else {
+          fail(3)
+        }
+      }
+      if op != O_BR && op != O_CONDBR && op != O_SWITCH && op != O_RET && op != O_UNREACHABLE {
+        fail(3)
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# remove_unreachable: the blocks not reached from the entry are removed; their edges leave the reached successors
+# 1 when a block was removed
+fn remove_unreach(bb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    bseen[(bb + k) & 32767] = 0
+    k = k + 1
+  }
+  bseen[bb & 32767] = 1
+  bstack[0] = bb
+  var sp = 1
+  while 0 < sp {
+    sp = sp - 1
+    let p = bstack[sp & 32767]
+    let n = nsucc(p)
+    var j = 0
+    while j < n {
+      let s = succ_of(p, j)
+      if bseen[s & 32767] == 0 {
+        bseen[s & 32767] = 1
+        bstack[sp & 32767] = s
+        sp = sp + 1
+      }
+      j = j + 1
+    }
+  }
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 && bseen[bi & 32767] == 0 {
+      let n = nsucc(bi)
+      var j = 0
+      while j < n {
+        let s = succ_of(bi, j)
+        if bseen[s & 32767] == 1 {
+          pred_remove(s, bi)
+        }
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  var removed = 0
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 && bseen[bi & 32767] == 0 {
+      blive[bi & 32767] = 0
+      removed = 1
+    }
+    k = k + 1
+  }
+  return removed
+}
+
+fn copy_inst(src: i64, dst: i64) -> i64 {
+  let s = src & 131071
+  let d = dst & 131071
+  insts[d].id = insts[s].id
+  insts[d].ty = insts[s].ty
+  insts[d].op = insts[s].op
+  insts[d].mem_ty = insts[s].mem_ty
+  insts[d].mem_signed = insts[s].mem_signed
+  insts[d].tbaa = insts[s].tbaa
+  insts[d].imm = insts[s].imm
+  insts[d].has_imm = insts[s].has_imm
+  insts[d].heximm = insts[s].heximm
+  insts[d].has_hex = insts[s].has_hex
+  insts[d].callee_off = insts[s].callee_off
+  insts[d].callee_len = insts[s].callee_len
+  insts[d].op_begin = insts[s].op_begin
+  insts[d].nops = insts[s].nops
+  insts[d].target0 = insts[s].target0
+  insts[d].target1 = insts[s].target1
+  insts[d].sw_default = insts[s].sw_default
+  insts[d].sw_begin = insts[s].sw_begin
+  insts[d].ncase = insts[s].ncase
+  return 0
+}
+
+# the merge of block s into block b (b ends with the Br to s, and s has the single predecessor b): the phis of s are
+# removed (their operand is recorded), and the instructions of s follow those of b
+fn do_merge(b: i64, s: i64) -> i64 {
+  let is0 = blks[s & 32767].inst_begin
+  let ns = blks[s & 32767].ninsts
+  var j = 0
+  while j < ns {
+    let si = (is0 + j) & 131071
+    if insts[si].op == O_PHI {
+      if insts[si].nops < 1 {
+        fail(3)
+      }
+      let id = insts[si].id
+      if id < 0 || NID <= id {
+        fail(3)
+      }
+      let q = gl[G_NMRG]
+      if MRG_MAX <= q {
+        fail(4)
+      }
+      let o = insts[si].op_begin & 262143
+      mrg[q & 131071].id = id
+      mrg[q & 131071].kind = ops[o].kind
+      mrg[q & 131071].val = ops[o].val
+      mrg[q & 131071].off = ops[o].off
+      mrg[q & 131071].len = ops[o].len
+      gl[G_NMRG] = q + 1
+      deadid[id & 131071] = 1
+      deadinst[si] = 1
+    }
+    j = j + 1
+  }
+  var live_s = 0
+  j = 0
+  while j < ns {
+    if deadinst[(is0 + j) & 131071] == 0 {
+      live_s = live_s + 1
+    }
+    j = j + 1
+  }
+  let bb0 = blks[b & 32767].inst_begin
+  let nbins = blks[b & 32767].ninsts
+  let newb = gl[G_NINST]
+  let total = nbins - 1 + live_s
+  if NINST < newb + total {
+    fail(4)
+  }
+  var w = 0
+  j = 0
+  while j < nbins - 1 {
+    copy_inst((bb0 + j) & 131071, (newb + w) & 131071)
+    w = w + 1
+    j = j + 1
+  }
+  j = 0
+  while j < ns {
+    let si = (is0 + j) & 131071
+    if deadinst[si] == 0 {
+      copy_inst(si, (newb + w) & 131071)
+      w = w + 1
+    }
+    j = j + 1
+  }
+  blks[b & 32767].inst_begin = newb
+  blks[b & 32767].ninsts = total
+  gl[G_NINST] = newb + total
+  let n = nsucc(b)
+  var q2 = 0
+  while q2 < n {
+    pred_replace(succ_of(b, q2), s, b)
+    q2 = q2 + 1
+  }
+  blks[s & 32767].npreds = 0
+  blks[s & 32767].ninsts = 0
+  blive[s & 32767] = 0
+  gl[G_CHG] = 1
+  return 0
+}
+
+# the merges of block b with its only successor s while s has the single predecessor b (not the entry block)
+fn merge_fn(bb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let b0 = bb + k
+    if blive[b0 & 32767] == 1 {
+      var b = b0
+      var go = 1
+      while go == 1 {
+        go = 0
+        if nsucc(b) == 1 {
+          let t = term_ix(b) & 131071
+          if insts[t].op != O_BR && insts[t].op != O_SWITCH {
+            fail(3)
+          }
+          let s = insts[t].target0
+          if s != b && blks[s & 32767].npreds == 1 && s != bb {
+            do_merge(b, s)
+            go = 1
+          }
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the index of the removed phi with this id, or -1
+fn mrg_find(id: i64) -> i64 {
+  var q = 0
+  let n = gl[G_NMRG]
+  while q < n {
+    if mrg[q & 131071].id == id {
+      return q
+    }
+    q = q + 1
+  }
+  return 0 - 1
+}
+
+# the uses of a removed phi become the value it was replaced by (a chain of removed phis is followed)
+fn resolve_phis(bb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 {
+      let ib = blks[bi & 32767].inst_begin
+      let ni = blks[bi & 32767].ninsts
+      var q = 0
+      while q < ni {
+        let ii = (ib + q) & 131071
+        let ob = insts[ii].op_begin
+        let no = insts[ii].nops
+        var j = 0
+        while j < no {
+          let o = (ob + j) & 262143
+          var more = 1
+          var steps = 0
+          while more == 1 {
+            more = 0
+            if ops[o].kind == K_REF {
+              let id = ops[o].val
+              if 0 <= id && id < NID && steps < MRG_MAX {
+                if deadid[id & 131071] == 1 {
+                  let m = mrg_find(id)
+                  if 0 <= m {
+                    ops[o].kind = mrg[m & 131071].kind
+                    ops[o].val = mrg[m & 131071].val
+                    ops[o].off = mrg[m & 131071].off
+                    ops[o].len = mrg[m & 131071].len
+                    steps = steps + 1
+                    more = 1
+                  }
+                }
+              }
+            }
+          }
+          j = j + 1
+        }
+        q = q + 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the bypass of an empty block e (one Br to s) that is not the entry: its predecessors go to s
+fn bypass_fn(bb: i64, nb: i64) -> i64 {
+  var k = 1
+  while k < nb {
+    let e = bb + k
+    if blive[e & 32767] == 1 && blks[e & 32767].ninsts == 1 {
+      let t = term_ix(e) & 131071
+      if insts[t].op == O_BR {
+        let s = insts[t].target0
+        if 0 <= s && s != e {
+          var first_phi = 0
+          if 0 < blks[s & 32767].ninsts && insts[blks[s & 32767].inst_begin & 131071].op == O_PHI {
+            first_phi = 1
+          }
+          var sw_pred = 0
+          let n = blks[e & 32767].npreds
+          var q0 = 0
+          while q0 < n {
+            let pt = term_ix(pred_get(e, q0)) & 131071
+            if insts[pt].op == O_SWITCH && insts[pt].target0 == s {
+              sw_pred = 1
+            }
+            q0 = q0 + 1
+          }
+          if first_phi == 0 && sw_pred == 0 {
+            var q = 0
+            while q < n {
+              let p = pred_get(e, q)
+              repl_targets(p, e, s)
+              pred_push(s, p)
+              q = q + 1
+            }
+            pred_remove(s, e)
+            blks[e & 32767].npreds = 0
+            insts[t].target0 = 0 - 1
+            gl[G_CHG] = 1
+          }
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the new number of the live block bi (or -1)
+fn rank_of(g: i64) -> i64 {
+  if 0 <= g && g < NBLK {
+    let r = brank[g & 32767]
+    if 0 <= r {
+      return r
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# the blocks are renumbered in order, the references are rewritten to the new numbers, and the removed blocks are
+# dropped from the block list of the function
+fn finish_fn(fi: i64, bb: i64, nb: i64) -> i64 {
+  var m = 0
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 {
+      brank[bi & 32767] = m
+      m = m + 1
+    } else {
+      brank[bi & 32767] = 0 - 1
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 {
+      let np = blks[bi & 32767].npreds
+      var j = 0
+      while j < np {
+        pred_set(bi, j, rank_of(pred_get(bi, j)))
+        j = j + 1
+      }
+      let ib = blks[bi & 32767].inst_begin
+      let ni = blks[bi & 32767].ninsts
+      var q = 0
+      while q < ni {
+        let ii = (ib + q) & 131071
+        let op = insts[ii].op
+        if op == O_BR || op == O_CONDBR || op == O_SWITCH {
+          insts[ii].target0 = rank_of(insts[ii].target0)
+        }
+        if op == O_SWITCH {
+          insts[ii].sw_default = insts[ii].target0
+        }
+        if op == O_CONDBR {
+          insts[ii].target1 = rank_of(insts[ii].target1)
+        }
+        if op == O_PHI {
+          # operand k of a phi is the value from preds[k] (the printed tag is that predecessor's number)
+          let ob = insts[ii].op_begin
+          let no = insts[ii].nops
+          if no != np {
+            fail(3)
+          }
+          var o = 0
+          while o < no {
+            let oi = (ob + o) & 262143
+            ops[oi].pred = pred_get(bi, o)
+            o = o + 1
+          }
+        }
+        q = q + 1
+      }
+    }
+    k = k + 1
+  }
+  var w = 0
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    if blive[bi & 32767] == 1 {
+      let dst = (bb + w) & 32767
+      blks[dst].pred_begin = blks[bi & 32767].pred_begin
+      blks[dst].npreds = blks[bi & 32767].npreds
+      blks[dst].inst_begin = blks[bi & 32767].inst_begin
+      blks[dst].ninsts = blks[bi & 32767].ninsts
+      blks[dst].id = w
+      w = w + 1
+    }
+    k = k + 1
+  }
+  fns[fi & 4095].nblocks = w
+  var q = 0
+  while q < gl[G_NMRG] {
+    deadid[mrg[q & 131071].id & 131071] = 0
+    q = q + 1
+  }
+  gl[G_NMRG] = 0
+  return 0
+}
+
+# the text ids of the blocks of function fi become global indices (the targets and the predecessors too)
+fn resolve_ids(fi: i64) -> i64 {
+  let bb = fns[fi & 4095].block_begin
+  let nb = fns[fi & 4095].nblocks
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    let id = blks[bi & 32767].id
+    if id < 0 || NBLK <= id || bmap[id & 32767] != 0 {
+      fail(3)
+    }
+    bmap[id & 32767] = bi + 1
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    let np = blks[bi & 32767].npreds
+    var j = 0
+    while j < np {
+      pred_set(bi, j, blk_of_id(pred_get(bi, j)))
+      j = j + 1
+    }
+    let ib = blks[bi & 32767].inst_begin
+    let ni = blks[bi & 32767].ninsts
+    var q = 0
+    while q < ni {
+      let ii = (ib + q) & 131071
+      let op = insts[ii].op
+      if op == O_SWITCH {
+        if insts[ii].ncase != 0 {
+          fail(3)
+        }
+        insts[ii].target0 = blk_of_id(insts[ii].sw_default)
+      }
+      if op == O_BR || op == O_CONDBR {
+        insts[ii].target0 = blk_of_id(insts[ii].target0)
+      }
+      if op == O_CONDBR {
+        insts[ii].target1 = blk_of_id(insts[ii].target1)
+      }
+      if op == O_PHI {
+        let ob = insts[ii].op_begin
+        let no = insts[ii].nops
+        var o = 0
+        while o < no {
+          let oi = (ob + o) & 262143
+          ops[oi].pred = blk_of_id(ops[oi].pred)
+          o = o + 1
+        }
+      }
+      q = q + 1
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    bmap[blks[(bb + k) & 32767].id & 32767] = 0
+    k = k + 1
+  }
+  return 0
+}
+
+# the pass on function fi
+fn simplify_fn(fi: i64) -> i64 {
+  let bb = fns[fi & 4095].block_begin
+  let nb = fns[fi & 4095].nblocks
+  var k = 0
+  while k < nb {
+    blive[(bb + k) & 32767] = 1
+    k = k + 1
+  }
+  gl[G_CHG] = 0
+  fold_fn(bb, nb)
+  remove_unreach(bb, nb)
+  merge_fn(bb, nb)
+  resolve_phis(bb, nb)
+  bypass_fn(bb, nb)
+  remove_unreach(bb, nb)
+  finish_fn(fi, bb, nb)
+  return 0
+}
+
+entry fn main() -> i64 {
+  tables_init()
+  read_input()
+  gl[G_P] = 0
+  gl[G_OUT] = 0
+  parse_module()
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    resolve_ids(fi)
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < gl[G_NFUNC] {
+    simplify_fn(fi)
+    fi = fi + 1
+  }
+  var i = 0
+  while i < gl[G_NFUNC] {
+    print_fn(i)
+    i = i + 1
+  }
+  flush()
+  sys_exit(0)
+  return 0
+}
