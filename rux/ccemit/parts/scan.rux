@@ -686,6 +686,188 @@ fn cse_function(fi: i64, maxid: i64) -> i64 {
   return 0
 }
 
+fn fold_match_offset(off_id: i64, need_uses: i64) -> i64 {
+  if off_id < 0 || off_id >= NID {
+    return 0
+  }
+  let mi = vdefii[off_id & 262143]
+  if mi < 0 || ir::inst_get(mi, ir::IN_DEAD) != 0 {
+    return 0
+  }
+  if ir::inst_get(mi, ir::IN_OP) != O_MUL || ir::inst_get(mi, ir::IN_TY) != TY_I64
+      || ir::inst_get(mi, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  if need_uses == 1 && vstart[off_id & 262143] != 1 {
+    return 0
+  }
+  let ob = ir::inst_get(mi, ir::IN_OP_BEGIN)
+  var ext_id = 0 - 1
+  var scale = 0
+  var k = 0
+  while k < 2 {
+    let oi = ob + k
+    let kind = ir::op_get(oi, ir::OP_KIND)
+    if kind == K_REF {
+      if 0 <= ext_id {
+        return 0
+      }
+      ext_id = ir::op_get(oi, ir::OP_VAL)
+    } else if kind == K_NUM {
+      if 0 < scale {
+        return 0
+      }
+      let sv = parse_dec(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+      if sv != 1 && sv != 2 && sv != 4 && sv != 8 {
+        return 0
+      }
+      scale = sv
+    } else {
+      return 0
+    }
+    k = k + 1
+  }
+  if ext_id < 0 || scale == 0 || ext_id >= NID {
+    return 0
+  }
+  let ei = vdefii[ext_id & 262143]
+  if ei < 0 || ir::inst_get(ei, ir::IN_DEAD) != 0 {
+    return 0
+  }
+  if ir::inst_get(ei, ir::IN_OP) != O_SEXT || ir::inst_get(ei, ir::IN_TY) != TY_I64
+      || ir::inst_get(ei, ir::IN_NOPS) != 1 {
+    return 0
+  }
+  let eo = ir::inst_get(ei, ir::IN_OP_BEGIN)
+  if ir::op_get(eo, ir::OP_KIND) != K_REF {
+    return 0
+  }
+  let idx = ir::op_get(eo, ir::OP_VAL)
+  if idx < 0 || idx >= NID || vty[idx & 262143] != TY_I32 {
+    return 0
+  }
+  gs[GS_FOLD_IDX] = idx
+  gs[GS_FOLD_EXT] = ext_id
+  return scale
+}
+
+fn fold_match_addr(addr_id: i64, need_uses: i64) -> i64 {
+  if addr_id < 0 || addr_id >= NID {
+    return 0
+  }
+  let ai = vdefii[addr_id & 262143]
+  if ai < 0 || ir::inst_get(ai, ir::IN_DEAD) != 0 {
+    return 0
+  }
+  if ir::inst_get(ai, ir::IN_OP) != O_ADD || ir::inst_get(ai, ir::IN_TY) != TY_I64
+      || ir::inst_get(ai, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  let ob = ir::inst_get(ai, ir::IN_OP_BEGIN)
+  if ir::op_get(ob, ir::OP_KIND) != K_REF || ir::op_get(ob + 1, ir::OP_KIND) != K_REF {
+    return 0
+  }
+  let v0 = ir::op_get(ob, ir::OP_VAL)
+  let v1 = ir::op_get(ob + 1, ir::OP_VAL)
+  var base = 0 - 1
+  var off = 0 - 1
+  var scale = fold_match_offset(v1, need_uses)
+  if scale > 0 {
+    base = v0
+    off = v1
+  } else {
+    scale = fold_match_offset(v0, need_uses)
+    if scale > 0 {
+      base = v1
+      off = v0
+    }
+  }
+  if scale <= 0 {
+    return 0
+  }
+  gs[GS_FOLD_BASE] = base
+  gs[GS_FOLD_OFF] = off
+  gs[GS_FOLD_SCALE] = scale
+  return scale
+}
+
+fn count_uses_and_fold(fi: i64, maxid: i64) -> i64 {
+  var z = 0
+  while z <= maxid {
+    vuses[z & 262143] = u8(0)
+    vstart[z & 262143] = 0
+    vend[z & 262143] = 0
+    z = z + 1
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let op = ir::inst_get(ii, ir::IN_OP)
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let nops = ir::inst_get(ii, ir::IN_NOPS)
+        var k = 0
+        while k < nops {
+          let oi = ob + k
+          if ir::op_get(oi, ir::OP_KIND) == K_REF {
+            let v = ir::op_get(oi, ir::OP_VAL)
+            if 0 <= v && v <= maxid {
+              let vi = v & 262143
+              vstart[vi] = vstart[vi] + 1
+              var good = 0
+              if (op == O_LOAD || op == O_STORE) && k == 0
+                  && is_float_ty(ir::inst_get(ii, ir::IN_MEM_TY)) == 0 {
+                good = 1
+              }
+              if good == 0 {
+                vend[vi] = vend[vi] + 1
+              }
+            }
+          }
+          k = k + 1
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let op = ir::inst_get(ii, ir::IN_OP)
+        if (op == O_LOAD || op == O_STORE)
+            && is_float_ty(ir::inst_get(ii, ir::IN_MEM_TY)) == 0 {
+          let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+          if ir::op_get(ob, ir::OP_KIND) == K_REF {
+            let addr = ir::op_get(ob, ir::OP_VAL)
+            if 0 <= addr && addr <= maxid && i64(vuses[addr & 262143]) == 0 {
+              if vend[addr & 262143] == 0 && vstart[addr & 262143] >= 1 {
+                if fold_match_addr(addr, 1) > 0 {
+                  vuses[addr & 262143] = u8(1)
+                  vuses[gs[GS_FOLD_OFF] & 262143] = u8(1)
+                }
+              }
+            }
+          }
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
 fn prep_function(fi: i64) -> i64 {
   gs[GS_FI] = fi
   let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
@@ -766,6 +948,7 @@ fn prep_function(fi: i64) -> i64 {
   gs[GS_MAXID] = maxid
   if gs[GS_REGALLOC] == 1 {
     alloc_function(fi, maxid)
+    count_uses_and_fold(fi, maxid)
     if gs[GS_REGMASK] != 0 {
       cursor = cursor + 40
     }
