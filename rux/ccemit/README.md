@@ -3,7 +3,8 @@
 `ccemit` reads the IR text of `rux/irlib` (`ir::read_all`) on stdin and writes
 x86-64 AT&T assembly on stdout. It is a simple code generator of its own: every
 IR value lives in a stack slot, there is no register allocation, and calls use
-the System V integer ABI.
+the System V ABI for integer and floating-point values. Floating constants are
+read with `ccast/fnum` (exact decimal/binary conversion).
 
 ## Build and run
 
@@ -20,6 +21,11 @@ Exit status: `0` assembly written; `3` unsupported or malformed IR (nothing is
 written, because the module is validated before emission); `4` an arena is too
 small; `1` an output write failed.
 
+The input may be the plain IR text or the full format (`IRREF_FULL=1`) with
+`; global`, `; data`, `; reloc` and `; string` lines. The full-format lines are
+also read directly from the parsed input text, since globals and strings are
+addressable only through that metadata.
+
 `check.sh` builds the program, lowers every `tests/*.c` with `lower-ref`, emits,
 assembles with `as`, links with `ld`, `start.s` and the C library, runs the
 result, and compares its exit status and stdout with the program built by the
@@ -33,7 +39,10 @@ sh rux/ccemit/check.sh
 
 `start.s` calls `exit` instead of making the exit syscall, so the C library
 flushes buffered output before the process exits. Linking uses
-`-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`.
+`-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`. When `lower-ref` emits
+plain IR that mentions `GlobalAddr` or `StrAddr` but no declarations, `check.sh`
+retries with the full-format metadata lines from `irpass-ref --before`; the
+function text is still the one from `lower-ref`.
 
 ## What works
 
@@ -49,26 +58,43 @@ flushes buffered output before the process exits. Linking uses
   `SExt16`, `ZExt16`.
 - Local memory: `Alloca` (sizes allocated in the frame), `Load` and `Store` at
   byte, halfword, word and quadword widths, with signed and unsigned loads.
-- `Arg` and `Call` with up to six integer arguments, following the System V
-  register order `rdi, rsi, rdx, rcx, r8, r9`; integer results in `rax`.
+- `Arg` and `Call` follow the System V ABI: integer arguments use
+  `rdi, rsi, rdx, rcx, r8, r9`, floating-point arguments use `xmm0`..`xmm7`
+  independently, and further arguments are passed on the stack in 8-byte
+  slots. `%al` is set to the number of vector registers used for variadic
+  calls. Integer results are in `rax`, `f64` results in `xmm0`, and `f32`
+  results in the low bits of `xmm0` (widened to double in its slot).
   Direct calls to names not defined in the module are allowed too (for the C
-  library: `putchar`, `abs`, `exit`, ...); they are resolved by the linker.
-  For an internal call the argument count must match the definition.
-- `Copy` and `Select` (both are simple to handle and are accepted).
+  library: `putchar`, `abs`, `exit`, `printf`, ...); they are resolved by the
+  linker. For an internal call the argument count must match the definition.
+- Floating point: `FConst` and float-typed `Const`, `FAdd`, `FSub`, `FMul`,
+  `FDiv`, `FNeg`, `FSqrt`, comparisons `FEq`/`FNe`/`FLt`/`FLe`/`FGt`/`FGe`,
+  conversions `SIToF`, `UIToF`, `FToSI`, `FRound32`, `FExt`, `FTrunc`, and
+  `Load`/`Store` of `f32` and `f64`. `f32` IR values are carried as double
+  values rounded to binary32; conversion to the single format happens at
+  memory and ABI boundaries.
+- Globals and strings: `GlobalAddr` and `StrAddr` against the declarations of
+  the full format; referenced globals get `.data`/`.bss` sections with their
+  initializer bytes and `.quad` relocations, and referenced strings get
+  `.rodata` bytes with a terminating zero. Unreferenced declarations are not
+  emitted. Entries with TLS or lazy-guard flags are refused.
+- `MemCopy` (inline `rep movsb`), `Copy`, `Select`.
 - Stack frames are 16-byte aligned at calls; `%rbp` is the only preserved
   register used.
 
 ## What does not work (exits 3)
 
-- Floating point and vector types or operations (`FConst`, `FAdd`, `FRound`,
-  vector ops, `Splat`, `VConst`, `VOp`, `VMem`, ...).
-- Globals and strings: `GlobalAddr`, `StrAddr`, and modules with data sections.
-- `Phi`, `Syscall`, `MemCopy`, `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`,
-  `MulHU`, `Rotl`, `Bswap`, `Clz`, `Ctz`, `Popcnt`, and all other unlisted ops.
-- Calls with more than six arguments, variadic calls, and functions with more
-  than six parameters.
+- Vector types or operations (`v128`, `v256`, `v512`, `Splat`, `VConst`,
+  `VOp`, `VMem`, ...), and the remaining float operations (`FFma`, `FMin`,
+  `FMax`, `FRound`, `FAbs`, `FCopySign`).
+- Globals with `tls` or `lazy_guard`, and `GlobalAddr`/`StrAddr` when the input
+  does not declare the referenced global/string (plain IR without metadata is
+  refused, never guessed).
+- `Phi`, `Syscall`, `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`, `MulHU`,
+  `Rotl`, `Bswap`, `Clz`, `Ctz`, `Popcnt`, and all other unlisted ops.
 - `Alloca` with a non-positive size.
 - `Null` operands.
-- Function names that are not plain C-like identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+- Function names that are not plain C-like identifiers (`[A-Za-z_][A-Za-z0-9_]*`,
+  and generated static-local names such as `x.0` are accepted).
 - This is not an optimizing compiler: it does not allocate registers, fold
   constants, eliminate branches, or initialize `Alloca` memory.

@@ -66,7 +66,9 @@ build_prog() {
 
 build_prog pp "$ROOT/rux/pp/pp.rux" "$ROOT/rux/pp"
 build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib"
-build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib"
+build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux"
+build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast"
+build_prog pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux"
 
 START_OBJ="$BUILD/start.o"
 if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
@@ -92,6 +94,8 @@ srcdir=$(dirname "$FILE")
 sed '/^#/d' "$WORK/unit.i" > "$WORK/unit.raw.c" || fail $?
 sed -E 's/(^|[^A-Za-z0-9_])void[[:space:]]+exit([^A-Za-z0-9_])/\1int exit\2/g' \
   "$WORK/unit.raw.c" > "$WORK/unit.c" || fail $?
+sed -E '/^[[:space:]]*(extern[[:space:]]+)?(int|void|unsigned|long|char)[[:space:]]+printf[[:space:]]*\(.*\.\.\..*\)[[:space:]]*;/d' \
+  "$WORK/unit.c" > "$WORK/unit.nopf.c" || fail 2
 
 PRELUDE="$WORK/prelude.c"
 STUBS="$WORK/stubs"
@@ -109,7 +113,8 @@ do
     printf '%s\n' "$name" >> "$STUBS" || fail 2
   fi
 done
-cat "$PRELUDE" "$WORK/unit.c" > "$WORK/unit.stitched.c" || fail 2
+"$BUILD/pf" < "$WORK/unit.nopf.c" > "$WORK/unit.pf.c" || fail $?
+cat "$PRELUDE" "$WORK/unit.pf.c" > "$WORK/unit.stitched.c" || fail 2
 "$BUILD/lower" < "$WORK/unit.stitched.c" > "$WORK/unit.raw.ir" || fail $?
 awk -v stubs="$STUBS" '
   BEGIN {
@@ -123,7 +128,7 @@ awk -v stubs="$STUBS" '
     hdr = $0
     sub(/^func /, "", hdr)
     sub(/\(.*/, "", hdr)
-    if (hdr in names) skip = 1
+    if ((hdr in names) || hdr ~ /^__rux_pf_[0-9]+$/) skip = 1
   }
   skip == 1 {
     if (/^}$/) skip = 0
@@ -133,8 +138,11 @@ awk -v stubs="$STUBS" '
     print
     if ($0 == "}") print ""
   }
-' "$WORK/unit.raw.ir" > "$WORK/unit.ir" || fail 2
-"$BUILD/ccemit" < "$WORK/unit.ir" > "$WORK/unit.s" || fail $?
+' "$WORK/unit.raw.ir" > "$WORK/unit.ir0" || fail 2
+sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$WORK/unit.ir0" > "$WORK/unit.ir" || fail 2
+"$BUILD/meta" < "$WORK/unit.stitched.c" > "$WORK/unit.meta" || fail $?
+cat "$WORK/unit.meta" "$WORK/unit.ir" > "$WORK/unit.full.ir" || fail 2
+"$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
 as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?
 ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$START_OBJ" "$WORK/unit.o" -lc || fail $?
 exit 0
