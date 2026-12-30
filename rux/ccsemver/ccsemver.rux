@@ -1,0 +1,428 @@
+# rux/ccsemver/ccsemver.rux: the version parsing and comparison of FTLC (src/driver/semver.h) as a program.
+#
+#   ccsemver < CASES > OUT
+#
+# It reads one case per line on stdin and writes one line per case on stdout:
+#
+#   V<TAB>VERSION        writes "valid 1" when Semver::valid(VERSION), else "valid 0"
+#   C<TAB>A<TAB>B        writes "compare -1", "compare 0" or "compare 1": Semver::compare(A, B)
+#
+# In a C line A is the text up to the second tab and B the rest of the line (so B may contain a tab). A line that is
+# not one of these forms ends the program with status 2 (a syntax error); a line longer than LINEMAX bytes, or an
+# input longer than INMAX bytes, ends it with status 3 (not supported). The reference is ref/harness.cpp, which calls
+# FTLC's own semver.h on the same lines.
+#
+# The C++ string_view of semver.h is a (start, length) pair here, into the input arena: substr is an offset and a
+# length, and remove_prefix of next() is kept in a cursor (cu) of two slots per cursor, because a function returns one
+# value. The character sets and the order are the same as in semver.h: a '-' or '+' splits as there, numeric
+# identifiers compare by length and then by their digits, the others byte by byte (unsigned, as char_traits does).
+
+cap STDIO
+
+# the input, one case per line
+arena inp: u8 slot 0 len 1048576
+# the output, written at the end
+arena outb: u8 slot 1 len 4194304
+# the cursors of next(): cursor k has its start in cu[2k] and its length in cu[2k+1]
+arena cu: i64 slot 2 len 16
+# global state, see the G_ constants
+arena gl: i64 slot 3 len 8
+
+const INMAX = 1000000
+const OUTMAX = 4194304
+const LINEMAX = 1024
+const NCUR = 8
+
+const G_N = 0
+const G_OUT = 1
+const G_IDP = 2
+
+# the byte at offset i of the input, 256 when i is outside the input read so far
+fn ibyte(i: i64) -> i64 {
+  if 0 <= i && i < gl[G_N] && i < INMAX {
+    return i64(inp[i])
+  }
+  return 256
+}
+
+fn cu_p(k: i64) -> i64 {
+  if 0 <= k && k < NCUR {
+    return cu[2 * k]
+  }
+  return 0
+}
+
+fn cu_n(k: i64) -> i64 {
+  if 0 <= k && k < NCUR {
+    return cu[2 * k + 1]
+  }
+  return 0
+}
+
+fn cu_set(k: i64, p: i64, n: i64) -> i64 {
+  if 0 <= k && k < NCUR {
+    cu[2 * k] = p
+    cu[2 * k + 1] = n
+  }
+  return 0
+}
+
+# the offset, from p, of the first byte c in the n bytes at p, or n when there is none (string_view::find, min'd with the
+# size, as semver.h does)
+fn find_or_end(p: i64, n: i64, c: i64) -> i64 {
+  var i = 0
+  while i < n && i < 1025 @bound(1025) {
+    if ibyte(p + i) == c {
+      return i
+    }
+    i += 1
+  }
+  return n
+}
+
+# next(s) of semver.h on cursor k: the identifier up to the first '.' (or the rest) is returned as its length, its
+# start is left in G_IDP, and the cursor moves past it
+fn nxt(k: i64) -> i64 {
+  let p = cu_p(k)
+  let n = cu_n(k)
+  let e = find_or_end(p, n, 46)
+  gl[G_IDP] = p
+  if e < n {
+    cu_set(k, p + e + 1, n - e - 1)
+  } else {
+    cu_set(k, p + n, 0)
+  }
+  return e
+}
+
+# numeric(s): every byte is a digit (true for the empty string too)
+fn numeric(p: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n && i < 1025 @bound(1025) {
+    let c = ibyte(p + i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# the bytes of an identifier are 0-9, a-z, A-Z and '-'
+fn id_chars(p: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n && i < 1025 @bound(1025) {
+    let c = ibyte(p + i)
+    var ok = 0
+    if (c >= 48 && c <= 57) || (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 45 {
+      ok = 1
+    }
+    if ok == 0 {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# identifiers(s, numbers, core) of semver.h: the dot separated identifiers of s, with 3 of them when core
+fn identifiers(p: i64, n: i64, numbers: i64, core: i64) -> i64 {
+  cu_set(0, p, n)
+  var count = 0
+  var more = 1
+  while more == 1 && count < 1026 @bound(1026) {
+    more = 0
+    if find_or_end(cu_p(0), cu_n(0), 46) < cu_n(0) {
+      more = 1
+    }
+    let len = nxt(0)
+    let ip = gl[G_IDP]
+    if len == 0 {
+      return 0
+    }
+    if id_chars(ip, len) == 0 {
+      return 0
+    }
+    let num = numeric(ip, len)
+    if numbers == 1 && num == 1 && len > 1 && ibyte(ip) == 48 {
+      return 0
+    }
+    if core == 1 && num == 0 {
+      return 0
+    }
+    count += 1
+  }
+  if core == 0 {
+    return 1
+  }
+  if count == 3 {
+    return 1
+  }
+  return 0
+}
+
+# valid(v) of semver.h
+fn valid(p: i64, n: i64) -> i64 {
+  if n > 40 {
+    return 0
+  }
+  let plus = find_or_end(p, n, 43)
+  let dash = find_or_end(p, plus, 45)
+  if identifiers(p, dash, 1, 1) == 0 {
+    return 0
+  }
+  if dash != plus {
+    if identifiers(p + dash + 1, plus - dash - 1, 1, 0) == 0 {
+      return 0
+    }
+  }
+  if plus != n {
+    if identifiers(p + plus + 1, n - plus - 1, 0, 0) == 0 {
+      return 0
+    }
+  }
+  return 1
+}
+
+# order(x, y) of semver.h: -1, 0 or 1
+fn order(xp: i64, xn: i64, yp: i64, yn: i64) -> i64 {
+  let nx = numeric(xp, xn)
+  let ny = numeric(yp, yn)
+  if nx != ny {
+    if nx == 1 {
+      return -1
+    }
+    return 1
+  }
+  if nx == 1 && xn != yn {
+    if xn < yn {
+      return -1
+    }
+    return 1
+  }
+  var i = 0
+  var lim = yn
+  if xn < yn {
+    lim = xn
+  }
+  while i < lim && i < 1025 @bound(1025) {
+    let a = ibyte(xp + i)
+    let b = ibyte(yp + i)
+    if a != b {
+      if a < b {
+        return -1
+      }
+      return 1
+    }
+    i += 1
+  }
+  if xn < yn {
+    return -1
+  }
+  if xn > yn {
+    return 1
+  }
+  return 0
+}
+
+# compare(a, b) of semver.h: the parts before '+', the core (up to '-') by its three identifiers, then the pre-release
+fn compare(ap: i64, an: i64, bp: i64, bn: i64) -> i64 {
+  let al = find_or_end(ap, an, 43)
+  let bl = find_or_end(bp, bn, 43)
+  let da = find_or_end(ap, al, 45)
+  let db = find_or_end(bp, bl, 45)
+  cu_set(1, ap, da)
+  cu_set(2, bp, db)
+  var i = 0
+  while i < 3 @bound(3) {
+    let xl = nxt(1)
+    let xp = gl[G_IDP]
+    let yl = nxt(2)
+    let yp = gl[G_IDP]
+    let c = order(xp, xl, yp, yl)
+    if c != 0 {
+      return c
+    }
+    i += 1
+  }
+  var ahas = 0
+  if da < al {
+    ahas = 1
+  }
+  var bhas = 0
+  if db < bl {
+    bhas = 1
+  }
+  if ahas != bhas {
+    if ahas == 1 {
+      return -1
+    }
+    return 1
+  }
+  if ahas == 1 {
+    cu_set(3, ap + da + 1, al - da - 1)
+  } else {
+    cu_set(3, ap, 0)
+  }
+  if bhas == 1 {
+    cu_set(4, bp + db + 1, bl - db - 1)
+  } else {
+    cu_set(4, bp, 0)
+  }
+  var rr = 0
+  while cu_n(3) > 0 && cu_n(4) > 0 && rr < 1025 @bound(1025) {
+    rr += 1
+    let xl = nxt(3)
+    let xp = gl[G_IDP]
+    let yl = nxt(4)
+    let yp = gl[G_IDP]
+    let c = order(xp, xl, yp, yl)
+    if c != 0 {
+      return c
+    }
+  }
+  var ea = 0
+  if cu_n(3) == 0 {
+    ea = 1
+  }
+  var eb = 0
+  if cu_n(4) == 0 {
+    eb = 1
+  }
+  if ea == eb {
+    return 0
+  }
+  if ea == 1 {
+    return -1
+  }
+  return 1
+}
+
+# the output
+fn put(c: i64) -> i64 {
+  let m = gl[G_OUT]
+  if 0 <= m && m < OUTMAX {
+    outb[m] = u8(c & 255)
+    gl[G_OUT] = m + 1
+  } else {
+    sys_exit(4)
+  }
+  return 0
+}
+
+fn put_valid(v: i64) -> i64 {
+  put(118)
+  put(97)
+  put(108)
+  put(105)
+  put(100)
+  put(32)
+  put(48 + v)
+  put(10)
+  return 0
+}
+
+fn put_compare(c: i64) -> i64 {
+  put(99)
+  put(111)
+  put(109)
+  put(112)
+  put(97)
+  put(114)
+  put(101)
+  put(32)
+  if c < 0 {
+    put(45)
+    put(49)
+  } else {
+    put(48 + c)
+  }
+  put(10)
+  return 0
+}
+
+# one line, from ls (inclusive) to le (exclusive), without its newline
+fn case_line(ls: i64, le: i64) -> i64 {
+  let len = le - ls
+  if len < 2 || ibyte(ls + 1) != 9 {
+    sys_exit(2)
+  }
+  let op = ibyte(ls)
+  if op == 86 {
+    put_valid(valid(ls + 2, len - 2))
+    return 0
+  }
+  if op == 67 {
+    let rest = len - 2
+    let alen = find_or_end(ls + 2, rest, 9)
+    if alen >= rest {
+      sys_exit(2)
+    }
+    put_compare(compare(ls + 2, alen, ls + 2 + alen + 1, rest - alen - 1))
+    return 0
+  }
+  sys_exit(2)
+  return 0
+}
+
+entry fn main() -> i64 {
+  gl[G_N] = 0
+  gl[G_OUT] = 0
+  var more = 1
+  var rd = 0
+  while more == 1 && rd < 64 @bound(64) {
+    rd += 1
+    let n = gl[G_N]
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got < 0 {
+        sys_exit(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_N] = n + got
+      }
+    } else {
+      sys_exit(3)
+    }
+  }
+  if more == 1 {
+    sys_exit(3)
+  }
+  var ls = 0
+  var lines = 0
+  while ls < gl[G_N] && lines < 1000000 @bound(1000000) {
+    lines += 1
+    var le = ls
+    var k = 0
+    while le < gl[G_N] && k < 1026 && ibyte(le) != 10 @bound(1026) {
+      le += 1
+      k += 1
+    }
+    if le < gl[G_N] && ibyte(le) != 10 {
+      sys_exit(3)
+    }
+    if le - ls > LINEMAX {
+      sys_exit(3)
+    }
+    case_line(ls, le)
+    ls = le + 1
+  }
+  var off = 0
+  let total = gl[G_OUT]
+  var rw = 0
+  while 0 <= off && off < total && total <= OUTMAX && rw < 1000000 @bound(1000000) {
+    rw += 1
+    let w = sys_write(1, outb, off, total - off)
+    if w <= 0 || total - off < w {
+      sys_exit(1)
+    }
+    off += w
+  }
+  if off < total {
+    sys_exit(1)
+  }
+  sys_exit(0)
+  return 0
+}
