@@ -1,43 +1,44 @@
-# hoist_loop_invariants in Rux (partial port)
+# hoist_loop_invariants in Rux
 
-`hoist_loop_invariants.rux` reads the IR text printed by FTLC (`--emit-ir`, or `rux/ccir-ref` style before/after
-text from `irpass-ref hoist_loop_invariants FILE.c --before`), runs a port of FTLC's `hoist_loop_invariants` on every
-function, and prints the module again. The reference is FTLC 0.4.28, `src/ir/licm.cpp` (521 lines), with helpers from
-`src/ir/cfg.cpp`, `util.h`, `alias.cpp`.
+`hoist_loop_invariants.rux` is FTLC 0.4.28's `hoist_loop_invariants` (`src/ir/licm.cpp`, the `calls_only = false`
+case) ported to Rux. It reads the full IR text that `IRREF_FULL=1 irpass-ref hoist_loop_invariants FILE.c --before`
+prints (the reader is `rux/ccfull/ccfull.rux`), runs the pass on every function, and prints the module in the plain
+format. The helpers it ports are from `alias.cpp` (classes, roots, arg-based offsets, the memory summary), `cfg.cpp`
+(RPO check, dominators, loop entries and bodies, `dedicated_preheader`, `runs_on_entry`) and `util.h`.
 
-## Ported
+## What is ported
 
-- Block order: the printed order must already be the reverse postorder from the entry (FTLC's `compute_rpo` would
-  reorder it otherwise); anything else exits 3.
-- Dominators (iterative, over that order), back edges, loop bodies, loop headers with one outside predecessor.
-- The walk of `hoist_all` over the body in position order, moving instructions to the preheader before its terminator.
-- `dedicated_preheader`: a new block `Br h` on the edge from a `CondBr` predecessor, retargeted terminator, header
-  predecessors and phi operands. Its placement before the header is done when the pass changed the function; if no
-  instruction moved, FTLC leaves the block unplaced at the end of the function, and that case exits 3.
-- The second walk and the `reassociate_for_licm` guard: any Add/Sub/Shl that FTLC's reassociation could rewrite
-  exits 3 (the test is wider than FTLC's).
+- The RPO check: the block order must be the reverse postorder of the DFS from the entry, every block reached, else
+  exit 3. Dominators are computed over that order (iterative).
+- Alias classes (`ctor_inst`, the rounds of `al_ctor`), the memory summary (`mw_add`, `clobbers_load`,
+  `reads_unwritten`), roots and arg-based offsets.
+- `dereferenceable_at`, `in_object`, `runs_on_entry`, `may_not_return`, the growth scan of a vector buffer.
+- The walk of `hoist_all` (loads, pure ops, divisions, readonly and pure calls, `reuse_guard_call`), the
+  `reassociate_for_licm` rewrites, `hoist_into_guard`.
+- Preheaders: `dedicated_preheader`, their placement before the header (`place_preheaders`), the renumbering of ids
+  and rpo, and the unplaced block at the end when nothing changed.
+- Switches (successors are the default and then the case targets, in printed order).
 
 ## Refused (exit 3)
 
-- Invariant `Load`, `Call`, division, and pure ops other than the integer set (FP, vector, `Select`, `Ovf`, ...).
-  FTLC hoists some loads (`dereferenceable_at`, `in_object`, dominance over exits) and not others (`clobbers_load`,
-  which needs the alias analysis in `alias.cpp`).
-- Any invariant candidate with a numeric operand. FTLC's constant instruction may sit in the loop body, which makes the
-  instruction variant; the text does not show where constants live.
-- Switch in a function that has a loop; blocks not reachable from the entry; a CondBr with equal targets.
+- A profiled function, an RPO mismatch, an unreachable block, a CondBr with equal targets.
+- `FFma` (its check depends on the target), `VMem`, `CallHi`, 256- and 512-bit vector types.
+- A rewrite that needs constant folding (`entry_const`): both operands of a new instruction are constants.
+
+## Assumption
+
+`needs_cpu_check` for `VOp` and `GOp` depends on the target ISA, which the text does not show. The port assumes the
+default target (no AVX2, so `vectors_free` is false) and treats them as checked: they hoist only where the function is
+entered. The corpus agrees with this.
 
 ## Status
 
-- Compiles and verifies: `ruxc` with no `--allow-unverified`.
-- `cmp.sh hoist_loop_invariants` (with `EXTRA` = `tests`): `same=0 diff=0 unsupported=53`. Every module of the corpus
-  contains `__ftl_flush_raw`, whose loop has an invariant load that the port refuses, so no module is processed.
-- `tests/l1.c`..`tests/l5.c` are the target programs. An experiment (not committed) that skipped the load refusal and
-  the constant refusal matched FTLC byte for byte on `l1.c`, which covers preheader creation and placement, the
-  runtime functions, and the walk order. It hoists `Shl`/`Mul` with constant operands, which FTLC does not (see above),
-  so it is not a valid port.
+- Verified by `ruxc` without `--allow-unverified`: every index is proved in bounds.
+- `FULL=1 EXTRA=$PWD/rux/ccfn-hoist_loop_invariants/tests sh _run/cmp.sh hoist_loop_invariants <binary>`:
+  `same=53 (of which FTLC changed the IR: 53 of 53) diff=0 unsupported=0`. The corpus is the 48 files of
+  `rux/ccir/tests` and `rux/ccir-ref/tests` plus `tests/l1.c`..`tests/l5.c`.
 
-## What would close the gap
+## Files
 
-Port `AliasInfo` (`alias.cpp`: class assignment, `escapes_`, `addressable`, `roots_of`), `MemoryWrites` (`alias.cpp`),
-`dereferenceable_at` and `in_object` (`licm.cpp`), and `runs_on_entry`. Constants need the block of each `Const`
-instruction, which is not in the text: that needs a printer change in FTLC (or a second reference dump).
+- `hoist_loop_invariants.rux`: the pass and the reader it is built on.
+- `tests/l1.c`..`tests/l5.c`: loops with invariant multiplications, loads and globals.
