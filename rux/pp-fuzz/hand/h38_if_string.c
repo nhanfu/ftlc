@@ -1,0 +1,3 @@
+#if "abc"
+X
+#endif

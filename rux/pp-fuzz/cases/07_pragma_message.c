@@ -1,0 +1,2 @@
+#pragma message("hi")
+A
