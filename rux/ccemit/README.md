@@ -84,7 +84,11 @@ that same source.
   initializer bytes and `.quad` relocations, and referenced strings get
   `.rodata` bytes with a terminating zero. Unreferenced declarations are not
   emitted. Entries with TLS or lazy-guard flags are refused.
-- `MemCopy` (inline `rep movsb`), `Copy`, `Select`.
+- `MemCopy` (inline `rep movsb`), `Copy`, `Select`, and `Phi` (lowered to
+  predecessor-edge copies, with parallel-move ordering for cycles).
+- With `--regalloc`, local value numbering removes duplicate pure
+  expressions, and scaled `base + sext(index) * scale` address chains fold
+  into indexed loads/stores (including defined global symbols as a base).
 - `Syscall` of the form `Syscall 0, addr` and `Syscall 0, addr, value`, the
   volatile 64-bit load/store pattern the lowering emits (other syscalls are
   refused).
@@ -135,13 +139,14 @@ that same source.
 - Globals with `tls` or `lazy_guard`, and `GlobalAddr`/`StrAddr` when the input
   does not declare the referenced global/string (plain IR without metadata is
   refused, never guessed).
-- `Phi`, `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`, `MulHU`, `Rotl`,
+- `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`, `MulHU`, `Rotl`,
   `Bswap`, `Clz`, `Ctz`, `Popcnt`, non-volatile `Syscall`s, and all other
   unlisted ops.
 - `Alloca` with a non-positive size.
 - `Null` operands.
 - Function names that are not plain C-like identifiers (`[A-Za-z_][A-Za-z0-9_]*`,
   and generated static-local names such as `x.0` are accepted).
-- Apart from the optional `--regalloc` allocation, compare+branch fusion and
-  immediates, this is not an optimizing compiler: it does not fold constants,
-  eliminate branches, or initialize `Alloca` memory.
+- Apart from the optional `--regalloc` allocation, compare+branch fusion,
+  immediates, local value numbering and indexed-address folding, this is not
+  an optimizing compiler: it does not fold constants, eliminate branches, or
+  initialize `Alloca` memory.

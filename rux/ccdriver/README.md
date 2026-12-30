@@ -73,8 +73,9 @@ without the passes so compilation still succeeds with the `-O0` IR.
 
 ### Backend note
 
-- `ccir-mem2reg` uses `promote_allocas`; when that would introduce `Phi`
-  values, which `ccemit` does not support, it keeps the function unchanged.
+- `ccir-mem2reg` uses `promote_allocas` and may introduce `Phi` values.
+  `ccemit --regalloc` lowers them with predecessor-edge copies and
+  phi-aware register liveness.
 
 `ccir-ref` is a reference harness directory, not an IR pass program.
 
@@ -197,8 +198,8 @@ Measured numbers (GNU/Linux x86-64, `BENCH_ROUNDS=5`, ms per run):
 
 | program | Rux -O0 | Rux -O1 | FTLC -O2 |
 |---|---:|---:|---:|
-| fib     | 121.94 | 85.18 | 9.28 |
-| loops   | 29.69 | 13.96 | 9.89 |
-| matmul  | 67.17 | 23.75 | 4.36 |
-| sieve   | 35.07 | 15.16 | 9.72 |
-| total   | 253.87 | 138.05 | 33.25 |
+| fib     | 123.90 | 18.41 | 9.57 |
+| loops   | 28.50 | 12.56 | 8.48 |
+| matmul  | 67.25 | 10.49 | 4.26 |
+| sieve   | 33.74 | 9.59 | 8.44 |
+| total   | 253.39 | 51.05 | 30.75 |
