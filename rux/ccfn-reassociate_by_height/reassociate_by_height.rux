@@ -1,0 +1,992 @@
+# rux/ccfn-reassociate_by_height/reassociate_by_height.rux: FTLC's pass reassociate_by_height(Function&)
+# (src/ir/reassoc.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads
+# the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   reassociate_by_height < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-reassociate_by_height/reassociate_by_height.rux OUT
+#
+# What the pass does: for a chain of one associative operation (Add, Mul, And, Or, Xor on i32 or i64) whose leaves
+# have different heights, it rebuilds the chain so the deepest leaf is combined last. The FTLC helpers it ports:
+# latency, same_op, Tree::walk (the leaves and inner nodes of a tree), remade, place_made, the candidate test,
+# count_operand_uses (uses and last user), and the loop test of the Phi leaves (loop_header).
+#
+# Port notes (what differs from the Inst* graph of FTLC):
+#  - A leaf is an operand record (an index into the operand arena). A value leaf names its instruction through its
+#    value id (vmap[id] is the instruction index); users are kept as value ids.
+#  - A constant leaf is a K_NUM operand. In the full format it is written value@%id and names its Const instruction,
+#    which is in its block (FTLC keeps Const instructions in the blocks; the printer skips them), so its position
+#    is the one FTLC uses. In the plain format a constant has no instruction: a constant leaf of a non-Add chain then
+#    has no known position, and the port exits 3. A constant leaf of an Add is only the konst operand (no position).
+#  - A made node is a new instruction record at the arena end, not in a block until the block is placed. Placing a
+#    block copies its live instructions and the made ones, in order, to the arena end (the dead ones are dropped, as
+#    place_made drops them); the block's run is then that copy.
+#  - FTLC's compute_rpo moves the blocks into RPO order and deletes unreachable blocks, which this port does not do:
+#    a function whose layout is not its RPO order from block 0, or that has an unreachable block, exits 3 (only when
+#    the pass has a candidate there; no output is written).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or it is a case
+# this port does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays (value ids are the index of vmap, uses, user, hgt and pos)
+arena vmap: i64 slot 0 len 262144
+arena uses: i64 slot 1 len 262144
+arena user: i64 slot 2 len 262144
+arena hgt: i64 slot 3 len 262144
+arena pos: i64 slot 4 len 262144
+arena lh: i64 slot 5 len 32768
+arena lfo: i64 slot 6 len 128
+arena inn: i64 slot 7 len 256
+arena wst: i64 slot 8 len 256
+arena ito: i64 slot 9 len 128
+arena itk: i64 slot 10 len 128
+arena ith: i64 slot 11 len 128
+arena mkii: i64 slot 12 len 8192
+arena mkkey: i64 slot 13 len 8192
+arena seq: i64 slot 14 len 131072
+arena gs: i64 slot 15 len 16
+arena vis: i64 slot 16 len 32768
+arena stb: i64 slot 17 len 32768
+arena stj: i64 slot 18 len 32768
+arena post: i64 slot 19 len 32768
+
+const NVAL = 262144
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_LOAD = 6
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_ZEXT = 60
+const O_CALL = 74
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const TY_I32 = 3
+const TY_I64 = 4
+const MAX_LEAVES = 64
+const GS_NM = 0
+const GS_NL = 1
+const GS_NI = 2
+const GS_FI = 3
+const GS_KONST = 4
+const GS_TOO = 5
+const GS_NITEM = 6
+
+# ---- small helpers
+
+fn ra_max(a: i64, b: i64) -> i64 {
+  if a > b {
+    return a
+  }
+  return b
+}
+
+fn ra_min(a: i64, b: i64) -> i64 {
+  if a < b {
+    return a
+  }
+  return b
+}
+
+# FTLC's latency(): the height a value adds to its users
+fn ra_lat(op: i64) -> i64 {
+  if op == O_PHI || op == O_CONST {
+    return 0
+  }
+  if op == O_LOAD {
+    return 4
+  }
+  if op == O_MUL {
+    return 3
+  }
+  if op == O_CALL {
+    return 5
+  }
+  return 1
+}
+
+# is_compare: the integer compares Eq..Uge and the float compares FEq..FGe
+fn ra_is_compare(op: i64) -> i64 {
+  if 31 <= op && op <= 40 {
+    return 1
+  }
+  if 53 <= op && op <= 58 {
+    return 1
+  }
+  return 0
+}
+
+# operand k of instruction ii: its index in the operand arena
+fn ra_oi(ii: i64, k: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + k
+}
+
+# the instruction of operand oi: the value's instruction, or the Const instruction of a constant written value@%id
+# (the full format); -1 for a constant without one (the plain format)
+fn ra_oi_ii(oi: i64) -> i64 {
+  var r = 0 - 1
+  if 0 <= oi && oi < NOPS {
+    let kd = ir::op_get(oi, ir::OP_KIND)
+    if kd == K_REF || (kd == K_NUM && ir::op_get(oi, ir::OP_CST) == 1) {
+      let v = ir::op_get(oi, ir::OP_VAL)
+      if 0 <= v && v < NVAL {
+        r = vmap[(v) & 262143]
+        if r < 0 {
+          ir::fail(3)
+        }
+      } else {
+        ir::fail(3)
+      }
+    } else if kd != K_NUM {
+      ir::fail(3)
+    }
+  } else {
+    ir::fail(4)
+  }
+  return r
+}
+
+# 1 when operand oi is a constant
+fn ra_isconst(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the operation of the instruction that defines operand oi (-1 for a constant)
+fn ra_defop(oi: i64) -> i64 {
+  let ii = ra_oi_ii(oi)
+  if ii < 0 {
+    return 0 - 1
+  }
+  return ir::inst_get(ii, ir::IN_OP)
+}
+
+# uses[] of the value that operand oi names (0 when it names none)
+fn ra_uses_of(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let v = ir::op_get(oi, ir::OP_VAL)
+    if 0 <= v && v < NVAL {
+      return uses[(v) & 262143]
+    }
+  }
+  return 0
+}
+
+# the instruction of a value id: -1 when the id is out of range or names none
+fn ra_user_ii(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return vmap[(id) & 262143]
+  }
+  return 0 - 1
+}
+
+# FTLC's scalar_assoc: an Add, Mul, And, Or or Xor of two operands on i32 or i64
+fn ra_scalar(ii: i64) -> i64 {
+  if ii < 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op != O_ADD && op != O_MUL && op != O_AND && op != O_OR && op != O_XOR {
+    return 0
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if ty == TY_I32 || ty == TY_I64 {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's same_op(a, n): n has a's operation and type, is in a's block, and is not dead
+fn ra_same(a: i64, n: i64) -> i64 {
+  if n < 0 {
+    return 0
+  }
+  if ir::inst_get(n, ir::IN_OP) != ir::inst_get(a, ir::IN_OP) {
+    return 0
+  }
+  if ir::inst_get(n, ir::IN_TY) != ir::inst_get(a, ir::IN_TY) {
+    return 0
+  }
+  if ir::inst_get(n, ir::IN_BLK) != ir::inst_get(a, ir::IN_BLK) {
+    return 0
+  }
+  if ir::inst_get(n, ir::IN_DEAD) != 0 {
+    return 0
+  }
+  return 1
+}
+
+# ---- the operand and instruction records made by the pass
+
+# a fresh operand record at the end of the operand arena: a copy of record src
+fn ra_push(n: i64, src: i64) -> i64 {
+  let at = ir::gl_get(ir::G_NOPS)
+  let nn = ir::inst_get(n, ir::IN_NOPS)
+  if at < 0 || NOPS <= at || ir::inst_get(n, ir::IN_OP_BEGIN) + nn != at {
+    ir::fail(4)
+    return 0
+  }
+  var f = 0
+  while f < 7 {
+    ir::op_set(at, f, ir::op_get(src, f))
+    f = f + 1
+  }
+  ir::gl_set(ir::G_NOPS, at + 1)
+  ir::inst_set(n, ir::IN_NOPS, nn + 1)
+  return 0
+}
+
+# a fresh operand record naming value id v (a K_REF)
+fn ra_newref(v: i64) -> i64 {
+  let at = ir::gl_get(ir::G_NOPS)
+  if at < 0 || NOPS <= at {
+    ir::fail(4)
+    return 0
+  }
+  ir::op_set(at, ir::OP_KIND, K_REF)
+  ir::op_set(at, ir::OP_VAL, v)
+  ir::op_set(at, ir::OP_OFF, 0)
+  ir::op_set(at, ir::OP_LEN, 0)
+  ir::op_set(at, ir::OP_PRED, 0)
+  ir::op_set(at, ir::OP_CST, 0)
+  ir::op_set(at, ir::OP_DEF, 0 - 1)
+  ir::gl_set(ir::G_NOPS, at + 1)
+  return at
+}
+
+# the operands of v become a and b (copies of the two records, in a fresh run of the operand arena)
+fn ra_setops(v: i64, a: i64, b: i64) -> i64 {
+  let at = ir::gl_get(ir::G_NOPS)
+  ir::inst_set(v, ir::IN_OP_BEGIN, at)
+  ir::inst_set(v, ir::IN_NOPS, 0)
+  ra_push(v, a)
+  ra_push(v, b)
+  return 0
+}
+
+# user[v] = u for the operand oi when it names a value (FTLC's remade and set_operands keep the last user)
+fn ra_setuser(oi: i64, u: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let v = ir::op_get(oi, ir::OP_VAL)
+    if ir::op_get(oi, ir::OP_KIND) == K_REF && 0 <= v && v < NVAL {
+      user[(v) & 262143] = u
+    }
+  }
+  return 0
+}
+
+# FTLC's remade: a new instruction with v's operation and type and the operands x and y, in block bk; returns its
+# value id (its user and use count are set; the caller sets its height)
+fn ra_mk(bk: i64, v: i64, x: i64, y: i64) -> i64 {
+  let fi = gs[GS_FI]
+  let ii = ir::gl_get(ir::G_NINST)
+  if ii < 0 || NINST <= ii {
+    ir::fail(4)
+    return 0
+  }
+  var f = 0
+  while f < 32 {
+    ir::inst_set(ii, f, 0)
+    f = f + 1
+  }
+  let idn = ir::new_id(fi)
+  ir::inst_set(ii, ir::IN_ID, idn)
+  ir::inst_set(ii, ir::IN_OP, ir::inst_get(v, ir::IN_OP))
+  ir::inst_set(ii, ir::IN_TY, ir::inst_get(v, ir::IN_TY))
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ir::gl_get(ir::G_NOPS))
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  ir::inst_set(ii, ir::IN_BLK, bk)
+  ir::inst_set(ii, ir::IN_POS, 0)
+  ir::inst_set(ii, ir::IN_CALLEE_ATTRS, 0 - 1)
+  ir::inst_set(ii, ir::IN_CALLEE_RET, 0 - 1)
+  ir::inst_set(ii, ir::IN_TABLE, 0 - 1)
+  ir::gl_set(ir::G_NINST, ii + 1)
+  ra_push(ii, x)
+  ra_push(ii, y)
+  ra_setuser(x, idn)
+  ra_setuser(y, idn)
+  if 0 <= idn && idn < NVAL {
+    uses[(idn) & 262143] = 1
+    vmap[(idn) & 262143] = ii
+    pos[(idn) & 262143] = 0
+    hgt[(idn) & 262143] = 0
+    user[(idn) & 262143] = 0 - 1
+  } else {
+    ir::fail(4)
+  }
+  return idn
+}
+
+# ---- the tree of a candidate root v: its leaves (operand records) and inner nodes (instructions)
+
+# FTLC's Tree::walk from the root v (depth 0 is not a leaf nor an inner node). Fills lfo and inn; sets GS_TOO when
+# there are more than MAX_LEAVES leaves.
+fn ra_walk(v: i64) -> i64 {
+  gs[GS_NL] = 0
+  gs[GS_NI] = 0
+  gs[GS_TOO] = 0
+  var sp = 0
+  wst[(sp) & 255] = ra_oi(v, 1)
+  sp = sp + 1
+  wst[(sp) & 255] = ra_oi(v, 0)
+  sp = sp + 1
+  while sp > 0 && gs[GS_TOO] == 0 {
+    sp = sp - 1
+    let oi = wst[(sp) & 255]
+    let n = ra_oi_ii(oi)
+    if n >= 0 && ra_same(v, n) == 1 && ra_uses_of(oi) == 1 {
+      let ni = gs[GS_NI]
+      if ni < 256 {
+        inn[(ni) & 255] = n
+        gs[GS_NI] = ni + 1
+      } else {
+        ir::fail(4)
+      }
+      if sp + 2 <= 256 {
+        wst[(sp) & 255] = ra_oi(n, 1)
+        sp = sp + 1
+        wst[(sp) & 255] = ra_oi(n, 0)
+        sp = sp + 1
+      } else {
+        ir::fail(4)
+      }
+    } else {
+      let nl = gs[GS_NL]
+      if nl < 128 {
+        lfo[(nl) & 127] = oi
+        gs[GS_NL] = nl + 1
+      } else {
+        ir::fail(4)
+      }
+      if gs[GS_NL] > MAX_LEAVES {
+        gs[GS_TOO] = 1
+      }
+    }
+  }
+  return 0
+}
+
+# ---- successors and the block order (FTLC's compute_rpo: block ids are the layout order)
+
+# the number of successor edges of block bi (FTLC's order: the Br or CondBr targets, a Switch's default then cases)
+fn ra_nsucc(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n <= 0 {
+    return 0
+  }
+  let t = ir::blk_inst(bi, n - 1)
+  let op = ir::inst_get(t, ir::IN_OP)
+  if op == O_BR {
+    return 1
+  }
+  if op == O_CONDBR {
+    return 2
+  }
+  if op == O_SWITCH {
+    return 1 + ir::inst_get(t, ir::IN_NCASE)
+  }
+  return 0
+}
+
+# the j-th successor of block bi, as a block id (-1 when there is none)
+fn ra_succ(bi: i64, j: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n <= 0 {
+    return 0 - 1
+  }
+  let t = ir::blk_inst(bi, n - 1)
+  let op = ir::inst_get(t, ir::IN_OP)
+  if op == O_BR {
+    return ir::inst_get(t, ir::IN_TARGET0)
+  }
+  if op == O_CONDBR {
+    if j == 0 {
+      return ir::inst_get(t, ir::IN_TARGET0)
+    }
+    return ir::inst_get(t, ir::IN_TARGET1)
+  }
+  if op == O_SWITCH {
+    if j == 0 {
+      return ir::inst_get(t, ir::IN_SW_DEFAULT)
+    }
+    return ir::case_get(ir::inst_get(t, ir::IN_SW_BEGIN) + j - 1, ir::CS_SUCC)
+  }
+  return 0 - 1
+}
+
+# 1 when the layout of the function is its RPO order from block 0 and every block is reachable; also fills lh[]:
+# lh[h] = 1 when some edge p -> h has p >= h (FTLC's loop_header). Otherwise 0.
+fn ra_layout_ok(fbase: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    vis[(k) & 32767] = 0
+    lh[(fbase + k) & 32767] = 0
+    k = k + 1
+  }
+  var top = 0
+  stb[(0) & 32767] = 0
+  stj[(0) & 32767] = 0
+  vis[(0) & 32767] = 1
+  var po = 0
+  while top >= 0 {
+    let b = stb[(top) & 32767]
+    let j = stj[(top) & 32767]
+    if j < ra_nsucc(fbase + b) {
+      stj[(top) & 32767] = j + 1
+      let s = ra_succ(fbase + b, j)
+      if s < 0 || nb <= s {
+        return 0
+      }
+      if vis[(s) & 32767] == 0 {
+        vis[(s) & 32767] = 1
+        top = top + 1
+        stb[(top) & 32767] = s
+        stj[(top) & 32767] = 0
+      }
+    } else {
+      post[(po) & 32767] = b
+      po = po + 1
+      top = top - 1
+    }
+  }
+  if po != nb {
+    return 0
+  }
+  k = 0
+  while k < nb {
+    if post[(nb - 1 - k) & 32767] != k {
+      return 0
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    var j = 0
+    while j < ra_nsucc(fbase + k) {
+      let s = ra_succ(fbase + k, j)
+      if s <= k {
+        lh[(fbase + s) & 32767] = 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# ---- the candidate test and the uses (FTLC's candidate lambda and count_operand_uses)
+
+# 1 when some block instruction j is a scalar associative op of two non-constant operands, one of which is the same op
+# of two non-constant operands
+fn ra_candidate(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  var at = 0
+  while at < n {
+    let j = ib + at
+    if ra_scalar(j) == 1 {
+      if ra_isconst(ra_oi(j, 0)) == 0 && ra_isconst(ra_oi(j, 1)) == 0 {
+        var k = 0
+        while k < 2 {
+          let i = ra_oi_ii(ra_oi(j, k))
+          if ra_same(j, i) == 1 {
+            if ra_isconst(ra_oi(i, 0)) == 0 && ra_isconst(ra_oi(i, 1)) == 0 {
+              return 1
+            }
+          }
+          k = k + 1
+        }
+      }
+    }
+    at = at + 1
+  }
+  return 0
+}
+
+# the arrays for function fi: value id -> instruction, uses and last user of each value, heights and positions
+fn ra_setup(fbase: i64, nb: i64) -> i64 {
+  var maxid = 0
+  var k = 0
+  while k < nb {
+    let bi = fbase + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var at = 0
+    while at < n {
+      let id = ir::inst_get(ib + at, ir::IN_ID)
+      if id > maxid && id < NVAL {
+        maxid = id
+      }
+      at = at + 1
+    }
+    k = k + 1
+  }
+  var v = 0
+  while v <= maxid && v < NVAL {
+    vmap[(v) & 262143] = 0 - 1
+    uses[(v) & 262143] = 0
+    user[(v) & 262143] = 0 - 1
+    hgt[(v) & 262143] = 0
+    pos[(v) & 262143] = 0
+    v = v + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = fbase + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var at = 0
+    while at < n {
+      let ii = ib + at
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= id && id < NVAL {
+        vmap[(id) & 262143] = ii
+      }
+      at = at + 1
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = fbase + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var at = 0
+    while at < n {
+      let ii = ib + at
+      let id = ir::inst_get(ii, ir::IN_ID)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var m = 0
+      while m < nops {
+        let oi = ra_oi(ii, m)
+        if ir::op_get(oi, ir::OP_KIND) == K_REF {
+          let val = ir::op_get(oi, ir::OP_VAL)
+          if 0 <= val && val < NVAL {
+            uses[(val) & 262143] = uses[(val) & 262143] + 1
+            user[(val) & 262143] = id
+          } else {
+            ir::fail(3)
+          }
+        }
+        m = m + 1
+      }
+      at = at + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- one block: FTLC's reassociate_by_height loop body
+
+# the height of the value v in block bk (its operands in bk; a Phi has height 0)
+fn ra_height(bk: i64, v: i64) -> i64 {
+  let vid = ir::inst_get(v, ir::IN_ID)
+  var h = 0
+  let nops = ir::inst_get(v, ir::IN_NOPS)
+  var k = 0
+  while k < nops {
+    let ii = ra_oi_ii(ra_oi(v, k))
+    if ii >= 0 && ir::inst_get(ii, ir::IN_BLK) == bk {
+      let oid = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= oid && oid < NVAL {
+        h = ra_max(h, hgt[(oid) & 262143])
+      }
+    }
+    k = k + 1
+  }
+  let vop = ir::inst_get(v, ir::IN_OP)
+  if 0 <= vid && vid < NVAL {
+    if vop == O_PHI {
+      hgt[(vid) & 262143] = 0
+    } else {
+      hgt[(vid) & 262143] = h + ra_lat(vop)
+    }
+  }
+  return 0
+}
+
+# the made nodes: the instructions of ra_mk, with their keys (place_made's list)
+fn ra_addmade(ii: i64, key: i64) -> i64 {
+  let nm = gs[GS_NM]
+  if nm < 8192 {
+    mkii[(nm) & 8191] = ii
+    mkkey[(nm) & 8191] = key
+    gs[GS_NM] = nm + 1
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# an item of the chain: operand oi with its key and height (FTLC's items.push_back); returns the new count
+fn ra_item(bk: i64, oi: i64, fp: i64, nit: i64) -> i64 {
+  let li = ra_oi_ii(oi)
+  var lb = 0 - 1
+  var lpos = 0 - 1
+  var lh0 = 0
+  if li >= 0 {
+    lb = ir::inst_get(li, ir::IN_BLK)
+    let lid = ir::inst_get(li, ir::IN_ID)
+    if lb == bk && 0 <= lid && lid < NVAL {
+      lpos = pos[(lid) & 262143]
+      lh0 = hgt[(lid) & 262143]
+    }
+  }
+  if nit < 128 {
+    ito[(nit) & 127] = oi
+    itk[(nit) & 127] = ra_max(lpos, fp - 1)
+    ith[(nit) & 127] = lh0
+  } else {
+    ir::fail(4)
+  }
+  return nit + 1
+}
+
+# FTLC's reassociation of the chain rooted at v in block bk (the body after the candidate test). Returns 1 when v was
+# rewritten.
+fn ra_visit(bk: i64, v: i64) -> i64 {
+  let vid = ir::inst_get(v, ir::IN_ID)
+  let vop = ir::inst_get(v, ir::IN_OP)
+  ra_height(bk, v)
+  if ra_scalar(v) == 0 || vid < 0 || vid >= NVAL {
+    return 0
+  }
+  if uses[(vid) & 262143] == 1 && ra_same(v, ra_user_ii(user[(vid) & 262143])) == 1 {
+    return 0
+  }
+  if ra_same(v, ra_oi_ii(ra_oi(v, 0))) == 0 && ra_same(v, ra_oi_ii(ra_oi(v, 1))) == 0 {
+    return 0
+  }
+  ra_walk(v)
+  if gs[GS_TOO] == 1 || gs[GS_NI] == 0 {
+    return 0
+  }
+  let nl = gs[GS_NL]
+  let ni = gs[GS_NI]
+  var add = 0
+  if vop == O_ADD {
+    add = 1
+  }
+  var fp = pos[(vid) & 262143]
+  var q = 0
+  while q < ni {
+    let ii = inn[(q) & 255]
+    let iid = ir::inst_get(ii, ir::IN_ID)
+    if 0 <= iid && iid < NVAL {
+      fp = ra_min(fp, pos[(iid) & 262143])
+    }
+    q = q + 1
+  }
+  var skip = 0
+  var konst = 0 - 1
+  var nit = 0
+  q = 0
+  while q < nl {
+    let oi = lfo[(q) & 127]
+    let li = ra_oi_ii(oi)
+    if ra_isconst(oi) == 0 {
+      let lop = ir::inst_get(li, ir::IN_OP)
+      let lb = ir::inst_get(li, ir::IN_BLK)
+      if lop == O_PHI && 0 <= lb && lb < NBLK && lh[(lb) & 32767] == 1 {
+        skip = 1
+      }
+      if add == 1 && (ra_is_compare(lop) == 1 || (lop == O_ZEXT && ra_is_compare(ra_defop(ra_oi(li, 0))) == 1)) {
+        skip = 1
+      }
+      nit = ra_item(bk, oi, fp, nit)
+    } else {
+      if konst >= 0 {
+        skip = 1
+      }
+      konst = oi
+      if add == 0 {
+        if li < 0 {
+          ir::fail(3)
+        }
+        nit = ra_item(bk, oi, fp, nit)
+      }
+    }
+    q = q + 1
+  }
+  if skip == 1 || nit < 3 {
+    return 0
+  }
+  # stable sort by key (insertion sort)
+  var a = 1
+  while a < nit {
+    var b = a
+    while b > 0 && itk[(b - 1) & 127] > itk[(b) & 127] {
+      let t1 = ito[(b - 1) & 127]
+      ito[(b - 1) & 127] = ito[(b) & 127]
+      ito[(b) & 127] = t1
+      let t2 = itk[(b - 1) & 127]
+      itk[(b - 1) & 127] = itk[(b) & 127]
+      itk[(b) & 127] = t2
+      let t3 = ith[(b - 1) & 127]
+      ith[(b - 1) & 127] = ith[(b) & 127]
+      ith[(b) & 127] = t3
+      b = b - 1
+    }
+    a = a + 1
+  }
+  # the item with the largest height goes last (the last one wins a tie)
+  var late = 0
+  var k = 1
+  while k < nit {
+    if ith[(k) & 127] >= ith[(late) & 127] {
+      late = k
+    }
+    k = k + 1
+  }
+  let lo = ito[(late) & 127]
+  let lk = itk[(late) & 127]
+  let lhh = ith[(late) & 127]
+  k = late
+  while k + 1 < nit {
+    ito[(k) & 127] = ito[(k + 1) & 127]
+    itk[(k) & 127] = itk[(k + 1) & 127]
+    ith[(k) & 127] = ith[(k + 1) & 127]
+    k = k + 1
+  }
+  ito[(nit - 1) & 127] = lo
+  itk[(nit - 1) & 127] = lk
+  ith[(nit - 1) & 127] = lhh
+  let lat = ra_lat(vop)
+  var nh = ith[(0) & 127]
+  k = 1
+  while k < nit {
+    nh = ra_max(nh, ith[(k) & 127]) + lat
+    k = k + 1
+  }
+  if add == 1 && konst >= 0 {
+    nh = nh + lat
+  }
+  if nh >= hgt[(vid) & 262143] {
+    return 0
+  }
+  hgt[(vid) & 262143] = nh
+  # the chain: the items in order, each combined with the previous result
+  var xo = ito[(0) & 127]
+  var xk = itk[(0) & 127]
+  var xh = ith[(0) & 127]
+  k = 1
+  while k + 1 < nit {
+    let idn = ra_mk(bk, v, xo, ito[(k) & 127])
+    let nh2 = ra_max(xh, ith[(k) & 127]) + lat
+    hgt[(idn) & 262143] = nh2
+    let nk = ra_max(xk, itk[(k) & 127])
+    ra_addmade(vmap[(idn) & 262143], nk)
+    xo = ra_newref(idn)
+    xk = nk
+    xh = nh2
+    k = k + 1
+  }
+  let yo = ito[(nit - 1) & 127]
+  let yk = itk[(nit - 1) & 127]
+  let yh = ith[(nit - 1) & 127]
+  # the inner nodes are removed; v takes the new operands
+  q = 0
+  while q < ni {
+    let ii = inn[(q) & 255]
+    ir::inst_set(ii, ir::IN_NOPS, 0)
+    ir::inst_set(ii, ir::IN_DEAD, 1)
+    q = q + 1
+  }
+  if add == 1 && konst >= 0 {
+    let idn = ra_mk(bk, v, xo, yo)
+    hgt[(idn) & 262143] = ra_max(xh, yh) + lat
+    ra_addmade(vmap[(idn) & 262143], ra_max(xk, yk))
+    let ro = ra_newref(idn)
+    ra_setops(v, ro, konst)
+    user[(idn) & 262143] = vid
+  } else {
+    ra_setops(v, xo, yo)
+    ra_setuser(xo, vid)
+    ra_setuser(yo, vid)
+  }
+  return 1
+}
+
+# the block bk, in place: visit each instruction, then place the made nodes (FTLC's place_made). Returns 1 when changed.
+fn ra_block(bk: i64) -> i64 {
+  let n = ir::blk_get(bk, ir::BK_NINSTS)
+  let ib = ir::blk_get(bk, ir::BK_INST_BEGIN)
+  gs[GS_NM] = 0
+  var changed = 0
+  var at = 0
+  while at < n {
+    let v = ib + at
+    let vid = ir::inst_get(v, ir::IN_ID)
+    if 0 <= vid && vid < NVAL {
+      pos[(vid) & 262143] = at
+    }
+    if ir::inst_get(v, ir::IN_DEAD) == 0 {
+      if ra_visit(bk, v) == 1 {
+        changed = 1
+      }
+    }
+    at = at + 1
+  }
+  if changed == 1 {
+    ra_place(bk)
+  }
+  return changed
+}
+
+# FTLC's place_made: the made nodes go in order by key, after the instruction at their key (before all for a key below
+# 0); the live instructions keep their order. The block is copied to the end of the instruction arena.
+fn ra_place(bk: i64) -> i64 {
+  let n = ir::blk_get(bk, ir::BK_NINSTS)
+  let ib = ir::blk_get(bk, ir::BK_INST_BEGIN)
+  let nm = gs[GS_NM]
+  var a = 1
+  while a < nm {
+    var b = a
+    while b > 0 && mkkey[(b - 1) & 8191] > mkkey[(b) & 8191] {
+      let t1 = mkii[(b - 1) & 8191]
+      mkii[(b - 1) & 8191] = mkii[(b) & 8191]
+      mkii[(b) & 8191] = t1
+      let t2 = mkkey[(b - 1) & 8191]
+      mkkey[(b - 1) & 8191] = mkkey[(b) & 8191]
+      mkkey[(b) & 8191] = t2
+      b = b - 1
+    }
+    a = a + 1
+  }
+  var seqn = 0
+  var m = 0
+  while m < nm && mkkey[(m) & 8191] < 0 {
+    seq[(seqn) & 131071] = mkii[(m) & 8191]
+    seqn = seqn + 1
+    m = m + 1
+  }
+  var at = 0
+  while at < n {
+    let o = ib + at
+    if ir::inst_get(o, ir::IN_DEAD) == 0 {
+      seq[(seqn) & 131071] = o
+      seqn = seqn + 1
+    }
+    while m < nm && mkkey[(m) & 8191] == at {
+      seq[(seqn) & 131071] = mkii[(m) & 8191]
+      seqn = seqn + 1
+      m = m + 1
+    }
+    at = at + 1
+  }
+  if m != nm {
+    ir::fail(4)
+    return 0
+  }
+  # the dropped (dead) instructions lose their value ids
+  at = 0
+  while at < n {
+    let o = ib + at
+    let oid = ir::inst_get(o, ir::IN_ID)
+    if ir::inst_get(o, ir::IN_DEAD) != 0 && 0 <= oid && oid < NVAL {
+      vmap[(oid) & 262143] = 0 - 1
+    }
+    at = at + 1
+  }
+  let base = ir::gl_get(ir::G_NINST)
+  if base < 0 || base + seqn > NINST {
+    ir::fail(4)
+    return 0
+  }
+  var q = 0
+  while q < seqn {
+    let src = seq[(q) & 131071]
+    let dst = base + q
+    var f = 0
+    while f < 32 {
+      ir::inst_set(dst, f, ir::inst_get(src, f))
+      f = f + 1
+    }
+    ir::inst_set(dst, ir::IN_POS, q)
+    let did = ir::inst_get(dst, ir::IN_ID)
+    if 0 <= did && did < NVAL {
+      vmap[(did) & 262143] = dst
+    }
+    q = q + 1
+  }
+  ir::gl_set(ir::G_NINST, base + seqn)
+  ir::blk_set(bk, ir::BK_INST_BEGIN, base)
+  ir::blk_set(bk, ir::BK_NINSTS, seqn)
+  return 0
+}
+
+# reassociate_by_height on function fi
+fn ra_fn(fi: i64) -> i64 {
+  let fbase = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  if nb > NBLK {
+    ir::fail(4)
+    return 0
+  }
+  ra_setup(fbase, nb)
+  var any = 0
+  var k = 0
+  while k < nb {
+    if ra_candidate(fbase + k) == 1 {
+      any = 1
+    }
+    k = k + 1
+  }
+  if any == 0 {
+    return 0
+  }
+  if ra_layout_ok(fbase, nb) == 0 {
+    ir::fail(3)
+    return 0
+  }
+  gs[GS_FI] = fi
+  var changed = 0
+  k = 0
+  while k < nb {
+    let bk = fbase + k
+    if ra_candidate(bk) == 1 {
+      if ra_block(bk) == 1 {
+        changed = 1
+      }
+    }
+    k = k + 1
+  }
+  return changed
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    ra_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
