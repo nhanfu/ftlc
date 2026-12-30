@@ -5,14 +5,17 @@
 ```
 C sources -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
           -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccdriver/va.rux
-          -> rux/ccemit -> as -> ld
+          -> rux/ccemit -> rux/ccasm -> rux/ccelf
 ```
 
 Several `.c` files are compiled to separate objects and linked into one
 program. `-c` produces a `.o` per source, `-S` produces assembly, `-E` runs only
 the preprocessor, and `.o`, `.s` and `.a` inputs are accepted when linking.
-No host C/C++ compiler is invoked. The only external tools are `as` and `ld`
-(plus `sed` and `awk` for the small source/IR fixups described below).
+No host C/C++ compiler is invoked. Assembly and linking use the Rux programs
+`rux/ccasm` and `rux/ccelf`; `sed` and `awk` are still used for the small
+source/IR fixups described below. For comparison, setting `FTLC_RUX_AS_LD=1`
+makes the driver assemble and link with the host `as` and `ld` instead (and
+uses a separate cached `start.as.o` object).
 
 ## Usage
 
@@ -45,22 +48,27 @@ Supported options:
   directories before the default `-lc -lm`.
 
 Exit status is 0 on success; otherwise the failing stage's status is returned
-(for example 3 when the lowering or `ccemit` refuses the input, 2 for a bad
-command line). The preprocessor, lowering and emitter are built in separate
-per-object jobs of the same translation unit, so `-c` objects can be linked
-later by another driver invocation.
+(for example 3 when the lowering, `ccemit`, `ccasm` or `ccelf` refuses the
+input, 2 for a bad command line). The preprocessor, lowering and emitter are
+built in separate per-object jobs of the same translation unit, so `-c`
+objects can be linked later by another driver invocation. `-L DIR`/`-LDIR`,
+`-lNAME` and the default `-lc -lm` are passed to `ccelf`, which links libc and
+libm dynamically and accepts `-L` directories (archives are not read).
 
 ## Build caching
 
-The script builds `pp`, `lower`, `ccemit`, `meta`, `pf` and `va`, plus (at
-`-O1` and above) every pass program `p_<dir>` from the `opt_passes` list, with
+The script builds `pp`, `lower`, `ccemit`, `meta`, `pf`, `va`, `ccasm` and
+`ccelf`, plus (at `-O1` and above) every pass program `p_<dir>` from the
+`opt_passes` list, with
 `$RUL_LANG/rux/build/ruxc --lib=<root>/rux` when the binary is missing or older
 than its own `.rux` source or any `.rux` source of the module it uses. All
 missing or stale programs needed by an invocation are collected first and
 built in parallel with `xargs -P`, using the number of online CPUs by default
 (`FTLC_RUX_JOBS` overrides the job count). A failing compiler build prints the
 error and the program name and makes the driver exit 2. Binaries and `start.o`
-are put in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`.
+are put in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`. With
+`FTLC_RUX_AS_LD=1`, `start.o` comes from host `as` and is cached as
+`start.as.o`, while the default `start.o` is a `ccasm` text object.
 
 On this 12-CPU machine, building all 57 stage programs from scratch with 12
 jobs takes 2.6 s (2.6-2.9 s measured for a full clean `-O1` compile of a
@@ -142,8 +150,11 @@ them out of loops (`PASS-BUGS.md`).
   arguments in the plain IR. Linking is dynamic:
 
   ```sh
-  ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o OUT start.o unit.o -lc -lm
+  $BUILD/ccelf -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o OUT start.o unit.o -lc -lm
   ```
+
+  `FTLC_RUX_AS_LD=1` replaces that step (and `ccasm`) with host
+  `as`/`ld` for comparison.
 
   `rux/ccemit/start.s` calls C library `exit` with `main`'s result so buffered
   stdout is flushed before the process ends. `ccemit` permits direct calls to
@@ -229,7 +240,10 @@ exit status and stdout, and then does the same for each project directory under
 `tests/*/` (all its `.c` files and optional `inc/` headers). For a project it
 also checks the separate `-c` object build and link, the `-S` assembly build and
 link, and that `-E` expands the local header. It prints `ccdriver: N passed, M
-failed` as the last line and exits 1 on any failure:
+failed` as the last line and exits 1 on any failure. The driver uses `ccasm`
+and `ccelf`, so `as` and `ld` need not be installed; `FTLC_RUX_AS_LD=1` is the
+comparison path. Faults found and fixed in `ccasm`/`ccelf` during this
+integration are recorded in `ELF-BUGS.md`.
 
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \

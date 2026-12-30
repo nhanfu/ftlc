@@ -47,9 +47,10 @@ projects, at `-O0` and `-O1`) with `ccasm` and links it with `ccelf` using a
 `ccasm`-assembled `start.s`, then checks that exit status, stdout and stderr
 match the same program assembled with `as` and linked with `ld`.
 
-## Exact lines for rux/ccdriver/ftlc-rux.sh
+## Integration with rux/ccdriver/ftlc-rux.sh
 
-The driver can stop invoking `as` and `ld` with these changes. Add the two
+The driver uses `ccasm` and `ccelf` by default with these changes (set
+`FTLC_RUX_AS_LD=1` to use host `as`/`ld` for comparison instead). Add the two
 programs to `with_prog()`:
 
 ```sh
@@ -141,7 +142,9 @@ below.)
   files. Options other than the ones listed above are refused.
 * **ccasm text input**: the `ccasm 1` format is understood with `.text`,
   `.rodata`, `.data` and `.bss` sections, symbols with optional type/size,
-  and `pc32`/`abs64`/`abs32` relocations. Since that format does not mark
+  and `pc32`/`abs64`/`abs32` relocations. A symbol's binding is `local`,
+  `global` or `weak`; weak definitions merge like ELF weak symbols. Since that
+  format does not mark
   function references explicitly, a `pc32` in `.text` is treated as a PLT
   function reference only when the immediately preceding byte is `call`
   (`0xe8`) or `jmp` (`0xe9`); otherwise it is treated as a data reference
