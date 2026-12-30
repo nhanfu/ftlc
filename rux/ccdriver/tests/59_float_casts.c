@@ -1,0 +1,36 @@
+int printf(const char *fmt, ...);
+int main(void) {
+  signed char c = -1;
+  unsigned char uc = 200;
+  short s = -300;
+  unsigned short us = 65000;
+  int i = -400000;
+  unsigned u = 4000000000u;
+  long l = 5000000000L;
+  unsigned long ul = 18000000000000000000UL;
+  long a = (long)c;
+  long b = (long)uc;
+  long d = (long)s;
+  long e = (long)us;
+  long f = (long)i;
+  long g = (long)u;
+  unsigned long h = (unsigned long)u;
+  long j = (long)ul;
+  double p = (double)c;
+  double q = (double)uc;
+  double r = (double)s;
+  double t = (double)us;
+  double w = (double)i;
+  double x = (double)u;
+  double y = (double)l;
+  double z = (double)ul;
+  unsigned long back1 = (unsigned long)x;
+  unsigned long back2 = (unsigned long)y;
+  long back3 = (long)p;
+  int ii = (int)l;
+  unsigned ui = (unsigned)ul;
+  printf("%ld %ld %ld %ld %ld %ld %lu %ld\n", a,b,d,e,f,g,h,j);
+  printf("%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n", p,q,r,t,w,x,y,z);
+  printf("%lu %lu %ld %d %u\n", back1, back2, back3, ii, ui);
+  return ((int)a + (int)b + (int)d + (int)e + (int)f + (int)g + (int)h + (int)j + ii + (int)ui) & 127;
+}

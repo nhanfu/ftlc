@@ -33,7 +33,10 @@ addressable only through that metadata.
 `check.sh` builds the program, lowers every `tests/*.c` with `lower-ref`, emits
 at `-O0` and with `--regalloc` (`-O1`), assembles with `as`, links with `ld`,
 `start.s` and the C library, runs the result, and compares its exit status and
-stdout with the program built by the FTLC reference binary:
+stdout with the program built by the FTLC reference binary. The metadata for
+the full format (globals, strings and function-pointer ids) comes from
+`rux/pp` and `rux/ccdriver/meta.rux` on the same source; if that parse fails it
+falls back to the metadata lines of `irpass-ref --before`:
 
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
@@ -43,10 +46,9 @@ sh rux/ccemit/check.sh
 
 `start.s` calls `exit` instead of making the exit syscall, so the C library
 flushes buffered output before the process exits. Linking uses
-`-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`. When `lower-ref` emits
-plain IR that mentions `GlobalAddr` or `StrAddr` but no declarations, `check.sh`
-retries with the full-format metadata lines from `irpass-ref --before`; the
-function text is still the one from `lower-ref`.
+`-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`. The function text is
+always the one from `lower-ref`; the metadata is the full-format line set for
+that same source.
 
 ## What works
 
@@ -98,6 +100,27 @@ function text is still the one from `lower-ref`.
   fused into `CondBr`, arithmetic and comparisons use immediate operands when
   possible, and simple results are produced directly in their register.
   `%rbp` is the only preserved register used at `-O0`.
+
+## Fixes from the larger-program tests
+
+- Function-pointer dispatch resolves a metadata name only when both its
+  length and its bytes match an IR function name, fixing the prefix match
+  where `add` was matched to an earlier `add_pair` (EMIT-BUGS). Dispatch
+  labels are keyed by metadata entry index so two ids naming the same
+  function cannot emit duplicate labels.
+- Function names may contain `.` after the first character, so generated
+  wrappers such as `alpha.fnptr.2` and static-local names validate.
+- Plain IR operands that are bare numeric tokens carry no type. Comparisons
+  with two untyped constants, `CondBr`, `Switch` and `Select` conditions, and
+  `SIToF` choose the 64-bit form when the token does not fit in a signed
+  32-bit value; `ZExt` of an untyped operand zero-extends the 32-bit value.
+  This fixes folded 64-bit comparisons, `long` and unsigned conversions, and
+  constant casts at `-O1`.
+- `check.sh` supplies function-id metadata from `rux/pp` and
+  `rux/ccdriver/meta.rux`, and the tests include larger programs for prefix
+  function names, function-pointer tables and struct members, struct
+  passing/returning, 16 mixed parameters, 64-bit switch cases, `f32`/`f64`
+  arithmetic and comparisons, and globals with relocations.
 
 ## What does not work (exits 3)
 

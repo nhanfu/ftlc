@@ -118,6 +118,10 @@ drives do not handle these shapes yet:
 
 1. `rux/pp` emits `# line "file"` markers and `rux/ccast`'s lexer does not
    accept lines beginning with `#`; the driver strips those lines.
+   The driver's own parser for metadata accepts a bare `return;` in void
+   functions, and `pf.rux` reads all adjacent string literals of a `printf`
+   format so split formats such as `"%.2f " "%d"` receive the right stub
+   parameter types.
 2. `rux/ccast`/`rux/ccsema` represent variadic calls with a hidden packed
    argument array rather than the C ABI, and `rux/ccsema` does not expand
    `printf`. `pf.rux` therefore rewrites each literal-format `printf` call to
@@ -148,7 +152,7 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 54 programs (54 x 2 optimisation levels = 108 checks) cover return values,
+The 63 programs (63 x 2 optimisation levels = 126 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -157,8 +161,12 @@ initializers and `printf` (including a floating-point argument, which exercises
 `%al`), plus 32 programs that print with `printf` over structs, unions,
 bit-fields, nested and designated initializers, arrays, pointers and pointer
 chains, function pointers, floating-point arrays and mixed arguments, globals
-and relocations, volatile locals, and large unsigned conversions; stdout and
-exit status are compared with FTLC.
+and relocations, volatile locals, and large unsigned conversions; the last
+nine include larger programs for function-pointer tables and struct members,
+16 mixed parameters, 64-bit-wide mixed-function-pointer calls, struct return
+and parameter passing, switch fallthrough, constant-folded integer and
+floating conversions, negative zero, string relocations with addends, and
+float-containing structs; stdout and exit status are compared with FTLC.
 
 ## Benchmarks
 

@@ -23,6 +23,18 @@ if ! "$RUXC" --lib="$ROOT/rux" rux/ccemit/ccemit.rux "$WORK/ccemit"; then
   exit 1
 fi
 
+if ! "$RUXC" --lib="$ROOT/rux" rux/pp/pp.rux "$WORK/pp"; then
+  echo "ccemit: pp build failed"
+  echo "ccemit: 0 passed, 1 failed"
+  exit 1
+fi
+
+if ! "$RUXC" --lib="$ROOT/rux" rux/ccdriver/meta.rux "$WORK/meta"; then
+  echo "ccemit: meta build failed"
+  echo "ccemit: 0 passed, 1 failed"
+  exit 1
+fi
+
 if ! as -o "$WORK/start.o" rux/ccemit/start.s; then
   echo "ccemit: start.s failed to assemble"
   echo "ccemit: 0 passed, 1 failed"
@@ -50,21 +62,25 @@ for f in rux/ccemit/tests/*.c; do
     fi
 
     if [ "$ok" -eq 1 ]; then
-      "$WORK/ccemit" $flag < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
-      rc=$?
-      if [ "$rc" -ne 0 ]; then
+      if "$WORK/pp" -I "$(dirname "$f")" "$f" > "$WORK/$base.i" 2>"$WORK/$name.pp.err" &&
+         sed '/^#/d' "$WORK/$base.i" > "$WORK/$base.c" 2>"$WORK/$name.sed.err" &&
+         "$WORK/meta" < "$WORK/$base.c" > "$WORK/$name.meta" 2>"$WORK/$name.meta.err"; then
+        cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
+      else
         IRREF_FULL=1 "$FULL" lvn "$f" --before > "$WORK/$name.full" 2>"$WORK/$name.full.err"
         frc=$?
         if [ "$frc" -eq 0 ]; then
           grep '^;' "$WORK/$name.full" > "$WORK/$name.meta" 2>/dev/null
           cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
-          "$WORK/ccemit" $flag < "$WORK/$name.comb.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
-          rc=$?
+        else
+          cp "$WORK/$name.ir" "$WORK/$name.comb.ir"
         fi
-        if [ "$rc" -ne 0 ]; then
-          ok=0
-          why="ccemit exited $rc"
-        fi
+      fi
+      "$WORK/ccemit" $flag < "$WORK/$name.comb.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
+      rc=$?
+      if [ "$rc" -ne 0 ]; then
+        ok=0
+        why="ccemit exited $rc"
       fi
     fi
 

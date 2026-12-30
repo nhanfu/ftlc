@@ -1,101 +1,81 @@
 # Failures in the lowering/frontend found while testing `ccdriver`
 
 The compiler follows `ftlc-rux.sh` -> `rux/ccast`/`rux/ccsema` (`lower`) ->
-`rux/ccemit`.  These are failures that cannot be fixed inside `ccdriver` or
-`ccemit` because they belong to the untouched modules (`rux/ccast`,
-`rux/ccsema`, `rux/irlib`).  The test suite in `rux/ccdriver/tests/` keeps all
-its 54 programs passing by avoiding these shapes.
+`rux/ccemit`. These are current failures that belong to the untouched
+neighboring modules (`rux/ccast`, `rux/ccsema`, `rux/irlib`) or to their
+frontend parsers; the test suite in `rux/ccdriver/tests/` keeps all its 63
+programs passing by avoiding these shapes. The struct-by-value, repeated
+function-id, large-literal and nested-designator faults listed in earlier
+revisions now pass and are covered by the corpus and driver tests.
 
-## `rux/ccsema`: struct return by value
+## `rux/ccsema`: 64-bit switch case values are truncated to 32 bits
 
-Returning a struct by value uses the old value-return IR instead of FTLC's
-hidden return-slot pointer:
+`Switch` case constants are narrowed to 32 bits before being written to the
+IR, so distinct 64-bit cases collide or select the wrong target:
 
 ```c
-struct Point { int x; int y; };
-struct Point make_point(int x, int y) {
-  struct Point p; p.x = x; p.y = y; return p;
+int sw(long x) {
+  switch (x) {
+    case 9223372036854775807L: return 5;
+    case -1L: return 6;
+    case -9223372036854775807L: return 7;
+    default: return 9;
+  }
 }
+int main(void) { return sw(9223372036854775807L); }
+```
+
+`lower-ref` emits the cases as `9223372036854775807`, `18446744073709551615`
+and `9223372036854775809`; Rux `lower` emits `4294967295` for all three (and
+`4294967295` also collides with `case 4294967295L`). The program returns 9
+instead of 5, and `ccemit` handles the correct 64-bit IR when given it.
+
+## `rux/ccast`/`rux/ccsema`: more than 16 function parameters are rejected
+
+Both `lower` and `rux/ccdriver/meta.rux` exit 3 for a function with 17 or more
+parameters, while 16 parameters work:
+
+```c
+int f(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7,
+      int a8, int a9, int a10, int a11, int a12, int a13, int a14, int a15,
+      int a16) { return a0 + a16; }
+int main(void) { return f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17); }
+```
+
+## `rux/ccsema`: variadic calls with a non-literal format pack arguments
+
+Calls to a variadic function whose format is not a string literal are lowered
+as a hidden packed byte array rather than C varargs:
+
+```c
+int printf(const char *fmt, ...);
 int main(void) {
-  struct Point p = make_point(10, 20);
-  return p.x + p.y;
+  char *f = "%d %d\n";
+  printf(f, 1, 2);
+  return 0;
 }
 ```
 
-FTLC (`lower-ref`) lowers `make_point` as
-`func make_point(i64, i32, i32) -> void`, passes the destination pointer as its
-first argument, and copies into it with `MemCopy`.  Rux `lower` instead emits
-`func make_point(i32, i32) -> i32` with `Ret %local_alloca`, so the caller
-receives a truncated pointer to the callee's dead stack frame and the program
-segfaults (observed exit 139, expected 30).  `tests/23_struct_basic.c` passes
-the result pointer explicitly instead.
+`lower` emits stores of the values into an `Alloca` and then
+`Call @printf %format, %array`; `pf.rux` only rewrites literal-format calls to
+fixed-signature stubs, and `ccemit` sees a malformed two-argument `printf`, so
+the program prints garbage rather than `1 2`.
 
-## `rux/ccsema`: struct parameter by value
+## `rux/ccast` parser used by `meta.rux`: compound literal in static/global initializer
 
-Passing a struct by value is lowered as a scalar parameter:
-
-```c
-struct S { int a; int b; };
-int sum(struct S s) { return s.a + s.b; }
-int main(void) { struct S s = {3, 4}; return sum(s); }
-```
-
-`lower` emits `func sum(i32) -> i32` and calls it with the struct address
-truncated to `i32`, while FTLC lowers `sum(i64) -> i32`, stores the pointer
-argument, and indexes through it.  Observed stdout `-366100344`, expected `7`.
-
-## `rux/ccast`: repeated function-address references reassign function ids
-
-`func_id_of` in `rux/ccast/expr.rux` scans *other* symbols for an existing
-function id but never checks the current symbol's own id, so taking the address
-of the same function twice gives it two different ids:
+The lowering itself handles these initializers (creating an anonymous global),
+but `rux/ccdriver/meta.rux`'s ccast-based initializer parser exits 3, so the
+driver cannot emit the metadata for the anonymous global:
 
 ```c
-int add(int a, int b) { return a + b; }
-int (*fp)(int, int) = add;          /* emits id 16 in the data image */
-int main(void) {
-  int (*q)(int, int) = add;         /* emits id 17 here */
-  return fp(1, 2) + q(3, 4);        /* expected 3 + 7 = 10 */
-}
+int f(void) { static int *p = &(int){7}; return *p; }
+int main(void) { return f(); }
 ```
-
-FTLC uses id 16 for both references (`lower-ref` stores 16 in both places);
-Rux `lower` emits `Store.i64 %slot, 17` for the local while the global image
-still holds 16, and a dispatcher keyed by one id cannot resolve the other.
-`tests/34_pointer_func.c` avoids this by taking each function's address once;
-its dispatch through `ccemit` works.
-
-## `rux/ccast`: large integer literals are truncated or refused
-
-Decimal literals longer than ten digits lose their leading digits in
-`rux/ccast/tok.rux`:
-
-```c
-long x = 1234567890123L;                 /* lower: Store 4567890123 */
-unsigned long u = 10000000000000000000ul; /* lower: Store -3709551616 */
-```
-
-The correct values from `lower-ref` are `1234567890123` and the full 64-bit
-pattern `0x8ac7230489e80000` (`-8446744073709551616`).  Hexadecimal
-`0xfffffffffffffffful` is accepted by FTLC (`Store -1`) but makes Rux `lower`
-exit 3.  `tests/47_compound_assign_bits.c` builds the large value with runtime
-operations instead, and `tests/54_float_unsigned.c` does the same for the
-unsigned conversion check.
-
-## `rux/ccast`: nested designated initializers drop earlier elements
-
-A designator chain that updates a sub-array rebuilds the enclosing array from
-empty slots, discarding earlier designators for sibling elements:
 
 ```c
 struct P { int x; int y; };
-struct B { struct P p[2]; int v[3]; };
-struct B b = { .p[1].y = 7, .p[0] = {8, 9}, .v = {[1] = 4} };
-int main(void) { return b.p[1].y; }
+struct P *g = &(struct P){5, 6};
+int main(void) { return g->x * 10 + g->y; }
 ```
 
-Both the global image from `meta.rux` and the local lowering omit `p[1].y`
-(its bytes stay zero); FTLC returns `7`, Rux returns `0`.  The same bug appears
-in the lowering of the local version of the initializer.  `tests/27_struct_designated.c`
-and `tests/49_local_initializers.c` use designators only on disjoint aggregates
-and pass.
+Both compile with `lower` alone; only `meta.rux` fails (driver exit 3).
