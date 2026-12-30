@@ -1,0 +1,807 @@
+# rux/ccast/fnum.rux: exact binary64/binary32 values of C floating literals, and the text of those values as
+# printf("%.17g") and printf("%a") write them. Used by the parser (rux/ccast), the model dump and the lowering.
+#
+#   use ccast.fnum
+#   fnum::src_begin(), fnum::src_put(c)       the literal spelling (with its f suffix, without a sign)
+#   fnum::parse() -> bits                     the double bits of the value; sets is_f32() for an f suffix
+#   fnum::format_dec(bits) -> len             the %.17g text in the output buffer (out_at(i))
+#   fnum::format_hex(bits) -> len             the %a text in the output buffer (out_at(i))
+#   fnum::int_to_bits(v, uns, f32) -> bits    an integer literal as a float/double literal
+#   fnum::round_f32(bits) -> bits             the double bits rounded to binary32 and widened again
+#   fnum::fp_to_int(bits, nbits, uns) -> v    the truncated integer value, wrapped to nbits (returned as i64 bits)
+#   fnum::neg_bits(bits) -> bits              the sign of the value flipped
+#   fnum::SIGNBIT
+#
+# The arithmetic is exact: the decimal digits are kept in a big integer (stdlib zig.big_int) and rounded once, half
+# to even, to 53 (or 24) binary digits. The output forms are the ones FTLC's C library printf gives.
+
+use zig.big_int as bigint { BigInt }
+
+const SIGNBIT = -9223372036854775808
+const QNAN = 9221120237041090560
+const PINF = 9218868437227405312
+const FRACMASK = 4503599627370495
+
+arena fs: u8 len 512
+arena fo: u8 len 1024
+arena fw: i64 len 32
+arena bM: BigInt<i64>
+arena bA: BigInt<i64>
+arena bB: BigInt<i64>
+arena bP: BigInt<i64>
+arena bT: BigInt<i64>
+arena bQ: BigInt<i64>
+arena bR: BigInt<i64>
+arena bX: BigInt<i64>
+
+const W_SRC = 0
+const W_OUT = 1
+const W_F32 = 2
+const W_SIGN = 3
+const W_INF = 4
+const W_Q = 5
+const W_L = 6
+
+fn fget(i: i64) -> i64 {
+  return fw[i & 31]
+}
+
+fn fset(i: i64, v: i64) -> i64 {
+  fw[i & 31] = v
+  return 0
+}
+
+fn fail() -> i64 {
+  sys_exit(3)
+  return 0
+}
+
+fn src_begin() -> i64 {
+  fset(W_SRC, 0)
+  return 0
+}
+
+fn src_put(c: i64) -> i64 {
+  let n = fget(W_SRC)
+  if 0 <= n && n < 512 {
+    fs[n & 511] = u8(c & 255)
+    fset(W_SRC, n + 1)
+  } else {
+    fail()
+  }
+  return 0
+}
+
+fn s_at(i: i64) -> i64 {
+  if 0 <= i && i < fget(W_SRC) {
+    return i64(fs[i & 511])
+  }
+  return 0
+}
+
+fn out_len() -> i64 {
+  return fget(W_OUT)
+}
+
+fn out_at(i: i64) -> i64 {
+  if 0 <= i && i < fget(W_OUT) {
+    return i64(fo[i & 1023])
+  }
+  return 0
+}
+
+fn out_begin() -> i64 {
+  fset(W_OUT, 0)
+  return 0
+}
+
+fn out_put(c: i64) -> i64 {
+  let n = fget(W_OUT)
+  if 0 <= n && n < 1024 {
+    fo[n & 1023] = u8(c & 255)
+    fset(W_OUT, n + 1)
+  } else {
+    fail()
+  }
+  return 0
+}
+
+fn is_f32() -> i64 {
+  return fget(W_F32)
+}
+
+fn neg_bits(bits: i64) -> i64 {
+  return bits ^ SIGNBIT
+}
+
+fn digit_of(c: i64, r: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    let d = c - 48
+    if d < r {
+      return d
+    }
+    return 0 - 1
+  }
+  if r == 10 {
+    return 0 - 1
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 0 - 1
+}
+
+fn is_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn ilog2(x: i64) -> i64 {
+  var v = x
+  var t = 0
+  while 1 < v {
+    v = v >> 1
+    t = t + 1
+  }
+  return t
+}
+
+fn floor_div_100k(n: i64) -> i64 {
+  if 0 <= n {
+    return n / 100000
+  }
+  let m = 0 - n
+  return 0 - ((m + 99999) / 100000)
+}
+
+fn pow10(dst: BigInt<i64>, n: i64) -> i64 {
+  bigint::set(dst, 1)
+  var i = 0
+  while i < n {
+    bigint::mul_scalar(bX, dst, 10)
+    bigint::copy(dst, bX)
+    i = i + 1
+  }
+  return 0
+}
+
+# bA / bB * 2^e2 rounded to prec binary digits, half to even. Leaves q in bQ (and W_Q), its exponent in W_L,
+# W_INF 1 when it overflowed. bA and bB are positive.
+fn round_cur(e2: i64, prec: i64, lmin: i64, emax: i64) -> i64 {
+  let nb = bigint::bit_count_abs(bA)
+  let db = bigint::bit_count_abs(bB)
+  let d = nb - db
+  var cmp = 0
+  if 0 <= d {
+    bigint::copy(bT, bB)
+    bigint::shift_left(bT, bB, d)
+    cmp = bigint::order(bA, bT)
+  } else {
+    bigint::copy(bT, bA)
+    bigint::shift_left(bT, bA, 0 - d)
+    cmp = bigint::order(bT, bB)
+  }
+  var t = d
+  if cmp < 0 {
+    t = d - 1
+  }
+  var E = t + e2
+  var l = E - (prec - 1)
+  if l < lmin {
+    l = lmin
+  }
+  let sc = e2 - l
+  if 0 <= sc {
+    bigint::copy(bP, bA)
+    bigint::shift_left(bP, bA, sc)
+    bigint::copy(bT, bB)
+  } else {
+    bigint::copy(bP, bA)
+    bigint::copy(bT, bB)
+    bigint::shift_left(bT, bB, 0 - sc)
+  }
+  if bigint::bit_count_abs(bP) > 3900 || bigint::bit_count_abs(bT) > 3900 {
+    fail()
+  }
+  bigint::div_trunc(bQ, bR, bP, bT)
+  bigint::add(bP, bR, bR)
+  let c = bigint::order(bP, bT)
+  if 0 < c || (c == 0 && bigint::is_odd(bQ) == 1) {
+    bigint::add_scalar(bT, bQ, 1)
+    bigint::copy(bQ, bT)
+  }
+  if bigint::bit_count_abs(bQ) > prec {
+    bigint::copy(bP, bQ)
+    bigint::shift_right(bQ, bP, 1)
+    l = l + 1
+    E = E + 1
+  }
+  fset(W_L, l)
+  fset(W_INF, 0)
+  if bigint::eql_zero(bQ) == 1 {
+    fset(W_Q, 0)
+    return 0
+  }
+  if emax < E {
+    fset(W_INF, 1)
+    return 0
+  }
+  let ok = bigint::to_int(bQ)
+  if ok == 0 {
+    fail()
+  }
+  fset(W_Q, bQ.value)
+  return 0
+}
+
+# the double bits of q * 2^l (q in W_Q, l in W_L), with the sign in W_SIGN and infinity in W_INF
+fn encode_bits() -> i64 {
+  var sg = 0
+  if fget(W_SIGN) == 1 {
+    sg = SIGNBIT
+  }
+  if fget(W_INF) == 1 {
+    return sg | PINF
+  }
+  let q = fget(W_Q)
+  if q == 0 {
+    return sg
+  }
+  let l = fget(W_L)
+  let t = ilog2(q)
+  let E = t + l
+  if E < 0 - 1022 {
+    return sg | q
+  }
+  var s = q
+  if t < 52 {
+    s = q << (52 - t)
+  } else if 52 < t {
+    s = q >> (t - 52)
+  }
+  let biased = E + 1023
+  let frac = s & FRACMASK
+  return sg | (biased << 52) | frac
+}
+
+fn parse() -> i64 {
+  let n = fget(W_SRC)
+  var i = 0
+  var hex = 0
+  if 2 <= n && s_at(0) == 48 && (s_at(1) == 120 || s_at(1) == 88) {
+    hex = 1
+    i = 2
+  }
+  let radix = 10 + 6 * hex
+  bigint::set(bM, 0)
+  var nd = 0
+  var started = 0
+  var fc = 0
+  var dot = 0
+  var more = 1
+  while more == 1 {
+    let c = s_at(i)
+    if c == 39 && 0 <= digit_of(s_at(i + 1), radix) {
+      i = i + 1
+    } else if 0 <= digit_of(c, radix) {
+      let dg = digit_of(c, radix)
+      if dg != 0 || started == 1 || hex == 1 {
+        started = 1
+        nd = nd + 1
+      }
+      if (hex == 0 && 800 < nd) || (hex == 1 && 30 < nd) {
+        fail()
+      }
+      bigint::mul_scalar(bT, bM, radix)
+      bigint::copy(bM, bT)
+      bigint::add_scalar(bT, bM, dg)
+      bigint::copy(bM, bT)
+      if dot == 1 {
+        fc = fc + 1
+      }
+      i = i + 1
+    } else if c == 46 && dot == 0 {
+      dot = 1
+      i = i + 1
+    } else {
+      more = 0
+    }
+  }
+  var ex = 0
+  var negx = 0
+  var has_exp = 0
+  let ec = s_at(i)
+  if (hex == 0 && (ec == 101 || ec == 69)) || (hex == 1 && (ec == 112 || ec == 80)) {
+    has_exp = 1
+    i = i + 1
+    if s_at(i) == 43 {
+      i = i + 1
+    } else if s_at(i) == 45 {
+      negx = 1
+      i = i + 1
+    }
+    var nx = 0
+    while is_digit(s_at(i)) == 1 {
+      if 6 <= nx {
+        fail()
+      }
+      ex = ex * 10 + (s_at(i) - 48)
+      nx = nx + 1
+      i = i + 1
+    }
+    if nx == 0 {
+      fail()
+    }
+    if negx == 1 {
+      ex = 0 - ex
+    }
+  }
+  if hex == 1 && has_exp == 0 {
+    fail()
+  }
+  if hex == 0 && dot == 0 && has_exp == 0 {
+    fail()
+  }
+  var sfx = 0
+  let sc = s_at(i)
+  if sc == 102 || sc == 70 {
+    sfx = 1
+    i = i + 1
+  } else if sc == 108 || sc == 76 {
+    fail()
+  }
+  if i < n {
+    fail()
+  }
+  fset(W_F32, sfx)
+  fset(W_SIGN, 0)
+  if bigint::eql_zero(bM) == 1 {
+    fset(W_Q, 0)
+    fset(W_L, 0)
+    fset(W_INF, 0)
+    return 0
+  }
+  var prec = 53
+  var lmin = 0 - 1074
+  var emax = 1023
+  if sfx == 1 {
+    prec = 24
+    lmin = 0 - 149
+    emax = 127
+  }
+  if hex == 1 {
+    let e2 = ex - 4 * fc
+    let bl = bigint::bit_count_abs(bM) + e2
+    var hi = 1200
+    var lo = 0 - 1600
+    if sfx == 1 {
+      hi = 200
+      lo = 0 - 250
+    }
+    if hi < bl {
+      fset(W_Q, 0)
+      fset(W_INF, 1)
+      return encode_bits()
+    }
+    if bl < lo {
+      fset(W_Q, 0)
+      fset(W_INF, 0)
+      return 0
+    }
+    bigint::copy(bA, bM)
+    bigint::set(bB, 1)
+    round_cur(e2, prec, lmin, emax)
+    return encode_bits()
+  }
+  let e10 = ex - fc
+  let m10 = e10 + nd
+  var hi10 = 330
+  var lo10 = 0 - 345
+  if sfx == 1 {
+    hi10 = 40
+    lo10 = 0 - 50
+  }
+  if hi10 < m10 {
+    fset(W_Q, 0)
+    fset(W_INF, 1)
+    return encode_bits()
+  }
+  if m10 < lo10 {
+    fset(W_Q, 0)
+    fset(W_INF, 0)
+    return 0
+  }
+  if 0 <= e10 {
+    pow10(bP, e10)
+    bigint::mul(bT, bM, bP)
+    bigint::copy(bA, bT)
+    bigint::set(bB, 1)
+  } else {
+    pow10(bP, 0 - e10)
+    bigint::copy(bA, bM)
+    bigint::copy(bB, bP)
+  }
+  round_cur(0, prec, lmin, emax)
+  return encode_bits()
+}
+
+fn int_to_bits(v: i64, uns: i64, f32: i64) -> i64 {
+  if v == 0 {
+    return 0
+  }
+  var sign = 0
+  if uns == 0 && v < 0 {
+    sign = 1
+  }
+  if uns == 1 {
+    if 0 <= v {
+      bigint::set(bA, v)
+    } else {
+      bigint::set(bP, 1)
+      bigint::shift_left(bT, bP, 64)
+      bigint::add_scalar(bA, bT, v)
+    }
+  } else {
+    if v < 0 {
+      bigint::set(bT, v)
+      bigint::abs(bT)
+      bigint::copy(bA, bT)
+    } else {
+      bigint::set(bA, v)
+    }
+  }
+  bigint::set(bB, 1)
+  fset(W_SIGN, sign)
+  var prec = 53
+  var lmin = 0 - 1074
+  var emax = 1023
+  if f32 == 1 {
+    prec = 24
+    lmin = 0 - 149
+    emax = 127
+  }
+  round_cur(0, prec, lmin, emax)
+  return encode_bits()
+}
+
+fn round_f32(bits: i64) -> i64 {
+  let exp = (bits >> 52) & 2047
+  let frac = bits & FRACMASK
+  let sign = (bits >> 63) & 1
+  if exp == 2047 {
+    return bits
+  }
+  if exp == 0 && frac == 0 {
+    return bits
+  }
+  var q = 0
+  var l = 0
+  if exp == 0 {
+    q = frac
+    l = 0 - 1074
+  } else {
+    q = frac | 4503599627370496
+    l = exp - 1023 - 52
+  }
+  bigint::set(bA, q)
+  bigint::set(bB, 1)
+  fset(W_SIGN, sign)
+  round_cur(l, 24, 0 - 149, 127)
+  return encode_bits()
+}
+
+fn fp_to_int(bits: i64, nbits: i64, uns: i64) -> i64 {
+  let exp = (bits >> 52) & 2047
+  if exp == 2047 {
+    return 0
+  }
+  let sign = (bits >> 63) & 1
+  let frac = bits & FRACMASK
+  if exp == 0 && frac == 0 {
+    return 0
+  }
+  var q = 0
+  var l = 0
+  if exp == 0 {
+    q = frac
+    l = 0 - 1074
+  } else {
+    q = frac | 4503599627370496
+    l = exp - 1023 - 52
+  }
+  bigint::set(bT, q)
+  if 0 <= l {
+    bigint::shift_left(bA, bT, l)
+  } else {
+    bigint::shift_right(bA, bT, 0 - l)
+  }
+  bigint::set(bT, 1)
+  bigint::shift_left(bP, bT, nbits)
+  bigint::div_trunc(bQ, bR, bA, bP)
+  var low = 0
+  if bigint::eql_zero(bR) == 1 {
+    low = 0
+  } else if bigint::bit_count_abs(bR) <= 63 {
+    let ok = bigint::to_int(bR)
+    low = bR.value
+  } else {
+    bigint::set(bT, 1)
+    bigint::shift_left(bP, bT, 63)
+    bigint::sub(bT, bR, bP)
+    let ok = bigint::to_int(bT)
+    low = bT.value | SIGNBIT
+  }
+  if sign == 1 {
+    low = 0 - low
+  }
+  return low
+}
+
+fn put_exp(e: i64) -> i64 {
+  out_put(101)
+  var ee = e
+  if ee < 0 {
+    out_put(45)
+    ee = 0 - ee
+  } else {
+    out_put(43)
+  }
+  if ee < 100 {
+    out_put(48)
+    out_put(48 + (ee / 10) % 10)
+    out_put(48 + ee % 10)
+  } else {
+    out_put(48 + (ee / 100) % 10)
+    out_put(48 + (ee / 10) % 10)
+    out_put(48 + ee % 10)
+  }
+  return 0
+}
+
+fn format_hex(bits: i64) -> i64 {
+  out_begin()
+  let sign = (bits >> 63) & 1
+  let exp = (bits >> 52) & 2047
+  let frac = bits & FRACMASK
+  if sign == 1 {
+    out_put(45)
+  }
+  if exp == 2047 {
+    if frac == 0 {
+      out_put(105)
+      out_put(110)
+      out_put(102)
+    } else {
+      out_put(110)
+      out_put(97)
+      out_put(110)
+    }
+    return out_len()
+  }
+  if exp == 0 && frac == 0 {
+    out_put(48)
+    out_put(120)
+    out_put(48)
+    out_put(112)
+    out_put(43)
+    out_put(48)
+    return out_len()
+  }
+  var e = 0
+  var f = frac
+  if exp == 0 {
+    e = 0 - 1022
+  } else {
+    e = exp - 1023
+    out_put(48)
+    out_put(120)
+    out_put(49)
+  }
+  if exp == 0 {
+    out_put(48)
+    out_put(120)
+    out_put(48)
+  }
+  var last = 0
+  var i = 0
+  while i < 13 {
+    let nib = (f >> (4 * (12 - i))) & 15
+    if nib != 0 {
+      last = i + 1
+    }
+    i = i + 1
+  }
+  if 0 < last {
+    out_put(46)
+    i = 0
+    while i < last {
+      let nib = (f >> (4 * (12 - i))) & 15
+      if nib < 10 {
+        out_put(48 + nib)
+      } else {
+        out_put(87 + nib)
+      }
+      i = i + 1
+    }
+  }
+  out_put(112)
+  if 0 <= e {
+    out_put(43)
+  } else {
+    out_put(45)
+    e = 0 - e
+  }
+  if 100 <= e {
+    out_put(48 + (e / 100) % 10)
+  }
+  if 10 <= e {
+    out_put(48 + (e / 10) % 10)
+  }
+  out_put(48 + e % 10)
+  return out_len()
+}
+
+# bQ = round(q * 2^l * 10^n), half to even; q is positive and fits i64
+fn scaled_round(q: i64, l: i64, n: i64) -> i64 {
+  bigint::set(bA, q)
+  bigint::set(bB, 1)
+  if 0 <= n {
+    pow10(bP, n)
+    bigint::mul(bT, bA, bP)
+    bigint::copy(bA, bT)
+  } else {
+    pow10(bP, 0 - n)
+    bigint::mul(bT, bB, bP)
+    bigint::copy(bB, bT)
+  }
+  if 0 <= l {
+    bigint::copy(bT, bA)
+    bigint::shift_left(bA, bT, l)
+  } else {
+    bigint::copy(bT, bB)
+    bigint::shift_left(bB, bT, 0 - l)
+  }
+  if bigint::bit_count_abs(bA) > 3900 || bigint::bit_count_abs(bB) > 3900 {
+    fail()
+  }
+  bigint::div_trunc(bQ, bR, bA, bB)
+  bigint::add(bP, bR, bR)
+  let c = bigint::order(bP, bB)
+  if 0 < c || (c == 0 && bigint::is_odd(bQ) == 1) {
+    bigint::add_scalar(bT, bQ, 1)
+    bigint::copy(bQ, bT)
+  }
+  return 0
+}
+
+fn dg_at(k: i64) -> i64 {
+  return i64(fo[(128 + k) & 1023])
+}
+
+fn format_dec(bits: i64) -> i64 {
+  out_begin()
+  let sign = (bits >> 63) & 1
+  let exp = (bits >> 52) & 2047
+  let frac = bits & FRACMASK
+  if sign == 1 {
+    out_put(45)
+  }
+  if exp == 2047 {
+    if frac == 0 {
+      out_put(105)
+      out_put(110)
+      out_put(102)
+    } else {
+      out_put(110)
+      out_put(97)
+      out_put(110)
+    }
+    return out_len()
+  }
+  if exp == 0 && frac == 0 {
+    out_put(48)
+    return out_len()
+  }
+  var q = 0
+  var l = 0
+  if exp == 0 {
+    q = frac
+    l = 0 - 1074
+  } else {
+    q = frac | 4503599627370496
+    l = exp - 1023 - 52
+  }
+  let E2 = ilog2(q) + l
+  var e = floor_div_100k(E2 * 30103)
+  var y = 0
+  var more = 1
+  var guard = 0
+  while more == 1 {
+    if 20 < guard {
+      fail()
+    }
+    guard = guard + 1
+    scaled_round(q, l, 16 - e)
+    pow10(bP, 16)
+    let lo = bigint::order(bQ, bP)
+    pow10(bP, 17)
+    let hi = bigint::order(bQ, bP)
+    if lo < 0 {
+      e = e - 1
+    } else if 0 <= hi {
+      e = e + 1
+    } else {
+      let ok = bigint::to_int(bQ)
+      if ok == 0 {
+        fail()
+      }
+      y = bQ.value
+      more = 0
+    }
+  }
+  var d = 0
+  var p = 10000000000000000
+  while 0 < p {
+    let dg = (y / p) % 10
+    fo[(128 + d) & 1023] = u8(48 + dg)
+    d = d + 1
+    p = p / 10
+  }
+  if e < 0 - 4 || 17 <= e {
+    out_put(dg_at(0))
+    var last = 16
+    while 0 < last && dg_at(last) == 48 {
+      last = last - 1
+    }
+    if 0 < last {
+      out_put(46)
+      var k = 1
+      while k <= last {
+        out_put(dg_at(k))
+        k = k + 1
+      }
+    }
+    put_exp(e)
+  } else if 0 <= e {
+    var k = 0
+    while k <= e {
+      out_put(dg_at(k))
+      k = k + 1
+    }
+    var last = 16
+    while e < last && dg_at(last) == 48 {
+      last = last - 1
+    }
+    if e < last {
+      out_put(46)
+      var k2 = e + 1
+      while k2 <= last {
+        out_put(dg_at(k2))
+        k2 = k2 + 1
+      }
+    }
+  } else {
+    out_put(48)
+    out_put(46)
+    var z = 0
+    while z < (0 - e - 1) {
+      out_put(48)
+      z = z + 1
+    }
+    var last = 16
+    while 0 < last && dg_at(last) == 48 {
+      last = last - 1
+    }
+    var k = 0
+    while k <= last {
+      out_put(dg_at(k))
+      k = k + 1
+    }
+  }
+  return out_len()
+}
