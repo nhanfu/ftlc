@@ -237,6 +237,25 @@ int main() {
         } else if (cmd == "help-after") {
             std::size_t q = as;
             g->help_at = rd(q, l2);
+        } else if (cmd == "span") {
+            std::size_t q = as;
+            u32 l = rd(q, l2), c = rd(q, l2), n = rd(q, l2);
+            g->has_span = true;
+            g->insert_after = false;
+            g->span_at = SrcLoc{l, c};
+            g->span_len = n;
+        } else if (cmd == "insert-after") {
+            std::size_t q = as;
+            u32 l = rd(q, l2), c = rd(q, l2);
+            g->has_span = true;
+            g->insert_after = true;
+            g->span_at = SrcLoc{l, c};
+        } else if (cmd == "secondary") {
+            std::size_t q = as;
+            u32 l = rd(q, l2), c = rd(q, l2), n = rd(q, l2);
+            if (q < l2 && (in[q] == ' ' || in[q] == '\t')) ++q;
+            String text(parse_text(in, q, l2));
+            g->secondaries.push_back(DiagSpan{SrcLoc{l, c}, n, std::move(text)});
         } else if (cmd == "note" || cmd == "note-at" || cmd == "listing" || cmd == "labeled" ||
                    cmd == "labeled-msg" || cmd == "type-diff" || cmd == "instantiation" || cmd == "note-kind") {
             DiagNote n;
