@@ -19,7 +19,8 @@
 #   -L DIR / -LDIR    add a library search directory
 #
 # The compiler stages are built with $RUL_LANG/rux/build/ruxc --lib=rux;
-# no host C compiler is used. Only as and ld are invoked externally.
+# no host C compiler is used. Assembly and linking use rux/ccasm and
+# rux/ccelf; set FTLC_RUX_AS_LD=1 to compare with the host as and ld instead.
 
 set -u
 
@@ -33,6 +34,7 @@ RUL_LANG=${RUL_LANG:-/home/nhanjs/projects/rul-wt/ruxc-fast}
 RUXC="$RUL_LANG/rux/build/ruxc"
 TMPDIR=${TMPDIR:-/tmp}
 BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
+ASLD=${FTLC_RUX_AS_LD:-${FTLC_RUX_USE_AS_LD:-0}}
 
 mkdir -p "$BUILD" "$TMPDIR" || exit 2
 
@@ -80,6 +82,8 @@ with_prog() {
     ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
+    ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
+    ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
     p_*)
       pass=${name#p_}
       src=$(pass_src "$pass") || exit 2
@@ -245,7 +249,7 @@ ensure_compiler() {
       esac
     done
   fi
-  build_parallel pp pf lower ccemit meta va $extra
+  build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
   PROGRAMS_COMPILER=1
 }
 
@@ -440,17 +444,32 @@ assemble_to_obj() {
   local src obj
   src=$1
   obj=$2
-  as -o "$obj" "$src" || return $?
+  if [ "$ASLD" = 1 ]; then
+    as -o "$obj" "$src" || return $?
+  else
+    "$BUILD/ccasm" < "$src" > "$obj" || return $?
+  fi
 }
 
 ensure_start() {
   local tmp
-  START_OBJ="$BUILD/start.o"
+  if [ "$ASLD" = 1 ]; then
+    START_OBJ="$BUILD/start.as.o"
+  else
+    START_OBJ="$BUILD/start.o"
+  fi
   if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
     tmp="$START_OBJ.tmp.$$"
-    if ! as -o "$tmp" "$ROOT/rux/ccemit/start.s"; then
-      rm -f "$tmp"
-      exit 2
+    if [ "$ASLD" = 1 ]; then
+      if ! as -o "$tmp" "$ROOT/rux/ccemit/start.s"; then
+        rm -f "$tmp"
+        exit 2
+      fi
+    else
+      if ! "$BUILD/ccasm" < "$ROOT/rux/ccemit/start.s" > "$tmp"; then
+        rm -f "$tmp"
+        exit 2
+      fi
     fi
     mv "$tmp" "$START_OBJ" || exit 2
   fi
@@ -505,6 +524,7 @@ case $MODE in
     exit 0
     ;;
   compile)
+    ensure_compiler
     while IFS= read -r src; do
       [ -n "$src" ] || continue
       base=$(basename "$src")
@@ -537,6 +557,7 @@ if [ -z "$OUT" ]; then
   OUT=a.out
 fi
 : > "$WORK/objects"
+ensure_compiler
 n=0
 while IFS= read -r src; do
   [ -n "$src" ] || continue
@@ -580,5 +601,9 @@ while IFS= read -r a; do
 done < "$WORK/libs"
 set -- "$@" -lc -lm
 
-ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$@" || exit $?
+if [ "$ASLD" = 1 ]; then
+  ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$@" || exit $?
+else
+  "$BUILD/ccelf" -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$@" || exit $?
+fi
 exit 0
