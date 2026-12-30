@@ -11,8 +11,8 @@ truth; the expected outputs are FTLC's.
 
 ## How to run
 
-- `sh run.sh` (needs `TMPDIR` and `RUL_LANG`): rebuilds the port into `$TMPDIR/ppfuzz/pp`, reruns the 36 minimal cases
-  in `cases/`, the 110 hand-written inputs in `hand/`, and the random batch `gen.py 1 300`. Exit 1 if FTLC no longer
+- `sh run.sh` (needs `TMPDIR` and `RUL_LANG`): rebuilds the port into `$TMPDIR/ppfuzz/pp`, reruns the 83 inputs in
+  `cases/`, the 110 hand-written inputs in `hand/`, and the random batch `gen.py 1 300`. Exit 1 if FTLC no longer
   matches a stored `.expect`, or a case is now the same as FTLC (then update the case).
 - `sh check.sh FTLC PP FILE...`: compare on any files. `sh fuzz.sh FTLC PP SEED COUNT OUTDIR [valid]`: generate,
   compare, and shrink each difference with `minimise.py` into `OUTDIR/min/`.
@@ -27,13 +27,14 @@ truth; the expected outputs are FTLC's.
 | `gen.py 2` (random) | 400 | 253 | 29 | 118 |
 | `gen.py 3 valid` (random, no known error path) | 400 | 337 | 12 | 51 |
 
-"both reject" is not compared beyond the fact that both fail. `cases/`: 36 minimal inputs, all different
-(`run.sh`: differs 36, same 0, reference changed 0).
+"both reject" is not compared beyond the fact that both fail. `cases/`: 83 inputs, all different
+(`run.sh`: differs 83, same 0, reference changed 0).
 
 The 71 differing random inputs (18 + 29 + 12) and the 12 differing hand inputs were minimised (`minimise.py`,
-`fuzz.sh`) and map onto the 36 cases below. The minimiser keeps only "still a difference of the same kind", so
-some minimised inputs show a second, unrelated error (for example a stray `#ifdef`); those are noted in the class
-they belong to, not counted twice.
+`fuzz.sh`). Every minimised input is in `cases/`: `fz1_*` (seed 1), `fz2_*` (seed 2), `fz3v_*` (seed 3, valid) and
+`NN_*`, which are the hand-picked smallest form of each class listed below. The minimiser keeps only "still a
+difference of the same kind", so some minimised inputs show a second, unrelated error (for example a stray `#ifdef`);
+they are noted in the class they belong to, not counted twice.
 
 ## Findings
 
