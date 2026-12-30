@@ -1,40 +1,43 @@
 # expand_ovf
 
-`expand_ovf.rux` reads the IR text printed by FTLC `--emit-ir`-style printing (`irpass-ref expand_ovf FILE.c --before`),
-runs `expand_ovf` from `src/ir/ranges.cpp` (FTLC 0.4.28) and prints the result in the same format. Reader and printer are
-those of `rux/ccir/ccir.rux`.
+`expand_ovf.rux` reads FTLC's IR in the full format (`IRREF_FULL=1`, see `rux/ccir-ref/README.md`), runs `expand_ovf`
+from `src/ir/ranges.cpp` (FTLC 0.4.28) and prints the result in the plain format of `IR::print`. The reader is that of
+`rux/ccfull/ccfull.rux` (copied here); the pass is added after it.
 
 ## What the pass does
 
-For each `Ovf` instruction (the overflow test of a checked integer operation) it inserts the arithmetic before the Ovf and
-turns the Ovf into the test:
+For each `Ovf` (the overflow test of a checked integer operation) it inserts the arithmetic before the Ovf and turns the
+Ovf into the test. The Ovf keeps its id and its type.
 
-- i32 operands: both widened with `SExt`, the 64-bit op, then `Or(Sgt(w, INT32_MAX), Slt(w, INT32_MIN))`.
-- i64 multiply: `Mul`, `MulHS`, `Sar(lo, 63)`, then `Ne(hi, sar)`.
-- i64 add/sub: `r = op(x, y)`, `p`, `q` as xors, `And(p, q)`, then `Slt(a, 0)`.
+- i32 operands: both widened (`SExt`, or `ZExt` when unsigned), the 64-bit op, then for signed
+  `Or(Sgt(w, INT32_MAX), Slt(w, INT32_MIN))`, for unsigned `Ugt(w, 0xffffffff)`.
+- i64 unsigned: `Ult(Add(x, y), x)`, or `Ult(x, y)` for sub.
+- i64 signed multiply: `Mul`, `MulHS`, `Sar(lo, 63)`, then `Ne(hi, sar)`.
+- i64 signed add/sub: `r = op(x, y)`, `p`, `q` as xors, `Slt(And(p, q), 0)`.
 
-Inserted instructions get fresh ids above the largest id of the function. Blocks get a new instruction range at the tail
-of the instruction arena; operands naming other instructions keep their value ids.
+## The kind of an Ovf is a fact
 
-## The kind of an Ovf is not in the text
+The kind (add, sub, mul) and the unsigned flag are in the Ovf's `#imm` (`IN_IMM`: bits 0-1 the op, bit 2 unsigned). The
+plain text does not print it, so the program exits 3 unless the input has the full-format header (`; irref-full 1`).
+Nothing is guessed from the plain text.
 
-`print.cpp` does not print the immediate of `Ovf`, which holds the kind (add, sub, mul) and the unsigned flag. The port
-reads the kind from the sanitizer check that FTLC emits for a checked signed operation: the block the `CondBr` on the Ovf
-goes to (its only predecessor is the block with the CondBr) calls `__ftl_ubsan`, and the first argument is
-`UbKind | flags`, with `0x200` for unsigned. Kinds 0, 1, 2 map to add, sub, mul.
+## Shapes that exit 3
 
-An Ovf without such a check (for example from `__builtin_add_overflow` and the other `__builtin_*_overflow` forms) has no
-printed kind, so the port exits 3 on it. Nothing is guessed.
+An Ovf without two operands; an operand whose defining instruction is not in the function; a kind of 3.
 
-Operands that are constants (`Const` instructions print as numbers) are accepted only where their type is not needed;
-an Ovf whose first operand is a constant also exits 3, because its type is not printed.
+## Representation
+
+Blocks that hold an Ovf are copied to the tail of `insts`, with the expansion in place, and get the new range. Operands
+are copied as they are (a constant operand stays a number); constants the pass makes are `K_IMM` operands.
 
 ## Checks
 
-- `tests/ovf_*.c`: five builtin-overflow programs. Each one changes under `expand_ovf` (1 to 2 Ovf instructions in the
-  reference). All five exit 3 in the port, so `cmp.sh` reports them as unsupported.
-- `tests/sanitize/*.c`: signed add, sub and mul for i32 and i64, and one module with four checked Ovf. They need
-  `-fsanitize=signed-integer-overflow`, which `cmp.sh` does not pass. Compared with the flag, the port output equals the
-  reference `--after` text after renumbering (`renum.awk`) for all seven files.
+- `tests/ovf_*.c` (five builtin-overflow programs) and `tests/ovf_uns.c` (unsigned builtin add, sub, mul in 32 and 64
+  bits). `cmp.sh` with `FULL=1`: all six change under FTLC and match the reference after renumbering.
+- `tests/sanitize/*.c` (signed add, sub, mul, i32 and i64, plus a mixed module): `check.sh PORT IRPASS_REF` reads the full
+  format and compares with the reference after-text. All seven match.
 
-Build: `TMPDIR=... ruxc rux/ccfn-expand_ovf/expand_ovf.rux OUT` (the proof kernel accepts the program).
+A reader bug found on the way and fixed in this copy (not in `rux/ccfull`): a key with an empty value (`hex=`, which FTLC
+prints for a string or global with no bytes) was refused, so any module with an empty string failed with exit 3.
+
+Build: `TMPDIR=... ruxc rux/ccfn-expand_ovf/expand_ovf.rux OUT`.
