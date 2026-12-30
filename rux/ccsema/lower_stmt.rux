@@ -19,6 +19,7 @@ use ccsema.lower_flow
 use ccsema.lower_assign
 use ccsema.lower_types
 use ccsema.lower_init
+use ccsema.lower_struct
 
 # the condition of an if or a loop: a branch to t when it holds, else to f. The walk of the condition is lower_expr's
 # (FTLC's cond: && and || are jumps there, a comparison branches directly, any other value is tested against 0).
@@ -217,7 +218,7 @@ fn whole_elements(tk: i64, list: i64) -> i64 {
   var n = 0
   var c = model::nd_first(list)
   while c >= 0 {
-    if model::nd_kind(c) == model::NK_INITLIST || lower_types::is_array(model::nd_ty(c)) == 1 {
+    if model::nd_kind(c) == model::NK_INITLIST || model::nd_kind(c) == model::NK_EMPTY || lower_types::is_array(model::nd_ty(c)) == 1 {
       return 0
     }
     n = n + 1
@@ -229,25 +230,94 @@ fn whole_elements(tk: i64, list: i64) -> i64 {
   return 0
 }
 
+# FTLC's zero_padding: for a struct list with one item per field, no bit-field/array/nested list gap, zero only the
+# padding bytes of the object. Returns 1 when it did (and no full zero fill is needed).
+fn zero_padding(base: i64, tk: i64, list: i64) -> i64 {
+  if model::ty_is_struct(tk) == 0 || model::ty_is_union(tk) == 1 {
+    return 0
+  }
+  let nf = model::ty_field_count(tk)
+  if nf <= 0 {
+    return 0
+  }
+  var c = model::nd_first(list)
+  var n = 0
+  var end = 0
+  while c >= 0 {
+    if n >= nf {
+      return 0
+    }
+    let ft = model::ty_field_type(tk, n)
+    let off = model::ty_field_off(tk, n)
+    let k = model::nd_kind(c)
+    if model::ty_field_bitwidth(tk, n) > 0 || lower_types::is_array(ft) == 1 || k == model::NK_INITLIST || k == model::NK_EMPTY {
+      return 0
+    }
+    if off < end {
+      return 0
+    }
+    end = off + model::ty_size(ft)
+    n = n + 1
+    c = model::nd_next(c)
+  }
+  if n != nf {
+    return 0
+  }
+  end = 0
+  var i = 0
+  while i < nf {
+    let off = model::ty_field_off(tk, i)
+    if off > end {
+      lower_init::zero_fill(lower_init::offset_h(base, end), off - end)
+    }
+    end = off + model::ty_size(model::ty_field_type(tk, i))
+    i = i + 1
+  }
+  if model::ty_size(tk) > end {
+    lower_init::zero_fill(lower_init::offset_h(base, end), model::ty_size(tk) - end)
+  }
+  return 1
+}
+
 # the stores of one initializer list (FTLC's init_list): an item of type tk at base, then the next element off bytes on
 fn init_list(base: i64, tk: i64, list: i64) -> i64 {
-  let et = model::ty_base(tk)
-  let esz = model::ty_size(et)
+  var i = 0
   var c = model::nd_first(list)
-  var off = 0
   while c >= 0 {
+    var et = 0
+    var off = 0
+    if lower_types::is_array(tk) == 1 {
+      et = model::ty_base(tk)
+      off = i * model::ty_size(et)
+    } else {
+      if i >= model::ty_field_count(tk) {
+        lower_ctx::refuse()
+      }
+      et = model::ty_field_type(tk, i)
+      off = model::ty_field_off(tk, i)
+    }
     let a = lower_init::offset_h(base, off)
-    let k = model::nd_kind(c)
-    if k == model::NK_INITLIST {
+    let kk = model::nd_kind(c)
+    if model::ty_is_struct(tk) == 1 && model::ty_field_bitwidth(tk, i) > 0 {
+      if kk != model::NK_INITLIST && kk != model::NK_EMPTY {
+        let h = lower_expr::expr(c)
+        lower_struct::init_field_store(a, tk, i, h)
+      }
+    } else if kk == model::NK_INITLIST {
       init_list(a, et, c)
-    } else if k == model::NK_STR && lower_types::is_array(et) == 1 {
+    } else if kk == model::NK_EMPTY {
+      # an empty slot of a designated initializer: the address is made, no store
+    } else if kk == model::NK_STR && lower_types::is_array(et) == 1 {
       lower_init::store_string(a, model::nd_txt_off(c), model::nd_txt_len(c), model::ty_size(et))
+    } else if model::ty_is_struct(et) == 1 {
+      let h = lower_expr::expr(c)
+      lower_struct::copy(a, h, model::ty_size(et), lower_ctx::TBAA_NONE)
     } else {
       let h = lower_expr::expr(c)
       lower_init::store_value(a, et, h)
     }
     c = model::nd_next(c)
-    off = off + esz
+    i = i + 1
   }
   return 0
 }
@@ -287,9 +357,13 @@ fn stmt(n: i64) -> i64 {
       lower_init::store_string(slot, model::nd_txt_off(e), model::nd_txt_len(e), model::ty_size(tk))
       return 0
     }
-    if lower_types::is_array(tk) == 1 && ek == model::NK_INITLIST {
+    if ek == model::NK_INITLIST && (lower_types::is_array(tk) == 1 || lower_types::is_struct(tk) == 1) {
       let slot = lower_assign::slot_handle(sym)
-      if whole_elements(tk, e) == 0 {
+      if lower_types::is_array(tk) == 1 {
+        if whole_elements(tk, e) == 0 {
+          lower_init::zero_fill(slot, model::ty_size(tk))
+        }
+      } else if zero_padding(slot, tk, e) == 0 {
         lower_init::zero_fill(slot, model::ty_size(tk))
       }
       init_list(slot, tk, e)

@@ -1,0 +1,204 @@
+# rux/ccsema/lower_struct.rux: the module ccsema.lower_struct. Struct and union members, bit-fields and aggregate copies:
+# the stores and loads of FTLC's init_list, addr(Member) and value(Member/Assign). The field index of a member node is
+# kept by the adapter (model::nd_field), and the field's type, offset, bit offset and bit width come from the model's
+# struct field table. The packed member index carries whether the member is inside a union (bit 10), where accesses
+# have no tbaa id.
+
+use ccsema.model
+use irlib.ir
+use ccsema.lower_ctx
+use ccsema.lower_types
+use ccsema.lower_init
+
+const OP_AND = 16
+const OP_OR = 17
+const OP_SHL = 19
+const OP_SAR = 20
+const OP_SHR = 21
+const OP_MEMCOPY = 77
+
+# the field index with the union flag in bit 10
+fn pack_fi(fi: i64, un: i64) -> i64 {
+  return fi + 1024 * un
+}
+
+fn unpack_fi(fs: i64) -> i64 {
+  return fs & 1023
+}
+
+fn unpack_un(fs: i64) -> i64 {
+  return (fs / 1024) % 2
+}
+
+# bit-field metadata in one word: width + 1024*bitoff + 1048576*(tbaa + 1)
+fn pack_meta(bw: i64, bo: i64, tbaa: i64) -> i64 {
+  return bw + 1024 * bo + 1048576 * (tbaa + 1)
+}
+
+fn meta_width(m: i64) -> i64 {
+  return m & 1023
+}
+
+fn meta_bitoff(m: i64) -> i64 {
+  return (m / 1024) & 1023
+}
+
+fn meta_tbaa(m: i64) -> i64 {
+  return m / 1048576 - 1
+}
+
+# 1 when the member node n or an object it is a member of lies in a union (FTLC's in_union)
+fn in_union_node(n: i64) -> i64 {
+  if model::nd_kind(n) != model::NK_MEMBER {
+    return 0
+  }
+  let obj = model::nd_first(n)
+  if model::ty_is_union(model::nd_ty(obj)) == 1 {
+    return 1
+  }
+  if model::nd_kind(obj) == model::NK_MEMBER {
+    return in_union_node(obj)
+  }
+  return 0
+}
+
+# the mask of width bits
+fn width_mask(w: i64) -> i64 {
+  var m = 1
+  var k = 0
+  while k < w {
+    m = m * 2
+    k = k + 1
+  }
+  return m - 1
+}
+
+fn shift_val(v: i64, k0: i64) -> i64 {
+  var r = 1
+  var k = 0
+  while k < k0 {
+    r = r * 2
+    k = k + 1
+  }
+  return r
+}
+
+fn bit_extract(unit: i64, tk: i64, bw: i64, bo: i64) -> i64 {
+  let irty = lower_types::ir_ty(tk)
+  let W = lower_types::bits(tk)
+  let mask = width_mask(bw)
+  if lower_types::unsigned(tk) == 1 {
+    var r = unit
+    if bo != 0 {
+      r = lower_types::binary(OP_SHR, irty, r, lower_ctx::h_num(bo))
+    }
+    if bw < W {
+      r = lower_types::binary(OP_AND, irty, r, lower_ctx::h_num(lower_types::canon(tk, mask)))
+    }
+    return r
+  }
+  var v = unit
+  let shl = W - bo - bw
+  if shl > 0 {
+    v = lower_types::binary(OP_SHL, irty, v, lower_ctx::h_num(shl))
+  }
+  let shr = W - bw
+  if shr > 0 {
+    v = lower_types::binary(OP_SAR, irty, v, lower_ctx::h_num(shr))
+  }
+  return v
+}
+
+fn bit_load_core(addr: i64, tk: i64, meta: i64) -> i64 {
+  let irty = lower_types::ir_ty(tk)
+  let ii = lower_ctx::emit(ir::O_LOAD, irty)
+  ir::inst_mem(ii, lower_types::mem_ty(tk), lower_types::signed(tk), meta_tbaa(meta))
+  lower_ctx::add_h(ii, addr)
+  let unit = lower_ctx::result(ii)
+  return bit_extract(unit, tk, meta_width(meta), meta_bitoff(meta))
+}
+
+fn bit_store_core(addr: i64, tk: i64, meta: i64, h: i64) -> i64 {
+  let bw = meta_width(meta)
+  let bo = meta_bitoff(meta)
+  let tb = meta_tbaa(meta)
+  let irty = lower_types::ir_ty(tk)
+  let mask = width_mask(bw)
+  var bitsmask = mask
+  if bo > 0 {
+    bitsmask = bitsmask * shift_val(1, bo)
+  }
+  let keepm = lower_types::canon(tk, 0 - bitsmask - 1)
+  let li = lower_ctx::emit(ir::O_LOAD, irty)
+  ir::inst_mem(li, lower_types::mem_ty(tk), lower_types::signed(tk), tb)
+  lower_ctx::add_h(li, addr)
+  let old = lower_ctx::result(li)
+  let keep = lower_types::binary(OP_AND, irty, old, lower_ctx::h_num(keepm))
+  var bits = lower_types::binary(OP_AND, irty, h, lower_ctx::h_num(lower_types::canon(tk, mask)))
+  if bo > 0 {
+    bits = lower_types::binary(OP_SHL, irty, bits, lower_ctx::h_num(bo))
+  }
+  let nu = lower_types::binary(OP_OR, irty, keep, bits)
+  let si = lower_ctx::emit(ir::O_STORE, -1)
+  ir::inst_mem(si, lower_types::mem_ty(tk), 0, tb)
+  lower_ctx::add_h(si, addr)
+  lower_ctx::add_h(si, nu)
+  return bit_extract(nu, tk, bw, bo)
+}
+
+# the load of the member field fi (packed with its union flag) of an object of type pt at address addr
+fn load_member(addr: i64, pt: i64, fs: i64) -> i64 {
+  let fi = unpack_fi(fs)
+  let ft = model::ty_field_type(pt, fi)
+  var tb = lower_types::tbaa(ft)
+  if unpack_un(fs) == 1 || model::ty_is_union(pt) == 1 {
+    tb = 0
+  }
+  let bw = model::ty_field_bitwidth(pt, fi)
+  if bw > 0 {
+    let bo = model::ty_field_bitoff(pt, fi)
+    return bit_load_core(addr, ft, pack_meta(bw, bo, tb))
+  }
+  let ii = lower_ctx::emit(ir::O_LOAD, lower_types::ir_ty(ft))
+  ir::inst_mem(ii, lower_types::mem_ty(ft), lower_types::signed(ft), tb)
+  lower_ctx::add_h(ii, addr)
+  return lower_ctx::result(ii)
+}
+
+# the store of h into member fi (packed with its union flag) of an object of type pt at address addr
+fn store_member(addr: i64, pt: i64, fs: i64, h: i64) -> i64 {
+  let fi = unpack_fi(fs)
+  let ft = model::ty_field_type(pt, fi)
+  var tb = lower_types::tbaa(ft)
+  if unpack_un(fs) == 1 || model::ty_is_union(pt) == 1 {
+    tb = 0
+  }
+  let bw = model::ty_field_bitwidth(pt, fi)
+  if bw > 0 {
+    let bo = model::ty_field_bitoff(pt, fi)
+    return bit_store_core(addr, ft, pack_meta(bw, bo, tb), h)
+  }
+  let ii = lower_ctx::emit(ir::O_STORE, -1)
+  ir::inst_mem(ii, lower_types::mem_ty(ft), 0, tb)
+  lower_ctx::add_h(ii, addr)
+  lower_ctx::add_h(ii, h)
+  return h
+}
+
+# an initializer element that is a bit-field of type ft at address addr (stores have no tbaa id)
+fn init_field_store(addr: i64, pt: i64, fi: i64, h: i64) -> i64 {
+  let ft = model::ty_field_type(pt, fi)
+  let bw = model::ty_field_bitwidth(pt, fi)
+  let bo = model::ty_field_bitoff(pt, fi)
+  return bit_store_core(addr, ft, pack_meta(bw, bo, 0), h)
+}
+
+# MemCopy of size bytes with tbaa id tb
+fn copy(dst: i64, src: i64, size: i64, tb: i64) -> i64 {
+  let ii = lower_ctx::emit(OP_MEMCOPY, -1)
+  ir::inst_mem(ii, -1, 0, tb)
+  ir::inst_imm(ii, size)
+  lower_ctx::add_h(ii, dst)
+  lower_ctx::add_h(ii, src)
+  return 0
+}
