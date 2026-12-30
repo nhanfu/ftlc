@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""gen.py OUTDIR COUNT SEED: write COUNT small random preprocessor inputs into OUTDIR (created if missing).
+"""gen.py OUTDIR COUNT SEED [valid]: write COUNT small random preprocessor inputs into OUTDIR (created if missing).
+
+With `valid`, the inputs avoid the known error and divergence paths: argument counts match, #if expressions are made
+of integer and character constants only (no shifts, no division, no identifiers), and no broken construct is injected.
 
 Each file is C (.c) or C++ (.cpp, every other seed). The generator makes object-like and function-like macros
 (with #, ##, __VA_ARGS__, and __VA_OPT__ in C++), macro invocations with random arguments (empty, nested, spanning
@@ -21,15 +24,21 @@ STRS = ['"s"', '"a\\"b"', '"\\\\"', '"/*"', '"//"', '"tab\\t"', '""', "L\"w\"", 
 COMMENTS = ['/* c */', '/* multi\n line */', '// end']
 
 
+VALID = False
+
+
 class Gen:
     def __init__(self, rnd, cpp):
         self.r = rnd
         self.cpp = cpp
+        self.valid = VALID
         self.macros = {}   # name -> (params or None, variadic)
         self.counter_used = False
 
     def tok(self):
         r = self.r.random()
+        if self.valid and r < 0.68 and r >= 0.55:
+            return self.r.choice(['+', '-', '*', ',', ';', '.', '->', '<<', '==', '&&', '(', ')', '[', ']'])
         if r < 0.40:
             return self.r.choice(IDS)
         if r < 0.55:
@@ -76,7 +85,7 @@ class Gen:
         n = len(params)
         if variadic:
             n += self.r.randint(0, 2)
-        if self.r.random() < 0.15:
+        if not self.valid and self.r.random() < 0.15:
             n = self.r.randint(0, 3)   # sometimes the wrong count, to reach the error paths
         if self.r.random() < 0.9:
             return '%s(%s)' % (name, self.args(depth, n))
@@ -100,6 +109,10 @@ class Gen:
                 out.append('__VA_OPT__(' + self.r.choice(['x', ',', '+ y']) + ')')
             else:
                 out.append(self.tok())
+        while out and out[-1] == '##':
+            out.pop()
+        while out and out[0] == '##':
+            out.pop(0)
         return ' '.join(out)
 
     def define(self):
@@ -119,6 +132,8 @@ class Gen:
         return '#define %s(%s)%s%s' % (name, plist, sp, self.body(params, variadic))
 
     def expr(self, depth=0):
+        if self.valid:
+            return self.valid_expr(depth)
         r = self.r.random()
         if depth > 2 or r < 0.35:
             k = self.r.random()
@@ -143,6 +158,25 @@ class Gen:
         op = self.r.choice(['+', '-', '*', '<<', '>>', '<', '>', '<=', '>=', '==', '!=', '&', '|', '^',
                             '&&', '||', '<<', '-', '+', '/', '%'])
         return self.expr(depth + 1) + ' ' + op + ' ' + self.expr(depth + 1)
+
+    def valid_expr(self, depth):
+        r = self.r.random()
+        if depth > 2 or r < 0.35:
+            k = self.r.random()
+            if k < 0.6:
+                return self.r.choice(INT_NUMS + ['-1', '(-2)', '0x7fffffffffffffff'])
+            if k < 0.8:
+                return self.r.choice(CHARS[:8])
+            return 'defined ' + self.r.choice(['X', 'A', 'F', 'nope'])
+        k = self.r.random()
+        if k < 0.1:
+            return '!' + self.valid_expr(depth + 1)
+        if k < 0.2:
+            return '(' + self.valid_expr(depth + 1) + ')'
+        if k < 0.3:
+            return self.valid_expr(depth + 1) + ' ? ' + self.valid_expr(depth + 1) + ' : ' + self.valid_expr(depth + 1)
+        op = self.r.choice(['+', '-', '*', '<', '>', '<=', '>=', '==', '!=', '&', '|', '^', '&&', '||'])
+        return self.valid_expr(depth + 1) + ' ' + op + ' ' + self.valid_expr(depth + 1)
 
     def directive(self):
         r = self.r.random()
@@ -215,20 +249,23 @@ def make(rnd, cpp):
     for _ in range(rnd.randint(1, 4)):
         lines.append(g.invoke())
     if rnd.random() < 0.05:
-        lines.append(rnd.choice(['#endif', '#if (1', '#line 0x3', '#else', '#define']))
+        if not VALID:
+            lines.append(rnd.choice(['#endif', '#if (1', '#line 0x3', '#else', '#define']))
     if cpp and rnd.random() < 0.3:
         lines.append('const char *raw = R"x(\n#define RAW 1\n)x"; RAW')
     return '\n'.join(lines) + ('\n' if rnd.random() < 0.9 else '')
 
 
 def main():
+    global VALID
     out, count, seed = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+    VALID = len(sys.argv) > 4 and sys.argv[4] == 'valid'
     os.makedirs(out, exist_ok=True)
     rnd = random.Random(seed)
     for i in range(count):
         cpp = (i % 2 == 1)
         text = make(random.Random(rnd.random()), cpp)
-        name = 'g%05d_s%d.%s' % (i, seed, 'cpp' if cpp else 'c')
+        name = 'g%05d_s%d%s.%s' % (i, seed, 'v' if VALID else '', 'cpp' if cpp else 'c')
         with open(os.path.join(out, name), 'w', newline='') as f:
             f.write(text)
 
