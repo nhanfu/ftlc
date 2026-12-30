@@ -1,0 +1,5044 @@
+# rux/ccir-branches/ccir-branches.rux: the branch passes of FTLC's src/ir/branches.cpp as a program.
+#
+#   ccir-branches < IR.txt > IR.txt
+#
+# Reads the text printed by FTLC's --emit-ir, runs the ported branch passes, and prints the result in the same
+# format.  The reference is FTLC 0.4.28.  See NOTES.md for what is ported and what is not.
+#
+# Exit status: 0 success; 3 unsupported or malformed IR (no output is written); 4 an arena is too small; 1 an I/O
+# error.
+
+cap STDIO|DIVERGE
+
+struct FnRec {
+  name_off: i64,
+  name_len: i64,
+  param_begin: i64,
+  nparams: i64,
+  ret_ty: i64,
+  block_begin: i64,
+  nblocks: i64
+}
+
+struct BlkRec {
+  id: i64,
+  pred_begin: i64,
+  npreds: i64,
+  inst_begin: i64,
+  ninsts: i64
+}
+
+struct InstRec {
+  id: i64,
+  ty: i64,
+  op: i64,
+  mem_ty: i64,
+  mem_signed: i64,
+  tbaa: i64,
+  imm: i64,
+  has_imm: i64,
+  heximm: i64,
+  has_hex: i64,
+  callee_off: i64,
+  callee_len: i64,
+  op_begin: i64,
+  nops: i64,
+  target0: i64,
+  target1: i64,
+  sw_default: i64,
+  sw_begin: i64,
+  ncase: i64
+}
+
+# an operand: kind 0 a value %id, kind 1 a number token (off, len), kind 2 <null>; pred is the Phi predecessor id
+struct OpRec {
+  kind: i64,
+  val: i64,
+  off: i64,
+  len: i64,
+  pred: i64
+}
+
+struct CaseRec {
+  lo: i64,
+  hi: i64,
+  succ: i64
+}
+
+
+# the input text, the output buffer (flushed when nearly full)
+arena inp: u8 slot 0 len 8388608
+arena outb: u8 slot 1 len 1048576
+
+# global state, see the G_ constants
+arena gl: i64 slot 2 len 256
+
+# the parsed module
+arena fns: FnRec slot 3 len 4096
+arena blks: BlkRec slot 4 len 32768
+arena insts: InstRec slot 5 len 131072
+arena ops: OpRec slot 6 len 262144
+arena cases: CaseRec slot 7 len 65536
+arena params: i64 slot 8 len 32768
+arena preds: i64 slot 9 len 131072
+
+# the start and length of each type name in TYS and each op name in OPS (data group d0)
+arena tyoff: i64 slot 10 len 16
+arena tylen: i64 slot 11 len 16
+arena opoff: i64 slot 12 len 128
+arena oplen: i64 slot 13 len 128
+
+# mutable IR used by the passes
+struct MFn {
+  pfn: i64,
+  head: i64,
+  tail: i64,
+  nblk: i64,
+  next_id: i64
+}
+
+struct MBlk {
+  id: i64,
+  fn: i64,
+  next: i64,
+  pred_head: i64,
+  pred_tail: i64,
+  npreds: i64,
+  succ_head: i64,
+  succ_tail: i64,
+  nsuccs: i64,
+  inst_head: i64,
+  inst_tail: i64,
+  ninsts: i64,
+  rpo: i64,
+  idom: i64,
+  depth: i64,
+  mark: i64,
+  aux: i64,
+  aux2: i64,
+  aux3: i64
+}
+
+struct MInst {
+  id: i64,
+  ty: i64,
+  op: i64,
+  mem_ty: i64,
+  mem_signed: i64,
+  tbaa: i64,
+  imm: i64,
+  has_imm: i64,
+  heximm: i64,
+  has_hex: i64,
+  callee_off: i64,
+  callee_len: i64,
+  op_head: i64,
+  op_tail: i64,
+  nops: i64,
+  block: i64,
+  prev: i64,
+  next: i64,
+  dead: i64,
+  target0: i64,
+  target1: i64,
+  sw_default: i64,
+  sw_begin: i64,
+  ncase: i64,
+  aux: i64
+}
+
+struct MOp {
+  kind: i64,
+  val: i64,
+  off: i64,
+  len: i64,
+  pred: i64,
+  isint: i64,
+  cty: i64,
+  next: i64
+}
+
+struct MEdge {
+  to: i64,
+  next: i64
+}
+
+arena mfns: MFn slot 14 len 4096
+arena mblks: MBlk slot 15 len 32768
+arena minsts: MInst slot 16 len 262144
+arena mops: MOp slot 17 len 524288
+arena medges: MEdge slot 18 len 262144
+arena idmap_val: i64 slot 19 len 262144
+arena idmap_ver: i64 slot 20 len 262144
+arena s1: i64 slot 21 len 262144
+arena s2: i64 slot 22 len 262144
+arena s3: i64 slot 23 len 262144
+arena s4: i64 slot 24 len 262144
+arena s5: i64 slot 25 len 262144
+arena s6: i64 slot 26 len 262144
+arena s7: i64 slot 27 len 262144
+arena s8: i64 slot 28 len 262144
+arena s9: i64 slot 29 len 262144
+arena s10: i64 slot 30 len 262144
+arena s11: i64 slot 31 len 262144
+arena s12: i64 slot 32 len 262144
+
+const INMAX = 8388608
+const OUTMAX = 1048576
+const FLUSH_AT = 1000000
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NCASE = 65536
+const NPARAM = 32768
+const NPRED = 131072
+const NTY = 11
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+
+# global words
+const G_P = 0
+const G_N = 1
+const G_OUT = 2
+const G_NFUNC = 3
+const G_NBLK = 4
+const G_NINST = 5
+const G_NOPS = 6
+const G_NCASE = 7
+const G_NPARAM = 8
+const G_NPRED = 9
+const G_NTY = 10
+const G_NOP = 11
+const G_MBLK = 12
+const G_MINST = 13
+const G_MOPS = 14
+const G_MEDGE = 15
+const G_CURFN = 16
+const G_STAMP = 17
+const G_TKOK = 18
+const G_TVAL = 19
+const G_TWA = 20
+const G_TWB = 21
+const G_TWS = 22
+const G_TWG = 23
+const G_TWL = 24
+const G_T0 = 25
+const G_T1 = 26
+const G_T2 = 27
+const G_T3 = 28
+const G_T4 = 29
+const G_T5 = 30
+const G_T6 = 31
+const G_T7 = 32
+const G_T8 = 33
+const G_T9 = 34
+const G_T10 = 35
+const G_T11 = 36
+const G_T12 = 37
+
+const NMINST = 262144
+const NMOPS = 524288
+const NMEDGE = 262144
+const NMID = 262144
+
+# the op numbers of FTLC's enum class Op (the order of FTL_IR_OPS in src/ir/ir.h)
+const O_CONST = 0
+const O_FCONST = 1
+const O_ARG = 2
+const O_ALLOCA = 3
+const O_GLOBALADDR = 4
+const O_STRADDR = 5
+const O_LOAD = 6
+const O_STORE = 7
+const O_COPY = 8
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_SDIV = 12
+const O_UDIV = 13
+const O_SREM = 14
+const O_UREM = 15
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_MULHS = 22
+const O_MULHU = 23
+const O_ROTL = 24
+const O_BSWAP = 25
+const O_CLZ = 26
+const O_CTZ = 27
+const O_POPCNT = 28
+const O_NEG = 29
+const O_NOT = 30
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_UGE = 40
+const O_FADD = 41
+const O_FSUB = 42
+const O_FMUL = 43
+const O_FDIV = 44
+const O_FNEG = 45
+const O_FSQRT = 46
+const O_FFMA = 47
+const O_FMIN = 48
+const O_FMAX = 49
+const O_FROUND = 50
+const O_FABS = 51
+const O_FCOPYSIGN = 52
+const O_FEQ = 53
+const O_FNE = 54
+const O_FLT = 55
+const O_FLE = 56
+const O_FGT = 57
+const O_FGE = 58
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const O_SITOF = 66
+const O_UITOF = 67
+const O_FTOSI = 68
+const O_FROUND32 = 69
+const O_FEXT = 70
+const O_FTRUNC = 71
+const O_BITCAST = 72
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_SPLAT = 78
+const O_VSAD = 79
+const O_VPACK = 80
+const O_VLANE = 81
+const O_VOP = 82
+const O_VTOINT = 83
+const O_VMEM = 84
+const O_VCONST = 85
+const O_GOP = 86
+const O_OVF = 87
+const O_CALLHI = 88
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+# the type names in Ty order, the op names in Op order, and the literal pieces of the format
+data d0 {
+  TYS = "void@i8@i16@i32@i64@f64@v2f64@f32@v128@v256@v512"
+  OPS = "Const@FConst@Arg@Alloca@GlobalAddr@StrAddr@Load@Store@Copy@Add@Sub@Mul@SDiv@UDiv@SRem@URem@And@Or@Xor@Shl@Sar@Shr@MulHS@MulHU@Rotl@Bswap@Clz@Ctz@Popcnt@Neg@Not@Eq@Ne@Slt@Sle@Sgt@Sge@Ult@Ule@Ugt@Uge@FAdd@FSub@FMul@FDiv@FNeg@FSqrt@FFma@FMin@FMax@FRound@FAbs@FCopySign@FEq@FNe@FLt@FLe@FGt@FGe@SExt@ZExt@Trunc@SExt8@ZExt8@SExt16@ZExt16@SIToF@UIToF@FToSI@FRound32@FExt@FTrunc@Bitcast@Select@Call@Syscall@Phi@MemCopy@Splat@VSad@VPack@VLane@VOp@VToInt@VMem@VConst@GOp@Ovf@CallHi@Br@CondBr@Switch@Ret@Unreachable"
+  L_FUNC = "func "
+  L_PAREN = "("
+  L_RPAREN = ")"
+  L_ARROW = ") -> "
+  L_BRACE = " {"
+  L_RETTYPE = " -> "
+  L_PREDS = "  ; preds"
+  L_COMMA = ", "
+  L_COLON = ":"
+  L_ASSIGN = " = "
+  L_AT = " @"
+  L_HASH = " #"
+  L_NULL = "<null>"
+  L_DOT = "."
+  L_BANGT = "!t"
+  L_SMALL_S = "s"
+  L_OPENB = "["
+  L_CLOSEB = "]"
+  L_DEFAULT = ", default b"
+  L_CASE_SEP = ", "
+  L_RANGE = "..."
+  L_CASE_SUFF = ": b"
+  L_BR = " b"
+  L_CBR1 = ", b"
+  L_CBR2 = ", b"
+  L_SPACE = " "
+  L_EMPTY = ""
+  MAXI = "9223372036854775807"
+  MINMAG = "9223372036854775808"
+  MAXU = "18446744073709551615"
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+# the byte of the data group, or 0 outside
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+# the byte of the input, or 0 outside
+fn inb(i: i64) -> i64 {
+  if 0 <= i && i < INMAX && i < gl[G_N] {
+    return i64(inp[i])
+  }
+  return 0
+}
+
+fn at_ch(c: i64) -> i64 {
+  let p = gl[G_P]
+  if 0 <= p && p < INMAX && p < gl[G_N] {
+    if i64(inp[p]) == c {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn expect_ch(c: i64) -> i64 {
+  let p = gl[G_P]
+  if 0 <= p && p < INMAX && p < gl[G_N] {
+    if i64(inp[p]) == c {
+      gl[G_P] = p + 1
+      return 0
+    }
+  }
+  fail(3)
+  return 0
+}
+
+fn expect_lit(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    let p = gl[G_P]
+    if 0 <= p && p < INMAX && p < gl[G_N] {
+      if i64(inp[p]) != dch(off + i) {
+        fail(3)
+      }
+      gl[G_P] = p + 1
+    } else {
+      fail(3)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# the name table of TYS and of OPS
+fn tables_init() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "TYS.len" {
+    if dch("TYS.off" + i) == 64 {
+      tyoff[(k & 15) & 15] = at
+      tylen[(k & 15) & 15] = i - at
+      k = k + 1
+      at = i + 1
+    }
+    i = i + 1
+  }
+  tyoff[(k & 15) & 15] = at
+  tylen[(k & 15) & 15] = i - at
+  gl[G_NTY] = k + 1
+  k = 0
+  at = 0
+  i = 0
+  while i < "OPS.len" {
+    if dch("OPS.off" + i) == 64 {
+      opoff[(k & 127) & 127] = at
+      oplen[(k & 127) & 127] = i - at
+      k = k + 1
+      at = i + 1
+    }
+    i = i + 1
+  }
+  opoff[(k & 127) & 127] = at
+  oplen[(k & 127) & 127] = i - at
+  gl[G_NOP] = k + 1
+  return 0
+}
+
+fn lookup_ty(off: i64, n: i64) -> i64 {
+  var k = 0
+  while k < gl[G_NTY] {
+    let kk = k & 15
+    if tylen[(kk) & 15] == n {
+      var i = 0
+      var same = 1
+      while i < n {
+        if dch("TYS.off" + tyoff[(kk) & 15] + i) != inb(off + i) {
+          same = 0
+        }
+        i = i + 1
+      }
+      if same == 1 {
+        return k
+      }
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn lookup_op(off: i64, n: i64) -> i64 {
+  var k = 0
+  while k < gl[G_NOP] {
+    let kk = k & 127
+    if oplen[(kk) & 127] == n {
+      var i = 0
+      var same = 1
+      while i < n {
+        if dch("OPS.off" + opoff[(kk) & 127] + i) != inb(off + i) {
+          same = 0
+        }
+        i = i + 1
+      }
+      if same == 1 {
+        return k
+      }
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn digits_leq(start: i64, n: i64, maxoff: i64, maxn: i64) -> i64 {
+  if n < maxn {
+    return 1
+  }
+  if maxn < n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    let a = inb(start + i)
+    let b = dch(maxoff + i)
+    if a < b {
+      return 1
+    }
+    if a > b {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn parse_i64() -> i64 {
+  var p = gl[G_P]
+  var neg = 0
+  if inb(p) == 45 {
+    neg = 1
+    p = p + 1
+  }
+  let s = p
+  while 48 <= inb(p) && inb(p) <= 57 {
+    p = p + 1
+  }
+  let n = p - s
+  if n <= 0 {
+    fail(3)
+  }
+  var ok = 0
+  if neg == 1 {
+    ok = digits_leq(s, n, "MINMAG.off", 19)
+  } else {
+    ok = digits_leq(s, n, "MAXI.off", 19)
+  }
+  if ok == 0 {
+    fail(3)
+  }
+  var v = 0
+  var i = s
+  while i < p {
+    v = v * 10 + (inb(i) - 48)
+    i = i + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  gl[G_P] = p
+  return v
+}
+
+fn parse_u64() -> i64 {
+  let s = gl[G_P]
+  var p = s
+  while 48 <= inb(p) && inb(p) <= 57 {
+    p = p + 1
+  }
+  let n = p - s
+  if n <= 0 {
+    fail(3)
+  }
+  if digits_leq(s, n, "MAXU.off", 20) == 0 {
+    fail(3)
+  }
+  var v = 0
+  var i = s
+  while i < p {
+    v = v * 10 + (inb(i) - 48)
+    i = i + 1
+  }
+  gl[G_P] = p
+  return v
+}
+
+fn hexdigit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  return 0 - 1
+}
+
+fn parse_hex() -> i64 {
+  var p = gl[G_P]
+  var n = 0
+  var v = 0
+  var more = 1
+  while more == 1 {
+    let d = hexdigit(inb(p))
+    if d < 0 {
+      more = 0
+    } else {
+      p = p + 1
+      n = n + 1
+      if n > 16 {
+        fail(3)
+      }
+      v = v * 16 + d
+    }
+  }
+  if n <= 0 {
+    fail(3)
+  }
+  gl[G_P] = p
+  return v
+}
+
+fn is_tychar(c: i64) -> i64 {
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn is_opchar(c: i64) -> i64 {
+  if 65 <= c && c <= 90 {
+    return 1
+  }
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn is_imm_op(op: i64) -> i64 {
+  if op == O_ARG || op == O_ALLOCA || op == O_GLOBALADDR || op == O_STRADDR {
+    return 1
+  }
+  if op == O_MEMCOPY || op == O_VCONST || op == O_FROUND {
+    return 1
+  }
+  return 0
+}
+
+# the finite grammar of a number token printed by %lld, %llu (operands via %lld / %.17g) or %.17g
+fn valid_num(off: i64, n: i64) -> i64 {
+  if n <= 0 {
+    return 0
+  }
+  var i = 0
+  if inb(off) == 45 {
+    i = 1
+  }
+  if n - i == 3 {
+    let a = inb(off + i)
+    let b = inb(off + i + 1)
+    let c = inb(off + i + 2)
+    if a == 105 && b == 110 && c == 102 {
+      return 1
+    }
+    if a == 110 && b == 97 && c == 110 {
+      return 1
+    }
+  }
+  var digits = 0
+  while i < n && 48 <= inb(off + i) && inb(off + i) <= 57 {
+    i = i + 1
+    digits = digits + 1
+  }
+  if i < n && inb(off + i) == 46 {
+    i = i + 1
+    while i < n && 48 <= inb(off + i) && inb(off + i) <= 57 {
+      i = i + 1
+      digits = digits + 1
+    }
+  }
+  if digits == 0 {
+    return 0
+  }
+  if i < n && (inb(off + i) == 101 || inb(off + i) == 69) {
+    i = i + 1
+    if i < n && (inb(off + i) == 43 || inb(off + i) == 45) {
+      i = i + 1
+    }
+    var ed = 0
+    while i < n && 48 <= inb(off + i) && inb(off + i) <= 57 {
+      i = i + 1
+      ed = ed + 1
+    }
+    if ed == 0 {
+      return 0
+    }
+  }
+  if i != n {
+    return 0
+  }
+  return 1
+}
+
+fn add_operand(kind: i64, val: i64, pred: i64) -> i64 {
+  let idx = gl[G_NOPS]
+  if 0 <= idx && idx < NOPS {
+    ops[(idx) & 262143].kind = kind
+    ops[(idx) & 262143].val = val
+    ops[(idx) & 262143].off = 0
+    ops[(idx) & 262143].len = 0
+    ops[(idx) & 262143].pred = pred
+    gl[G_NOPS] = idx + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn add_number(off: i64, len: i64, pred: i64) -> i64 {
+  let idx = gl[G_NOPS]
+  if 0 <= idx && idx < NOPS {
+    ops[(idx) & 262143].kind = K_NUM
+    ops[(idx) & 262143].val = 0
+    ops[(idx) & 262143].off = off
+    ops[(idx) & 262143].len = len
+    ops[(idx) & 262143].pred = pred
+    gl[G_NOPS] = idx + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn parse_operand(pred: i64) -> i64 {
+  if at_ch(37) == 1 {
+    expect_ch(37)
+    let v = parse_i64()
+    add_operand(K_REF, v, pred)
+    return 0
+  }
+  if at_ch(60) == 1 {
+    expect_lit("L_NULL.off", "L_NULL.len")
+    add_operand(K_NULL, 0, pred)
+    return 0
+  }
+  let s = gl[G_P]
+  var q = s
+  var more = 1
+  while more == 1 {
+    let c = inb(q)
+    if c == 32 || c == 44 || c == 93 || c == 10 || c == 0 {
+      more = 0
+    } else {
+      q = q + 1
+    }
+  }
+  let n = q - s
+  if n <= 0 {
+    fail(3)
+  }
+  if valid_num(s, n) == 0 {
+    fail(3)
+  }
+  gl[G_P] = q
+  add_number(s, n, pred)
+  return 0
+}
+
+fn add_case(lo: i64, hi: i64, succ: i64) -> i64 {
+  let idx = gl[G_NCASE]
+  if 0 <= idx && idx < NCASE {
+    cases[(idx) & 65535].lo = lo
+    cases[(idx) & 65535].hi = hi
+    cases[(idx) & 65535].succ = succ
+    gl[G_NCASE] = idx + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+# 1 when an operand token starts at p (after the space that ends a Call callee name)
+fn operand_begins(p: i64) -> i64 {
+  let c = inb(p)
+  if c == 37 || c == 45 || c == 43 || c == 60 {
+    return 1
+  }
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  let d = inb(p + 3)
+  let delim = d == 32 || d == 44 || d == 10 || d == 0 || d == 93
+  if delim {
+    if c == 105 && inb(p + 1) == 110 && inb(p + 2) == 102 {
+      return 1
+    }
+    if c == 110 && inb(p + 1) == 97 && inb(p + 2) == 110 {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn parse_inst() -> i64 {
+  expect_ch(32)
+  expect_ch(32)
+  var id = 0
+  var ty = 0 - 1
+  if at_ch(37) == 1 {
+    expect_ch(37)
+    id = parse_i64()
+    expect_ch(58)
+    let ts = gl[G_P]
+    var q = ts
+    while is_tychar(inb(q)) == 1 {
+      q = q + 1
+    }
+    let tn = q - ts
+    if tn <= 0 {
+      fail(3)
+    }
+    ty = lookup_ty(ts, tn)
+    if ty < 0 {
+      fail(3)
+    }
+    gl[G_P] = q
+    expect_ch(32)
+    expect_ch(61)
+    expect_ch(32)
+  }
+  let os = gl[G_P]
+  var q = os
+  while is_opchar(inb(q)) == 1 {
+    q = q + 1
+  }
+  let on = q - os
+  if on <= 0 {
+    fail(3)
+  }
+  let opid = lookup_op(os, on)
+  if opid < 0 {
+    fail(3)
+  }
+  if opid == O_CONST || opid == O_FCONST {
+    fail(3)
+  }
+  gl[G_P] = q
+  var mem_ty = 0 - 1
+  var mem_signed = 0
+  var tbaa = 0
+  var imm = 0
+  var has_imm = 0
+  var heximm = 0
+  var has_hex = 0
+  var callee_off = 0
+  var callee_len = 0
+  var t0 = 0
+  var t1 = 0
+  var swd = 0
+  var swb = 0
+  var ncase = 0
+  if opid == O_LOAD || opid == O_STORE {
+    expect_ch(46)
+    if opid == O_LOAD && at_ch(115) == 1 {
+      expect_ch(115)
+      mem_signed = 1
+    }
+    let ts = gl[G_P]
+    var r = ts
+    while is_tychar(inb(r)) == 1 {
+      r = r + 1
+    }
+    let tn = r - ts
+    if tn <= 0 {
+      fail(3)
+    }
+    mem_ty = lookup_ty(ts, tn)
+    if mem_ty < 0 {
+      fail(3)
+    }
+    gl[G_P] = r
+  }
+  if at_ch(33) == 1 {
+    expect_ch(33)
+    expect_ch(116)
+    tbaa = parse_i64()
+    if tbaa <= 0 || 255 < tbaa {
+      fail(3)
+    }
+  }
+  if opid == O_CALL {
+    expect_ch(32)
+    expect_ch(64)
+    let cs = gl[G_P]
+    var r = cs
+    var more = 1
+    while more == 1 {
+      let c = inb(r)
+      if c == 10 || c == 0 {
+        more = 0
+      } else if c == 32 {
+        if operand_begins(r + 1) == 1 || inb(r + 1) == 10 || inb(r + 1) == 0 {
+          more = 0
+        } else {
+          r = r + 1
+        }
+      } else {
+        r = r + 1
+      }
+    }
+    if r - cs <= 0 {
+      fail(3)
+    }
+    callee_off = cs
+    callee_len = r - cs
+    gl[G_P] = r
+  }
+  if is_imm_op(opid) == 1 {
+    expect_ch(32)
+    expect_ch(35)
+    imm = parse_i64()
+    has_imm = 1
+  }
+  let ob = gl[G_NOPS]
+  if opid == O_PHI {
+    if at_ch(10) == 0 {
+      expect_ch(32)
+      var more = 1
+      while more == 1 {
+        expect_ch(91)
+        expect_ch(98)
+        let predid = parse_i64()
+        expect_ch(58)
+        expect_ch(32)
+        parse_operand(predid)
+        expect_ch(93)
+        if at_ch(44) == 1 {
+          expect_ch(44)
+          expect_ch(32)
+        } else {
+          more = 0
+        }
+      }
+    }
+    expect_ch(10)
+  } else if opid == O_BR {
+    expect_ch(32)
+    expect_ch(98)
+    t0 = parse_i64()
+    expect_ch(10)
+  } else if opid == O_CONDBR {
+    expect_ch(32)
+    parse_operand(0)
+    expect_ch(44)
+    expect_ch(32)
+    expect_ch(98)
+    t0 = parse_i64()
+    expect_ch(44)
+    expect_ch(32)
+    expect_ch(98)
+    t1 = parse_i64()
+    expect_ch(10)
+  } else if opid == O_SWITCH {
+    expect_ch(32)
+    parse_operand(0)
+    expect_lit("L_DEFAULT.off", "L_DEFAULT.len")
+    swd = parse_i64()
+    swb = gl[G_NCASE]
+    var more = 1
+    while more == 1 {
+      if at_ch(44) == 1 {
+        expect_ch(44)
+        expect_ch(32)
+        let lo = parse_u64()
+        var hi = lo
+        if at_ch(46) == 1 {
+          expect_lit("L_RANGE.off", "L_RANGE.len")
+          hi = parse_u64()
+        }
+        expect_ch(58)
+        expect_ch(32)
+        expect_ch(98)
+        let succ = parse_i64()
+        add_case(lo, hi, succ)
+      } else {
+        more = 0
+      }
+    }
+    expect_ch(10)
+    ncase = gl[G_NCASE] - swb
+  } else if opid == O_VOP || opid == O_VMEM {
+    expect_ch(32)
+    if at_ch(91) == 1 {
+      expect_ch(91)
+      heximm = parse_hex()
+      expect_ch(93)
+      has_hex = 1
+      expect_ch(10)
+    } else {
+      parse_operand(0)
+      var more = 1
+      while more == 1 {
+        if at_ch(44) == 1 {
+          expect_ch(44)
+          expect_ch(32)
+          parse_operand(0)
+        } else if at_ch(32) == 1 {
+          expect_ch(32)
+          expect_ch(91)
+          heximm = parse_hex()
+          expect_ch(93)
+          has_hex = 1
+          more = 0
+          expect_ch(10)
+        } else {
+          fail(3)
+        }
+      }
+    }
+  } else {
+    if at_ch(10) == 0 {
+      expect_ch(32)
+      parse_operand(0)
+      var more = 1
+      while more == 1 {
+        if at_ch(44) == 1 {
+          expect_ch(44)
+          expect_ch(32)
+          parse_operand(0)
+        } else {
+          more = 0
+        }
+      }
+    }
+    expect_ch(10)
+  }
+  let nops = gl[G_NOPS] - ob
+  let ii = gl[G_NINST]
+  if 0 <= ii && ii < NINST {
+    gl[G_NINST] = ii + 1
+    insts[(ii) & 131071].id = id
+    insts[(ii) & 131071].ty = ty
+    insts[(ii) & 131071].op = opid
+    insts[(ii) & 131071].mem_ty = mem_ty
+    insts[(ii) & 131071].mem_signed = mem_signed
+    insts[(ii) & 131071].tbaa = tbaa
+    insts[(ii) & 131071].imm = imm
+    insts[(ii) & 131071].has_imm = has_imm
+    insts[(ii) & 131071].heximm = heximm
+    insts[(ii) & 131071].has_hex = has_hex
+    insts[(ii) & 131071].callee_off = callee_off
+    insts[(ii) & 131071].callee_len = callee_len
+    insts[(ii) & 131071].op_begin = ob
+    insts[(ii) & 131071].nops = nops
+    insts[(ii) & 131071].target0 = t0
+    insts[(ii) & 131071].target1 = t1
+    insts[(ii) & 131071].sw_default = swd
+    insts[(ii) & 131071].sw_begin = swb
+    insts[(ii) & 131071].ncase = ncase
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn parse_block() -> i64 {
+  expect_ch(98)
+  let id = parse_i64()
+  expect_ch(58)
+  let bi = gl[G_NBLK]
+  if 0 <= bi && bi < NBLK {
+    gl[G_NBLK] = bi + 1
+  } else {
+    fail(4)
+  }
+  let pb = gl[G_NPRED]
+  if at_ch(32) == 1 {
+    expect_lit("L_PREDS.off", "L_PREDS.len")
+    var more = 1
+    while more == 1 {
+      if at_ch(32) == 1 {
+        expect_ch(32)
+        expect_ch(98)
+        let pid = parse_i64()
+        let ai = gl[G_NPRED]
+        if 0 <= ai && ai < NPRED {
+          preds[(ai) & 131071] = pid
+          gl[G_NPRED] = ai + 1
+        } else {
+          fail(4)
+        }
+      } else {
+        more = 0
+      }
+    }
+  }
+  expect_ch(10)
+  let ib = gl[G_NINST]
+  while at_ch(32) == 1 {
+    parse_inst()
+  }
+  let ni = gl[G_NINST] - ib
+  let np = gl[G_NPRED] - pb
+  if 0 <= bi && bi < NBLK {
+    blks[(bi) & 32767].id = id
+    blks[(bi) & 32767].pred_begin = pb
+    blks[(bi) & 32767].npreds = np
+    blks[(bi) & 32767].inst_begin = ib
+    blks[(bi) & 32767].ninsts = ni
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn at_func_close() -> i64 {
+  let p = gl[G_P]
+  if 0 <= p && p < INMAX && p < gl[G_N] {
+    if i64(inp[p]) == 125 {
+      if p + 1 < INMAX && p + 1 < gl[G_N] {
+        if i64(inp[p + 1]) == 10 {
+          return 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+fn parse_function() -> i64 {
+  expect_lit("L_FUNC.off", "L_FUNC.len")
+  var e = gl[G_P]
+  var more = 1
+  while more == 1 {
+    if e < INMAX && e < gl[G_N] && inb(e) != 10 {
+      e = e + 1
+    } else {
+      more = 0
+    }
+  }
+  if e >= gl[G_N] || inb(e) != 10 {
+    fail(3)
+  }
+  let start = gl[G_P]
+  if e - start < 5 {
+    fail(3)
+  }
+  if inb(e - 2) != 32 || inb(e - 1) != 123 {
+    fail(3)
+  }
+  let ret_end = e - 2
+  var q = 0 - 1
+  var i = start
+  while i + 5 < ret_end {
+    if inb(i) == 41 && inb(i + 1) == 32 && inb(i + 2) == 45 && inb(i + 3) == 62 && inb(i + 4) == 32 {
+      q = i
+    }
+    i = i + 1
+  }
+  if q < 0 {
+    fail(3)
+  }
+  var depth = 0
+  var open = 0 - 1
+  var scan = 1
+  var j = q
+  while j >= start && scan == 1 {
+    let c = inb(j)
+    if c == 41 {
+      depth = depth + 1
+    }
+    if c == 40 {
+      depth = depth - 1
+      if depth == 0 {
+        open = j
+        scan = 0
+      }
+    }
+    j = j - 1
+  }
+  if open < 0 {
+    fail(3)
+  }
+  let name_off = start
+  let name_len = open - start
+  if name_len <= 0 {
+    fail(3)
+  }
+  let ret_off = q + 5
+  let ret_len = ret_end - ret_off
+  if ret_len <= 0 {
+    fail(3)
+  }
+  let ret_ty = lookup_ty(ret_off, ret_len)
+  if ret_ty < 0 {
+    fail(3)
+  }
+  var nparams = 0
+  var p = open + 1
+  if p < q {
+    var pm = 1
+    while pm == 1 {
+      let ts = p
+      while p < q && is_tychar(inb(p)) == 1 {
+        p = p + 1
+      }
+      let tn = p - ts
+      if tn <= 0 {
+        fail(3)
+      }
+      let tid = lookup_ty(ts, tn)
+      if tid < 0 {
+        fail(3)
+      }
+      let at = gl[G_NPARAM]
+      if 0 <= at && at < NPARAM {
+        params[(at) & 32767] = tid
+        gl[G_NPARAM] = at + 1
+      } else {
+        fail(4)
+      }
+      nparams = nparams + 1
+      if p < q {
+        if inb(p) != 44 || p + 1 >= q || inb(p + 1) != 32 {
+          fail(3)
+        }
+        p = p + 2
+      } else {
+        pm = 0
+      }
+    }
+  }
+  if p != q {
+    fail(3)
+  }
+  let pb = gl[G_NPARAM] - nparams
+  let fi = gl[G_NFUNC]
+  if 0 <= fi && fi < NFUNC {
+    gl[G_NFUNC] = fi + 1
+  } else {
+    fail(4)
+  }
+  let bb = gl[G_NBLK]
+  gl[G_P] = e + 1
+  while at_func_close() == 0 {
+    parse_block()
+  }
+  expect_ch(125)
+  expect_ch(10)
+  expect_ch(10)
+  let nb = gl[G_NBLK] - bb
+  if 0 <= fi && fi < NFUNC {
+    fns[(fi) & 4095].name_off = name_off
+    fns[(fi) & 4095].name_len = name_len
+    fns[(fi) & 4095].param_begin = pb
+    fns[(fi) & 4095].nparams = nparams
+    fns[(fi) & 4095].ret_ty = ret_ty
+    fns[(fi) & 4095].block_begin = bb
+    fns[(fi) & 4095].nblocks = nb
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn parse_module() -> i64 {
+  while gl[G_P] < gl[G_N] {
+    parse_function()
+  }
+  return 0
+}
+
+# ---- printing
+
+fn flush() -> i64 {
+  let n = gl[G_OUT]
+  if 0 < n && n <= OUTMAX {
+    let w = sys_write(1, outb, 0, n)
+    if w < 0 {
+      fail(1)
+    }
+  }
+  gl[G_OUT] = 0
+  return 0
+}
+
+fn put(c: i64) -> i64 {
+  let n = gl[G_OUT]
+  if FLUSH_AT <= n {
+    flush()
+  }
+  let m = gl[G_OUT]
+  if 0 <= m && m < OUTMAX {
+    outb[m] = u8(c & 255)
+    gl[G_OUT] = m + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn put_lit(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(dch(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn put_input(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(inb(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn put_num(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  var x = v
+  if x < 0 {
+    put(45)
+    if x == 0 - 9223372036854775807 - 1 {
+      put_lit("MINMAG.off", "MINMAG.len")
+      return 0
+    }
+    x = 0 - x
+  }
+  if x == 0 {
+    put(48)
+    return 0
+  }
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# the decimal of an unsigned 64 bit value x (x < 0 as an i64 stands for x + 2^64)
+fn put_u64(x: i64) -> i64 {
+  if 0 <= x {
+    return put_num(x)
+  }
+  let a = (x >> 1) & 9223372036854775807
+  put_num(a / 5)
+  put(48 + (2 * (a % 5) + (x & 1)) % 10)
+  return 0
+}
+
+fn hex_nib(v: i64, k: i64) -> i64 {
+  if 0 <= k && k < 16 {
+    return (v >> (k * 4)) & 15
+  }
+  return 0
+}
+
+fn hex_char(d: i64) -> i64 {
+  if d < 10 {
+    return 48 + d
+  }
+  return 87 + d
+}
+
+fn put_hex(v: i64) -> i64 {
+  if v == 0 {
+    put(48)
+    return 0
+  }
+  var k = 15
+  var started = 0
+  while 0 <= k {
+    let d = hex_nib(v, k)
+    if d != 0 || started == 1 {
+      put(hex_char(d))
+      started = 1
+    }
+    k = k - 1
+  }
+  return 0
+}
+
+fn put_ty(t: i64) -> i64 {
+  if 0 <= t && t < 16 {
+    let at = tyoff[(t & 15) & 15]
+    let n = tylen[(t & 15) & 15]
+    var i = 0
+    while i < n {
+      put(dch("TYS.off" + at + i))
+      i = i + 1
+    }
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn put_op(o: i64) -> i64 {
+  if 0 <= o && o < 128 {
+    let at = opoff[(o & 127) & 127]
+    let n = oplen[(o & 127) & 127]
+    var i = 0
+    while i < n {
+      put(dch("OPS.off" + at + i))
+      i = i + 1
+    }
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn print_operand(at: i64) -> i64 {
+  if 0 <= at && at < NOPS {
+    let kind = ops[(at) & 262143].kind
+    if kind == K_REF {
+      put(37)
+      put_num(ops[(at) & 262143].val)
+    } else if kind == K_NUM {
+      put_input(ops[(at) & 262143].off, ops[(at) & 262143].len)
+    } else if kind == K_NULL {
+      put_lit("L_NULL.off", "L_NULL.len")
+    } else {
+      fail(3)
+    }
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn print_inst(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+  let op = insts[(ii) & 131071].op
+  let ty = insts[(ii) & 131071].ty
+  put(32)
+  put(32)
+  if ty >= 0 {
+    put(37)
+    put_num(insts[(ii) & 131071].id)
+    put(58)
+    put_ty(ty)
+    put(32)
+    put(61)
+    put(32)
+  }
+  put_op(op)
+  if op == O_LOAD || op == O_STORE {
+    put(46)
+    if op == O_LOAD && insts[(ii) & 131071].mem_signed == 1 {
+      put(115)
+    }
+    put_ty(insts[(ii) & 131071].mem_ty)
+  }
+  if insts[(ii) & 131071].tbaa != 0 {
+    put_lit("L_BANGT.off", "L_BANGT.len")
+    put_num(insts[(ii) & 131071].tbaa)
+  }
+  if op == O_CALL {
+    put(32)
+    put(64)
+    put_input(insts[(ii) & 131071].callee_off, insts[(ii) & 131071].callee_len)
+  }
+  if is_imm_op(op) == 1 {
+    put(32)
+    put(35)
+    put_num(insts[(ii) & 131071].imm)
+  }
+  let ob = insts[(ii) & 131071].op_begin
+  let nops = insts[(ii) & 131071].nops
+  var k = 0
+  while k < nops {
+    if k == 0 {
+      put(32)
+    } else {
+      put_lit("L_COMMA.off", "L_COMMA.len")
+    }
+    let at = ob + k
+    if op == O_PHI {
+      if 0 <= at && at < NOPS {
+        put(91)
+        put(98)
+        put_num(ops[(at) & 262143].pred)
+        put(58)
+        put(32)
+      } else {
+        fail(4)
+      }
+    }
+    print_operand(at)
+    if op == O_PHI {
+      put(93)
+    }
+    k = k + 1
+  }
+  if op == O_VOP || op == O_VMEM {
+    put(32)
+    put(91)
+    put_hex(insts[(ii) & 131071].heximm)
+    put(93)
+  }
+  if op == O_BR {
+    put(32)
+    put(98)
+    put_num(insts[(ii) & 131071].target0)
+  }
+  if op == O_CONDBR {
+    put_lit("L_CBR1.off", "L_CBR1.len")
+    put_num(insts[(ii) & 131071].target0)
+    put_lit("L_CBR2.off", "L_CBR2.len")
+    put_num(insts[(ii) & 131071].target1)
+  }
+  if op == O_SWITCH {
+    put_lit("L_DEFAULT.off", "L_DEFAULT.len")
+    put_num(insts[(ii) & 131071].sw_default)
+    let cb = insts[(ii) & 131071].sw_begin
+    let nc = insts[(ii) & 131071].ncase
+    var j = 0
+    while j < nc {
+      let ci = cb + j
+      if 0 <= ci && ci < NCASE {
+        put_lit("L_CASE_SEP.off", "L_CASE_SEP.len")
+        put_u64(cases[(ci) & 65535].lo)
+        if cases[(ci) & 65535].hi != cases[(ci) & 65535].lo {
+          put_lit("L_RANGE.off", "L_RANGE.len")
+          put_u64(cases[(ci) & 65535].hi)
+        }
+        put_lit("L_CASE_SUFF.off", "L_CASE_SUFF.len")
+        put_num(cases[(ci) & 65535].succ)
+      } else {
+        fail(4)
+      }
+      j = j + 1
+    }
+  }
+  put(10)
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn print_block(bi: i64) -> i64 {
+  if 0 <= bi && bi < NBLK {
+  put(98)
+  put_num(blks[(bi) & 32767].id)
+  put(58)
+  let np = blks[(bi) & 32767].npreds
+  if 0 < np {
+    put_lit("L_PREDS.off", "L_PREDS.len")
+    let pb = blks[(bi) & 32767].pred_begin
+    var k = 0
+    while k < np {
+      let pi = pb + k
+      if 0 <= pi && pi < NPRED {
+        put(32)
+        put(98)
+        put_num(preds[(pi) & 131071])
+      } else {
+        fail(4)
+      }
+      k = k + 1
+    }
+  }
+  put(10)
+  let ib = blks[(bi) & 32767].inst_begin
+  let ni = blks[(bi) & 32767].ninsts
+  var j = 0
+  while j < ni {
+    print_inst(ib + j)
+    j = j + 1
+  }
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn print_fn(fi: i64) -> i64 {
+  if 0 <= fi && fi < NFUNC {
+  put_lit("L_FUNC.off", "L_FUNC.len")
+  put_input(fns[(fi) & 4095].name_off, fns[(fi) & 4095].name_len)
+  put(40)
+  let np = fns[(fi) & 4095].nparams
+  let pb = fns[(fi) & 4095].param_begin
+  var k = 0
+  while k < np {
+    if k != 0 {
+      put_lit("L_COMMA.off", "L_COMMA.len")
+    }
+    let pi = pb + k
+    if 0 <= pi && pi < NPARAM {
+      put_ty(params[(pi) & 32767])
+    } else {
+      fail(4)
+    }
+    k = k + 1
+  }
+  put(41)
+  put_lit("L_RETTYPE.off", "L_RETTYPE.len")
+  put_ty(fns[(fi) & 4095].ret_ty)
+  put(32)
+  put(123)
+  put(10)
+  let bb = fns[(fi) & 4095].block_begin
+  let nb = fns[(fi) & 4095].nblocks
+  var b = 0
+  while b < nb {
+    print_block(bb + b)
+    b = b + 1
+  }
+  put(125)
+  put(10)
+  put(10)
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn read_input() -> i64 {
+  gl[G_N] = 0
+  var more = 1
+  while more == 1 {
+    let n = gl[G_N]
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got < 0 {
+        fail(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_N] = n + got
+      }
+    } else {
+      fail(4)
+    }
+  }
+  return 0
+}
+
+
+# ---------------------------------------------------------------------------
+# mutable IR
+
+fn set_tok(ok: i64, v: i64) -> i64 {
+  gl[G_TKOK] = ok
+  gl[G_TVAL] = v
+  return 0
+}
+
+fn is_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 { return 1 }
+  return 0
+}
+
+# parse an operand number token as a signed 64-bit integer; G_TKOK is 0 for a float or an out-of-range token
+fn token_int(off: i64, n: i64) -> i64 {
+  if n <= 0 { return set_tok(0, 0) }
+  var i = 0
+  var neg = 0
+  if inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  if i >= n { return set_tok(0, 0) }
+  var digits = 0
+  var v = 0
+  while i < n {
+    let c = inb(off + i)
+    if c < 48 || c > 57 { return set_tok(0, 0) }
+    if digits < 20 {
+      v = v * 10 + (c - 48)
+      digits = digits + 1
+    }
+    i = i + 1
+  }
+  if digits > 19 {
+    return set_tok(0, 0)
+  }
+  if digits == 19 {
+    if neg == 1 {
+      let mn = 0 - 9223372036854775807 - 1
+      if v < 0 && v != mn { return set_tok(0, 0) }
+    } else {
+      if v < 0 { return set_tok(0, 0) }
+    }
+  }
+  if neg == 1 && v > 0 {
+    v = 0 - v
+  }
+  return set_tok(1, v)
+}
+
+fn new_mop(kind: i64, val: i64, off: i64, len: i64) -> i64 {
+  let i = gl[G_MOPS]
+  if 0 <= i && i < NMOPS {
+    mops[(i) & 524287].kind = kind
+    mops[(i) & 524287].val = val
+    mops[(i) & 524287].off = off
+    mops[(i) & 524287].len = len
+    mops[(i) & 524287].pred = 0
+    mops[(i) & 524287].isint = 0
+    mops[(i) & 524287].cty = 0 - 1
+    mops[(i) & 524287].next = 0 - 1
+    gl[G_MOPS] = i + 1
+    return i
+  }
+  fail(4)
+  return 0
+}
+
+fn new_mop_set(i: i64, pred: i64, isint: i64, cty: i64) -> i64 {
+  if 0 <= i && i < NMOPS {
+    mops[(i) & 524287].pred = pred
+    mops[(i) & 524287].isint = isint
+    mops[(i) & 524287].cty = cty
+  } else { fail(4) }
+  return 0
+}
+
+fn op_append_raw(inst: i64, node: i64) -> i64 {
+  if !(0 <= inst && inst < NMINST) { fail(4) }
+  if !(0 <= node && node < NMOPS) { fail(4) }
+  let tail = minsts[(inst) & 262143].op_tail
+  mops[(node) & 524287].next = 0 - 1
+  if tail < 0 {
+    minsts[(inst) & 262143].op_head = node
+    minsts[(inst) & 262143].op_tail = node
+  } else {
+    if 0 <= tail && tail < NMOPS {
+      mops[(tail) & 524287].next = node
+    } else { fail(4) }
+    minsts[(inst) & 262143].op_tail = node
+  }
+  minsts[(inst) & 262143].nops = minsts[(inst) & 262143].nops + 1
+  return node
+}
+
+fn op_append_copy(inst: i64, tmpl: i64) -> i64 {
+  if !(0 <= tmpl && tmpl < NMOPS) { fail(4) }
+  let n = new_mop(mops[(tmpl) & 524287].kind, mops[(tmpl) & 524287].val, mops[(tmpl) & 524287].off, mops[(tmpl) & 524287].len)
+  new_mop_set(n, mops[(tmpl) & 524287].pred, mops[(tmpl) & 524287].isint, mops[(tmpl) & 524287].cty)
+  op_append_raw(inst, n)
+  return n
+}
+
+fn op_append_ref(inst: i64, refid: i64) -> i64 {
+  let n = new_mop(0, refid, 0, 0)
+  op_append_raw(inst, n)
+  return n
+}
+
+fn op_append_const(inst: i64, ty: i64, v: i64) -> i64 {
+  var value = v
+  if ty == 3 { value = v & 4294967295 }
+  if ty == 3 && value >= 2147483648 { value = value - 4294967296 }
+  let fn = gl[G_CURFN]
+  if 0 <= fn && fn < NFUNC { mfns[(fn) & 4095].next_id = mfns[(fn) & 4095].next_id + 1 } else { fail(4) }
+  let n = new_mop(1, value, 0 - 1, 0)
+  new_mop_set(n, 0, 1, ty)
+  op_append_raw(inst, n)
+  return n
+}
+
+fn val_const(ty: i64, v: i64) -> i64 {
+  var value = v
+  if ty == 3 { value = v & 4294967295 }
+  if ty == 3 && value >= 2147483648 { value = value - 4294967296 }
+  if !(0 <= gl[G_CURFN] && gl[G_CURFN] < NFUNC) { fail(4) }
+  mfns[(gl[G_CURFN]) & 4095].next_id = mfns[(gl[G_CURFN]) & 4095].next_id + 1
+  let n = new_mop(1, value, 0 - 1, 0)
+  new_mop_set(n, 0, 1, ty)
+  return n
+}
+
+fn val_ref(id: i64) -> i64 {
+  return new_mop(0, id, 0, 0)
+}
+
+fn mo_kind(n: i64) -> i64 {
+  if 0 <= n && n < NMOPS { return mops[(n) & 524287].kind }
+  fail(4)
+  return 0
+}
+fn mo_val(n: i64) -> i64 {
+  if 0 <= n && n < NMOPS { return mops[(n) & 524287].val }
+  fail(4)
+  return 0
+}
+fn mo_next(n: i64) -> i64 {
+  if 0 <= n && n < NMOPS { return mops[(n) & 524287].next }
+  fail(4)
+  return 0
+}
+fn mo_is_const(n: i64) -> i64 {
+  if 0 <= n && n < NMOPS {
+    if mops[(n) & 524287].kind == 1 && mops[(n) & 524287].isint == 1 { return 1 }
+    return 0
+  }
+  fail(4)
+  return 0
+}
+fn mo_const_val(n: i64) -> i64 {
+  if 0 <= n && n < NMOPS { return mops[(n) & 524287].val }
+  fail(4)
+  return 0
+}
+fn find_inst_id(id: i64) -> i64 {
+  if 0 <= id && id < NMID {
+    if idmap_ver[(id) & 262143] == gl[G_STAMP] { return idmap_val[(id) & 262143] }
+  }
+  return 0 - 1
+}
+
+fn mo_ty(n: i64) -> i64 {
+  if !(0 <= n && n < NMOPS) { fail(4) }
+  if mops[(n) & 524287].kind == 1 { return mops[(n) & 524287].cty }
+  if mops[(n) & 524287].kind == 0 {
+    let mi = find_inst_id(mops[(n) & 524287].val)
+    if mi >= 0 { return minsts[(mi) & 262143].ty }
+  }
+  return 0 - 1
+}
+
+fn mi_id(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].id }
+  fail(4)
+  return 0
+}
+fn mi_op(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].op }
+  fail(4)
+  return 0
+}
+fn mi_ty(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].ty }
+  fail(4)
+  return 0
+}
+fn mi_block(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].block }
+  fail(4)
+  return 0
+}
+fn mi_next(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].next }
+  fail(4)
+  return 0
+}
+fn mi_prev(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].prev }
+  fail(4)
+  return 0
+}
+fn mi_nops(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].nops }
+  fail(4)
+  return 0
+}
+fn mi_op_head(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].op_head }
+  fail(4)
+  return 0
+}
+fn mi_dead(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { return minsts[(i) & 262143].dead }
+  fail(4)
+  return 0
+}
+fn set_mi_op(i: i64, op: i64) -> i64 {
+  if 0 <= i && i < NMINST { minsts[(i) & 262143].op = op } else { fail(4) }
+  return 0
+}
+fn set_mi_ty(i: i64, ty: i64) -> i64 {
+  if 0 <= i && i < NMINST { minsts[(i) & 262143].ty = ty } else { fail(4) }
+  return 0
+}
+fn set_mi_dead(i: i64) -> i64 {
+  if 0 <= i && i < NMINST { minsts[(i) & 262143].dead = 1 } else { fail(4) }
+  return 0
+}
+
+fn inst_op_node(inst: i64, k: i64) -> i64 {
+  if !(0 <= inst && inst < NMINST) { fail(4) }
+  var n = minsts[(inst) & 262143].op_head
+  var j = 0
+  while j < k && n >= 0 {
+    n = mo_next(n)
+    j = j + 1
+  }
+  return n
+}
+
+fn inst_clear_ops(inst: i64) -> i64 {
+  if 0 <= inst && inst < NMINST {
+    minsts[(inst) & 262143].op_head = 0 - 1
+    minsts[(inst) & 262143].op_tail = 0 - 1
+    minsts[(inst) & 262143].nops = 0
+  } else { fail(4) }
+  return 0
+}
+
+fn inst_set_one_ref(inst: i64, refid: i64) -> i64 {
+  inst_clear_ops(inst)
+  op_append_ref(inst, refid)
+  return 0
+}
+
+fn inst_erase_op(inst: i64, k: i64) -> i64 {
+  if !(0 <= inst && inst < NMINST) { fail(4) }
+  if k < 0 || k >= minsts[(inst) & 262143].nops { return 0 }
+  var prev = 0 - 1
+  var cur = minsts[(inst) & 262143].op_head
+  var j = 0
+  while j < k && cur >= 0 {
+    prev = cur
+    cur = mo_next(cur)
+    j = j + 1
+  }
+  if cur < 0 { return 0 }
+  let nxt = mo_next(cur)
+  if prev < 0 {
+    minsts[(inst) & 262143].op_head = nxt
+  } else {
+    if 0 <= prev && prev < NMOPS { mops[(prev) & 524287].next = nxt } else { fail(4) }
+  }
+  if nxt < 0 { minsts[(inst) & 262143].op_tail = prev }
+  minsts[(inst) & 262143].nops = minsts[(inst) & 262143].nops - 1
+  return 0
+}
+
+fn set_op_from_node(inst: i64, k: i64, src: i64) -> i64 {
+  let n = inst_op_node(inst, k)
+  if n < 0 { fail(3) }
+  if !(0 <= src && src < NMOPS) { fail(4) }
+  let keep_pred = mops[(n) & 524287].pred
+  mops[(n) & 524287].kind = mops[(src) & 524287].kind
+  mops[(n) & 524287].val = mops[(src) & 524287].val
+  mops[(n) & 524287].off = mops[(src) & 524287].off
+  mops[(n) & 524287].len = mops[(src) & 524287].len
+  mops[(n) & 524287].isint = mops[(src) & 524287].isint
+  mops[(n) & 524287].cty = mops[(src) & 524287].cty
+  mops[(n) & 524287].pred = keep_pred
+  return n
+}
+
+fn set_op_ref(inst: i64, k: i64, refid: i64) -> i64 {
+  let n = inst_op_node(inst, k)
+  if n < 0 { fail(3) }
+  mops[(n) & 524287].kind = 0
+  mops[(n) & 524287].val = refid
+  mops[(n) & 524287].off = 0
+  mops[(n) & 524287].len = 0
+  mops[(n) & 524287].isint = 0
+  mops[(n) & 524287].cty = 0 - 1
+  return 0
+}
+
+fn node_ref_mi(n: i64) -> i64 {
+  if !(0 <= n && n < NMOPS) { return 0 - 1 }
+  if mops[(n) & 524287].kind != 0 { return 0 - 1 }
+  return find_inst_id(mops[(n) & 524287].val)
+}
+
+fn node_is_ref_id(n: i64, id: i64) -> i64 {
+  if !(0 <= n && n < NMOPS) { return 0 }
+  if mops[(n) & 524287].kind == 0 && mops[(n) & 524287].val == id { return 1 }
+  return 0
+}
+
+fn same_value_nodes(a: i64, b: i64) -> i64 {
+  if !(0 <= a && a < NMOPS) || !(0 <= b && b < NMOPS) { return 0 }
+  if mops[(a) & 524287].kind == 1 && mops[(a) & 524287].isint == 1 && mops[(b) & 524287].kind == 1 && mops[(b) & 524287].isint == 1 {
+    if mops[(a) & 524287].val != mops[(b) & 524287].val { return 0 }
+    if mops[(a) & 524287].cty >= 0 && mops[(b) & 524287].cty >= 0 && mops[(a) & 524287].cty != mops[(b) & 524287].cty { return 0 }
+    return 1
+  }
+  if mops[(a) & 524287].kind == 0 && mops[(b) & 524287].kind == 0 && mops[(a) & 524287].val == mops[(b) & 524287].val { return 1 }
+  return 0
+}
+
+fn inst_has_ref(inst: i64, id: i64) -> i64 {
+  var n = mi_op_head(inst)
+  while n >= 0 {
+    if mo_kind(n) == 0 && mo_val(n) == id { return 1 }
+    n = mo_next(n)
+  }
+  return 0
+}
+
+fn inst_has_operand_node(inst: i64, target: i64) -> i64 {
+  var n = mi_op_head(inst)
+  while n >= 0 {
+    if same_value_nodes(n, target) == 1 { return 1 }
+    n = mo_next(n)
+  }
+  return 0
+}
+
+# ---- blocks and functions
+
+fn mb_id(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].id }
+  fail(4)
+  return 0
+}
+fn mb_npreds(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].npreds }
+  fail(4)
+  return 0
+}
+fn mb_nsuccs(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].nsuccs }
+  fail(4)
+  return 0
+}
+fn mb_ninsts(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].ninsts }
+  fail(4)
+  return 0
+}
+fn mb_head(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].inst_head }
+  fail(4)
+  return 0
+}
+fn mb_tail(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].inst_tail }
+  fail(4)
+  return 0
+}
+fn mb_next(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].next }
+  fail(4)
+  return 0
+}
+fn mb_rpo(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].rpo }
+  fail(4)
+  return 0
+}
+fn mb_depth(b: i64) -> i64 {
+  if 0 <= b && b < NBLK { return mblks[(b) & 32767].depth }
+  fail(4)
+  return 0
+}
+
+fn inst_at(b: i64, k: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var i = mblks[(b) & 32767].inst_head
+  var j = 0
+  while j < k && i >= 0 {
+    i = mi_next(i)
+    j = j + 1
+  }
+  return i
+}
+
+fn inst_index(b: i64, inst: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var i = mblks[(b) & 32767].inst_head
+  var j = 0
+  while i >= 0 {
+    if i == inst { return j }
+    i = mi_next(i)
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+fn inst_append(b: i64, inst: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  if !(0 <= inst && inst < NMINST) { fail(4) }
+  let tail = mblks[(b) & 32767].inst_tail
+  minsts[(inst) & 262143].block = b
+  minsts[(inst) & 262143].prev = tail
+  minsts[(inst) & 262143].next = 0 - 1
+  if tail < 0 {
+    mblks[(b) & 32767].inst_head = inst
+  } else {
+    if 0 <= tail && tail < NMINST { minsts[(tail) & 262143].next = inst } else { fail(4) }
+  }
+  mblks[(b) & 32767].inst_tail = inst
+  mblks[(b) & 32767].ninsts = mblks[(b) & 32767].ninsts + 1
+  return 0
+}
+
+fn inst_insert_at(b: i64, pos: i64, inst: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  if !(0 <= inst && inst < NMINST) { fail(4) }
+  if pos <= 0 {
+    let head = mblks[(b) & 32767].inst_head
+    minsts[(inst) & 262143].block = b
+    minsts[(inst) & 262143].prev = 0 - 1
+    minsts[(inst) & 262143].next = head
+    if head < 0 {
+      mblks[(b) & 32767].inst_head = inst
+      mblks[(b) & 32767].inst_tail = inst
+    } else {
+      if 0 <= head && head < NMINST { minsts[(head) & 262143].prev = inst } else { fail(4) }
+      mblks[(b) & 32767].inst_head = inst
+    }
+    mblks[(b) & 32767].ninsts = mblks[(b) & 32767].ninsts + 1
+    return 0
+  }
+  let at = inst_at(b, pos)
+  if at < 0 {
+    return inst_append(b, inst)
+  }
+  let prev = mi_prev(at)
+  minsts[(inst) & 262143].block = b
+  minsts[(inst) & 262143].prev = prev
+  minsts[(inst) & 262143].next = at
+  minsts[(at) & 262143].prev = inst
+  if prev < 0 {
+    mblks[(b) & 32767].inst_head = inst
+  } else {
+    if 0 <= prev && prev < NMINST { minsts[(prev) & 262143].next = inst } else { fail(4) }
+  }
+  mblks[(b) & 32767].ninsts = mblks[(b) & 32767].ninsts + 1
+  return 0
+}
+
+fn inst_detach(inst: i64) -> i64 {
+  if !(0 <= inst && inst < NMINST) { fail(4) }
+  let b = minsts[(inst) & 262143].block
+  if b < 0 { return 0 }
+  if !(0 <= b && b < NBLK) { fail(4) }
+  let p = minsts[(inst) & 262143].prev
+  let n = minsts[(inst) & 262143].next
+  if p < 0 {
+    mblks[(b) & 32767].inst_head = n
+  } else {
+    if 0 <= p && p < NMINST { minsts[(p) & 262143].next = n } else { fail(4) }
+  }
+  if n < 0 {
+    mblks[(b) & 32767].inst_tail = p
+  } else {
+    if 0 <= n && n < NMINST { minsts[(n) & 262143].prev = p } else { fail(4) }
+  }
+  minsts[(inst) & 262143].block = 0 - 1
+  minsts[(inst) & 262143].prev = 0 - 1
+  minsts[(inst) & 262143].next = 0 - 1
+  mblks[(b) & 32767].ninsts = mblks[(b) & 32767].ninsts - 1
+  return 0
+}
+
+fn inst_erase_at(b: i64, pos: i64) -> i64 {
+  let i = inst_at(b, pos)
+  if i < 0 { return 0 - 1 }
+  inst_detach(i)
+  minsts[(i) & 262143].dead = 1
+  return i
+}
+
+# ---- edges
+
+fn edge_new(to: i64) -> i64 {
+  let e = gl[G_MEDGE]
+  if 0 <= e && e < NMEDGE {
+    medges[(e) & 262143].to = to
+    medges[(e) & 262143].next = 0 - 1
+    gl[G_MEDGE] = e + 1
+    return e
+  }
+  fail(4)
+  return 0
+}
+
+fn edge_to(e: i64) -> i64 {
+  if 0 <= e && e < NMEDGE { return medges[(e) & 262143].to }
+  fail(4)
+  return 0
+}
+fn edge_next(e: i64) -> i64 {
+  if 0 <= e && e < NMEDGE { return medges[(e) & 262143].next }
+  fail(4)
+  return 0
+}
+
+fn block_append_pred(b: i64, p: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  let e = edge_new(p)
+  let tail = mblks[(b) & 32767].pred_tail
+  if tail < 0 {
+    mblks[(b) & 32767].pred_head = e
+  } else {
+    if 0 <= tail && tail < NMEDGE { medges[(tail) & 262143].next = e } else { fail(4) }
+  }
+  mblks[(b) & 32767].pred_tail = e
+  mblks[(b) & 32767].npreds = mblks[(b) & 32767].npreds + 1
+  return 0
+}
+
+fn block_append_succ(b: i64, s: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  let e = edge_new(s)
+  let tail = mblks[(b) & 32767].succ_tail
+  if tail < 0 {
+    mblks[(b) & 32767].succ_head = e
+  } else {
+    if 0 <= tail && tail < NMEDGE { medges[(tail) & 262143].next = e } else { fail(4) }
+  }
+  mblks[(b) & 32767].succ_tail = e
+  mblks[(b) & 32767].nsuccs = mblks[(b) & 32767].nsuccs + 1
+  return 0
+}
+
+fn block_clear_preds(b: i64) -> i64 {
+  if 0 <= b && b < NBLK {
+    mblks[(b) & 32767].pred_head = 0 - 1
+    mblks[(b) & 32767].pred_tail = 0 - 1
+    mblks[(b) & 32767].npreds = 0
+  } else { fail(4) }
+  return 0
+}
+fn block_clear_succs(b: i64) -> i64 {
+  if 0 <= b && b < NBLK {
+    mblks[(b) & 32767].succ_head = 0 - 1
+    mblks[(b) & 32767].succ_tail = 0 - 1
+    mblks[(b) & 32767].nsuccs = 0
+  } else { fail(4) }
+  return 0
+}
+
+fn block_pred_at(b: i64, k: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  if k < 0 { return 0 - 1 }
+  var e = mblks[(b) & 32767].pred_head
+  var j = 0
+  while j < k && e >= 0 {
+    e = edge_next(e)
+    j = j + 1
+  }
+  if e < 0 { return 0 - 1 }
+  return edge_to(e)
+}
+
+fn block_succ_at(b: i64, k: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  if k < 0 { return 0 - 1 }
+  var e = mblks[(b) & 32767].succ_head
+  var j = 0
+  while j < k && e >= 0 {
+    e = edge_next(e)
+    j = j + 1
+  }
+  if e < 0 { return 0 - 1 }
+  return edge_to(e)
+}
+
+fn block_pred_index(b: i64, p: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var e = mblks[(b) & 32767].pred_head
+  var j = 0
+  while e >= 0 {
+    if edge_to(e) == p { return j }
+    e = edge_next(e)
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+fn block_succ_index(b: i64, s: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var e = mblks[(b) & 32767].succ_head
+  var j = 0
+  while e >= 0 {
+    if edge_to(e) == s { return j }
+    e = edge_next(e)
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+fn block_succ_has(b: i64, s: i64) -> i64 {
+  if block_succ_index(b, s) >= 0 { return 1 }
+  return 0
+}
+
+fn block_set_pred_at(b: i64, k: i64, val: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var e = mblks[(b) & 32767].pred_head
+  var j = 0
+  while j < k && e >= 0 {
+    e = edge_next(e)
+    j = j + 1
+  }
+  if e >= 0 {
+    if 0 <= e && e < NMEDGE { medges[(e) & 262143].to = val } else { fail(4) }
+  }
+  return 0
+}
+
+fn block_set_succ_at(b: i64, k: i64, val: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var e = mblks[(b) & 32767].succ_head
+  var j = 0
+  while j < k && e >= 0 {
+    e = edge_next(e)
+    j = j + 1
+  }
+  if e >= 0 {
+    if 0 <= e && e < NMEDGE { medges[(e) & 262143].to = val } else { fail(4) }
+  }
+  return 0
+}
+
+fn block_replace_pred(b: i64, from: i64, to: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  var e = mblks[(b) & 32767].pred_head
+  while e >= 0 {
+    if edge_to(e) == from {
+      if 0 <= e && e < NMEDGE { medges[(e) & 262143].to = to } else { fail(4) }
+    }
+    e = edge_next(e)
+  }
+  return 0
+}
+
+fn block_erase_pred_at(b: i64, k: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  if k < 0 || k >= mblks[(b) & 32767].npreds { return 0 }
+  var prev = 0 - 1
+  var e = mblks[(b) & 32767].pred_head
+  var j = 0
+  while j < k && e >= 0 {
+    prev = e
+    e = edge_next(e)
+    j = j + 1
+  }
+  if e < 0 { return 0 }
+  let nxt = edge_next(e)
+  if prev < 0 { mblks[(b) & 32767].pred_head = nxt }
+  else {
+    if 0 <= prev && prev < NMEDGE { medges[(prev) & 262143].next = nxt } else { fail(4) }
+  }
+  if nxt < 0 { mblks[(b) & 32767].pred_tail = prev }
+  mblks[(b) & 32767].npreds = mblks[(b) & 32767].npreds - 1
+  return 0
+}
+
+fn block_erase_succ_at(b: i64, k: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  if k < 0 || k >= mblks[(b) & 32767].nsuccs { return 0 }
+  var prev = 0 - 1
+  var e = mblks[(b) & 32767].succ_head
+  var j = 0
+  while j < k && e >= 0 {
+    prev = e
+    e = edge_next(e)
+    j = j + 1
+  }
+  if e < 0 { return 0 }
+  let nxt = edge_next(e)
+  if prev < 0 { mblks[(b) & 32767].succ_head = nxt }
+  else {
+    if 0 <= prev && prev < NMEDGE { medges[(prev) & 262143].next = nxt } else { fail(4) }
+  }
+  if nxt < 0 { mblks[(b) & 32767].succ_tail = prev }
+  mblks[(b) & 32767].nsuccs = mblks[(b) & 32767].nsuccs - 1
+  return 0
+}
+
+fn remove_pred(b: i64, pred: i64) -> i64 {
+  let k = block_pred_index(b, pred)
+  if k < 0 { return 0 }
+  block_erase_pred_at(b, k)
+  # erase operand k from every Phi at the head of b
+  var i = mb_head(b)
+  while i >= 0 && mi_op(i) == O_PHI {
+    inst_erase_op(i, k)
+    i = mi_next(i)
+  }
+  return 0
+}
+
+fn block_add_pred_phi(b: i64, p: i64, k: i64) -> i64 {
+  block_append_pred(b, p)
+  var i = mb_head(b)
+  while i >= 0 && mi_op(i) == O_PHI {
+    let src = inst_op_node(i, k)
+    if src < 0 { fail(3) }
+    let n = op_append_copy(i, src)
+    let pid = mb_id(p)
+    if 0 <= n && n < NMOPS { mops[(n) & 524287].pred = pid } else { fail(4) }
+    i = mi_next(i)
+  }
+  return 0
+}
+
+fn new_block(fn: i64) -> i64 {
+  if !(0 <= fn && fn < NFUNC) { fail(4) }
+  let b = gl[G_MBLK]
+  if !(0 <= b && b < NBLK) { fail(4) }
+  gl[G_MBLK] = b + 1
+  mblks[(b) & 32767].id = mfns[(fn) & 4095].nblk
+  mblks[(b) & 32767].fn = fn
+  mblks[(b) & 32767].next = 0 - 1
+  mblks[(b) & 32767].pred_head = 0 - 1
+  mblks[(b) & 32767].pred_tail = 0 - 1
+  mblks[(b) & 32767].npreds = 0
+  mblks[(b) & 32767].succ_head = 0 - 1
+  mblks[(b) & 32767].succ_tail = 0 - 1
+  mblks[(b) & 32767].nsuccs = 0
+  mblks[(b) & 32767].inst_head = 0 - 1
+  mblks[(b) & 32767].inst_tail = 0 - 1
+  mblks[(b) & 32767].ninsts = 0
+  mblks[(b) & 32767].rpo = 0 - 1
+  mblks[(b) & 32767].idom = 0 - 1
+  mblks[(b) & 32767].depth = 0
+  mblks[(b) & 32767].mark = 0
+  mblks[(b) & 32767].aux = 0
+  mblks[(b) & 32767].aux2 = 0
+  mblks[(b) & 32767].aux3 = 0
+  let tail = mfns[(fn) & 4095].tail
+  if tail < 0 {
+    mfns[(fn) & 4095].head = b
+  } else {
+    if 0 <= tail && tail < NBLK { mblks[(tail) & 32767].next = b } else { fail(4) }
+  }
+  mfns[(fn) & 4095].tail = b
+  mfns[(fn) & 4095].nblk = mfns[(fn) & 4095].nblk + 1
+  return b
+}
+
+fn fn_block_by_id(fn: i64, id: i64) -> i64 {
+  if !(0 <= fn && fn < NFUNC) { fail(4) }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    if mb_id(b) == id { return b }
+    b = mb_next(b)
+  }
+  return 0 - 1
+}
+
+fn fn_resolve_block(fn: i64, id: i64) -> i64 {
+  let b = fn_block_by_id(fn, id)
+  if b < 0 { fail(3) }
+  return b
+}
+
+fn fn_block_at(fn: i64, k: i64) -> i64 {
+  if !(0 <= fn && fn < NFUNC) { fail(4) }
+  var b = mfns[(fn) & 4095].head
+  var j = 0
+  while j < k && b >= 0 {
+    b = mb_next(b)
+    j = j + 1
+  }
+  return b
+}
+
+fn fn_entry(fn: i64) -> i64 {
+  if !(0 <= fn && fn < NFUNC) { fail(4) }
+  return mfns[(fn) & 4095].head
+}
+
+fn block_terminator(b: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  return mblks[(b) & 32767].inst_tail
+}
+
+fn new_inst(op: i64, ty: i64) -> i64 {
+  let fn = gl[G_CURFN]
+  if !(0 <= fn && fn < NFUNC) { fail(4) }
+  let i = gl[G_MINST]
+  if !(0 <= i && i < NMINST) { fail(4) }
+  gl[G_MINST] = i + 1
+  let id = mfns[(fn) & 4095].next_id
+  mfns[(fn) & 4095].next_id = id + 1
+  minsts[(i) & 262143].id = id
+  minsts[(i) & 262143].ty = ty
+  minsts[(i) & 262143].op = op
+  minsts[(i) & 262143].mem_ty = 0 - 1
+  minsts[(i) & 262143].mem_signed = 0
+  minsts[(i) & 262143].tbaa = 0
+  minsts[(i) & 262143].imm = 0
+  minsts[(i) & 262143].has_imm = 0
+  minsts[(i) & 262143].heximm = 0
+  minsts[(i) & 262143].has_hex = 0
+  minsts[(i) & 262143].callee_off = 0
+  minsts[(i) & 262143].callee_len = 0
+  minsts[(i) & 262143].op_head = 0 - 1
+  minsts[(i) & 262143].op_tail = 0 - 1
+  minsts[(i) & 262143].nops = 0
+  minsts[(i) & 262143].block = 0 - 1
+  minsts[(i) & 262143].prev = 0 - 1
+  minsts[(i) & 262143].next = 0 - 1
+  minsts[(i) & 262143].dead = 0
+  minsts[(i) & 262143].target0 = 0
+  minsts[(i) & 262143].target1 = 0
+  minsts[(i) & 262143].sw_default = 0
+  minsts[(i) & 262143].sw_begin = 0
+  minsts[(i) & 262143].ncase = 0
+  minsts[(i) & 262143].aux = 0
+  if 0 <= id && id < NMID {
+    idmap_val[(id) & 262143] = i
+    idmap_ver[(id) & 262143] = gl[G_STAMP]
+  }
+  return i
+}
+
+fn build_idmap() -> i64 {
+  gl[G_STAMP] = gl[G_STAMP] + 1
+  let fn = gl[G_CURFN]
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      let id = mi_id(i)
+      if 0 <= id && id < NMID {
+        idmap_val[(id) & 262143] = i
+        idmap_ver[(id) & 262143] = gl[G_STAMP]
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+# ---- conversion from the parsed text to the mutable IR
+
+fn convert_module() -> i64 {
+  gl[G_MBLK] = 0
+  gl[G_MINST] = 0
+  gl[G_MOPS] = 0
+  gl[G_MEDGE] = 0
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    let pbb = fns[(fi) & 4095].block_begin
+    let pnb = fns[(fi) & 4095].nblocks
+    mfns[(fi) & 4095].pfn = fi
+    mfns[(fi) & 4095].head = 0 - 1
+    mfns[(fi) & 4095].tail = 0 - 1
+    mfns[(fi) & 4095].nblk = 0
+    mfns[(fi) & 4095].next_id = 0
+    var maxid = 0 - 1
+    # create mutable blocks in order
+    var pk = 0
+    while pk < pnb {
+      let pbi = pbb + pk
+      if !(0 <= pbi && pbi < NBLK) { fail(4) }
+      let mb = new_block(fi)
+      mblks[(mb) & 32767].id = blks[(pbi) & 32767].id
+      s1[(pbi) & 262143] = mb
+      pk = pk + 1
+    }
+    # create instructions and operands
+    pk = 0
+    while pk < pnb {
+      let pbi = pbb + pk
+      if !(0 <= pbi && pbi < NBLK) { fail(4) }
+      let mb = s1[(pbi) & 262143]
+      let ib = blks[(pbi) & 32767].inst_begin
+      let ni = blks[(pbi) & 32767].ninsts
+      var ik = 0
+      while ik < ni {
+        let pii = ib + ik
+        if !(0 <= pii && pii < NINST) { fail(4) }
+        let mi = gl[G_MINST]
+        if !(0 <= mi && mi < NMINST) { fail(4) }
+        gl[G_MINST] = mi + 1
+        minsts[(mi) & 262143].id = insts[(pii) & 131071].id
+        if insts[(pii) & 131071].id > maxid { maxid = insts[(pii) & 131071].id }
+        minsts[(mi) & 262143].ty = insts[(pii) & 131071].ty
+        minsts[(mi) & 262143].op = insts[(pii) & 131071].op
+        minsts[(mi) & 262143].mem_ty = insts[(pii) & 131071].mem_ty
+        minsts[(mi) & 262143].mem_signed = insts[(pii) & 131071].mem_signed
+        minsts[(mi) & 262143].tbaa = insts[(pii) & 131071].tbaa
+        minsts[(mi) & 262143].imm = insts[(pii) & 131071].imm
+        minsts[(mi) & 262143].has_imm = insts[(pii) & 131071].has_imm
+        minsts[(mi) & 262143].heximm = insts[(pii) & 131071].heximm
+        minsts[(mi) & 262143].has_hex = insts[(pii) & 131071].has_hex
+        minsts[(mi) & 262143].callee_off = insts[(pii) & 131071].callee_off
+        minsts[(mi) & 262143].callee_len = insts[(pii) & 131071].callee_len
+        minsts[(mi) & 262143].op_head = 0 - 1
+        minsts[(mi) & 262143].op_tail = 0 - 1
+        minsts[(mi) & 262143].nops = 0
+        minsts[(mi) & 262143].block = 0 - 1
+        minsts[(mi) & 262143].prev = 0 - 1
+        minsts[(mi) & 262143].next = 0 - 1
+        minsts[(mi) & 262143].dead = 0
+        minsts[(mi) & 262143].target0 = insts[(pii) & 131071].target0
+        minsts[(mi) & 262143].target1 = insts[(pii) & 131071].target1
+        minsts[(mi) & 262143].sw_default = insts[(pii) & 131071].sw_default
+        minsts[(mi) & 262143].sw_begin = insts[(pii) & 131071].sw_begin
+        minsts[(mi) & 262143].ncase = insts[(pii) & 131071].ncase
+        minsts[(mi) & 262143].aux = 0
+        inst_append(mb, mi)
+        let ob = insts[(pii) & 131071].op_begin
+        let no = insts[(pii) & 131071].nops
+        var ok = 0
+        while ok < no {
+          let poi = ob + ok
+          if !(0 <= poi && poi < NOPS) { fail(4) }
+          let kk = ops[(poi) & 262143].kind
+          var isint = 0
+          var val = ops[(poi) & 262143].val
+          var off = ops[(poi) & 262143].off
+          var ln = ops[(poi) & 262143].len
+          if kk == K_NUM {
+            token_int(off, ln)
+            isint = gl[G_TKOK]
+            if isint == 1 { val = gl[G_TVAL] } else { val = 0 }
+          }
+          let mn = new_mop(kk, val, off, ln)
+          new_mop_set(mn, ops[(poi) & 262143].pred, isint, 0 - 1)
+          op_append_raw(mi, mn)
+          ok = ok + 1
+        }
+        ik = ik + 1
+      }
+      pk = pk + 1
+    }
+    mfns[(fi) & 4095].next_id = maxid + 1
+    # pred edges from the parsed ; preds lists
+    pk = 0
+    while pk < pnb {
+      let pbi = pbb + pk
+      if !(0 <= pbi && pbi < NBLK) { fail(4) }
+      let mb = s1[(pbi) & 262143]
+      let pb = blks[(pbi) & 32767].pred_begin
+      let np = blks[(pbi) & 32767].npreds
+      var j = 0
+      while j < np {
+        let pi = pb + j
+        if !(0 <= pi && pi < NPRED) { fail(4) }
+        let target = fn_resolve_block(fi, preds[(pi) & 131071])
+        block_append_pred(mb, target)
+        j = j + 1
+      }
+      pk = pk + 1
+    }
+    # succ edges from terminators
+    pk = 0
+    while pk < pnb {
+      let pbi = pbb + pk
+      if !(0 <= pbi && pbi < NBLK) { fail(4) }
+      let mb = s1[(pbi) & 262143]
+      let ti = block_terminator(mb)
+      if ti >= 0 {
+        let op = mi_op(ti)
+        if op == O_BR {
+          let t0 = fn_block_by_id(fi, minsts[(ti) & 262143].target0)
+          if t0 >= 0 { block_append_succ(mb, t0) }
+        } else if op == O_CONDBR {
+          let t0 = fn_block_by_id(fi, minsts[(ti) & 262143].target0)
+          let t1 = fn_block_by_id(fi, minsts[(ti) & 262143].target1)
+          if t0 >= 0 && t1 >= 0 {
+            block_append_succ(mb, t0)
+            block_append_succ(mb, t1)
+          }
+        } else if op == O_SWITCH {
+          let d = fn_block_by_id(fi, minsts[(ti) & 262143].sw_default)
+          if d >= 0 { block_append_succ(mb, d) }
+          let cb = minsts[(ti) & 262143].sw_begin
+          let nc = minsts[(ti) & 262143].ncase
+          var cj = 0
+          while cj < nc {
+            let ci = cb + cj
+            if !(0 <= ci && ci < NCASE) { fail(4) }
+            let target = fn_block_by_id(fi, cases[(ci) & 65535].succ)
+            if target >= 0 {
+              var seen = 0
+              var sk = 0
+              while sk < mb_nsuccs(mb) {
+                if block_succ_at(mb, sk) == target { seen = 1 }
+                sk = sk + 1
+              }
+              if seen == 0 { block_append_succ(mb, target) }
+            }
+            cj = cj + 1
+          }
+        }
+      }
+      pk = pk + 1
+    }
+    fi = fi + 1
+  }
+  return 0
+}
+
+
+# ---------------------------------------------------------------------------
+# opcode classes and small arithmetic helpers
+
+fn is_int_compare_op(op: i64) -> i64 {
+  if O_EQ <= op && op <= O_UGE { return 1 }
+  return 0
+}
+fn is_fcompare_op(op: i64) -> i64 {
+  if O_FEQ <= op && op <= O_FGE { return 1 }
+  return 0
+}
+fn is_compare_op(op: i64) -> i64 {
+  if is_int_compare_op(op) == 1 { return 1 }
+  if is_fcompare_op(op) == 1 { return 1 }
+  return 0
+}
+fn is_terminator_op(op: i64) -> i64 {
+  if O_BR <= op { return 1 }
+  return 0
+}
+fn is_div_op(op: i64) -> i64 {
+  if O_SDIV <= op && op <= O_UREM { return 1 }
+  return 0
+}
+fn has_side_effects_op(op: i64) -> i64 {
+  if op == O_STORE { return 1 }
+  if op == O_CALL { return 1 }
+  if op == O_SYSCALL { return 1 }
+  if op == O_MEMCOPY { return 1 }
+  if op == O_VMEM { return 1 }
+  if op >= O_BR { return 1 }
+  return 0
+}
+fn is_pure_op(op: i64) -> i64 {
+  if op == O_CONST || op == O_FCONST || op == O_GLOBALADDR || op == O_STRADDR { return 1 }
+  if O_ADD <= op && op <= O_FGE { return 1 }
+  if O_SEXT <= op && op <= O_BITCAST { return 1 }
+  if op == O_SELECT || op == O_SPLAT || op == O_VOP || op == O_VCONST || op == O_VTOINT { return 1 }
+  if op == O_GOP || op == O_OVF { return 1 }
+  return 0
+}
+fn is_pow2(v: i64) -> i64 {
+  if v > 0 && (v & (v - 1)) == 0 { return 1 }
+  return 0
+}
+fn mirrored_cmp(op: i64) -> i64 {
+  if op == O_EQ { return O_EQ }
+  if op == O_NE { return O_NE }
+  if op == O_SLT { return O_SGT }
+  if op == O_SLE { return O_SGE }
+  if op == O_SGT { return O_SLT }
+  if op == O_SGE { return O_SLE }
+  if op == O_ULT { return O_UGT }
+  if op == O_ULE { return O_UGE }
+  if op == O_UGT { return O_ULT }
+  if op == O_UGE { return O_ULE }
+  return op
+}
+fn inverted_cmp(op: i64) -> i64 {
+  if op == O_EQ { return O_NE }
+  if op == O_NE { return O_EQ }
+  if op == O_SLT { return O_SGE }
+  if op == O_SLE { return O_SGT }
+  if op == O_SGT { return O_SLE }
+  if op == O_SGE { return O_SLT }
+  if op == O_ULT { return O_UGE }
+  if op == O_ULE { return O_UGT }
+  if op == O_UGT { return O_ULE }
+  if op == O_UGE { return O_ULT }
+  return op
+}
+
+fn sx32(v: i64) -> i64 {
+  let x = v & 4294967295
+  if x >= 2147483648 { return x - 4294967296 }
+  return x
+}
+fn ux32(v: i64) -> i64 {
+  return v & 4294967295
+}
+fn ult64(a: i64, b: i64) -> i64 {
+  let s = 0 - 9223372036854775807 - 1
+  if (a ^ s) < (b ^ s) { return 1 }
+  return 0
+}
+fn ule64(a: i64, b: i64) -> i64 {
+  if ult64(a, b) == 1 || a == b { return 1 }
+  return 0
+}
+fn ugt64(a: i64, b: i64) -> i64 {
+  if ult64(b, a) == 1 { return 1 }
+  return 0
+}
+fn uge64(a: i64, b: i64) -> i64 {
+  if ult64(a, b) == 1 { return 0 }
+  return 1
+}
+
+fn eval_cmp(op: i64, x: i64, y: i64, wide: i64) -> i64 {
+  var ux = 0
+  var uy = 0
+  var sx = 0
+  var sy = 0
+  if wide == 1 {
+    ux = x
+    uy = y
+    sx = x
+    sy = y
+  } else {
+    ux = ux32(x)
+    uy = ux32(y)
+    sx = sx32(x)
+    sy = sx32(y)
+  }
+  if op == O_EQ { if ux == uy { return 1 } return 0 }
+  if op == O_NE { if ux != uy { return 1 } return 0 }
+  if op == O_ULT { if wide == 1 { return ult64(ux, uy) } if ux < uy { return 1 } return 0 }
+  if op == O_ULE { if wide == 1 { return ule64(ux, uy) } if ux <= uy { return 1 } return 0 }
+  if op == O_UGT { if wide == 1 { return ugt64(ux, uy) } if ux > uy { return 1 } return 0 }
+  if op == O_UGE { if wide == 1 { return uge64(ux, uy) } if ux >= uy { return 1 } return 0 }
+  if op == O_SLT { if sx < sy { return 1 } return 0 }
+  if op == O_SLE { if sx <= sy { return 1 } return 0 }
+  if op == O_SGT { if sx > sy { return 1 } return 0 }
+  if sx >= sy { return 1 }
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# printing the mutable IR
+
+fn mprint_operand(n: i64) -> i64 {
+  if !(0 <= n && n < NMOPS) { fail(4) }
+  let k = mops[(n) & 524287].kind
+  if k == K_REF {
+    put(37)
+    put_num(mops[(n) & 524287].val)
+  } else if k == K_NUM {
+    if mops[(n) & 524287].off >= 0 {
+      put_input(mops[(n) & 524287].off, mops[(n) & 524287].len)
+    } else {
+      put_num(mops[(n) & 524287].val)
+    }
+  } else if k == K_NULL {
+    put_lit("L_NULL.off", "L_NULL.len")
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+fn mprint_inst(i: i64, b: i64) -> i64 {
+  if !(0 <= i && i < NMINST) { fail(4) }
+  let op = minsts[(i) & 262143].op
+  let ty = minsts[(i) & 262143].ty
+  put(32)
+  put(32)
+  if ty >= 0 {
+    put(37)
+    put_num(minsts[(i) & 262143].id)
+    put(58)
+    put_ty(ty)
+    put(32)
+    put(61)
+    put(32)
+  }
+  put_op(op)
+  if op == O_LOAD || op == O_STORE {
+    put(46)
+    if op == O_LOAD && minsts[(i) & 262143].mem_signed == 1 { put(115) }
+    put_ty(minsts[(i) & 262143].mem_ty)
+  }
+  if minsts[(i) & 262143].tbaa != 0 {
+    put_lit("L_BANGT.off", "L_BANGT.len")
+    put_num(minsts[(i) & 262143].tbaa)
+  }
+  if op == O_CALL {
+    put(32)
+    put(64)
+    put_input(minsts[(i) & 262143].callee_off, minsts[(i) & 262143].callee_len)
+  }
+  if is_imm_op(op) == 1 {
+    put(32)
+    put(35)
+    put_num(minsts[(i) & 262143].imm)
+  }
+  var k = 0
+  var n = minsts[(i) & 262143].op_head
+  while n >= 0 {
+    if k == 0 { put(32) } else { put_lit("L_COMMA.off", "L_COMMA.len") }
+    if op == O_PHI {
+      put(91)
+      put(98)
+      var done_pred = 0
+      if k < mb_npreds(b) {
+        let pb = block_pred_at(b, k)
+        if pb >= 0 {
+          put_num(mb_id(pb))
+          done_pred = 1
+        }
+      }
+      if done_pred == 0 {
+        put_num(mops[(n) & 524287].pred)
+      }
+      put(58)
+      put(32)
+    }
+    mprint_operand(n)
+    if op == O_PHI { put(93) }
+    n = mo_next(n)
+    k = k + 1
+  }
+  if op == O_VOP || op == O_VMEM {
+    put(32)
+    put(91)
+    put_hex(minsts[(i) & 262143].heximm)
+    put(93)
+  }
+  if op == O_BR {
+    put(32)
+    put(98)
+    if mb_nsuccs(b) >= 1 {
+      put_num(mb_id(block_succ_at(b, 0)))
+    } else {
+      put_num(minsts[(i) & 262143].target0)
+    }
+  }
+  if op == O_CONDBR {
+    put_lit("L_CBR1.off", "L_CBR1.len")
+    if mb_nsuccs(b) >= 2 {
+      put_num(mb_id(block_succ_at(b, 0)))
+      put_lit("L_CBR2.off", "L_CBR2.len")
+      put_num(mb_id(block_succ_at(b, 1)))
+    } else {
+      put_num(minsts[(i) & 262143].target0)
+      put_lit("L_CBR2.off", "L_CBR2.len")
+      put_num(minsts[(i) & 262143].target1)
+    }
+  }
+  if op == O_SWITCH {
+    put_lit("L_DEFAULT.off", "L_DEFAULT.len")
+    if mb_nsuccs(b) >= 1 {
+      put_num(mb_id(block_succ_at(b, 0)))
+    } else {
+      put_num(minsts[(i) & 262143].sw_default)
+    }
+    let cb = minsts[(i) & 262143].sw_begin
+    let nc = minsts[(i) & 262143].ncase
+    var j = 0
+    while j < nc {
+      let ci = cb + j
+      if !(0 <= ci && ci < NCASE) { fail(4) }
+      put_lit("L_CASE_SEP.off", "L_CASE_SEP.len")
+      put_u64(cases[(ci) & 65535].lo)
+      if cases[(ci) & 65535].hi != cases[(ci) & 65535].lo {
+        put_lit("L_RANGE.off", "L_RANGE.len")
+        put_u64(cases[(ci) & 65535].hi)
+      }
+      put_lit("L_CASE_SUFF.off", "L_CASE_SUFF.len")
+      put_num(cases[(ci) & 65535].succ)
+      j = j + 1
+    }
+  }
+  put(10)
+  return 0
+}
+
+fn mprint_block(b: i64) -> i64 {
+  if !(0 <= b && b < NBLK) { fail(4) }
+  put(98)
+  put_num(mblks[(b) & 32767].id)
+  put(58)
+  if mblks[(b) & 32767].npreds > 0 {
+    put_lit("L_PREDS.off", "L_PREDS.len")
+    var e = mblks[(b) & 32767].pred_head
+    while e >= 0 {
+      put(32)
+      put(98)
+      put_num(mb_id(edge_to(e)))
+      e = edge_next(e)
+    }
+  }
+  put(10)
+  var i = mblks[(b) & 32767].inst_head
+  while i >= 0 {
+    let nxt = mi_next(i)
+    if mi_dead(i) == 0 {
+      mprint_inst(i, b)
+    }
+    i = nxt
+  }
+  return 0
+}
+
+fn mprint_fn(fi: i64) -> i64 {
+  if !(0 <= fi && fi < NFUNC) { fail(4) }
+  let pfn = mfns[(fi) & 4095].pfn
+  put_lit("L_FUNC.off", "L_FUNC.len")
+  put_input(fns[(pfn) & 4095].name_off, fns[(pfn) & 4095].name_len)
+  put(40)
+  let np = fns[(pfn) & 4095].nparams
+  let pb = fns[(pfn) & 4095].param_begin
+  var k = 0
+  while k < np {
+    if k != 0 { put_lit("L_COMMA.off", "L_COMMA.len") }
+    let pi = pb + k
+    if 0 <= pi && pi < NPARAM { put_ty(params[(pi) & 32767]) } else { fail(4) }
+    k = k + 1
+  }
+  put(41)
+  put_lit("L_RETTYPE.off", "L_RETTYPE.len")
+  put_ty(fns[(pfn) & 4095].ret_ty)
+  put(32)
+  put(123)
+  put(10)
+  var b = mfns[(fi) & 4095].head
+  while b >= 0 {
+    mprint_block(b)
+    b = mb_next(b)
+  }
+  put(125)
+  put(10)
+  put(10)
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# CFG analyses and removal of dead code
+
+fn cfg_dominates(a: i64, b: i64) -> i64 {
+  if a < 0 || b < 0 { return 0 }
+  if a == b { return 1 }
+  var x = b
+  var steps = 0
+  while x >= 0 && steps <= NBLK {
+    if x == a { return 1 }
+    let d = mblks[(x) & 32767].idom
+    if d == x { return 0 }
+    x = d
+    steps = steps + 1
+  }
+  return 0
+}
+
+fn cfg_intersect(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  var steps = 0
+  while x != y && steps <= NBLK {
+    while mb_rpo(x) > mb_rpo(y) {
+      let d = mblks[(x) & 32767].idom
+      if d == x { return x }
+      x = d
+    }
+    while mb_rpo(y) > mb_rpo(x) {
+      let d = mblks[(y) & 32767].idom
+      if d == y { return y }
+      y = d
+    }
+    steps = steps + 1
+  }
+  return x
+}
+
+fn cfg_compute_dominators(fn: i64) -> i64 {
+  let entry = fn_entry(fn)
+  if entry < 0 { return 0 }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    mblks[(b) & 32767].idom = 0 - 1
+    b = mb_next(b)
+  }
+  mblks[(entry) & 32767].idom = entry
+  var changed = 1
+  var rounds = 0
+  while changed == 1 && rounds < 64 {
+    changed = 0
+    rounds = rounds + 1
+    var idx = 0
+    b = mfns[(fn) & 4095].head
+    while b >= 0 {
+      if idx != 0 {
+        var nd = 0 - 1
+        var e = mblks[(b) & 32767].pred_head
+        while e >= 0 {
+          let p = edge_to(e)
+          if 0 <= p && p < NBLK {
+            if mblks[(p) & 32767].idom >= 0 {
+              if nd < 0 { nd = p } else { nd = cfg_intersect(p, nd) }
+            }
+          }
+          e = edge_next(e)
+        }
+        if nd != mblks[(b) & 32767].idom {
+          mblks[(b) & 32767].idom = nd
+          changed = 1
+        }
+      }
+      idx = idx + 1
+      b = mb_next(b)
+    }
+  }
+  return 0
+}
+
+fn cfg_compute_loop_depth(fn: i64) -> i64 {
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    mblks[(b) & 32767].depth = 0
+    mblks[(b) & 32767].mark = 0
+    b = mb_next(b)
+  }
+  var h = mfns[(fn) & 4095].head
+  while h >= 0 {
+    # collect latches in s1 stack/list
+    var nlatch = 0
+    var e = mblks[(h) & 32767].pred_head
+    while e >= 0 {
+      let p = edge_to(e)
+      if 0 <= p && p < NBLK {
+        if mb_rpo(p) >= mb_rpo(h) && cfg_dominates(h, p) == 1 {
+          if nlatch < NMID {
+            s1[(nlatch) & 262143] = p
+            nlatch = nlatch + 1
+          }
+        }
+      }
+      e = edge_next(e)
+    }
+    if nlatch > 0 {
+      # body backwards from latches, including h
+      var sp = 0
+      s2[(sp) & 262143] = h
+      sp = sp + 1
+      mblks[(h) & 32767].mark = 1
+      var lk = 0
+      while lk < nlatch {
+        let x = s1[(lk) & 262143]
+        if mblks[(x) & 32767].mark == 0 {
+          mblks[(x) & 32767].mark = 1
+          s2[(sp) & 262143] = x
+          sp = sp + 1
+        }
+        lk = lk + 1
+      }
+      var bi = 0
+      while bi < sp {
+        let x = s2[(bi) & 262143]
+        if x != h {
+          mblks[(x) & 32767].depth = mblks[(x) & 32767].depth + 1
+          let pe = mblks[(x) & 32767].pred_head
+          while pe >= 0 {
+            let p = edge_to(pe)
+            if 0 <= p && p < NBLK {
+              if mblks[(p) & 32767].mark == 0 {
+                mblks[(p) & 32767].mark = 1
+                if sp < NMID {
+                  s2[(sp) & 262143] = p
+                  sp = sp + 1
+                }
+              }
+            }
+            pe = edge_next(pe)
+          }
+        }
+        bi = bi + 1
+      }
+      mblks[(h) & 32767].depth = mblks[(h) & 32767].depth + 1
+      # clear marks
+      var clr = 0
+      while clr < sp {
+        let x = s2[(clr) & 262143]
+        mblks[(x) & 32767].mark = 0
+        clr = clr + 1
+      }
+    }
+    h = mb_next(h)
+  }
+  return 0
+}
+
+# removes blocks not reachable from the entry, keeps their relative order, renumbers ids
+fn cfg_remove_unreachable(fn: i64) -> i64 {
+  let entry = fn_entry(fn)
+  if entry < 0 { return 0 }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    mblks[(b) & 32767].mark = 0
+    b = mb_next(b)
+  }
+  var sp = 0
+  s1[(0) & 262143] = entry
+  mblks[(entry) & 32767].mark = 1
+  sp = 1
+  var q = 0
+  while q < sp {
+    let x = s1[(q) & 262143]
+    var e = mblks[(x) & 32767].succ_head
+    while e >= 0 {
+      let s = edge_to(e)
+      if 0 <= s && s < NBLK {
+        if mblks[(s) & 32767].mark == 0 {
+          mblks[(s) & 32767].mark = 1
+          if sp < NMID {
+            s1[(sp) & 262143] = s
+            sp = sp + 1
+          }
+        }
+      }
+      e = edge_next(e)
+    }
+    q = q + 1
+  }
+  # collect reachable in original order and unlink unreachable
+  var changed = 0
+  var count = 0
+  var new_head = 0 - 1
+  var new_tail = 0 - 1
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let nxt = mblks[(b) & 32767].next
+    if mblks[(b) & 32767].mark == 1 {
+      if new_head < 0 { new_head = b } else {
+        if 0 <= new_tail && new_tail < NBLK { mblks[(new_tail) & 32767].next = b } else { fail(4) }
+      }
+      new_tail = b
+      mblks[(b) & 32767].next = 0 - 1
+      mblks[(b) & 32767].id = count
+      mblks[(b) & 32767].rpo = count
+      count = count + 1
+    } else {
+      changed = 1
+      # remove b from its reachable successors
+      var e = mblks[(b) & 32767].succ_head
+      while e >= 0 {
+        let s = edge_to(e)
+        if 0 <= s && s < NBLK {
+          if mblks[(s) & 32767].mark == 1 { remove_pred(s, b) }
+        }
+        e = edge_next(e)
+      }
+      mblks[(b) & 32767].next = 0 - 1
+    }
+    b = nxt
+  }
+  mfns[(fn) & 4095].head = new_head
+  mfns[(fn) & 4095].tail = new_tail
+  mfns[(fn) & 4095].nblk = count
+  if changed == 1 { return 1 }
+  return 0
+}
+
+# RPO order, renumbering, removing blocks not reachable from the entry
+fn cfg_compute_rpo(fn: i64) -> i64 {
+  let entry = fn_entry(fn)
+  if entry < 0 { return 0 }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    mblks[(b) & 32767].mark = 0
+    b = mb_next(b)
+  }
+  # iterative DFS postorder in s4; stack s2 (blocks), s3 (next succ index)
+  var sp = 0
+  s2[(0) & 262143] = entry
+  s3[(0) & 262143] = 0
+  mblks[(entry) & 32767].mark = 1
+  var npost = 0
+  while sp >= 0 {
+    let x = s2[(sp) & 262143]
+    let k = s3[(sp) & 262143]
+    if k < mblks[(x) & 32767].nsuccs {
+      let s = block_succ_at(x, k)
+      s3[(sp) & 262143] = k + 1
+      if 0 <= s && s < NBLK {
+        if mblks[(s) & 32767].mark == 0 {
+          mblks[(s) & 32767].mark = 1
+          sp = sp + 1
+          s2[(sp) & 262143] = s
+          s3[(sp) & 262143] = 0
+        }
+      }
+    } else {
+      s4[(npost) & 262143] = x
+      npost = npost + 1
+      sp = sp - 1
+    }
+  }
+  # remove unreachable blocks from successor preds and from the function list
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    if mblks[(b) & 32767].mark == 0 {
+      var e = mblks[(b) & 32767].succ_head
+      while e >= 0 {
+        let s = edge_to(e)
+        if 0 <= s && s < NBLK {
+          if mblks[(s) & 32767].mark == 1 { remove_pred(s, b) }
+        }
+        e = edge_next(e)
+      }
+    }
+    b = mb_next(b)
+  }
+  # rebuild block list in reverse postorder
+  var new_head = 0 - 1
+  var new_tail = 0 - 1
+  var i = npost - 1
+  var idx = 0
+  while i >= 0 {
+    let x = s4[(i) & 262143]
+    if new_head < 0 { new_head = x } else {
+      if 0 <= new_tail && new_tail < NBLK { mblks[(new_tail) & 32767].next = x } else { fail(4) }
+    }
+    new_tail = x
+    mblks[(x) & 32767].next = 0 - 1
+    mblks[(x) & 32767].id = idx
+    mblks[(x) & 32767].rpo = idx
+    idx = idx + 1
+    i = i - 1
+  }
+  mfns[(fn) & 4095].head = new_head
+  mfns[(fn) & 4095].tail = new_tail
+  mfns[(fn) & 4095].nblk = idx
+  return 0
+}
+
+# eliminate instructions whose results are unused and have no side effects
+fn eliminate_dead_code() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  # live marks in s1, indexed by the instruction's arena index (all < 262144)
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      s1[(i) & 262143] = 0
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  var top = 0
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      if mi_dead(i) == 0 {
+        let op = mi_op(i)
+        if has_side_effects_op(op) == 1 || op == O_ARG {
+          if s1[(i) & 262143] == 0 {
+            s1[(i) & 262143] = 1
+            var n = mi_op_head(i)
+            while n >= 0 {
+              if mo_kind(n) == 0 {
+                let oi = find_inst_id(mo_val(n))
+                if oi >= 0 {
+                  if s1[(oi) & 262143] == 0 {
+                    s1[(oi) & 262143] = 2
+                    if mi_nops(oi) > 0 && top < NMID {
+                      s2[(top) & 262143] = oi
+                      top = top + 1
+                    }
+                  }
+                }
+              }
+              n = mo_next(n)
+            }
+          }
+        }
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  while top > 0 {
+    top = top - 1
+    let i = s2[(top) & 262143]
+    if s1[(i) & 262143] == 2 {
+      s1[(i) & 262143] = 1
+      var n = mi_op_head(i)
+      while n >= 0 {
+        if mo_kind(n) == 0 {
+          let oi = find_inst_id(mo_val(n))
+          if oi >= 0 {
+            if s1[(oi) & 262143] == 0 {
+              s1[(oi) & 262143] = 2
+              if mi_nops(oi) > 0 && top < NMID {
+                s2[(top) & 262143] = oi
+                top = top + 1
+              }
+            }
+          }
+        }
+        n = mo_next(n)
+      }
+    }
+  }
+  var changed = 0
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      let nxt = mi_next(i)
+      if mi_dead(i) == 1 || s1[(i) & 262143] == 0 {
+        inst_detach(i)
+        minsts[(i) & 262143].dead = 1
+        changed = 1
+      }
+      i = nxt
+    }
+    b = mb_next(b)
+  }
+  return changed
+}
+
+
+# ---------------------------------------------------------------------------
+# operand helpers and boolean / range facts
+
+fn node_op(n: i64) -> i64 {
+  let mi = node_ref_mi(n)
+  if mi < 0 { return 0 - 1 }
+  return mi_op(mi)
+}
+
+fn copy_inst_ops(dst: i64, src: i64) -> i64 {
+  var n = mi_op_head(src)
+  while n >= 0 {
+    op_append_copy(dst, n)
+    n = mo_next(n)
+  }
+  return 0
+}
+
+fn clone_inst(src: i64) -> i64 {
+  let n = new_inst(mi_op(src), mi_ty(src))
+  copy_inst_ops(n, src)
+  return n
+}
+
+fn insert_before_terminator(b: i64, inst: i64) -> i64 {
+  let t = block_terminator(b)
+  if t >= 0 && is_terminator_op(mi_op(t)) == 1 {
+    let pos = inst_index(b, t)
+    if pos < 0 { inst_append(b, inst) } else { inst_insert_at(b, pos, inst) }
+  } else {
+    inst_append(b, inst)
+  }
+  return 0
+}
+
+fn is_boolean_node(n: i64, depth: i64) -> i64 {
+  if mo_is_const(n) == 1 {
+    let v = mo_const_val(n)
+    if v == 0 || v == 1 { return 1 }
+    return 0
+  }
+  let mi = node_ref_mi(n)
+  if mi < 0 { return 0 }
+  let op = mi_op(mi)
+  if is_compare_op(op) == 1 || op == O_OVF { return 1 }
+  if op == O_LOAD { return 0 }
+  if depth >= 4 { return 0 }
+  if op == O_AND {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return 0 }
+    if is_boolean_node(a, depth + 1) == 1 { return 1 }
+    return is_boolean_node(b, depth + 1)
+  }
+  if op == O_OR || op == O_XOR {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return 0 }
+    if is_boolean_node(a, depth + 1) == 1 {
+      return is_boolean_node(b, depth + 1)
+    }
+    return 0
+  }
+  if op == O_TRUNC || op == O_ZEXT {
+    let a = inst_op_node(mi, 0)
+    if a < 0 { return 0 }
+    return is_boolean_node(a, depth + 1)
+  }
+  if op == O_SELECT {
+    let a = inst_op_node(mi, 1)
+    let b = inst_op_node(mi, 2)
+    if a < 0 || b < 0 { return 0 }
+    if is_boolean_node(a, depth + 1) == 1 {
+      return is_boolean_node(b, depth + 1)
+    }
+    return 0
+  }
+  if op == O_PHI {
+    if mi_nops(mi) > 8 { return 0 }
+    let myid = mi_id(mi)
+    var n = mi_op_head(mi)
+    while n >= 0 {
+      var skipself = 0
+      if mo_kind(n) == 0 && mo_val(n) == myid { skipself = 1 }
+      if skipself == 0 {
+        if is_boolean_node(n, depth + 2) == 0 { return 0 }
+      }
+      n = mo_next(n)
+    }
+    return 1
+  }
+  return 0
+}
+
+fn umin(a: i64, b: i64) -> i64 {
+  if ule64(a, b) == 1 { return a }
+  return b
+}
+fn umax(a: i64, b: i64) -> i64 {
+  if uge64(a, b) == 1 { return a }
+  return b
+}
+
+fn known_umax_node(n: i64, depth: i64) -> i64 {
+  let ty = mo_ty(n)
+  var all = 255
+  if ty == 4 { all = 0 - 1 }
+  else if ty == 3 { all = 4294967295 }
+  else if ty == 2 { all = 65535 }
+  if mo_is_const(n) == 1 {
+    if mops[(n) & 524287].cty < 0 { return all }
+    return mo_const_val(n) & all
+  }
+  if depth > 6 { return all }
+  let mi = node_ref_mi(n)
+  if mi < 0 { return all }
+  let op = mi_op(mi)
+  if is_compare_op(op) == 1 { return 1 }
+  if op == O_ZEXT {
+    let a = inst_op_node(mi, 0)
+    if a < 0 { return all }
+    return known_umax_node(a, depth + 1) & 4294967295
+  }
+  if op == O_ZEXT8 { return 255 }
+  if op == O_ZEXT16 { return 65535 }
+  if op == O_TRUNC {
+    let a = inst_op_node(mi, 0)
+    if a < 0 { return all }
+    return umin(known_umax_node(a, depth + 1), all)
+  }
+  if op == O_AND {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    return umin(known_umax_node(a, depth + 1), known_umax_node(b, depth + 1))
+  }
+  if op == O_SELECT {
+    let a = inst_op_node(mi, 1)
+    let b = inst_op_node(mi, 2)
+    if a < 0 || b < 0 { return all }
+    return umax(known_umax_node(a, depth + 1), known_umax_node(b, depth + 1))
+  }
+  if op == O_SAR {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    let x = known_umax_node(a, depth + 1)
+    if mo_is_const(b) == 1 && ule64(x, all >> 1) == 1 {
+      var sh = mo_const_val(b)
+      if ty == 3 { sh = sh & 31 } else { sh = sh & 63 }
+      return x >> sh
+    }
+    return all
+  }
+  if op == O_LOAD {
+    if minsts[(mi) & 262143].mem_signed != 0 { return all }
+    let mt = minsts[(mi) & 262143].mem_ty
+    if mt == 1 { return 255 }
+    if mt == 2 { return 65535 }
+    return all
+  }
+  if op == O_UDIV {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    if mo_is_const(b) == 1 {
+      let d = mo_const_val(b) & all
+      if d != 0 { return known_umax_node(a, depth + 1) / d }
+    }
+    return all
+  }
+  if op == O_UREM {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    if mo_is_const(b) == 1 {
+      let d = mo_const_val(b) & all
+      if d != 0 { return umin(known_umax_node(a, depth + 1), d - 1) }
+    }
+    return all
+  }
+  if op == O_SHR {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    if mo_is_const(b) == 1 {
+      var sh = mo_const_val(b)
+      if ty == 3 { sh = sh & 31 } else { sh = sh & 63 }
+      return known_umax_node(a, depth + 1) >> sh
+    }
+    return all
+  }
+  if op == O_SHL {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    let m = known_umax_node(a, depth + 1)
+    if mo_is_const(b) == 1 {
+      var c = mo_const_val(b)
+      if ty == 3 { c = c & 31 } else { c = c & 63 }
+      if ule64(m, all >> c) == 1 { return m << c }
+    }
+    return all
+  }
+  if op == O_OR {
+    let a = inst_op_node(mi, 0)
+    let b = inst_op_node(mi, 1)
+    if a < 0 || b < 0 { return all }
+    let m = umax(known_umax_node(a, depth + 1), known_umax_node(b, depth + 1))
+    if m == 0 { return 0 }
+    var bit = 63
+    while bit > 0 && ((m >> bit) & 1) == 0 { bit = bit - 1 }
+    let mask = (0 - 1) >> (63 - bit)
+    return mask & all
+  }
+  if op == O_POPCNT {
+    let a = inst_op_node(mi, 0)
+    if a < 0 { return all }
+    let m = known_umax_node(a, depth + 1)
+    if m == 0 { return 0 }
+    var bit = 63
+    while bit > 0 && ((m >> bit) & 1) == 0 { bit = bit - 1 }
+    return bit + 1
+  }
+  return all
+}
+
+# ---------------------------------------------------------------------------
+# test_remainders_by_mask
+
+fn pass_remainders_by_mask() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < nid {
+    s1[(z) & 262143] = 0
+    s2[(z) & 262143] = 0
+    z = z + 1
+  }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      if mi_dead(i) == 0 {
+        var n = mi_op_head(i)
+        while n >= 0 {
+          if mo_kind(n) == 0 {
+            let id = mo_val(n)
+            if 0 <= id && id < nid {
+              s1[(id) & 262143] = s1[(id) & 262143] + 1
+              let op = mi_op(i)
+              if (op == O_EQ || op == O_NE) && n == mi_op_head(i) {
+                let znode = inst_op_node(i, 1)
+                if znode >= 0 {
+                  if mo_is_const(znode) == 1 && mo_const_val(znode) == 0 {
+                    s2[(id) & 262143] = s2[(id) & 262143] + 1
+                  }
+                }
+              }
+            }
+          }
+          n = mo_next(n)
+        }
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      if mi_dead(i) == 0 && mi_op(i) == O_SREM {
+        let d = inst_op_node(i, 1)
+        if d >= 0 && mo_is_const(d) == 1 {
+          let k = mo_const_val(d)
+          if is_pow2(k) == 1 {
+            let id = mi_id(i)
+            if id < nid {
+              if s1[(id) & 262143] == s2[(id) & 262143] {
+                set_mi_op(i, O_AND)
+                set_op_from_node(i, 1, val_const(mi_ty(i), k - 1))
+              }
+            }
+          }
+        }
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# fold_three_way_compares
+
+fn tw_gt(n: i64) -> i64 {
+  let mi = node_ref_mi(n)
+  if mi < 0 { return 0 }
+  let op = mi_op(mi)
+  if op == O_SGT || op == O_UGT {
+    gl[G_TWA] = mi_op_head(mi)
+    let n1 = inst_op_node(mi, 1)
+    gl[G_TWB] = n1
+    if op == O_SGT { gl[G_TWS] = 1 } else { gl[G_TWS] = 0 }
+    return 1
+  }
+  if op == O_SLT || op == O_ULT {
+    gl[G_TWA] = inst_op_node(mi, 1)
+    gl[G_TWB] = mi_op_head(mi)
+    if op == O_SLT { gl[G_TWS] = 1 } else { gl[G_TWS] = 0 }
+    return 1
+  }
+  return 0
+}
+
+fn tw_of(n: i64) -> i64 {
+  let mi = node_ref_mi(n)
+  if mi < 0 { return 0 }
+  if mi_op(mi) != O_SUB || mi_ty(mi) != 3 { return 0 }
+  let s0 = mi_op_head(mi)
+  let s1 = inst_op_node(mi, 1)
+  if s0 < 0 || s1 < 0 { return 0 }
+  if tw_gt(s0) == 0 { return 0 }
+  let a = gl[G_TWA]
+  let b = gl[G_TWB]
+  let sgn1 = gl[G_TWS]
+  if tw_gt(s1) == 0 { return 0 }
+  let c = gl[G_TWA]
+  let d = gl[G_TWB]
+  let sgn2 = gl[G_TWS]
+  if sgn1 != sgn2 { return 0 }
+  if same_value_nodes(a, d) == 0 || same_value_nodes(b, c) == 0 { return 0 }
+  gl[G_TWG] = s0
+  gl[G_TWL] = s1
+  return 1
+}
+
+# returns a template operand node, or -1 when not foldable
+fn tw_fold(n: i64, op: i64, k: i64) -> i64 {
+  if mo_is_const(n) == 1 {
+    let b = eval_cmp(op, mo_const_val(n), k, 0)
+    return val_const(3, b)
+  }
+  if tw_of(n) == 0 { return 0 - 1 }
+  let g = gl[G_TWG]
+  let l = gl[G_TWL]
+  var mask = 0
+  var v = 0 - 1
+  while v <= 1 {
+    let b = eval_cmp(op, v, k, 0)
+    if b == 1 { mask = mask | (1 << (v + 1)) }
+    v = v + 1
+  }
+  if mask == 0 || mask == 7 {
+    var b = 0
+    if mask == 7 { b = 1 }
+    return val_const(3, b)
+  }
+  if mask == 4 { return g }
+  if mask == 1 { return l }
+  if tw_gt(g) == 0 { return 0 - 1 }
+  let a = gl[G_TWA]
+  let b = gl[G_TWB]
+  let sgn = gl[G_TWS]
+  var r = O_SLE
+  if mask == 2 { r = O_EQ }
+  else if mask == 5 { r = O_NE }
+  else if mask == 6 {
+    if sgn == 1 { r = O_SGE } else { r = O_UGE }
+  } else {
+    if sgn == 1 { r = O_SLE } else { r = O_ULE }
+  }
+  # insert after the Sub instruction n
+  let smi = node_ref_mi(n)
+  let sb = mi_block(smi)
+  let pos = inst_index(sb, smi) + 1
+  let ni = new_inst(r, 3)
+  op_append_copy(ni, a)
+  op_append_copy(ni, b)
+  inst_insert_at(sb, pos, ni)
+  return val_ref(mi_id(ni))
+}
+
+fn pass_fold_three_way() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  let nid0 = mfns[(fn) & 4095].next_id
+  if nid0 > NMID { fail(4) }
+  # uses in s1, tests in s2
+  var z = 0
+  while z < NMID {
+    s1[(z) & 262143] = 0
+    s2[(z) & 262143] = 0
+    z = z + 1
+  }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      if mi_dead(i) == 0 {
+        var n = mi_op_head(i)
+        while n >= 0 {
+          if mo_kind(n) == 0 {
+            let id = mo_val(n)
+            if 0 <= id && id < NMID { s1[(id) & 262143] = s1[(id) & 262143] + 1 }
+          }
+          n = mo_next(n)
+        }
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      if mi_dead(i) == 0 {
+        let op = mi_op(i)
+        var sel = 0
+        if is_int_compare_op(op) == 1 {
+          let o1 = inst_op_node(i, 1)
+          if o1 >= 0 && mo_is_const(o1) == 1 { sel = 1 }
+        } else if op == O_PHI {
+          let id = mi_id(i)
+          if 0 <= id && id < NMID && s1[(id) & 262143] == 1 { sel = 1 }
+        }
+        if sel == 1 {
+          var n = mi_op_head(i)
+          while n >= 0 {
+            if mo_kind(n) == 0 {
+              let id = mo_val(n)
+              if 0 <= id && id < NMID { s2[(id) & 262143] = s2[(id) & 262143] + 1 }
+            }
+            n = mo_next(n)
+          }
+        }
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  # replacement list in s3 (old id) and s4 (template node)
+  var nrep = 0
+  var changed = 0
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var cur = mb_head(b)
+    while cur >= 0 {
+      let nxt = mi_next(cur)
+      let ok = mi_dead(cur) == 0 && is_int_compare_op(mi_op(cur)) == 1
+      if ok {
+        let o1 = inst_op_node(cur, 1)
+        if o1 >= 0 && mo_is_const(o1) == 1 {
+          let o0 = inst_op_node(cur, 0)
+          if o0 >= 0 && mo_ty(o0) == 3 {
+            # x is o0
+            let xmi = node_ref_mi(o0)
+            var r = 0 - 1
+            if tw_of(o0) == 1 {
+              let xid = mo_val(o0)
+              if 0 <= xid && xid < NMID && s2[(xid) & 262143] == s1[(xid) & 262143] {
+                r = tw_fold(o0, mi_op(cur), mo_const_val(o1))
+              }
+            } else if xmi >= 0 && mi_op(xmi) == O_PHI {
+              var all = 1
+              var some = 0
+              var n = mi_op_head(xmi)
+              while n >= 0 && all == 1 {
+                if tw_of(n) == 1 {
+                  some = 1
+                } else if mo_is_const(n) == 1 {
+                  let v = mo_const_val(n)
+                  if !(0 - 1 <= v && v <= 1) { all = 0 }
+                } else {
+                  all = 0
+                }
+                n = mo_next(n)
+              }
+              if all == 1 && some == 1 {
+                let xid = mo_val(o0)
+                if 0 <= xid && xid < NMID && s1[(xid) & 262143] == 1 {
+                  # create Phi at index 0 of x's block
+                  let xb = mi_block(xmi)
+                  let pi = new_inst(O_PHI, 3)
+                  let cop = mi_op(cur)
+                  let ck = mo_const_val(o1)
+                  var on = mi_op_head(xmi)
+                  var pk = 0
+                  while on >= 0 {
+                    let rr = tw_fold(on, cop, ck)
+                    if rr < 0 { fail(3) }
+                    let nn = op_append_copy(pi, rr)
+                    # predecessor label from x's block preds
+                    let pb = block_pred_at(xb, pk)
+                    if pb >= 0 && 0 <= nn && nn < NMOPS {
+                      mops[(nn) & 524287].pred = mb_id(pb)
+                    }
+                    on = mo_next(on)
+                    pk = pk + 1
+                  }
+                  inst_insert_at(xb, 0, pi)
+                  r = val_ref(mi_id(pi))
+                }
+              }
+            }
+            if r >= 0 {
+              if nrep >= NMID { fail(4) }
+              s3[(nrep) & 262143] = mi_id(cur)
+              s4[(nrep) & 262143] = r
+              nrep = nrep + 1
+              set_mi_dead(cur)
+              changed = 1
+            }
+          }
+        }
+      }
+      cur = nxt
+    }
+    b = mb_next(b)
+  }
+  if changed == 1 {
+    # apply replacements to every operand of every instruction
+    b = mfns[(fn) & 4095].head
+    while b >= 0 {
+      var i = mb_head(b)
+      while i >= 0 {
+        if mi_dead(i) == 0 {
+          var n = mi_op_head(i)
+          while n >= 0 {
+            if mo_kind(n) == 0 {
+              var k = 0
+              while k < nrep {
+                if mo_val(n) == s3[(k) & 262143] {
+                  let src = s4[(k) & 262143]
+                  mops[(n) & 524287].kind = mops[(src) & 524287].kind
+                  mops[(n) & 524287].val = mops[(src) & 524287].val
+                  mops[(n) & 524287].off = mops[(src) & 524287].off
+                  mops[(n) & 524287].len = mops[(src) & 524287].len
+                  mops[(n) & 524287].isint = mops[(src) & 524287].isint
+                  mops[(n) & 524287].cty = mops[(src) & 524287].cty
+                }
+                k = k + 1
+              }
+            }
+            n = mo_next(n)
+          }
+        }
+        i = mi_next(i)
+      }
+      b = mb_next(b)
+    }
+    eliminate_dead_code()
+  }
+  return changed
+}
+
+# ---------------------------------------------------------------------------
+# split_branch_compares and split_branch_conjunctions
+
+fn count_uses_s1() -> i64 {
+  let fn = gl[G_CURFN]
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < nid {
+    s1[(z) & 262143] = 0
+    z = z + 1
+  }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      if mi_dead(i) == 0 {
+        var n = mi_op_head(i)
+        while n >= 0 {
+          if mo_kind(n) == 0 {
+            let id = mo_val(n)
+            if 0 <= id && id < nid { s1[(id) & 262143] = s1[(id) & 262143] + 1 }
+          }
+          n = mo_next(n)
+        }
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+fn use_of(id: i64) -> i64 {
+  if 0 <= id && id < NMID { return s1[(id) & 262143] }
+  return 0
+}
+
+fn split_branch_compares_pass() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  count_uses_s1()
+  var any = 0
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let br = block_terminator(b)
+    if br >= 0 && mi_op(br) == O_CONDBR {
+      let c0 = mi_op_head(br)
+      if c0 >= 0 {
+        var cnode = c0
+        var cmi = node_ref_mi(cnode)
+        if cmi >= 0 {
+          let cop = mi_op(cmi)
+          let cid = mi_id(cmi)
+          if (cop == O_AND || cop == O_OR) && mi_block(cmi) == b && mi_ty(cmi) == 3 && use_of(cid) > 1 {
+            let a = inst_op_node(cmi, 0)
+            let d = inst_op_node(cmi, 1)
+            if a >= 0 && d >= 0 && is_compare_op(node_op(a)) == 1 && is_compare_op(node_op(d)) == 1 {
+              let ni = new_inst(cop, mi_ty(cmi))
+              op_append_copy(ni, a)
+              op_append_copy(ni, d)
+              insert_before_terminator(b, ni)
+              set_op_ref(br, 0, mi_id(ni))
+              if 0 <= cid && cid < NMID { s1[(cid) & 262143] = s1[(cid) & 262143] - 1 }
+              if 0 <= mi_id(ni) && mi_id(ni) < NMID { s1[(mi_id(ni)) & 262143] = 1 }
+              any = 1
+              cnode = mi_op_head(br)
+              cmi = node_ref_mi(cnode)
+            }
+          }
+        }
+        if cmi >= 0 {
+          let cop = mi_op(cmi)
+          let cid = mi_id(cmi)
+          if (cop == O_AND || cop == O_OR) && mi_block(cmi) == b && mi_ty(cmi) == 3 && use_of(cid) == 1 {
+            var at = inst_index(b, cmi)
+            var oi = 0
+            while oi < mi_nops(cmi) {
+              let o = inst_op_node(cmi, oi)
+              let oop = node_op(o)
+              if oop >= 0 && is_compare_op(oop) == 1 {
+                let omi = node_ref_mi(o)
+                let oid = mi_id(omi)
+                if !(mi_block(omi) == b && use_of(oid) < 2) {
+                  let ni = new_inst(oop, mi_ty(omi))
+                  copy_inst_ops(ni, omi)
+                  inst_insert_at(b, at, ni)
+                  at = at + 1
+                  set_op_ref(cmi, oi, mi_id(ni))
+                  any = 1
+                }
+              }
+              oi = oi + 1
+            }
+          } else if !(is_compare_op(cop) == 1) || (mi_block(cmi) == b && use_of(cid) < 2) {
+            # no change
+          } else {
+            let ni = new_inst(cop, mi_ty(cmi))
+            copy_inst_ops(ni, cmi)
+            insert_before_terminator(b, ni)
+            set_op_ref(br, 0, mi_id(ni))
+            any = 1
+          }
+        }
+      }
+    }
+    b = mb_next(b)
+  }
+  if any == 1 { eliminate_dead_code() }
+  return any
+}
+
+fn split_single_node(n: i64, b: i64) -> i64 {
+  let mi = node_ref_mi(n)
+  if mi < 0 { return 0 }
+  if mi_block(mi) != b { return 0 }
+  let id = mi_id(mi)
+  if use_of(id) != 1 { return 0 }
+  if mi_ty(mi) != 3 { return 0 }
+  let op = mi_op(mi)
+  if is_compare_op(op) == 1 || op == O_AND || op == O_OR { return 1 }
+  return 0
+}
+
+fn split_branch_conjunctions_pass() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  count_uses_s1()
+  var bi = 0
+  var guard = 0
+  while bi < mfns[(fn) & 4095].nblk && guard < 1000000 {
+    guard = guard + 1
+    let b = fn_block_at(fn, bi)
+    if b < 0 { bi = bi + 1 } else {
+      var did = 0
+      let br = block_terminator(b)
+      if br >= 0 && mi_op(br) == O_CONDBR {
+        if mb_nsuccs(b) == 2 {
+          let su0 = block_succ_at(b, 0)
+          let su1 = block_succ_at(b, 1)
+          if su0 != su1 {
+            let cnode = mi_op_head(br)
+            let cmi = node_ref_mi(cnode)
+            if cmi >= 0 && (mi_op(cmi) == O_AND || mi_op(cmi) == O_OR) && split_single_node(cnode, b) == 1 {
+              let c1n = inst_op_node(cmi, 0)
+              let c2n = inst_op_node(cmi, 1)
+              if c1n >= 0 && c2n >= 0 && same_value_nodes(c1n, c2n) == 0 {
+                if split_single_node(c1n, b) == 1 && split_single_node(c2n, b) == 1 && is_compare_op(node_op(c2n)) == 1 {
+                  let is_and = mi_op(cmi) == O_AND
+                  var ok = 1
+                  if is_and == 1 {
+                    if is_boolean_node(c1n, 0) == 0 { ok = 0 }
+                  }
+                  if ok == 1 {
+                    let c1mi = node_ref_mi(c1n)
+                    let c2mi = node_ref_mi(c2n)
+                    let cmi_id = mi_id(cmi)
+                    let c1_id = mi_id(c1mi)
+                    let c2_id = mi_id(c2mi)
+                    var shared = block_succ_at(b, 1)
+                    if is_and == 0 { shared = block_succ_at(b, 0) }
+                    let b2 = new_block(fn)
+                    mblks[(b2) & 32767].depth = mblks[(b) & 32767].depth
+                    # rebuild b without c, c2, c1, br, then append c1 and br
+                    inst_detach(cmi)
+                    inst_detach(c2mi)
+                    inst_detach(c1mi)
+                    inst_detach(br)
+                    inst_append(b, c1mi)
+                    inst_append(b, br)
+                    let br2 = new_inst(O_CONDBR, 0 - 1)
+                    op_append_copy(br2, c2n)
+                    inst_append(b2, c2mi)
+                    inst_append(b2, br2)
+                    set_op_from_node(br, 0, c1n)
+                    # b2 inherits b's successors
+                    var ksucc = 0
+                    while ksucc < mb_nsuccs(b) {
+                      block_append_succ(b2, block_succ_at(b, ksucc))
+                      ksucc = ksucc + 1
+                    }
+                    block_append_pred(b2, b)
+                    var moved = block_succ_at(b, 1)
+                    var bside = is_and
+                    if is_and == 1 {
+                      moved = block_succ_at(b, 0)
+                      bside = 0
+                    } else {
+                      moved = block_succ_at(b, 1)
+                      bside = 1
+                    }
+                    block_replace_pred(moved, b, b2)
+                    block_set_succ_at(b, bside, b2)
+                    let k = block_pred_index(shared, b)
+                    if k >= 0 { block_add_pred_phi(shared, b2, k) }
+                    minsts[(cmi) & 262143].dead = 1
+                    did = 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      if did == 1 {
+        # re-examine b
+        bi = bi
+      } else {
+        bi = bi + 1
+      }
+    }
+  }
+  return 0
+}
+
+
+# ---------------------------------------------------------------------------
+# thread_phi_branches
+
+fn op_ok_thread_phi(p: i64, br: i64) -> i64 {
+  if p < 0 || br < 0 { return 0 }
+  if mi_op(p) != O_PHI || mi_op(br) != O_CONDBR { return 0 }
+  if mi_nops(br) < 1 { return 0 }
+  let c = inst_op_node(br, 0)
+  if c < 0 || mo_kind(c) != 0 || mo_val(c) != mi_id(p) { return 0 }
+  if use_of(mi_id(p)) != 1 { return 0 }
+  return 1
+}
+
+fn pass_thread_phi_branches() -> i64 {
+  let fn = gl[G_CURFN]
+  # quick check for candidate blocks
+  var cand = 0
+  var bb = mfns[(fn) & 4095].head
+  while bb >= 0 {
+    if bb != mfns[(fn) & 4095].head && mblks[(bb) & 32767].ninsts == 2 {
+      let i0 = mb_head(bb)
+      if i0 >= 0 && mi_op(i0) == O_PHI {
+        let i1 = mi_next(i0)
+        if i1 >= 0 && mi_op(i1) == O_CONDBR { cand = 1 }
+      }
+    }
+    bb = mb_next(bb)
+  }
+  if cand == 0 { return 0 }
+  build_idmap()
+  cfg_compute_rpo(fn)
+  count_uses_s1()
+  var any = 0
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let nxtb = mb_next(b)
+    if b != mfns[(fn) & 4095].head && mblks[(b) & 32767].ninsts == 2 && mblks[(b) & 32767].npreds >= 2 {
+      let p = mb_head(b)
+      let br = mi_next(p)
+      if op_ok_thread_phi(p, br) == 1 {
+        let t = block_succ_at(b, 0)
+        let e = block_succ_at(b, 1)
+        if t >= 0 && e >= 0 {
+          if t != e && mb_rpo(t) > mb_rpo(b) && mb_rpo(e) > mb_rpo(b) {
+            let kt = block_pred_index(t, b)
+            let ke = block_pred_index(e, b)
+            if kt >= 0 && ke >= 0 {
+              var k = mblks[(b) & 32767].npreds - 1
+              while k >= 0 {
+                let q = block_pred_at(b, k)
+                if 0 <= q && q < NBLK {
+                  let qt = block_terminator(q)
+                  if qt >= 0 && mi_op(qt) == O_BR && mb_rpo(q) < mb_rpo(b) && q != t && q != e {
+                    let v = inst_op_node(p, k)
+                    if v >= 0 {
+                      if !(mo_kind(v) == 0 && mo_val(v) == mi_id(p)) {
+                        # q: CondBr v, t, e
+                        set_mi_op(qt, O_CONDBR)
+                        inst_clear_ops(qt)
+                        op_append_copy(qt, v)
+                        block_clear_succs(q)
+                        block_append_succ(q, t)
+                        block_append_succ(q, e)
+                        block_add_pred_phi(t, q, kt)
+                        block_add_pred_phi(e, q, ke)
+                        block_erase_pred_at(b, k)
+                        inst_erase_op(p, k)
+                        any = 1
+                      }
+                    }
+                  }
+                }
+                k = k - 1
+              }
+              if mblks[(b) & 32767].npreds == 0 {
+                # truncate b
+                var ii = mb_head(b)
+                while ii >= 0 {
+                  let nx = mi_next(ii)
+                  inst_detach(ii)
+                  minsts[(ii) & 262143].dead = 1
+                  ii = nx
+                }
+                if t >= 0 { remove_pred(t, b) }
+                if e >= 0 { remove_pred(e, b) }
+                block_clear_succs(b)
+                any = 1
+              }
+            }
+          }
+        }
+      }
+    }
+    b = nxtb
+  }
+  if any == 1 { cfg_remove_unreachable(fn) }
+  return any
+}
+
+# ---------------------------------------------------------------------------
+# sink_single_uses
+
+fn movable_single(op: i64) -> i64 {
+  if O_ADD <= op && op <= O_MUL { return 1 }
+  if O_AND <= op && op <= O_SHR { return 1 }
+  if op == O_ROTL || op == O_NEG || op == O_NOT { return 1 }
+  if O_SEXT <= op && op <= O_ZEXT16 { return 1 }
+  return 0
+}
+
+fn pass_sink_single_uses() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < NMID {
+    s1[(z) & 262143] = 0
+    s2[(z) & 262143] = 0 - 1
+    s3[(z) & 262143] = 0
+    s4[(z) & 262143] = 0
+    s5[(z) & 262143] = 0
+    z = z + 1
+  }
+  # uses, user, outside
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      var n = mi_op_head(i)
+      while n >= 0 {
+        if mo_kind(n) == 0 {
+          let id = mo_val(n)
+          if 0 <= id && id < nid {
+            s1[(id) & 262143] = s1[(id) & 262143] + 1
+            s2[(id) & 262143] = i
+            let oi = find_inst_id(id)
+            var out = 0
+            if oi < 0 || mi_block(oi) != b || mi_op(i) == O_PHI { out = 1 }
+            if out == 1 { s3[(id) & 262143] = 1 }
+          }
+        }
+        n = mo_next(n)
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  # keys and pinning per block
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let vsz = mblks[(b) & 32767].ninsts
+    var moved = 0
+    var k = 0
+    while k < vsz {
+      let i = inst_at(b, k)
+      let id = mi_id(i)
+      if 0 <= id && id < nid { s4[(id) & 262143] = (k + 1) << 32 }
+      let prev = mi_prev(i)
+      if prev >= 0 {
+        let oi = mi_op(i)
+        let oprev = mi_op(prev)
+        if oi == O_OVF || oi == O_CALLHI || oprev == O_MULHU || oprev == O_MULHS {
+          let pid = mi_id(i)
+          let qid = mi_id(prev)
+          if 0 <= pid && pid < nid { s5[(pid) & 262143] = 1 }
+          if 0 <= qid && qid < nid { s5[(qid) & 262143] = 1 }
+        }
+      }
+      k = k + 1
+    }
+    k = vsz - 1
+    while k >= 0 {
+      let i = inst_at(b, k)
+      let id = mi_id(i)
+      if 0 <= id && id < nid {
+        if movable_single(mi_op(i)) == 1 && s1[(id) & 262143] == 1 && s3[(id) & 262143] == 0 && s5[(id) & 262143] == 0 {
+          let u = s2[(id) & 262143]
+          if u >= 0 {
+            let uid = mi_id(u)
+            var ok = 1
+            if 0 <= uid && uid < nid {
+              if s5[(uid) & 262143] != 0 || is_compare_op(mi_op(u)) == 1 || mi_op(u) == O_SELECT { ok = 0 }
+              if s4[(uid) & 262143] - 1 <= s4[(id) & 262143] { ok = 0 }
+            } else { ok = 0 }
+            if ok == 1 {
+              var alone = 0
+              var n = mi_op_head(i)
+              while n >= 0 {
+                if !(mo_kind(n) == 1 && mops[(n) & 524287].isint == 1) {
+                  let oid = mo_val(n)
+                  if 0 <= oid && oid < nid {
+                    if s3[(oid) & 262143] == 0 && s1[(oid) & 262143] == 1 { alone = alone + 1 }
+                  }
+                }
+                n = mo_next(n)
+              }
+              if alone <= 1 {
+                s4[(id) & 262143] = s4[(uid) & 262143] - 1
+                moved = 1
+              }
+            }
+          }
+        }
+      }
+      k = k - 1
+    }
+    if moved == 1 {
+      # extract, stable insertion sort by key, rebuild
+      let cnt = vsz
+      var ii = 0
+      var cur = mb_head(b)
+      while cur >= 0 {
+        if ii < NMID { s6[(ii) & 262143] = cur }
+        ii = ii + 1
+        cur = mi_next(cur)
+      }
+      var a = 1
+      while a < cnt {
+        let curi = s6[(a) & 262143]
+        let ckey = s4[(mi_id(curi)) & 262143]
+        var pos = a
+        while pos > 0 && s4[(mi_id(s6[(pos - 1) & 262143])) & 262143] > ckey {
+          s6[(pos) & 262143] = s6[(pos - 1) & 262143]
+          pos = pos - 1
+        }
+        s6[(pos) & 262143] = curi
+        a = a + 1
+      }
+      mblks[(b) & 32767].inst_head = 0 - 1
+      mblks[(b) & 32767].inst_tail = 0 - 1
+      mblks[(b) & 32767].ninsts = 0
+      var si = 0
+      while si < cnt {
+        let x = s6[(si) & 262143]
+        minsts[(x) & 262143].block = 0 - 1
+        minsts[(x) & 262143].prev = 0 - 1
+        minsts[(x) & 262143].next = 0 - 1
+        inst_append(b, x)
+        si = si + 1
+      }
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------------------
+# sink_increments and helpers
+
+fn build_uses_user() -> i64 {
+  let fn = gl[G_CURFN]
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < nid {
+    s2[(z) & 262143] = 0
+    s3[(z) & 262143] = 0 - 1
+    z = z + 1
+  }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      var n = mi_op_head(i)
+      while n >= 0 {
+        if mo_kind(n) == 0 {
+          let id = mo_val(n)
+          if 0 <= id && id < nid {
+            s2[(id) & 262143] = s2[(id) & 262143] + 1
+            s3[(id) & 262143] = i
+          }
+        }
+        n = mo_next(n)
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+fn build_total_uses() -> i64 {
+  let fn = gl[G_CURFN]
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < nid {
+    s4[(z) & 262143] = 0
+    z = z + 1
+  }
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      var n = mi_op_head(i)
+      while n >= 0 {
+        if mo_kind(n) == 0 {
+          let id = mo_val(n)
+          if 0 <= id && id < nid { s4[(id) & 262143] = s4[(id) & 262143] + 1 }
+        }
+        n = mo_next(n)
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+fn leading_phi_count(b: i64) -> i64 {
+  var n = 0
+  var i = mb_head(b)
+  while i >= 0 && mi_op(i) == O_PHI {
+    n = n + 1
+    i = mi_next(i)
+  }
+  return n
+}
+
+fn narrow_phi(p: i64) -> i64 {
+  if mi_ty(p) != 3 { return 0 }
+  var any = 0
+  var n = mi_op_head(p)
+  while n >= 0 {
+    if !(mo_kind(n) == 1 && mops[(n) & 524287].isint == 1) {
+      let oi = node_ref_mi(n)
+      if oi < 0 { return 0 }
+      if mi_op(oi) != O_TRUNC { return 0 }
+      let src = inst_op_node(oi, 0)
+      if src < 0 || mo_ty(src) != 4 { return 0 }
+      any = 1
+    }
+    n = mo_next(n)
+  }
+  return any
+}
+
+fn fold_trunc_phis_and_unit_compares() -> i64 {
+  let fn = gl[G_CURFN]
+  build_idmap()
+  var any_narrow = 0
+  var bb = mfns[(fn) & 4095].head
+  while bb >= 0 {
+    var i = mb_head(bb)
+    while i >= 0 && mi_op(i) == O_PHI {
+      if narrow_phi(i) == 1 { any_narrow = 1 }
+      i = mi_next(i)
+    }
+    bb = mb_next(bb)
+  }
+  if any_narrow == 1 {
+    cfg_compute_rpo(fn)
+    cfg_compute_dominators(fn)
+    cfg_compute_loop_depth(fn)
+  }
+  count_uses_s1()
+  var changed = 0
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let np = leading_phi_count(b)
+    var k = 0
+    while k < np {
+      let p = inst_at(b, k)
+      if p >= 0 && narrow_phi(p) == 1 {
+        var ok = 1
+        var n = mi_op_head(p)
+        while n >= 0 && ok == 1 {
+          if !(mo_kind(n) == 1 && mops[(n) & 524287].isint == 1) {
+            let oi = node_ref_mi(n)
+            if oi < 0 { ok = 0 } else {
+              let oid = mi_id(oi)
+              if !(0 <= oid && oid < NMID) || s1[(oid) & 262143] != 1 { ok = 0 }
+              else {
+                let ob = mi_block(oi)
+                if ob < 0 || mblks[(ob) & 32767].depth <= mblks[(b) & 32767].depth { ok = 0 }
+              }
+            }
+          }
+          n = mo_next(n)
+        }
+        if ok == 1 {
+          let w = new_inst(O_PHI, 4)
+          var n2 = mi_op_head(p)
+          var pk = 0
+          while n2 >= 0 {
+            if mo_kind(n2) == 1 && mops[(n2) & 524287].isint == 1 {
+              let nn = op_append_const(w, 4, mops[(n2) & 524287].val)
+              let pb = block_pred_at(b, pk)
+              if pb >= 0 && 0 <= nn && nn < NMOPS { mops[(nn) & 524287].pred = mb_id(pb) }
+            } else {
+              let oi = node_ref_mi(n2)
+              let src = inst_op_node(oi, 0)
+              let nn = op_append_copy(w, src)
+              let pb = block_pred_at(b, pk)
+              if pb >= 0 && 0 <= nn && nn < NMOPS { mops[(nn) & 524287].pred = mb_id(pb) }
+            }
+            n2 = mo_next(n2)
+            pk = pk + 1
+          }
+          inst_detach(p)
+          inst_insert_at(b, k, w)
+          inst_insert_at(b, np, p)
+          set_mi_op(p, O_TRUNC)
+          inst_clear_ops(p)
+          op_append_ref(p, mi_id(w))
+          changed = 1
+        }
+      }
+      k = k + 1
+    }
+    # unit compares
+    var c = mb_head(b)
+    while c >= 0 {
+      let cop = mi_op(c)
+      if cop == O_SLT || cop == O_SLE || cop == O_SGT || cop == O_SGE {
+        var side = 0
+        while side < 2 {
+          let a = inst_op_node(c, side)
+          let ami = node_ref_mi(a)
+          var did = 0
+          if ami >= 0 && mi_op(ami) == O_ADD {
+            let a1 = inst_op_node(ami, 1)
+            let a0 = inst_op_node(ami, 0)
+            if a1 >= 0 && a0 >= 0 && mo_is_const(a1) == 1 && mo_is_const(a0) == 0 {
+              let imm1 = mo_const_val(a1)
+              let aty = mi_ty(ami)
+              if (imm1 == 1 || imm1 == 0 - 1) && (aty == 3 || aty == 4) {
+                var smax = 2147483647
+                if aty == 4 { smax = 9223372036854775807 }
+                let um = known_umax_node(a0, 0)
+                if uge64(um, smax) == 0 {
+                  let aid = mi_id(ami)
+                  if 0 <= aid && aid < NMID && s1[(aid) & 262143] == 1 {
+                    var op = cop
+                    if side == 0 { op = mirrored_cmp(cop) }
+                    let up = imm1 == 1
+                    var to = 0
+                    if op == O_SGT && up == 0 { to = O_SGE }
+                    else if op == O_SGE && up == 1 { to = O_SGT }
+                    else if op == O_SLT && up == 1 { to = O_SLE }
+                    else if op == O_SLE && up == 0 { to = O_SLT }
+                    if to != 0 {
+                      var nop = to
+                      if side == 0 { nop = mirrored_cmp(to) }
+                      set_mi_op(c, nop)
+                      set_op_from_node(c, side, a0)
+                      s1[(aid) & 262143] = 0
+                      changed = 1
+                      did = 1
+                    }
+                  }
+                }
+              }
+            }
+          }
+          if did == 1 { side = 2 } else { side = side + 1 }
+        }
+      }
+      c = mi_next(c)
+    }
+    b = mb_next(b)
+  }
+  if changed == 1 { eliminate_dead_code() }
+  return changed
+}
+
+fn entered_from(s: i64, b: i64) -> i64 {
+  if s == b { return 0 }
+  var e = mblks[(s) & 32767].pred_head
+  while e >= 0 {
+    let p = edge_to(e)
+    if p != b {
+      if p == s { return 0 }
+      if mb_npreds(p) != 1 { return 0 }
+      if block_pred_at(p, 0) != b { return 0 }
+    }
+    e = edge_next(e)
+  }
+  return 1
+}
+
+fn read_at_inc(b: i64, u: i64, j: i64) -> i64 {
+  let uop = mi_op(u)
+  var proceed = 0
+  if uop == O_SHL {
+    let o1 = inst_op_node(u, 1)
+    if o1 >= 0 && mo_is_const(o1) == 1 { proceed = 1 }
+  }
+  if uop == O_ADD {
+    let o1 = inst_op_node(u, 1)
+    if o1 >= 0 && mo_is_const(o1) == 0 { proceed = 1 }
+  }
+  if proceed == 0 { return j }
+  build_uses_user()
+  var depth = 0
+  while depth < 2 {
+    let uid = mi_id(u)
+    if !(0 <= uid && uid < NMID) { return j }
+    if s2[(uid) & 262143] != 1 { return j }
+    let w = s3[(uid) & 262143]
+    if w < 0 { return j }
+    if mi_block(w) != mi_block(u) { return j }
+    let wop = mi_op(w)
+    if (wop == O_LOAD || wop == O_STORE) && mi_nops(w) > 0 {
+      let o0 = inst_op_node(w, 0)
+      if o0 >= 0 && mo_kind(o0) == 0 && mo_val(o0) == mi_id(u) {
+        let vsz = mblks[(b) & 32767].ninsts
+        var q = j + 1
+        while q < vsz {
+          if inst_at(b, q) == w { return q }
+          q = q + 1
+        }
+        return j
+      }
+    }
+    if wop != O_ADD { return j }
+    u = w
+    depth = depth + 1
+  }
+  return j
+}
+
+fn sink_to_successor() -> i64 {
+  let fn = gl[G_CURFN]
+  var nfound = 0
+  # find instructions to move, stored in s5
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let t = block_terminator(b)
+    if t >= 0 && mi_op(t) == O_CONDBR {
+      var si = 0
+      while si < mb_nsuccs(b) {
+        let s = block_succ_at(b, si)
+        if 0 <= s && entered_from(s, b) == 1 && mb_ninsts(s) >= 2 {
+          let st = block_terminator(s)
+          if st >= 0 && mi_op(st) == O_CONDBR && mi_nops(st) > 0 {
+            let c = inst_op_node(st, 0)
+            let cmi = node_ref_mi(c)
+            if cmi >= 0 && is_compare_op(mi_op(cmi)) == 1 && mi_nops(cmi) == 2 {
+              let oc0 = inst_op_node(cmi, 0)
+              let c0mi = node_ref_mi(oc0)
+              var a = oc0
+              if c0mi < 0 || mi_block(c0mi) != b { a = inst_op_node(cmi, 1) }
+              let ami = node_ref_mi(a)
+              if ami >= 0 && mi_block(ami) == b {
+                if (mi_op(ami) == O_ADD || mi_op(ami) == O_SUB) && mi_ty(ami) != 0 {
+                  let a1 = inst_op_node(ami, 1)
+                  let aty = mi_ty(ami)
+                  if a1 >= 0 && mo_is_const(a1) == 1 && (aty == 4 || aty == 3) {
+                    let at = inst_index(b, ami)
+                    if at >= 0 {
+                      var here = 0
+                      var j = at + 1
+                      while j < mb_ninsts(b) {
+                        if inst_has_ref(inst_at(b, j), mi_id(ami)) == 1 { here = 1 }
+                        j = j + 1
+                      }
+                      var dup = 0
+                      var f = 0
+                      while f < nfound {
+                        if s5[(f) & 262143] == ami { dup = 1 }
+                        f = f + 1
+                      }
+                      if here == 0 && dup == 0 && nfound < NMID {
+                        s5[(nfound) & 262143] = ami
+                        nfound = nfound + 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        si = si + 1
+      }
+    }
+    b = mb_next(b)
+  }
+  if nfound == 0 { return 0 }
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < nid {
+    s6[(z) & 262143] = 0
+    s7[(z) & 262143] = 0 - 1
+    z = z + 1
+  }
+  var f = 0
+  while f < nfound {
+    let id = mi_id(s5[(f) & 262143])
+    if 0 <= id && id < nid { s6[(id) & 262143] = 1 }
+    f = f + 1
+  }
+  let many = fn_entry(fn)
+  # only[id] = block where all uses are
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    var i = mb_head(b)
+    while i >= 0 {
+      var n = mi_op_head(i)
+      var k = 0
+      while n >= 0 {
+        if mo_kind(n) == 0 {
+          let oid = mo_val(n)
+          if 0 <= oid && oid < nid {
+            if s6[(oid) & 262143] == 1 {
+              var atblock = b
+              if mi_op(i) == O_PHI {
+                atblock = block_pred_at(b, k)
+              }
+              if atblock >= 0 {
+                let w = s7[(oid) & 262143]
+                if w < 0 || w == atblock { s7[(oid) & 262143] = atblock }
+                else { s7[(oid) & 262143] = many }
+              }
+            }
+          }
+        }
+        n = mo_next(n)
+        k = k + 1
+      }
+      i = mi_next(i)
+    }
+    b = mb_next(b)
+  }
+  b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let t = block_terminator(b)
+    if t >= 0 && mi_op(t) == O_CONDBR {
+      let vsz = mblks[(b) & 32767].ninsts
+      var k = vsz - 2
+      while k >= 0 {
+        let a = inst_at(b, k)
+        if a >= 0 {
+          let aid = mi_id(a)
+          if 0 <= aid && aid < nid {
+            if s6[(aid) & 262143] == 1 {
+              let s = s7[(aid) & 262143]
+              if s >= 0 && s != many && entered_from(s, b) == 1 && block_succ_has(b, s) == 1 {
+                let at = leading_phi_count(s)
+                inst_detach(a)
+                inst_insert_at(s, at, a)
+              }
+            }
+          }
+        }
+        k = k - 1
+      }
+    }
+    b = mb_next(b)
+  }
+  return 0
+}
+
+fn sink_increments_pass() -> i64 {
+  let fn = gl[G_CURFN]
+  fold_trunc_phis_and_unit_compares()
+  build_idmap()
+  let nid = mfns[(fn) & 4095].next_id
+  if nid > NMID { fail(4) }
+  var z = 0
+  while z < NMID {
+    s1[(z) & 262143] = 0
+    z = z + 1
+  }
+  var total_built = 0
+  var uses_built = 0
+  var b = mfns[(fn) & 4095].head
+  while b >= 0 {
+    let vsz = mblks[(b) & 32767].ninsts
+    var k = 0
+    while k + 1 < vsz {
+      let a = inst_at(b, k)
+      var skip = 0
+      if a < 0 { skip = 1 } else {
+        let aop = mi_op(a)
+        let aty = mi_ty(a)
+        if !(aop == O_ADD || aop == O_SUB) { skip = 1 }
+        if aty != 4 && aty != 3 { skip = 1 }
+        if skip == 0 {
+          let a1 = inst_op_node(a, 1)
+          let a0 = inst_op_node(a, 0)
+          if a1 < 0 || mo_is_const(a1) == 0 { skip = 1 }
+          if a0 < 0 || mo_is_const(a0) == 1 { skip = 1 }
+        }
+        if skip == 0 {
+          let aid = mi_id(a)
+          if 0 <= aid && aid < nid && s1[(aid) & 262143] != 0 { skip = 1 }
+        }
+      }
+      if skip == 1 { k = k + 1 } else {
+        let aid = mi_id(a)
+        let x = inst_op_node(a, 0)
+        let xid = mo_val(x)
+        let xmi = node_ref_mi(x)
+        if vsz > 128 && (xmi < 0 || mi_op(xmi) != O_PHI) {
+          if total_built == 0 { build_total_uses() total_built = 1 }
+          if 0 <= xid && xid < nid {
+            if s4[(xid) & 262143] == 1 { skip = 2 }
+          }
+        }
+        if skip == 2 { k = k + 1 } else {
+          var last = k
+          var folded = k
+          var j = k + 1
+          var addr = 0 - 1
+          var brk = 0
+          while brk == 0 && j + 1 < vsz {
+            let u = inst_at(b, j)
+            if inst_has_ref(u, aid) == 1 { brk = 1 } else {
+              if inst_has_ref(u, xid) == 1 {
+                last = j
+                if mi_op(u) == O_ADD { addr = u }
+                if xmi >= 0 && mi_op(xmi) == O_PHI && inst_has_ref(xmi, aid) == 1 {
+                  let r = read_at_inc(b, u, j)
+                  if r > folded { folded = r }
+                }
+              } else if addr >= 0 && (mi_op(u) == O_LOAD || mi_op(u) == O_STORE) {
+                if mi_nops(u) > 0 {
+                  let o0 = inst_op_node(u, 0)
+                  if o0 >= 0 && mo_kind(o0) == 0 && mo_val(o0) == mi_id(addr) { last = j }
+                }
+              }
+              j = j + 1
+            }
+          }
+          if folded < j && folded + 1 < vsz {
+            if folded > last { last = folded }
+          }
+          if last == k && xmi >= 0 && mi_op(xmi) == O_PHI && mi_block(xmi) == b && vsz >= 3 && k + 2 < vsz {
+            let cm2 = inst_at(b, vsz - 2)
+            let cl = inst_at(b, vsz - 1)
+            if is_compare_op(mi_op(cm2)) == 1 && mi_op(cl) == O_CONDBR && mi_nops(cl) == 1 {
+              let cc = inst_op_node(cl, 0)
+              if cc >= 0 && mo_kind(cc) == 0 && mo_val(cc) == mi_id(cm2) && block_succ_has(b, b) == 1 {
+                var free = 1
+                var j2 = k + 1
+                while free == 1 && j2 + 2 < vsz {
+                  if inst_has_ref(inst_at(b, j2), aid) == 1 { free = 0 }
+                  j2 = j2 + 1
+                }
+                var derived = 0
+                j2 = k + 1
+                while free == 1 && derived == 0 && j2 + 1 < vsz {
+                  let vj = inst_at(b, j2)
+                  var on = mi_op_head(vj)
+                  while on >= 0 && derived == 0 {
+                    if mo_kind(on) == 0 {
+                      let omi = find_inst_id(mo_val(on))
+                      if omi >= 0 && mi_block(omi) == b && inst_has_ref(omi, xid) == 1 { derived = 1 }
+                    }
+                    on = mo_next(on)
+                  }
+                  j2 = j2 + 1
+                }
+                if free == 1 && derived == 1 { last = vsz - 3 }
+              }
+            }
+          }
+          if last == k { k = k + 1 } else {
+            var cont = 0
+            if last + 2 == vsz {
+              let ic = inst_at(b, last)
+              let taili = inst_at(b, vsz - 1)
+              if ic >= 0 && taili >= 0 && is_compare_op(mi_op(ic)) == 1 && mi_nops(taili) == 1 {
+                let tc0 = inst_op_node(taili, 0)
+                if tc0 >= 0 && mo_kind(tc0) == 0 && mo_val(tc0) == mi_id(ic) {
+                  let aop = mi_op(a)
+                  let a1 = inst_op_node(a, 1)
+                  let cop = mi_op(ic)
+                  if aop == O_ADD && a1 >= 0 && mo_is_const(a1) == 1 && mo_const_val(a1) == 0 - 1 {
+                    if (cop == O_NE || cop == O_UGT || cop == O_EQ) && mi_nops(ic) == 2 {
+                      let ic0 = inst_op_node(ic, 0)
+                      let ic1 = inst_op_node(ic, 1)
+                      if ic0 >= 0 && ic1 >= 0 && mo_kind(ic0) == 0 && mo_val(ic0) == xid {
+                        if mo_is_const(ic1) == 1 && mo_const_val(ic1) == 0 {
+                          if uses_built == 0 { build_uses_user() uses_built = 1 }
+                          if 0 <= xid && xid < nid && s2[(xid) & 262143] == 2 {
+                            if cop == O_UGT { set_mi_op(ic, O_NE) }
+                            inst_clear_ops(ic)
+                            op_append_ref(ic, aid)
+                            op_append_const(ic, mi_ty(a), 0 - 1)
+                            if total_built == 1 { s4[(aid) & 262143] = s4[(aid) & 262143] + 1 }
+                          }
+                        }
+                      }
+                    }
+                  }
+                  cont = 1
+                }
+              }
+            }
+            if cont == 1 { k = k + 1 } else {
+              if 0 <= aid && aid < nid { s1[(aid) & 262143] = 1 }
+              inst_detach(a)
+              inst_insert_at(b, last, a)
+              k = k
+            }
+          }
+        }
+      }
+    }
+    b = mb_next(b)
+  }
+  sink_to_successor()
+  return 0
+}
+
+entry fn main() -> i64 {
+  tables_init()
+  read_input()
+  gl[G_P] = 0
+  gl[G_OUT] = 0
+  gl[G_STAMP] = 0
+  parse_module()
+  convert_module()
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    gl[G_CURFN] = fi
+    build_idmap()
+    pass_remainders_by_mask()
+    pass_fold_three_way()
+    pass_thread_phi_branches()
+    split_branch_compares_pass()
+    split_branch_conjunctions_pass()
+    sink_increments_pass()
+    pass_sink_single_uses()
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < gl[G_NFUNC] {
+    mprint_fn(fi)
+    fi = fi + 1
+  }
+  flush()
+  sys_exit(0)
+  return 0
+}
