@@ -30,7 +30,12 @@ const OP_FTRUNC = 71
 fn addr_node(n: i64) -> i64 {
   let k = model::nd_kind(n)
   if k == model::NK_VAR {
-    return lower_assign::slot_handle(model::nd_sym(n))
+    let sym = model::nd_sym(n)
+    if lower_types::is_struct(model::nd_ty(n)) == 1 && lower_types::is_ptr(model::sy_get(sym, model::SY_TY)) == 1 {
+      # a struct or union parameter is a pointer to the caller's copy, held in its slot
+      return lower_assign::load(sym)
+    }
+    return lower_assign::slot_handle(sym)
   }
   if k == model::NK_DEREF {
     return expr(model::nd_first(n))
@@ -50,6 +55,9 @@ fn addr_node(n: i64) -> i64 {
     let a = model::nd_first(n)
     expr(a)
     return addr_node(model::nd_next(a))
+  }
+  if lower_types::is_struct(model::nd_ty(n)) == 1 || lower_types::is_array(model::nd_ty(n)) == 1 {
+    return expr(n)
   }
   lower_ctx::refuse()
   return 0
@@ -334,14 +342,39 @@ fn incdec_expr(n: i64, post: i64) -> i64 {
   return nw
 }
 
-# a call: each argument is evaluated and pushed in order, then the call takes them from the stack
+# a call: each argument is evaluated and pushed in order, then the call takes them from the stack. A struct return
+# carries a hidden pointer to a temp slot as its first argument; a struct argument that is not already a call
+# temporary is copied into its own temp slot and its address is passed.
 fn call_expr(n: i64) -> i64 {
   let base = lower_ctx::arg_top()
+  let rty = model::nd_ty(n)
+  var retslot = -1
+  if lower_types::is_struct(rty) == 1 {
+    retslot = lower_ctx::amap_get(2 * n)
+    if retslot < 0 {
+      lower_ctx::refuse()
+    }
+    lower_ctx::arg_push(lower_ctx::h_ref(retslot))
+  }
   var a = model::nd_first(n)
   while a >= 0 {
     var h = expr(a)
+    let at = model::nd_ty(a)
+    if lower_types::is_struct(at) == 1 && model::nd_kind(a) != model::NK_CALL {
+      let slot = lower_ctx::amap_get(2 * a + 1)
+      if slot < 0 {
+        lower_ctx::refuse()
+      }
+      let dst = lower_ctx::h_ref(slot)
+      var tb = lower_types::uniform_tbaa(at)
+      if tb < 0 {
+        tb = 0
+      }
+      lower_struct::copy(dst, h, model::ty_size(at), tb)
+      h = dst
+    }
     # a float parameter takes an f32 argument: FTLC converts a float value (an f64) with FTrunc
-    if model::nd_ty(a) == model::TK_FLOAT {
+    if at == model::TK_FLOAT {
       let ti = lower_ctx::emit(OP_FTRUNC, TY_F32)
       lower_ctx::add_h(ti, h)
       h = lower_ctx::result(ti)
@@ -349,7 +382,11 @@ fn call_expr(n: i64) -> i64 {
     lower_ctx::arg_push(h)
     a = model::nd_next(a)
   }
-  return lower_call::emit(model::nd_txt_off(n), model::nd_txt_len(n), base, model::nd_ty(n))
+  let r = lower_call::emit(model::nd_txt_off(n), model::nd_txt_len(n), base, rty)
+  if lower_types::is_struct(rty) == 1 {
+    return lower_ctx::h_ref(retslot)
+  }
+  return r
 }
 
 # ---- conditions and the value of && || ?: (FTLC's cond and conditional_value, lower.cpp:2396 and 3319)
