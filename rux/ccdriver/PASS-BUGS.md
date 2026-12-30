@@ -1,16 +1,14 @@
 # Pass problems found while wiring `-O1`
 
 Inputs here are compiled by `rux/ccdriver/ftlc-rux.sh FILE.c -o OUT -O1`;
-expected exit status is the `-O0`/FTLC result unless noted. Passes that are
-simply skipped on an unsupported shape by the driver fallback are listed only
-when they are left out of the pipeline.
-
-## Wrong passes (left out)
+expected exit status is the `-O0`/FTLC result unless noted. All ported passes
+are now in the `-O1` list.
 
 ## Included passes that skip some inputs
 
-These passes are in the `-O1` list; when they exit non-zero the driver keeps
-the previous IR and continues. Examples found while testing:
+These passes are in the `-O1` list; when they exit non-zero on an unsupported
+shape the driver keeps the previous IR and continues. Examples found while
+testing:
 
 - `ccfn-combine_byte_stores`: exit 3 on `rux/ccdriver/tests/04_arith.c`
   (plain numeric constant operand).
