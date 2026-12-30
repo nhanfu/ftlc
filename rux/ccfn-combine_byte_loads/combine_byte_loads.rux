@@ -1,15 +1,16 @@
-# rux/ccfn-combine_byte_loads/combine_byte_loads.rux: rux/ccir/ccir.rux plus the decision part of FTLC's
+# rux/ccfn-combine_byte_loads/combine_byte_loads.rux: rux/ccir/ccir.rux plus FTLC's
 # combine_byte_loads pass (src/ir/storemerge.cpp, FTLC 0.4.28).
 #
 #   combine_byte_loads < IR.txt > IR.txt
 #
 # The input is the text printed by `irpass-ref combine_byte_loads FILE.c --before`.  The program parses the module
-# as ccir does, runs FTLC's candidate search for every block, and prints the module unchanged when no OR tree would
-# be rewritten.  A rewrite creates new instructions whose ids the text does not give, so the program exits 3 at the
-# first such OR and writes no output.  Output is compared byte for byte with the `--after` text.
+# as ccir does, runs FTLC's candidate search for every block, and rewrites each OR tree that FTLC rewrites: a wide
+# load of the bytes (new id: highest id in the function + 1), and the OR becomes an Add, a Bswap, or a Shr of a Bswap.
+# Output is compared with FTLC's `--after` text with the value numbers renamed per function (rux/ccir-ref style
+# renum.awk in _run).  Exit 3 is for unsupported input, and 4 for an arena that is too small.
 #
-# Exit status: 0 the module was checked and printed unchanged; 3 unsupported input, or FTLC would rewrite an OR (no
-# output is written); 4 an arena is too small; 1 a read or write error.
+# Exit status: 0 the module was checked and printed; 3 unsupported input (no output is written); 4 an arena is too
+# small; 1 a read or write error.
 #
 # The format and the supported subset are documented in README.md beside this file.
 
@@ -147,7 +148,10 @@ const O_OR = 17
 const O_SHL = 19
 const O_ZEXT = 60
 const O_SYSCALL = 75
+const O_BSWAP = 25
+const O_SHR = 21
 const TY_I8 = 1
+const TY_I16 = 2
 const TY_I32 = 3
 const TY_I64 = 4
 const NIDMAP = 262144
@@ -156,6 +160,9 @@ const G_TY = 12
 const G_BLK = 13
 const G_LN = 14
 const G_GEN = 15
+const G_FI = 16
+const G_NEXT = 17
+const G_DIR = 18
 const O_FROUND = 50
 const O_CALL = 74
 const O_PHI = 76
@@ -1793,8 +1800,242 @@ fn same_terms(s1: i64, s2: i64) -> i64 {
   return 1
 }
 
-# one OR (instruction g, in block bi whose first instruction is bb): FTLC's candidate test
-fn check_or(g: i64, bi: i64, bb: i64) -> i64 {
+# the rewrite helpers: instruction records are moved and filled by field, and a constant operand is a token that is
+# appended to the input text (the printer reads number operands from there; inb reads below G_N, so G_N grows)
+fn copy_inst(dst: i64, src: i64) -> i64 {
+  let d = dst & 131071
+  let s = src & 131071
+  insts[d].id = insts[s].id
+  insts[d].ty = insts[s].ty
+  insts[d].op = insts[s].op
+  insts[d].mem_ty = insts[s].mem_ty
+  insts[d].mem_signed = insts[s].mem_signed
+  insts[d].tbaa = insts[s].tbaa
+  insts[d].imm = insts[s].imm
+  insts[d].has_imm = insts[s].has_imm
+  insts[d].heximm = insts[s].heximm
+  insts[d].has_hex = insts[s].has_hex
+  insts[d].callee_off = insts[s].callee_off
+  insts[d].callee_len = insts[s].callee_len
+  insts[d].op_begin = insts[s].op_begin
+  insts[d].nops = insts[s].nops
+  insts[d].target0 = insts[s].target0
+  insts[d].target1 = insts[s].target1
+  insts[d].sw_default = insts[s].sw_default
+  insts[d].sw_begin = insts[s].sw_begin
+  insts[d].ncase = insts[s].ncase
+  return 0
+}
+
+# open an empty slot at global index p, inside block bi (p is an instruction of bi); later blocks move up by one
+fn insert_inst(p: i64, bi: i64) -> i64 {
+  let n = gl[G_NINST]
+  if n + 1 > NINST {
+    fail(4)
+  }
+  var q = n
+  while q > p {
+    copy_inst(q, q - 1)
+    q = q - 1
+  }
+  gl[G_NINST] = n + 1
+  blks[bi & 32767].ninsts = blks[bi & 32767].ninsts + 1
+  var j = 0
+  while j < gl[G_NBLK] {
+    if blks[j & 32767].inst_begin > p {
+      blks[j & 32767].inst_begin = blks[j & 32767].inst_begin + 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# fill the record at global index p (the operands are ops[ob .. ob+nops))
+fn set_inst(p: i64, id: i64, ty: i64, op: i64) -> i64 {
+  let d = p & 131071
+  insts[d].id = id
+  insts[d].ty = ty
+  insts[d].op = op
+  insts[d].mem_ty = 0 - 1
+  insts[d].mem_signed = 0
+  insts[d].tbaa = 0
+  insts[d].imm = 0
+  insts[d].has_imm = 0
+  insts[d].heximm = 0
+  insts[d].has_hex = 0
+  insts[d].callee_off = 0
+  insts[d].callee_len = 0
+  insts[d].target0 = 0
+  insts[d].target1 = 0
+  insts[d].sw_default = 0
+  insts[d].sw_begin = 0
+  insts[d].ncase = 0
+  return 0
+}
+
+# append a copy of operand src to the ops arena
+fn copy_opnd(src: i64) -> i64 {
+  let idx = gl[G_NOPS]
+  if idx < 0 || idx >= NOPS {
+    fail(4)
+  }
+  let d = idx & 262143
+  let s = src & 262143
+  ops[d].kind = ops[s].kind
+  ops[d].val = ops[s].val
+  ops[d].off = ops[s].off
+  ops[d].len = ops[s].len
+  ops[d].pred = 0
+  gl[G_NOPS] = idx + 1
+  return 0
+}
+
+# the digits of a constant 0 <= v < 100 appended to the input; returns the offset
+fn const_tok(v: i64) -> i64 {
+  let off = gl[G_N]
+  if v < 0 || v >= 100 || off + 2 > INMAX {
+    fail(3)
+  }
+  if v < 10 {
+    inp[off & 8388607] = u8((48 + v) & 255)
+    gl[G_N] = off + 1
+  } else {
+    inp[off & 8388607] = u8((48 + v / 10) & 255)
+    inp[(off + 1) & 8388607] = u8((48 + v % 10) & 255)
+    gl[G_N] = off + 2
+  }
+  return off
+}
+
+fn const_len(v: i64) -> i64 {
+  if v < 10 {
+    return 1
+  }
+  return 2
+}
+
+# the global index of the instruction with value id oid in the function being checked
+fn id_gi(oid: i64) -> i64 {
+  if 0 <= oid && oid < NIDMAP {
+    if idfn[oid & 262143] == gl[G_GEN] {
+      return idgi[oid & 262143]
+    }
+  }
+  fail(3)
+  return 0
+}
+
+# rebuild the id, block and next-id tables of function fi after the instructions moved
+fn reindex(fi: i64) -> i64 {
+  gl[G_GEN] = gl[G_GEN] + 1
+  gl[G_FI] = fi
+  let b0 = fns[fi & 4095].block_begin
+  let nbk = fns[fi & 4095].nblocks
+  var mx = 0 - 1
+  var bi = b0
+  while bi < b0 + nbk {
+    let bb = blks[bi & 32767].inst_begin
+    let nb = blks[bi & 32767].ninsts
+    var j = 0
+    while j < nb {
+      let g = bb + j
+      iblk[g & 131071] = bi
+      if insts[g & 131071].ty >= 0 {
+        let id = insts[g & 131071].id
+        if id < 0 || id >= NIDMAP {
+          fail(3)
+        }
+        if idfn[id & 262143] == gl[G_GEN] {
+          fail(3)
+        }
+        idfn[id & 262143] = gl[G_GEN]
+        idgi[id & 262143] = g
+        if id > mx {
+          mx = id
+        }
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  gl[G_NEXT] = mx + 1
+  return 0
+}
+
+# FTLC's rewrite of one OR (oid, in block bi) whose byte loads are at most the instruction lastg (the last load)
+# and lowg (the load at the lowest address). The wide load goes before lastg; the OR becomes an Add (little-endian
+# with a zero offset), a Bswap (big-endian), or a Shr of a Bswap.
+fn rewrite_or(oid: i64, bi: i64, lastg: i64, lowg: i64) -> i64 {
+  let n = gl[G_LN]
+  let dir = gl[G_DIR]
+  let ty = insts[id_gi(oid) & 131071].ty
+  let tbaa = insts[lastg & 131071].tbaa
+  var width = 32
+  if ty == TY_I64 {
+    width = 64
+  }
+  var mem = TY_I64
+  if n == 2 {
+    mem = TY_I16
+  } else if n == 4 {
+    mem = TY_I32
+  }
+  let fi = gl[G_FI]
+  # the wide load: a new instruction before the last byte load, at the address of the lowest load
+  let lowop = oper(lowg, 0)
+  insert_inst(lastg, bi)
+  let w = gl[G_NEXT]
+  let wob = gl[G_NOPS]
+  copy_opnd(lowop)
+  set_inst(lastg, w, ty, O_LOAD)
+  insts[lastg & 131071].mem_ty = mem
+  insts[lastg & 131071].tbaa = tbaa
+  insts[lastg & 131071].op_begin = wob
+  insts[lastg & 131071].nops = 1
+  reindex(fi)
+  let og = id_gi(oid)
+  let ob = gl[G_NOPS]
+  if dir > 0 {
+    add_operand(K_REF, w, 0)
+    add_number(const_tok(0), const_len(0), 0)
+    insts[og & 131071].op = O_ADD
+    insts[og & 131071].op_begin = ob
+    insts[og & 131071].nops = 2
+  } else if n * 8 == width {
+    add_operand(K_REF, w, 0)
+    insts[og & 131071].op = O_BSWAP
+    insts[og & 131071].op_begin = ob
+    insts[og & 131071].nops = 1
+  } else {
+    # a Bswap of the wide load goes just before the OR, which then shifts it down
+    insert_inst(og, bi)
+    let sw = gl[G_NEXT]
+    let sob = gl[G_NOPS]
+    add_operand(K_REF, w, 0)
+    set_inst(og, sw, ty, O_BSWAP)
+    insts[og & 131071].op_begin = sob
+    insts[og & 131071].nops = 1
+    reindex(fi)
+    let o2 = id_gi(oid)
+    let sh = width - 8 * n
+    let ob2 = gl[G_NOPS]
+    add_operand(K_REF, sw, 0)
+    add_number(const_tok(sh), const_len(sh), 0)
+    insts[o2 & 131071].op = O_SHR
+    insts[o2 & 131071].op_begin = ob2
+    insts[o2 & 131071].nops = 2
+  }
+  reindex(fi)
+  return 0
+}
+
+# one OR (value id oid, in block bi): FTLC's candidate test, and the rewrite when it applies
+fn check_or(oid: i64, bi: i64) -> i64 {
+  let g = id_gi(oid)
+  if insts[g & 131071].op != O_OR {
+    return 0
+  }
+  let bb = blks[bi & 32767].inst_begin
   gl[G_TY] = insts[g & 131071].ty
   gl[G_BLK] = bi
   gl[G_LN] = 0
@@ -1875,8 +2116,12 @@ fn check_or(g: i64, bi: i64, bb: i64) -> i64 {
     x = x + 1
   }
   if clean == 1 {
-    # FTLC rewrites this OR here; the new instruction needs an id that the text does not give
-    fail(3)
+    var lowi = n - 1
+    if dir > 0 {
+      lowi = 0
+    }
+    gl[G_DIR] = dir
+    rewrite_or(oid, bi, bb + last, lload[lowi & 7])
   }
   return 0
 }
@@ -1890,48 +2135,24 @@ fn check_block(bi: i64) -> i64 {
     let g = (bb + j) & 131071
     let op = insts[g].op
     if op == O_OR && (insts[g].ty == TY_I32 || insts[g].ty == TY_I64) {
-      orl[no & 131071] = g
+      orl[no & 131071] = insts[g].id
       no = no + 1
     }
     j = j + 1
   }
   var r = no - 1
   while r >= 0 {
-    check_or(orl[r & 131071], bi, bb)
+    check_or(orl[r & 131071], bi)
     r = r - 1
   }
   return 0
 }
 
 fn check_fn(fi: i64) -> i64 {
-  gl[G_GEN] = fi + 1
+  reindex(fi)
   let b0 = fns[fi & 4095].block_begin
   let nbk = fns[fi & 4095].nblocks
   var bi = b0
-  while bi < b0 + nbk {
-    let bb = blks[bi & 32767].inst_begin
-    let nb = blks[bi & 32767].ninsts
-    var j = 0
-    while j < nb {
-      let g = (bb + j) & 131071
-      iblk[g] = bi
-      # an instruction without a printed %id (Ret, Store, void Call) has ty -1 and is never an operand
-      if insts[g].ty >= 0 {
-        let id = insts[g].id
-        if id < 0 || id >= NIDMAP {
-          fail(3)
-        }
-        if idfn[id & 262143] == gl[G_GEN] {
-          fail(3)
-        }
-        idfn[id & 262143] = gl[G_GEN]
-        idgi[id & 262143] = bb + j
-      }
-      j = j + 1
-    }
-    bi = bi + 1
-  }
-  bi = b0
   while bi < b0 + nbk {
     check_block(bi)
     bi = bi + 1
@@ -1945,6 +2166,7 @@ fn check_module() -> i64 {
     idfn[k] = 0
     k = k + 1
   }
+  gl[G_NEXT] = 0
   var fi = 0
   while fi < gl[G_NFUNC] {
     check_fn(fi)
