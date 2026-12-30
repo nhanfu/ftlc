@@ -511,6 +511,19 @@ fn type_at(p: i64) -> i64 {
         } else {
           return 0
         }
+      } else if (w == 24 || w == 36) && base < 0 && words == 0 {
+        let q2 = q + 1
+        if tok::tk_get(q2) == tok::K_ID {
+          let y = sym::sym_find_kind(tok::tv_get(q2), tok::tl_get(q2), sym::SY_STRUCTTAG)
+          if y >= 0 {
+            base = sym::yt_get(y)
+            q = q2 + 1
+          } else {
+            return 0
+          }
+        } else {
+          return 0
+        }
       } else {
         more = 0
       }
@@ -780,7 +793,7 @@ fn parse_primary() -> i64 {
       ast::nt_set(v, yt)
       return v
     }
-    if yki == sym::SY_OBJ && (cty::ty_is_ptr(yt) == 1 || cty::ty_is_array(yt) == 1 || cty::ty_is_float(yt) == 1) {
+    if yki == sym::SY_OBJ && (cty::ty_is_ptr(yt) == 1 || cty::ty_is_array(yt) == 1 || cty::ty_is_float(yt) == 1 || cty::ty_is_struct(yt) == 1) {
       let v = ast::new_node(ast::N_VAR, sym::ys_get(y), sym::yn_get(y), -1)
       ast::nt_set(v, yt)
       return v
@@ -811,7 +824,7 @@ fn parse_primary() -> i64 {
 # the lvalue check: a variable or a dereference
 fn is_lvalue(e: i64) -> i64 {
   let k = ast::kind_of(e)
-  if k == ast::N_VAR || k == ast::N_DEREF {
+  if k == ast::N_VAR || k == ast::N_DEREF || k == ast::N_MEMBER {
     return 1
   }
   return 0
@@ -864,11 +877,11 @@ fn make_addrof(a: i64) -> i64 {
     ast::nt_set(m, ty_of(r))
     return m
   }
-  if k != ast::N_VAR {
+  if k != ast::N_VAR && k != ast::N_MEMBER {
     tok::fail(3)
   }
   let t = ty_of(a)
-  if t == cty::TY_OTHER {
+  if t == cty::TY_OTHER || cty::ty_is_void(t) == 1 {
     tok::fail(3)
   }
   let p = ast::new_node(ast::N_ADDROF, 0, 0, a)
@@ -1103,6 +1116,27 @@ fn parse_call(e: i64, fty: i64, symidx: i64) -> i64 {
   return cm
 }
 
+# a member access obj.name (arrow 0) or p->name (arrow 1): `->` dereferences first, as FTLC's parser does
+fn make_member(obj: i64, arrow: i64, noff: i64, nlen: i64) -> i64 {
+  var o = obj
+  if arrow == 1 {
+    o = make_deref(o)
+  }
+  let st = ty_of(o)
+  if cty::ty_is_struct(st) == 0 {
+    tok::fail(3)
+  }
+  let fi = cty::ty_field_find(st, noff, nlen)
+  if fi < 0 {
+    tok::fail(3)
+  }
+  let ft = cty::ty_field_type(st, fi)
+  let m = ast::new_node(ast::N_MEMBER, noff, nlen, o)
+  ast::nt_set(m, ft)
+  ast::nid_set(m, fi)
+  return m
+}
+
 # the postfix operators ++ --, subscript and the call of a function
 fn parse_postfix() -> i64 {
   var e = parse_primary()
@@ -1129,6 +1163,20 @@ fn parse_postfix() -> i64 {
       let idx = parse_expr()
       tok::expect(tok::K_RBRACKET)
       e = make_index(e, idx)
+    } else if k == tok::K_DOT || k == tok::K_ARROW {
+      var arrow = 0
+      if k == tok::K_ARROW {
+        arrow = 1
+      }
+      tok::advance()
+      if tok::peek_kind() != tok::K_ID {
+        tok::fail(3)
+      }
+      let fp = tok::st_get((tok::S_POS))
+      let fo = tok::tv_get(fp)
+      let fl = tok::tl_get(fp)
+      tok::advance()
+      e = make_member(e, arrow, fo, fl)
     } else if k == tok::K_LP {
       tok::advance()
       if tok::mode_has(tok::MODE_SYM) == 0 {
@@ -1380,6 +1428,55 @@ fn parse_assign() -> i64 {
 }
 # a brace initializer list: `{ item, item, ... }` (a trailing comma is allowed). Its items form a chain in nx of the
 # node's first child. The type is set by the declaration that owns it.
+fn parse_init_item() -> i64 {
+  if tok::peek_kind() == tok::K_LBRACE {
+    return parse_init_list()
+  }
+  if tok::peek_kind() == tok::K_DOT || tok::peek_kind() == tok::K_LBRACKET {
+    return parse_designated()
+  }
+  return parse_assign()
+}
+# one designator chain: `.name`, `[const]`, nested, then `= initializer`
+fn parse_designated() -> i64 {
+  var noff = 0
+  var nlen = 0
+  var idxnode = -1
+  if tok::peek_kind() == tok::K_DOT {
+    tok::advance()
+    if tok::peek_kind() != tok::K_ID {
+      tok::fail(3)
+    }
+    let p = tok::st_get((tok::S_POS))
+    noff = tok::tv_get(p)
+    nlen = tok::tl_get(p)
+    tok::advance()
+  } else if tok::peek_kind() == tok::K_LBRACKET {
+    tok::advance()
+    let e = parse_cond()
+    if ast::kind_of(e) != ast::N_INT {
+      tok::fail(3)
+    }
+    idxnode = e
+    tok::expect(tok::K_RBRACKET)
+  } else {
+    tok::fail(3)
+  }
+  var val = -1
+  if tok::peek_kind() == tok::K_DOT || tok::peek_kind() == tok::K_LBRACKET {
+    val = parse_designated()
+  } else {
+    tok::expect(tok::K_ASSIGN)
+    val = parse_init_item()
+  }
+  let d = ast::new_node(ast::N_DESIG, noff, nlen, val)
+  if idxnode >= 0 {
+    ast::nb_set(d, idxnode)
+  }
+  return d
+}
+# a brace initializer list: `{ item, item, ... }` (a trailing comma is allowed). Its items form a chain in nx of the
+# node's first child. The type is set by the declaration that owns it.
 fn parse_init_list() -> i64 {
   tok::expect(tok::K_LBRACE)
   var first = -1
@@ -1389,14 +1486,7 @@ fn parse_init_list() -> i64 {
     if tok::peek_kind() == tok::K_RBRACE {
       more = 0
     } else {
-      var item = -1
-      if tok::peek_kind() == tok::K_LBRACE {
-        item = parse_init_list()
-      } else if tok::peek_kind() == tok::K_DOT || tok::peek_kind() == tok::K_LBRACKET {
-        tok::fail(3)
-      } else {
-        item = parse_assign()
-      }
+      let item = parse_init_item()
       if first < 0 {
         first = item
       } else {

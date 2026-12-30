@@ -16,6 +16,7 @@ use ccast.sym
 use ccast.expr
 use ccast.cty
 use ccast.glob
+use ccast.initlist
 
 
 # the kinds of a declarator: an int object, another object, a function
@@ -169,6 +170,93 @@ fn parse_enum() -> i64 {
   }
   return final_ty
 }
+# a struct or union specifier: `struct [tag] [{ members }]`; returns its type handle
+fn parse_struct_spec(is_union: i64) -> i64 {
+  tok::advance()
+  var tagoff = 0
+  var taglen = 0
+  var hastag = 0
+  if tok::peek_kind() == tok::K_ID {
+    let p = tok::st_get((tok::S_POS))
+    tagoff = tok::tv_get(p)
+    taglen = tok::tl_get(p)
+    hastag = 1
+    tok::advance()
+  }
+  var t = -1
+  if hastag == 1 {
+    let y = sym::sym_find_kind(tagoff, taglen, sym::SY_STRUCTTAG)
+    if y >= 0 {
+      t = sym::yt_get(y)
+    }
+  }
+  if tok::peek_kind() != tok::K_LBRACE {
+    if hastag == 0 {
+      tok::fail(3)
+    }
+    if t < 0 {
+      t = cty::ty_struct_new(is_union)
+      let si = sym::sym_push(tagoff, taglen, sym::SY_STRUCTTAG, 0)
+      sym::yt_set(si, t)
+    }
+    return t
+  }
+  if t < 0 {
+    t = cty::ty_struct_new(is_union)
+    if hastag == 1 {
+      let si = sym::sym_push(tagoff, taglen, sym::SY_STRUCTTAG, 0)
+      sym::yt_set(si, t)
+    }
+  }
+  tok::advance()
+  var more = 1
+  while more == 1 {
+    if tok::peek_kind() == tok::K_RBRACE {
+      more = 0
+    } else {
+      if tok::peek_kind() == tok::K_SEMI {
+        tok::advance()
+      } else {
+        let spec = parse_specs(1)
+        var mmore = 1
+        while mmore == 1 {
+          let mt = parse_decl_core(spec, 2, 0)
+          let has = row_get(0, 3)
+          let noff = row_get(0, 1)
+          let nlen = row_get(0, 2)
+          var bitw = 0
+          if tok::peek_kind() == tok::K_COLON {
+            tok::advance()
+            let e = expr::parse_cond()
+            if ast::kind_of(e) != ast::N_INT {
+              tok::fail(3)
+            }
+            bitw = ast::nv_get(e)
+            if bitw < 0 {
+              tok::fail(3)
+            }
+          }
+          if has == 1 || bitw > 0 || cty::ty_is_struct(mt) == 1 {
+            cty::ty_field_add(t, noff, nlen, mt)
+            if bitw > 0 {
+              cty::ty_field_set_bits(t, cty::ty_field_count(t) - 1, bitw)
+            }
+          }
+          if tok::peek_kind() == tok::K_COMMA {
+            tok::advance()
+          } else {
+            mmore = 0
+          }
+        }
+        tok::expect(tok::K_SEMI)
+      }
+    }
+  }
+  tok::expect(tok::K_RBRACE)
+  cty::ty_struct_finish(t)
+  return t
+}
+
 # the declaration specifiers, as a spec (see the header). Its type words are counted in cty and turned into the type code
 # there; it ends the program with status 3 for a specifier it does not cover and for a storage class in the wrong place
 # (local = 1 for a block)
@@ -237,6 +325,15 @@ fn parse_specs(local: i64) -> i64 {
           tok::fail(3)
         }
         base = parse_enum()
+      } else if w == 24 || w == 36 {
+        if base >= 0 || words != 0 {
+          tok::fail(3)
+        }
+        var isun = 0
+        if w == 36 {
+          isun = 1
+        }
+        base = parse_struct_spec(isun)
       } else {
         tok::fail(3)
       }
@@ -648,11 +745,13 @@ fn parse_decl_core(spec: i64, param: i64, depth: i64) -> i64 {
   if tk0 == DK_INT || tk0 == DK_FUNC {
     ql = baseq
   }
-  if param == 1 {
-    if cty::ty_is_array(t) == 1 {
-      t = cty::ty_ptr(cty::ty_base(t))
-    } else if cty::ty_is_func(t) == 1 {
-      t = cty::ty_ptr(t)
+  if param == 1 || param == 2 {
+    if param == 1 {
+      if cty::ty_is_array(t) == 1 {
+        t = cty::ty_ptr(cty::ty_base(t))
+      } else if cty::ty_is_func(t) == 1 {
+        t = cty::ty_ptr(t)
+      }
     }
     row_qual_set(depth, ql)
     dty_set(t)
@@ -791,12 +890,12 @@ fn parse_initializer_typed(t: i64) -> i64 {
   var ty = t
   if tok::peek_kind() == tok::K_LBRACE {
     let list = expr::parse_init_list()
-    if cty::ty_is_array(ty) == 1 {
-      if cty::ty_count(ty) < 0 {
+    if cty::ty_is_array(ty) == 1 || cty::ty_is_struct(ty) == 1 {
+      if cty::ty_is_array(ty) == 1 && cty::ty_count(ty) < 0 {
         ty = cty::ty_array(cty::ty_base(ty), init_count(list))
       }
-      set_init_type(list, ty)
-      tok::st_set((tok::S_INIT), list)
+      let norm = initlist::normalize(ty, list)
+      tok::st_set((tok::S_INIT), norm)
     } else {
       let first = ast::na_get(list)
       if first < 0 || ast::nx_get(first) >= 0 {
@@ -930,7 +1029,7 @@ fn parse_local_decl() -> i64 {
         tok::advance()
         let nt = parse_initializer_typed(t)
         let rhs = tok::st_get((tok::S_INIT))
-        if cty::ty_is_array(t) == 1 || cty::ty_is_array(nt) == 1 {
+        if ast::kind_of(rhs) == ast::N_INITLIST || cty::ty_is_array(nt) == 1 {
           t = nt
           sym::yt_set(sym, t)
           ast::nt_set(vn, t + 1024 * (q % 2) + 2048 * ((q / 2) % 2))
