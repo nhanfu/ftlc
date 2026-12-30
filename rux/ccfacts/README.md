@@ -87,6 +87,6 @@ in `tests/bad/` must each be rejected with status 3 by the port.
 
 ## Limits
 
-The program is in fixed arenas, so an input beyond these ends with status 4 (not a guess): 256 functions, 8192
-events (the body lines and the hook records together), 1024 loops, 1024 loop refusals, 786432 bytes of input, 16
-fields on a line. The reference has no such limits.
+An input beyond these arena limits ends with status 4 (not a guess): 256 functions, 8192 events (the body lines and the
+hook records together), 1024 loops, 1024 loop refusals, 786432 bytes of input. A line with more than 16 fields is
+malformed (status 3, as no line of the format has that many). The reference has no such limits.
