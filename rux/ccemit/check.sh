@@ -42,7 +42,7 @@ for f in rux/ccemit/tests/*.c; do
   fi
 
   if [ "$ok" -eq 1 ]; then
-    "$WORK/ccemit" < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.cc.err"
+    "$WORK/ccemit" < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
     rc=$?
     if [ "$rc" -ne 0 ]; then
       ok=0
