@@ -1,0 +1,1018 @@
+# rux/ccfn-combine_sincos/combine_sincos.rux: FTLC's pass combine_sincos(Function&, Function* const*)
+# (src/ir/builtins.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   combine_sincos < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-combine_sincos/combine_sincos.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a shape the
+# port does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# pass state, value id map with stamps, replacement pairs, block cycle marks and the successor stack
+arena vmap: i64 slot 0 len 262144
+arena vstamp: i64 slot 1 len 262144
+arena g: i64 slot 2 len 64
+arena rp: i64 slot 3 len 65536
+arena cyc: i64 slot 4 len 32768
+arena cstk: i64 slot 5 len 32768
+
+const NVAL = 262144
+const MV = 262143
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const O_CONST = 0
+const O_FCONST = 1
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_COPY = 8
+const O_SHR = 21
+const O_TRUNC = 61
+const O_FTRUNC = 71
+const O_BITCAST = 72
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+const G_FI = 0
+const G_GEN = 1
+const G_RP = 2
+const G_CYC = 3
+const G_SP = 4
+const G_S = 5
+const G_C = 6
+const G_R = 7
+const G_X = 8
+
+# literal names in data d0
+data d0 {
+  SIN = "sin"
+  COS = "cos"
+  SINF = "sinf"
+  COSF = "cosf"
+  SC2 = "__ftl_sincos2"
+  SCF2 = "__ftl_sincosf2"
+  RT = "is_runtime=1"
+  UB = "user_body=1"
+  L_SC2 = "__ftl_sincos2"
+  L_SCF2 = "__ftl_sincosf2"
+  L_32 = "32"
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn lit_at(off: i64, lo: i64, ll: i64) -> i64 {
+  var k = 0
+  while k < ll {
+    if ir::inb(off + k) != dch(lo + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn same_lit(off: i64, n: i64, lo: i64, ll: i64) -> i64 {
+  if n != ll {
+    return 0
+  }
+  return lit_at(off, lo, ll)
+}
+
+fn same_text(off: i64, n: i64, o2: i64, n2: i64) -> i64 {
+  if n != n2 {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if ir::inb(off + k) != ir::inb(o2 + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# 1 when the header line of function g holds the token at lo (length ll)
+fn fn_line_has(g: i64, lo: i64, ll: i64) -> i64 {
+  let bound = ir::gl_get(ir::G_N)
+  var j = ir::fn_get(g, ir::FN_NAME_OFF)
+  var semi = 0
+  while j < bound && ir::inb(j) != 10 {
+    if ir::inb(j) == 59 {
+      semi = 1
+    }
+    if lit_at(j, lo, ll) == 1 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn fn_has_semi(g: i64) -> i64 {
+  let bound = ir::gl_get(ir::G_N)
+  var j = ir::fn_get(g, ir::FN_NAME_OFF)
+  while j < bound && ir::inb(j) != 10 {
+    if ir::inb(j) == 59 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn find_fn_named(lo: i64, ll: i64) -> i64 {
+  var g = 0
+  while g < ir::gl_get(ir::G_NFUNC) {
+    if same_lit(ir::fn_get(g, ir::FN_NAME_OFF), ir::fn_get(g, ir::FN_NAME_LEN), lo, ll) == 1 {
+      return g
+    }
+    g = g + 1
+  }
+  return 0 - 1
+}
+
+fn callee_fn(ii: i64) -> i64 {
+  let co = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  let cn = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  var g = 0
+  while g < ir::gl_get(ir::G_NFUNC) {
+    if same_text(ir::fn_get(g, ir::FN_NAME_OFF), ir::fn_get(g, ir::FN_NAME_LEN), co, cn) == 1 {
+      return g
+    }
+    g = g + 1
+  }
+  return 0 - 1
+}
+
+# a runtime function (is_runtime and not a user body); in the plain format, where the flags are not printed, a
+# defined callee is taken as a runtime function
+fn fn_runtime(g: i64) -> i64 {
+  if g < 0 {
+    return 0
+  }
+  if fn_line_has(g, "UB.off", "UB.len") == 1 {
+    return 0
+  }
+  if fn_line_has(g, "RT.off", "RT.len") == 1 {
+    return 1
+  }
+  if fn_has_semi(g) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn callee_rt(ii: i64) -> i64 {
+  return fn_runtime(callee_fn(ii))
+}
+
+fn side_effects(op: i64) -> i64 {
+  if op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM {
+    return 1
+  }
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn pure_call(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != O_CALL {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_CALLEE_LEN) <= 0 {
+    return 0
+  }
+  let a = ir::inst_get(ii, ir::IN_CALLEE_ATTRS)
+  if (a & 24) == 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_CALLEE_RET) <= 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_TY) <= 0 {
+    return 0
+  }
+  return 1
+}
+
+# ---- value id map
+
+fn map_set(id: i64, ii: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    vmap[id & MV] = ii
+    vstamp[id & MV] = g[G_GEN]
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn map_get(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if vstamp[id & MV] == g[G_GEN] {
+      return vmap[id & MV]
+    }
+  }
+  return 0 - 1
+}
+
+fn find_id(id: i64) -> i64 {
+  let ii = map_get(id)
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+fn refresh_block(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  while j < n {
+    let ii = ir::blk_inst(bi, j)
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if id >= 0 {
+        map_set(id, ii)
+      }
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn find_pos(bi: i64, id: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  while j < n {
+    if ir::inst_get(ir::blk_inst(bi, j), ir::IN_ID) == id {
+      return j
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+# ---- operand helpers
+
+fn copy_op(dst: i64, src: i64) -> i64 {
+  ir::op_set(dst, ir::OP_KIND, ir::op_get(src, ir::OP_KIND))
+  ir::op_set(dst, ir::OP_VAL, ir::op_get(src, ir::OP_VAL))
+  ir::op_set(dst, ir::OP_OFF, ir::op_get(src, ir::OP_OFF))
+  ir::op_set(dst, ir::OP_LEN, ir::op_get(src, ir::OP_LEN))
+  ir::op_set(dst, ir::OP_PRED, ir::op_get(src, ir::OP_PRED))
+  ir::op_set(dst, ir::OP_CST, ir::op_get(src, ir::OP_CST))
+  ir::op_set(dst, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn set_ref_inplace(oi: i64, id: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_REF)
+  ir::op_set(oi, ir::OP_VAL, id)
+  ir::op_set(oi, ir::OP_OFF, 0)
+  ir::op_set(oi, ir::OP_LEN, 0)
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn add_copy_op(ii: i64, src: i64) -> i64 {
+  let k = ir::op_get(src, ir::OP_KIND)
+  if k == K_REF {
+    ir::op_add_ref(ii, ir::op_get(src, ir::OP_VAL))
+  } else if k == K_NUM {
+    ir::op_add_num(ii, ir::op_get(src, ir::OP_OFF), ir::op_get(src, ir::OP_LEN))
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+fn add_num_text(ii: i64, off: i64, len: i64) -> i64 {
+  ir::op_add_num(ii, off, len)
+  return 0
+}
+
+# emit the literal bytes of the named literal in d0; returns its offset in the text area (ir::text_len for length)
+fn emit_lit(lo: i64, ll: i64) -> i64 {
+  let off = ir::text_begin()
+  var i = 0
+  while i < ll {
+    ir::text_put(dch(lo + i))
+    i = i + 1
+  }
+  return off
+}
+
+# name offsets appended once to the input text area (start of text before any instruction operands)
+fn nm_sc2() -> i64 { return g[9] }
+fn nm_sc2_len() -> i64 { return g[10] }
+fn nm_scf2() -> i64 { return g[11] }
+fn nm_scf2_len() -> i64 { return g[12] }
+fn nm_32off() -> i64 { return g[13] }
+fn nm_32len() -> i64 { return g[14] }
+
+# ---- cycle check (on_cycle(Block* b))
+
+fn find_blk_id(fi: i64, id: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    if ir::blk_get(bi, ir::BK_ID) == id {
+      return bi
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn push_succ(fi: i64, list: i64) -> i64 {
+  let id = ir::blk_get(list, ir::BK_ID)
+  let b = find_blk_id(fi, id)
+  if b < 0 {
+    return 0
+  }
+  if cyc[(b) & 32767] == g[G_CYC] {
+    return 0
+  }
+  let sp = g[G_SP]
+  if sp < 0 || sp >= 32768 {
+    ir::fail(4)
+  }
+  cstk[(sp) & 32767] = b
+  g[G_SP] = sp + 1
+  return 0
+}
+
+fn push_target(fi: i64, id: i64) -> i64 {
+  if id < 0 {
+    return 0
+  }
+  let b = find_blk_id(fi, id)
+  if b < 0 {
+    return 0
+  }
+  if cyc[(b) & 32767] == g[G_CYC] {
+    return 0
+  }
+  let sp = g[G_SP]
+  if sp < 0 || sp >= 32768 {
+    ir::fail(4)
+  }
+  cstk[(sp) & 32767] = b
+  g[G_SP] = sp + 1
+  return 0
+}
+
+fn on_cycle(fi: i64, start: i64) -> i64 {
+  g[G_CYC] = g[G_CYC] + 1
+  if g[G_CYC] <= 0 {
+    var i = 0
+    while i < 32768 {
+      cyc[(i) & 32767] = 0
+      i = i + 1
+    }
+    g[G_CYC] = 1
+  }
+  let gen = g[G_CYC]
+  cyc[(start) & 32767] = gen
+  g[G_SP] = 0
+  # push successors of start
+  let nb = ir::blk_get(start, ir::BK_NINSTS)
+  if nb > 0 {
+    let term = ir::blk_inst(start, nb - 1)
+    let op = ir::inst_get(term, ir::IN_OP)
+    if op == O_BR {
+      push_target(fi, ir::inst_get(term, ir::IN_TARGET0))
+    } else if op == O_CONDBR {
+      push_target(fi, ir::inst_get(term, ir::IN_TARGET0))
+      push_target(fi, ir::inst_get(term, ir::IN_TARGET1))
+    } else if op == O_SWITCH {
+      push_target(fi, ir::inst_get(term, ir::IN_SW_DEFAULT))
+      let sb = ir::inst_get(term, ir::IN_SW_BEGIN)
+      let nc = ir::inst_get(term, ir::IN_NCASE)
+      var ci = 0
+      while ci < nc {
+        push_target(fi, ir::case_get(sb + ci, ir::CS_SUCC))
+        ci = ci + 1
+      }
+    }
+  }
+  while g[G_SP] > 0 {
+    let sp = g[G_SP] - 1
+    g[G_SP] = sp
+    if sp < 0 || sp >= 32768 {
+      ir::fail(4)
+    }
+    let b = cstk[(sp) & 32767]
+    if b == start {
+      return 1
+    }
+    if cyc[(b) & 32767] == gen {
+      continue
+    }
+    cyc[(b) & 32767] = gen
+    let nb = ir::blk_get(b, ir::BK_NINSTS)
+    if nb > 0 {
+      let term = ir::blk_inst(b, nb - 1)
+      let op = ir::inst_get(term, ir::IN_OP)
+      if op == O_BR {
+        push_target(fi, ir::inst_get(term, ir::IN_TARGET0))
+      } else if op == O_CONDBR {
+        push_target(fi, ir::inst_get(term, ir::IN_TARGET0))
+        push_target(fi, ir::inst_get(term, ir::IN_TARGET1))
+      } else if op == O_SWITCH {
+        push_target(fi, ir::inst_get(term, ir::IN_SW_DEFAULT))
+        let sb = ir::inst_get(term, ir::IN_SW_BEGIN)
+        let nc = ir::inst_get(term, ir::IN_NCASE)
+        var ci = 0
+        while ci < nc {
+          push_target(fi, ir::case_get(sb + ci, ir::CS_SUCC))
+          ci = ci + 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+# ---- operand identity / constants
+
+# 1 when operand oi is a value defined by an instruction of operation op
+fn op_def_is(oi: i64, op: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF {
+    let id = ir::op_get(oi, ir::OP_VAL)
+    let ii = map_get(id)
+    if ii >= 0 && ir::inst_get(ii, ir::IN_OP) == op {
+      return 1
+    }
+    return 0
+  }
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    let id = ir::op_get(oi, ir::OP_VAL)
+    let ii = map_get(id)
+    if ii >= 0 && ir::inst_get(ii, ir::IN_OP) == op {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn op_is_fconst(oi: i64) -> i64 {
+  if op_def_is(oi, O_FCONST) == 1 {
+    return 1
+  }
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 0 {
+    let off = ir::op_get(oi, ir::OP_OFF)
+    let n = ir::op_get(oi, ir::OP_LEN)
+    var i = 0
+    if n > 0 && ir::inb(off) == 45 {
+      i = 1
+    }
+    var all_digits = 1
+    if i >= n {
+      all_digits = 0
+    }
+    while i < n {
+      let c = ir::inb(off + i)
+      if c < 48 || c > 57 {
+        all_digits = 0
+      }
+      i = i + 1
+    }
+    if all_digits == 0 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# 1 when two operands denote the same value/constant instruction
+fn op_same(oi1: i64, oi2: i64) -> i64 {
+  let k1 = ir::op_get(oi1, ir::OP_KIND)
+  let k2 = ir::op_get(oi2, ir::OP_KIND)
+  if k1 != k2 {
+    return 0
+  }
+  if k1 == K_REF {
+    if ir::op_get(oi1, ir::OP_VAL) == ir::op_get(oi2, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  if k1 == K_NUM {
+    if ir::op_get(oi1, ir::OP_CST) == 1 && ir::op_get(oi2, ir::OP_CST) == 1 {
+      if ir::op_get(oi1, ir::OP_VAL) == ir::op_get(oi2, ir::OP_VAL) {
+        return 1
+      }
+      return 0
+    }
+    let o1 = ir::op_get(oi1, ir::OP_OFF)
+    let n1 = ir::op_get(oi1, ir::OP_LEN)
+    let o2 = ir::op_get(oi2, ir::OP_OFF)
+    let n2 = ir::op_get(oi2, ir::OP_LEN)
+    return same_text(o1, n1, o2, n2)
+  }
+  return 0
+}
+
+# same_angle(a, b): the same operand, or two FTrunc of the same operand
+fn same_angle(oi1: i64, oi2: i64) -> i64 {
+  if op_same(oi1, oi2) == 1 {
+    return 1
+  }
+  if op_def_is(oi1, O_FTRUNC) == 1 && op_def_is(oi2, O_FTRUNC) == 1 {
+    let id1 = ir::op_get(oi1, ir::OP_VAL)
+    let id2 = ir::op_get(oi2, ir::OP_VAL)
+    let i1 = map_get(id1)
+    let i2 = map_get(id2)
+    if i1 >= 0 && i2 >= 0 && ir::inst_get(i1, ir::IN_OP) == O_FTRUNC
+        && ir::inst_get(i2, ir::IN_OP) == O_FTRUNC {
+      let a1 = ir::inst_get(i1, ir::IN_OP_BEGIN)
+      let a2 = ir::inst_get(i2, ir::IN_OP_BEGIN)
+      if ir::inst_get(i1, ir::IN_NOPS) >= 1 && ir::inst_get(i2, ir::IN_NOPS) >= 1 {
+        if op_same(a1, a2) == 1 {
+          return 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+# ---- instruction creation
+
+fn mk(fi: i64, bi: i64, pos: i64, opty: i64) -> i64 {
+  let op = opty & 255
+  let ty = opty / 256
+  let ii = ir::insert_inst(fi, bi, pos, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  return ii
+}
+
+fn set_callee(ii: i64, off: i64, len: i64) -> i64 {
+  ir::inst_set(ii, ir::IN_CALLEE_OFF, off)
+  ir::inst_set(ii, ir::IN_CALLEE_LEN, len)
+  return 0
+}
+
+# copy of the old call's operand 0 into a new instruction
+fn add_x_from(ii: i64, old_ii: i64) -> i64 {
+  let oi = ir::inst_get(old_ii, ir::IN_OP_BEGIN)
+  add_copy_op(ii, oi)
+  return 0
+}
+
+fn add_ref_id(ii: i64, id: i64) -> i64 {
+  ir::op_add_ref(ii, id)
+  return 0
+}
+
+# the call becomes op (Copy or Bitcast) with operand id; the callee is cleared
+fn call_becomes(ii: i64, id: i64) -> i64 {
+  ir::inst_set(ii, ir::IN_OP, O_COPY)
+  ir::inst_set(ii, ir::IN_CALLEE_OFF, 0)
+  ir::inst_set(ii, ir::IN_CALLEE_LEN, 0)
+  ir::inst_set(ii, ir::IN_NOPS, 1)
+  let oi = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  set_ref_inplace(oi, id)
+  return 0
+}
+
+fn call_becomes_bitcast(ii: i64, id: i64) -> i64 {
+  ir::inst_set(ii, ir::IN_OP, O_BITCAST)
+  ir::inst_set(ii, ir::IN_CALLEE_OFF, 0)
+  ir::inst_set(ii, ir::IN_CALLEE_LEN, 0)
+  ir::inst_set(ii, ir::IN_NOPS, 1)
+  let oi = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  set_ref_inplace(oi, id)
+  return 0
+}
+
+fn rp_add(old: i64, nw: i64) -> i64 {
+  let n = g[G_RP]
+  if 2 * n + 1 >= 65536 {
+    ir::fail(4)
+  }
+  rp[(2 * n) & 65535] = old
+  rp[(2 * n + 1) & 65535] = nw
+  g[G_RP] = n + 1
+  return 0
+}
+
+# the final replacement of a value id through the recorded pairs
+fn rp_resolve(id: i64) -> i64 {
+  var v = id
+  var steps = 0
+  var moved = 1
+  while moved == 1 && steps < 32 {
+    moved = 0
+    var k = 0
+    let n = g[G_RP]
+    while k < n {
+      if rp[(2 * k) & 65535] == v && rp[(2 * k + 1) & 65535] != v {
+        v = rp[(2 * k + 1) & 65535]
+        moved = 1
+      }
+      k = k + 1
+    }
+    steps = steps + 1
+  }
+  return v
+}
+
+fn rp_apply(fi: i64) -> i64 {
+  let n = g[G_RP]
+  var k = 0
+  while k < n {
+    let old = rp[(2 * k) & 65535]
+    let nw = rp_resolve(rp[(2 * k + 1) & 65535])
+    if old != nw {
+      ir::replace_uses(fi, old, nw)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- combine_sincos_f64 on block bi
+
+fn quiet_inst(ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_STORE {
+    let m = ir::inst_get(ii, ir::IN_MEM_TY)
+    if m == TY_F64 || m == TY_F32 {
+      return 1
+    }
+    return 0
+  }
+  if side_effects(op) == 0 {
+    return 1
+  }
+  return pure_call(ii)
+}
+
+# find a transformable (sin, cos) pair in block bi; perform it and return 1
+fn try_f64_pair(fi: i64, bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var si = 0
+  while si < n {
+    let ii = ir::blk_inst(bi, si)
+    if ir::inst_get(ii, ir::IN_OP) == O_CALL && ir::inst_get(ii, ir::IN_TY) == TY_F64
+        && ir::inst_get(ii, ir::IN_NOPS) == 1
+        && same_lit(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN),
+                    "SIN.off", "SIN.len") == 1
+        && callee_rt(ii) == 1 {
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let x_oi = ob
+      # find the last cos call with the same operand in block
+      var ci = 0 - 1
+      var kj = 0
+      while kj < n {
+        let kk = ir::blk_inst(bi, kj)
+        if ir::inst_get(kk, ir::IN_OP) == O_CALL && ir::inst_get(kk, ir::IN_TY) == TY_F64
+            && ir::inst_get(kk, ir::IN_NOPS) == 1
+            && same_lit(ir::inst_get(kk, ir::IN_CALLEE_OFF), ir::inst_get(kk, ir::IN_CALLEE_LEN),
+                        "COS.off", "COS.len") == 1
+            && callee_rt(kk) == 1 {
+          let kob = ir::inst_get(kk, ir::IN_OP_BEGIN)
+          if op_same(x_oi, kob) == 1 {
+            ci = kj
+          }
+        }
+        kj = kj + 1
+      }
+      if ci >= 0 {
+        let cii = ir::blk_inst(bi, ci)
+        # skip constant arguments and blocks on a cycle when the argument is in another block
+        var skip = 0
+        if op_is_fconst(x_oi) == 1 {
+          skip = 1
+        } else if op_def_is(x_oi, O_COPY) == 0 {
+          let xk = ir::op_get(x_oi, ir::OP_KIND)
+          if xk == K_REF {
+            let xi = map_get(ir::op_get(x_oi, ir::OP_VAL))
+            if xi >= 0 && ir::inst_get(xi, ir::IN_BLK) != bi {
+              if on_cycle(fi, bi) == 1 {
+                skip = 1
+              }
+            }
+          }
+        }
+        if skip == 0 {
+          var lo = si
+          var hi = ci
+          if ci < si {
+            lo = ci
+            hi = si
+          }
+          var clear = 1
+          var q = lo + 1
+          while q < hi && clear == 1 {
+            if quiet_inst(ir::blk_inst(bi, q)) == 0 {
+              clear = 0
+            }
+            q = q + 1
+          }
+          if clear == 1 {
+            let s_id = ir::inst_get(ii, ir::IN_ID)
+            let c_id = ir::inst_get(cii, ir::IN_ID)
+            let entry = ir::fn_block(fi, 0)
+            # slot = Alloca #8 at entry index 0
+            let slot = mk(fi, entry, 0, O_ALLOCA + TY_I64 * 256)
+            ir::inst_set(slot, ir::IN_IMM, 8)
+            ir::inst_set(slot, ir::IN_HAS_IMM, 1)
+            let slot_id = ir::inst_get(slot, ir::IN_ID)
+            refresh_block(entry)
+            if bi == entry {
+              refresh_block(bi)
+            }
+            let s_now = find_id(s_id)
+            var rpos = lo
+            if bi == entry {
+              rpos = lo + 1
+            }
+            let r = mk(fi, bi, rpos, O_CALL + TY_F64 * 256)
+            set_callee(r, nm_sc2(), nm_sc2_len())
+            add_x_from(r, s_now)
+            add_ref_id(r, slot_id)
+            let r_id = ir::inst_get(r, ir::IN_ID)
+            refresh_block(bi)
+            # cv = Load.f64 slot before c
+            let c_pos = find_pos(bi, c_id)
+            if c_pos < 0 {
+              ir::fail(3)
+            }
+            let cv = mk(fi, bi, c_pos, O_LOAD + TY_F64 * 256)
+            ir::inst_set(cv, ir::IN_MEM_TY, TY_F64)
+            ir::inst_set(cv, ir::IN_MEM_SIGNED, 0)
+            ir::inst_set(cv, ir::IN_TBAA, 0)
+            add_ref_id(cv, slot_id)
+            let cv_id = ir::inst_get(cv, ir::IN_ID)
+            refresh_block(bi)
+            let s_ii = find_id(s_id)
+            let c_ii = find_id(c_id)
+            call_becomes(s_ii, r_id)
+            call_becomes(c_ii, cv_id)
+            rp_add(s_id, r_id)
+            rp_add(c_id, cv_id)
+            return 1
+          }
+        }
+      }
+    }
+    si = si + 1
+  }
+  return 0
+}
+
+fn do_f64_block(fi: i64, bi: i64) -> i64 {
+  while try_f64_pair(fi, bi) == 1 {
+  }
+  return 0
+}
+
+# ---- combine_sincos_f32 on block bi
+
+fn try_f32_pair(fi: i64, bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var si = 0
+  while si < n {
+    let ii = ir::blk_inst(bi, si)
+    if ir::inst_get(ii, ir::IN_OP) == O_CALL && ir::inst_get(ii, ir::IN_NOPS) == 1
+        && same_lit(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN),
+                    "SINF.off", "SINF.len") == 1
+        && callee_rt(ii) == 1 {
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let x_oi = ob
+      var ci = 0 - 1
+      var kj = 0
+      while kj < n {
+        let kk = ir::blk_inst(bi, kj)
+        if ir::inst_get(kk, ir::IN_OP) == O_CALL && ir::inst_get(kk, ir::IN_NOPS) == 1
+            && same_lit(ir::inst_get(kk, ir::IN_CALLEE_OFF), ir::inst_get(kk, ir::IN_CALLEE_LEN),
+                        "COSF.off", "COSF.len") == 1
+            && callee_rt(kk) == 1 {
+          let kob = ir::inst_get(kk, ir::IN_OP_BEGIN)
+          if same_angle(x_oi, kob) == 1 {
+            ci = kj
+          }
+        }
+        kj = kj + 1
+      }
+      if ci >= 0 {
+        let cii = ir::blk_inst(bi, ci)
+        let s_id = ir::inst_get(ii, ir::IN_ID)
+        let c_id = ir::inst_get(cii, ir::IN_ID)
+        var lo = si
+        var x_ii = ii
+        if ci < si {
+          lo = ci
+          x_ii = cii
+        }
+        let r = mk(fi, bi, lo, O_CALL + TY_I64 * 256)
+        set_callee(r, nm_scf2(), nm_scf2_len())
+        add_x_from(r, x_ii)
+        let r_id = ir::inst_get(r, ir::IN_ID)
+        refresh_block(bi)
+        # the hidden Const 32 in the entry block consumes an id
+        let k32_id = ir::new_id(fi)
+        # sinf: trunc before s, then s becomes Bitcast
+        let s_pos = find_pos(bi, s_id)
+        if s_pos < 0 {
+          ir::fail(3)
+        }
+        let ts = mk(fi, bi, s_pos, O_TRUNC + TY_I32 * 256)
+        add_ref_id(ts, r_id)
+        let ts_id = ir::inst_get(ts, ir::IN_ID)
+        refresh_block(bi)
+        let s_ii = find_id(s_id)
+        call_becomes_bitcast(s_ii, ts_id)
+        # cosf: shr then trunc before c, then c becomes Bitcast
+        let c_pos = find_pos(bi, c_id)
+        if c_pos < 0 {
+          ir::fail(3)
+        }
+        let sh = mk(fi, bi, c_pos, O_SHR + TY_I64 * 256)
+        add_ref_id(sh, r_id)
+        add_num_text(sh, nm_32off(), nm_32len())
+        let sh_id = ir::inst_get(sh, ir::IN_ID)
+        refresh_block(bi)
+        let c2_pos = find_pos(bi, c_id)
+        let tc = mk(fi, bi, c2_pos, O_TRUNC + TY_I32 * 256)
+        add_ref_id(tc, sh_id)
+        let tc_id = ir::inst_get(tc, ir::IN_ID)
+        refresh_block(bi)
+        let c_ii = find_id(c_id)
+        call_becomes_bitcast(c_ii, tc_id)
+        return 1
+      }
+    }
+    si = si + 1
+  }
+  return 0
+}
+
+# the operand of the call at instruction ii (its single operand)
+fn call_x(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn dedupe_f32_calls(fi: i64, bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  # seen call ids in a small stack at G_SP (reuse cstk)
+  g[G_SP] = 0
+  var k = 0
+  while k < n {
+    let ii = ir::blk_inst(bi, k)
+    if ir::inst_get(ii, ir::IN_OP) == O_CALL
+        && same_lit(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN),
+                    "SCF2.off", "SCF2.len") == 1 {
+      let x = call_x(ii)
+      var first = 0 - 1
+      var s = 0
+      let ns = g[G_SP]
+      while s < ns {
+        if s < 0 || s >= 32768 {
+          ir::fail(4)
+        }
+        let pid = cstk[(s) & 32767]
+        let pii = find_id(pid)
+        let px = call_x(pii)
+        if same_angle(px, x) == 1 {
+          first = pid
+        }
+        s = s + 1
+      }
+      if first < 0 {
+        let sp = g[G_SP]
+        if sp < 0 || sp >= 32768 {
+          ir::fail(4)
+        }
+        cstk[(sp) & 32767] = ir::inst_get(ii, ir::IN_ID)
+        g[G_SP] = sp + 1
+      } else {
+        let iid = ir::inst_get(ii, ir::IN_ID)
+        call_becomes(ii, first)
+        rp_add(iid, first)
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn combine_block(fi: i64, bi: i64, has_f64: i64, has_f32: i64) -> i64 {
+  if has_f64 == 1 {
+    do_f64_block(fi, bi)
+  }
+  if has_f32 == 1 {
+    while try_f32_pair(fi, bi) == 1 {
+    }
+    refresh_block(bi)
+    dedupe_f32_calls(fi, bi)
+  }
+  return 0
+}
+
+fn combine_fn(fi: i64) -> i64 {
+  let sc2 = find_fn_named("SC2.off", "SC2.len")
+  let scf2 = find_fn_named("SCF2.off", "SCF2.len")
+  if sc2 < 0 && scf2 < 0 {
+    return 0
+  }
+  g[G_GEN] = g[G_GEN] + 1
+  if g[G_GEN] <= 0 {
+    var i = 0
+    while i < NVAL {
+      vstamp[i] = 0
+      i = i + 1
+    }
+    g[G_GEN] = 1
+  }
+  g[G_RP] = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    refresh_block(ir::fn_block(fi, b))
+    b = b + 1
+  }
+  let has_f64 = 1
+  let has_f32 = 1
+  if sc2 < 0 {
+    combine_only_f32(fi, nb)
+  } else if scf2 < 0 {
+    b = 0
+    while b < nb {
+      combine_block(fi, ir::fn_block(fi, b), 1, 0)
+      b = b + 1
+    }
+  } else {
+    b = 0
+    while b < nb {
+      combine_block(fi, ir::fn_block(fi, b), has_f64, has_f32)
+      b = b + 1
+    }
+  }
+  rp_apply(fi)
+  return 0
+}
+
+fn combine_only_f32(fi: i64, nb: i64) -> i64 {
+  var b = 0
+  while b < nb {
+    combine_block(fi, ir::fn_block(fi, b), 0, 1)
+    b = b + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  g[G_GEN] = 0
+  g[G_RP] = 0
+  g[G_CYC] = 0
+  # append the literal names the new instructions refer to
+  let a = emit_lit("SC2.off", "SC2.len")
+  g[9] = a
+  g[10] = ir::text_len(a)
+  let c = emit_lit("SCF2.off", "SCF2.len")
+  g[11] = c
+  g[12] = ir::text_len(c)
+  let d = emit_lit("L_32.off", "L_32.len")
+  g[13] = d
+  g[14] = ir::text_len(d)
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    combine_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

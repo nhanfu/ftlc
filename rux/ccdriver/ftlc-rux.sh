@@ -35,6 +35,85 @@ TMPDIR=${TMPDIR:-/tmp}
 BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
 
 mkdir -p "$BUILD" "$TMPDIR" || exit 2
+
+is_stale() {
+  local bin
+  bin=$1
+  shift
+  [ -x "$bin" ] || return 0
+  [ -n "$(find "$@" -name '*.rux' -newer "$bin" -print -quit 2>/dev/null)" ]
+}
+
+build_prog() {
+  local name src bin tmp
+  name=$1
+  src=$2
+  shift 2
+  bin="$BUILD/$name"
+  if is_stale "$bin" "$src" "$@"; then
+    tmp="$bin.tmp.$$"
+    if ! "$RUXC" --lib="$ROOT/rux" "$src" "$tmp"; then
+      rm -f "$tmp"
+      echo "ftlc-rux.sh: failed to build $name" >&2
+      exit 2
+    fi
+    mv "$tmp" "$bin" || exit 2
+  fi
+}
+
+pass_src() {
+  case $1 in
+    ccfn-*) echo "$ROOT/rux/$1/${1#ccfn-}.rux" ;;
+    ccir-*) echo "$ROOT/rux/$1/$1.rux" ;;
+    *) return 1 ;;
+  esac
+}
+
+with_prog() {
+  local action name pass src
+  action=$1
+  name=$2
+  case $name in
+    pp) "$action" pp "$ROOT/rux/pp/pp.rux" "$ROOT/rux/pp" ;;
+    pf) "$action" pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux" ;;
+    lower) "$action" lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib" ;;
+    ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
+    meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
+    va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
+    p_*)
+      pass=${name#p_}
+      src=$(pass_src "$pass") || exit 2
+      "$action" "$name" "$src" "$(dirname "$src")" "$ROOT/rux/irlib"
+      ;;
+    *)
+      echo "ftlc-rux.sh: unknown program $name" >&2
+      exit 2
+      ;;
+  esac
+}
+
+check_prog_stale() {
+  local name bin
+  name=$1
+  shift
+  bin="$BUILD/$name"
+  is_stale "$bin" "$@"
+}
+
+build_named() {
+  with_prog build_prog "$1"
+}
+
+is_stale_named() {
+  with_prog check_prog_stale "$1"
+}
+
+if [ "${FTLC_RUX_BUILD_WORKER:-0}" = 1 ]; then
+  [ $# -eq 1 ] || exit 2
+  build_named "$1"
+  exit 0
+fi
+
 WORK=$(mktemp -d "$TMPDIR/ftlc-rux.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 : > "$WORK/inputs"
@@ -42,6 +121,31 @@ trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 : > "$WORK/libs"
 : > "$WORK/libdirs"
 : > "$WORK/objects"
+
+JOBS=${FTLC_RUX_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
+case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+
+build_parallel() {
+  local name list rc
+  [ $# -gt 0 ] || return 0
+  list="$WORK/build.list"
+  : > "$list" || exit 2
+  for name in "$@"; do
+    if is_stale_named "$name"; then
+      printf '%s\n' "$name" >> "$list" || exit 2
+    fi
+  done
+  if [ ! -s "$list" ]; then
+    return 0
+  fi
+  FTLC_RUX_BUILD_WORKER=1 FTLC_RUX_BUILD="$BUILD" RUL_LANG="$RUL_LANG" \
+    xargs -P "$JOBS" -n 1 sh "$ROOT/rux/ccdriver/ftlc-rux.sh" < "$list"
+  rc=$?
+  if [ "$rc" -ne 0 ]; then
+    exit 2
+  fi
+  return 0
+}
 
 MODE=link
 OUT=
@@ -119,54 +223,36 @@ if [ -n "$OUT" ] && [ "$NINPUTS" -gt 1 ] && [ "$MODE" != "link" ]; then
   exit 2
 fi
 
-is_stale() {
-  local bin
-  bin=$1
-  shift
-  [ -x "$bin" ] || return 0
-  [ -n "$(find "$@" -name '*.rux' -newer "$bin" -print -quit 2>/dev/null)" ]
-}
-
-build_prog() {
-  local name src bin tmp
-  name=$1
-  src=$2
-  shift 2
-  bin="$BUILD/$name"
-  if is_stale "$bin" "$@"; then
-    tmp="$bin.tmp.$$"
-    if ! "$RUXC" --lib="$ROOT/rux" "$src" "$tmp"; then
-      rm -f "$tmp"
-      exit 2
-    fi
-    mv "$tmp" "$bin" || exit 2
+ensure_pp() {
+  if [ -z "${PROGRAMS_PP:-}" ]; then
+    build_parallel pp
+    PROGRAMS_PP=1
   fi
 }
 
-ensure_pp() {
-  build_prog pp "$ROOT/rux/pp/pp.rux" "$ROOT/rux/pp"
-}
-
 ensure_compiler() {
-  ensure_pp
-  build_prog pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux"
-  build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib"
-  build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux"
-  build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast"
-  build_prog va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux"
-}
-
-pass_src() {
-  case $1 in
-    ccfn-*) echo "$ROOT/rux/$1/${1#ccfn-}.rux" ;;
-    ccir-*) echo "$ROOT/rux/$1/$1.rux" ;;
-    *) return 1 ;;
-  esac
+  local passes extra p
+  if [ -n "${PROGRAMS_COMPILER:-}" ]; then
+    return 0
+  fi
+  extra=
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    passes=$(opt_passes)
+    for p in $passes; do
+      case " $extra " in
+        *" p_$p "*) ;;
+        *) extra="$extra p_$p" ;;
+      esac
+    done
+  fi
+  build_parallel pp pf lower ccemit meta va $extra
+  PROGRAMS_COMPILER=1
 }
 
 build_pass() {
   local name src
   name=$1
+  [ -x "$BUILD/p_$name" ] && return 0
   src=$(pass_src "$name") || exit 2
   build_prog "p_$name" "$src" "$(dirname "$src")" "$ROOT/rux/irlib"
 }
@@ -199,6 +285,7 @@ opt_passes() {
   cat <<'EOF_PASSES'
 ccir-constants
 ccir-mem2reg
+ccfn-merge_narrow_stores
 ccfn-lower_bit_builtins
 ccfn-lower_mem_builtins
 ccfn-simplify_cfg
@@ -210,9 +297,11 @@ ccfn-fold_ranged_checks
 ccir-tailrec
 ccfn-thread_constant_branches
 ccfn-widen_counted_extensions
+ccfn-propagate_loop_constants
 ccfn-propagate_equalities
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
+ccfn-combine_sincos
 ccfn-merge_loop_entries
 ccfn-retire_narrow_counters
 ccfn-phi_join_reloads
