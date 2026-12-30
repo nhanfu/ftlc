@@ -1,0 +1,1093 @@
+# rux/ccfn-thread_constant_branches/thread_constant_branches.rux: FTLC's pass thread_constant_branches(Function&)
+# (src/ir/branches.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads
+# the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   thread_constant_branches < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-thread_constant_branches/thread_constant_branches.rux OUT
+#
+# The pass: a block b (not the entry) that ends in a CondBr or a Switch, has at least two predecessors, and whose body
+# (the instructions but the phis and the terminator, at most 8, none with side effects, loads, allocas, calls, vectors)
+# is threaded into a predecessor p that ends in a Br: when the condition is a constant on the edge p -> b, p gets a copy
+# of b's body (its phis taking their incoming values from p) and branches straight to the target of the decided edge,
+# and the target gets p as a predecessor (with the phis' values from b, mapped). Repeated per block, at most 32 per
+# function.
+#
+# Not ported (exit 3, unsupported):
+#  - a value of b used outside b (FTLC then repairs it with an alloca and mem2reg): exit 3 when its type is i32, i64
+#    or f64; when it is not, FTLC skips the block, and so does this program;
+#  - a function whose blocks are not in reverse post order with no unreachable block (FTLC's compute_rpo reorders
+#    them and drops the unreachable ones);
+#  - a target equal to b or to p, and a constant operand the program cannot read (a float, a null, a missing one).
+# Two facts are read from the input and kept: the constants of the full format (IRREF_FULL=1, `value@%id`) are the
+# instructions of the blocks; the plain format drops them, so a plain input can differ where a block is counted.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or the pass cannot be
+# ported (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays: value id -> instruction (vmap), the threaded block's value map (mkind: 0 none, 1 a phi of b,
+# 2 a clone; mval: the phi's incoming operand record, or the clone's value id), the DFS of the RPO check, and the scalars
+arena vmap: i64 slot 0 len 262144
+arena mkind: i64 slot 1 len 262144
+arena mval: i64 slot 2 len 262144
+arena dst: i64 slot 3 len 32768
+arena dstk: i64 slot 4 len 32768
+arena dsi: i64 slot 5 len 32768
+arena dpo: i64 slot 6 len 32768
+arena ctx: i64 slot 7 len 16
+
+const NVAL = 262144
+const NBLK = 32768
+const MAX_THREADS = 32
+const MAX_BODY = 8
+const K_REF = 0
+const K_NUM = 1
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_V2F64 = 6
+const TY_VEC = 8
+const O_CONST = 0
+const O_FCONST = 1
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_NOT = 30
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_UGE = 40
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACH = 93
+const CX_BB = 0
+const CX_NB = 1
+const CX_FI = 2
+const CX_RV = 3
+const CX_P = 4
+const CX_T = 5
+const CX_THR = 6
+
+# ---- the arrays, with every index checked
+
+fn cx_get(k: i64) -> i64 {
+  if 0 <= k && k < 16 {
+    return ctx[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cx_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 16 {
+    ctx[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn vm_get(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return vmap[id]
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn vm_set(id: i64, v: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    vmap[id] = v
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+fn mk_get(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return mkind[id]
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn mk_set(id: i64, v: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    mkind[id] = v
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+fn mv_get(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return mval[id]
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn mv_set(id: i64, v: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    mval[id] = v
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+fn dst_get(k: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return dst[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn dst_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    dst[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn dstk_get(k: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return dstk[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn dstk_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    dstk[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn dsi_get(k: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return dsi[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn dsi_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    dsi[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn dpo_get(k: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return dpo[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn dpo_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    dpo[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# ---- helpers of FTLC's pass (src/ir/jumpthread.cpp, src/ir/util.h, src/ir/ir.h)
+
+# the instruction that defines value id (in this function; the value map is filled per function)
+fn vid_inst(id: i64) -> i64 {
+  let ii = vm_get(id)
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+# the type of an operand that is a value or a constant of the full format (its instruction's type), -1 otherwise
+fn op_ty(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF || (kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1) {
+    return ir::inst_get(vid_inst(ir::op_get(oi, ir::OP_VAL)), ir::IN_TY)
+  }
+  return 0 - 1
+}
+
+# defined_in(b, v): the operand is a value (or a constant of the full format) of block b
+fn dib(b: i64, oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF || (kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1) {
+    if ir::inst_get(vid_inst(ir::op_get(oi, ir::OP_VAL)), ir::IN_BLK) == b {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the number text of a plain constant (the sign and decimal digits)
+fn num_value(oi: i64) -> i64 {
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let len = ir::op_get(oi, ir::OP_LEN)
+  if len < 1 || len > 18 {
+    ir::fail(3)
+  }
+  var neg = 0
+  var j = 0
+  if ir::inb(off) == 45 {
+    neg = 1
+    j = 1
+    if len < 2 {
+      ir::fail(3)
+    }
+  }
+  var v = 0
+  while j < len {
+    let c = ir::inb(off + j)
+    if c < 48 || c > 57 {
+      ir::fail(3)
+    }
+    v = v * 10 + (c - 48)
+    j = j + 1
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+# the position of block q among the predecessors of block b (pred_index)
+fn pidx(b: i64, q: i64) -> i64 {
+  let lbl = ir::blk_get(q, ir::BK_ID)
+  let np = ir::blk_get(b, ir::BK_NPREDS)
+  let pb = ir::blk_get(b, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < np {
+    if ir::pred_get(pb + j) == lbl {
+      return j
+    }
+    j = j + 1
+  }
+  ir::fail(3)
+  return 0
+}
+
+# sign extension of the low 32 bits (the i32 value of x)
+fn sext32(x: i64) -> i64 {
+  let u = x & 4294967295
+  if u >= 2147483648 {
+    return u - 4294967296
+  }
+  return u
+}
+
+# unsigned a < b on 64-bit values
+fn ult(a: i64, b: i64) -> i64 {
+  if a < 0 && b >= 0 {
+    return 0
+  }
+  if a >= 0 && b < 0 {
+    return 1
+  }
+  if a < b {
+    return 1
+  }
+  return 0
+}
+
+# eval_compare (src/ir/util.h): the integer comparison op of x and y, at 64 bits when wide, else at 32 bits
+fn cmp_eval(op: i64, x: i64, y: i64, wide: i64) -> i64 {
+  var ux = x
+  var uy = y
+  var sx = x
+  var sy = y
+  if wide == 0 {
+    ux = x & 4294967295
+    uy = y & 4294967295
+    sx = sext32(x)
+    sy = sext32(y)
+  }
+  if op == O_EQ && ux == uy {
+    return 1
+  }
+  if op == O_NE && ux != uy {
+    return 1
+  }
+  if op == O_SLT && sx < sy {
+    return 1
+  }
+  if op == O_SLE && sx <= sy {
+    return 1
+  }
+  if op == O_SGT && sx > sy {
+    return 1
+  }
+  if op == O_SGE && sx >= sy {
+    return 1
+  }
+  if op == O_ULT && ult(ux, uy) == 1 {
+    return 1
+  }
+  if op == O_ULE && ult(uy, ux) == 0 {
+    return 1
+  }
+  if op == O_UGT && ult(uy, ux) == 1 {
+    return 1
+  }
+  if op == O_UGE && ult(ux, uy) == 0 {
+    return 1
+  }
+  return 0
+}
+
+# value_on_edge(b, q, v, depth, out, false) (src/ir/jumpthread.cpp): 1 when operand oi has a known value on the edge
+# q -> b, the value in CX_RV; 0 when it does not. oi is an operand record of the module.
+fn voe(b: i64, q: i64, oi: i64, depth: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 0 {
+    cx_set(CX_RV, num_value(oi))
+    return 1
+  }
+  if kind != K_REF && kind != K_NUM {
+    ir::fail(3)
+  }
+  let ii = vid_inst(ir::op_get(oi, ir::OP_VAL))
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_CONST {
+    cx_set(CX_RV, ir::inst_get(ii, ir::IN_IMM))
+    return 1
+  }
+  if op == O_FCONST {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_BLK) != b {
+    return 0
+  }
+  if depth > 6 {
+    return 0
+  }
+  let base = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  if op == O_PHI {
+    let k = pidx(b, q)
+    if k >= nops {
+      ir::fail(3)
+    }
+    let o = base + k
+    if dib(b, o) == 1 {
+      return 0
+    }
+    return voe(b, q, o, depth + 1)
+  }
+  if op == O_SELECT {
+    if voe(b, q, base, depth + 1) == 0 {
+      return 0
+    }
+    let c = cx_get(CX_RV)
+    var pick = base + 2
+    if c != 0 {
+      pick = base + 1
+    }
+    return voe(b, q, pick, depth + 1)
+  }
+  if op == O_ZEXT || op == O_SEXT || op == O_TRUNC || op == O_NOT {
+    if voe(b, q, base, depth + 1) == 0 {
+      return 0
+    }
+    let x = cx_get(CX_RV)
+    var r = sext32(x)
+    if op == O_ZEXT {
+      r = x & 4294967295
+    }
+    if op == O_NOT {
+      r = 0 - 1 - x
+    }
+    cx_set(CX_RV, r)
+    return 1
+  }
+  if op != O_AND && op != O_OR && op != O_XOR && (op < O_EQ || op > O_UGE) {
+    return 0
+  }
+  if nops != 2 {
+    return 0
+  }
+  var t0 = op_ty(base)
+  if t0 < 0 {
+    t0 = op_ty(base + 1)
+  }
+  if t0 < 0 {
+    ir::fail(3)
+  }
+  if t0 != TY_I32 && t0 != TY_I64 {
+    return 0
+  }
+  if voe(b, q, base, depth + 1) == 0 {
+    return 0
+  }
+  let x = cx_get(CX_RV)
+  if voe(b, q, base + 1, depth + 1) == 0 {
+    return 0
+  }
+  let y = cx_get(CX_RV)
+  if op == O_AND {
+    cx_set(CX_RV, x & y)
+    return 1
+  }
+  if op == O_OR {
+    cx_set(CX_RV, x | y)
+    return 1
+  }
+  if op == O_XOR {
+    cx_set(CX_RV, x ^ y)
+    return 1
+  }
+  var wide = 0
+  if t0 == TY_I64 {
+    wide = 1
+  }
+  cx_set(CX_RV, cmp_eval(op, x, y, wide))
+  return 1
+}
+
+# ---- the blocks and the successors (the labels are the block numbers: BK_ID is the index in the function)
+
+# the terminator of block bi (its last instruction), -1 when the block is empty
+fn term_of(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n < 1 {
+    return 0 - 1
+  }
+  return ir::blk_inst(bi, n - 1)
+}
+
+# 1 when case j of switch ii targets a block that is new in the successor list (not the default, not an earlier case)
+fn sw_new(ii: i64, j: i64) -> i64 {
+  let cb = ir::inst_get(ii, ir::IN_SW_BEGIN)
+  let t = ir::case_get(cb + j, ir::CS_SUCC)
+  if t == ir::inst_get(ii, ir::IN_SW_DEFAULT) {
+    return 0
+  }
+  var q = 0
+  while q < j {
+    if ir::case_get(cb + q, ir::CS_SUCC) == t {
+      return 0
+    }
+    q = q + 1
+  }
+  return 1
+}
+
+# the number of successors of the terminator ii (0 when there is none)
+fn nsucc(ii: i64) -> i64 {
+  if ii < 0 {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_BR {
+    return 1
+  }
+  if op == O_CONDBR {
+    return 2
+  }
+  if op == O_SWITCH {
+    let nc = ir::inst_get(ii, ir::IN_NCASE)
+    var n = 1
+    var j = 0
+    while j < nc {
+      n = n + sw_new(ii, j)
+      j = j + 1
+    }
+    return n
+  }
+  return 0
+}
+
+# successor s of the terminator ii, as a block label (the default is successor 0 of a switch)
+fn succ_at(ii: i64, s: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_BR {
+    return ir::inst_get(ii, ir::IN_TARGET0)
+  }
+  if op == O_CONDBR {
+    if s == 0 {
+      return ir::inst_get(ii, ir::IN_TARGET0)
+    }
+    return ir::inst_get(ii, ir::IN_TARGET1)
+  }
+  if s == 0 {
+    return ir::inst_get(ii, ir::IN_SW_DEFAULT)
+  }
+  let cb = ir::inst_get(ii, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(ii, ir::IN_NCASE)
+  var c = 0
+  var j = 0
+  while j < nc {
+    if sw_new(ii, j) == 1 {
+      c = c + 1
+      if c == s {
+        return ir::case_get(cb + j, ir::CS_SUCC)
+      }
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+# the target of a switch for the case value c (switch_succ): the first case that holds c, else the default
+fn switch_target(t: i64, c: i64) -> i64 {
+  let t0 = op_ty(ir::inst_get(t, ir::IN_OP_BEGIN))
+  if t0 < 0 {
+    ir::fail(3)
+  }
+  var u = c & 4294967295
+  if t0 == TY_I64 {
+    if c < 0 {
+      ir::fail(3)
+    }
+    u = c
+  }
+  let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(t, ir::IN_NCASE)
+  var j = 0
+  while j < nc {
+    let lo = ir::case_get(cb + j, ir::CS_LO)
+    let hi = ir::case_get(cb + j, ir::CS_HI)
+    if lo < 0 || hi < 0 {
+      ir::fail(3)
+    }
+    if lo <= u && u <= hi {
+      return ir::case_get(cb + j, ir::CS_SUCC)
+    }
+    j = j + 1
+  }
+  return ir::inst_get(t, ir::IN_SW_DEFAULT)
+}
+
+# the RPO check (compute_rpo, src/ir/cfg.cpp): the labels are the indices, and the reverse post order from the entry is
+# the identity with every block reached. Any other input exits 3 (FTLC would reorder or drop blocks).
+fn check_cfg(bb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    if ir::blk_get(bb + k, ir::BK_ID) != k {
+      ir::fail(3)
+    }
+    dst_set(k, 0)
+    k = k + 1
+  }
+  dst_set(0, 1)
+  dstk_set(0, 0)
+  dsi_set(0, 0)
+  var sp = 0
+  var np = 0
+  while sp >= 0 {
+    let u = dstk_get(sp)
+    let ii = term_of(bb + u)
+    let s = dsi_get(sp)
+    if ii >= 0 && s < nsucc(ii) {
+      dsi_set(sp, s + 1)
+      let v = succ_at(ii, s)
+      if v < 0 || v >= nb {
+        ir::fail(3)
+      }
+      if dst_get(v) == 0 {
+        dst_set(v, 1)
+        sp = sp + 1
+        dstk_set(sp, v)
+        dsi_set(sp, 0)
+      }
+    } else {
+      dpo_set(np, u)
+      np = np + 1
+      sp = sp - 1
+    }
+  }
+  if np != nb {
+    ir::fail(3)
+  }
+  k = 0
+  while k < nb {
+    if dpo_get(k) != nb - 1 - k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- the candidate block
+
+# 1 when the body of b (its instructions but the phis and the terminator t) is small and has nothing that must stay
+fn side_eff(op: i64) -> i64 {
+  if op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM {
+    return 1
+  }
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACH {
+    return 1
+  }
+  return 0
+}
+
+fn body_ok(b: i64, t: i64) -> i64 {
+  let n = ir::blk_get(b, ir::BK_NINSTS)
+  var body = 0
+  var ok = 1
+  var j = 0
+  while j < n {
+    let ii = ir::blk_inst(b, j)
+    let op = ir::inst_get(ii, ir::IN_OP)
+    let ty = ir::inst_get(ii, ir::IN_TY)
+    if ii != t && op != O_PHI {
+      body = body + 1
+      if side_eff(op) == 1 || op == O_LOAD || op == O_ALLOCA || op == O_CALL || ty >= TY_VEC || ty == TY_V2F64 {
+        ok = 0
+      }
+    }
+    j = j + 1
+  }
+  if ok == 0 || body > MAX_BODY {
+    return 0
+  }
+  return 1
+}
+
+# 1 when every predecessor of b comes before b (its label is below bk)
+fn preds_back(b: i64, bk: i64) -> i64 {
+  let np = ir::blk_get(b, ir::BK_NPREDS)
+  let pb = ir::blk_get(b, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < np {
+    if ir::pred_get(pb + j) >= bk {
+      return 0
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+# the first predecessor q of b (a Br) on whose edge the condition of t is a known value: sets CX_P and CX_T (the
+# target label of the decided edge). Returns 0 when there is none.
+fn find_pred(b: i64, t: i64) -> i64 {
+  let np = ir::blk_get(b, ir::BK_NPREDS)
+  let pb = ir::blk_get(b, ir::BK_PRED_BEGIN)
+  let bb = cx_get(CX_BB)
+  let cond = ir::inst_get(t, ir::IN_OP_BEGIN)
+  var j = 0
+  while j < np {
+    let q = bb + ir::pred_get(pb + j)
+    let qt = term_of(q)
+    if q != b && qt >= 0 && ir::inst_get(qt, ir::IN_OP) == O_BR {
+      if voe(b, q, cond, 0) == 1 {
+        let c = cx_get(CX_RV)
+        var lbl = ir::inst_get(t, ir::IN_TARGET0)
+        if ir::inst_get(t, ir::IN_OP) == O_SWITCH {
+          lbl = switch_target(t, c)
+        } else if c == 0 {
+          lbl = ir::inst_get(t, ir::IN_TARGET1)
+        }
+        cx_set(CX_P, q)
+        cx_set(CX_T, lbl)
+        return 1
+      }
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# is there a use of value id (of an instruction of block b, index bk) outside b? The uses of FTLC's use lists are the
+# operands that name the value (a value or a constant of the full format); a use from an earlier block (by index) that
+# is not a phi does not count, and a phi's operand from b does not count.
+fn use_outside(b: i64, bk: i64, id: i64) -> i64 {
+  let bb = cx_get(CX_BB)
+  let nb = cx_get(CX_NB)
+  let bl = ir::blk_get(b, ir::BK_ID)
+  var xk = 0
+  while xk < nb {
+    let x = bb + xk
+    let nx = ir::blk_get(x, ir::BK_NINSTS)
+    var pos = 0
+    while pos < nx {
+      let ii = ir::blk_inst(x, pos)
+      let op = ir::inst_get(ii, ir::IN_OP)
+      if x != b && (xk > bk || op == O_PHI) && ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let no = ir::inst_get(ii, ir::IN_NOPS)
+        var m = 0
+        while m < no {
+          let oi = ob + m
+          let kind = ir::op_get(oi, ir::OP_KIND)
+          let named = kind == K_REF || (kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1)
+          if named && ir::op_get(oi, ir::OP_VAL) == id {
+            var counted = 1
+            if op == O_PHI {
+              if m >= ir::blk_get(x, ir::BK_NPREDS) {
+                ir::fail(3)
+              }
+              if ir::pred_get(ir::blk_get(x, ir::BK_PRED_BEGIN) + m) == bl {
+                counted = 0
+              }
+            }
+            if counted == 1 {
+              return 1
+            }
+          }
+          m = m + 1
+        }
+      }
+      pos = pos + 1
+    }
+    xk = xk + 1
+  }
+  return 0
+}
+
+# appends a copy of operand record src with OP_PRED pred; returns its record index
+fn copy_op(src: i64, pred: i64) -> i64 {
+  ir::add_operand(ir::op_get(src, ir::OP_KIND), ir::op_get(src, ir::OP_VAL), pred)
+  let d = ir::gl_get(ir::G_NOPS) - 1
+  ir::op_set(d, ir::OP_OFF, ir::op_get(src, ir::OP_OFF))
+  ir::op_set(d, ir::OP_LEN, ir::op_get(src, ir::OP_LEN))
+  ir::op_set(d, ir::OP_CST, ir::op_get(src, ir::OP_CST))
+  return d
+}
+
+# appends the operand src as it is seen from the clone: a phi of b gives its incoming operand (FTLC's map keeps that
+# operand as it is), a value or constant of b that is cloned names its clone, anything else is copied
+fn add_mapped(src: i64, pred: i64) -> i64 {
+  let kind = ir::op_get(src, ir::OP_KIND)
+  if kind == K_REF || (kind == K_NUM && ir::op_get(src, ir::OP_CST) == 1) {
+    let id = ir::op_get(src, ir::OP_VAL)
+    let mk = mk_get(id)
+    if mk == 1 {
+      copy_op(mv_get(id), pred)
+      return 0
+    }
+    if mk == 2 {
+      let d = copy_op(src, pred)
+      ir::op_set(d, ir::OP_VAL, mv_get(id))
+      return 0
+    }
+  }
+  copy_op(src, pred)
+  return 0
+}
+
+# copies the fields of instruction src to dst (the fields that are the block's own, the id and the operands are not)
+fn copy_inst(src: i64, dst: i64) -> i64 {
+  var f = 0
+  while f < 32 {
+    if f != ir::IN_ID && f != ir::IN_OP_BEGIN && f != ir::IN_NOPS && f != ir::IN_BLK && f != ir::IN_POS && f != ir::IN_DEAD {
+      ir::inst_set(dst, f, ir::inst_get(src, f))
+    }
+    f = f + 1
+  }
+  return 0
+}
+
+# copies operand record src to dst, every field
+fn copy_rec(src: i64, dst: i64) -> i64 {
+  var f = 0
+  while f < 7 {
+    ir::op_set(dst, f, ir::op_get(src, f))
+    f = f + 1
+  }
+  return 0
+}
+
+# threads block b (local index bk) into its predecessor p, the decided edge to tgt. Returns 0 when FTLC would skip the
+# block (a value of b used outside b with a type that cannot be repaired), 1 when it threads.
+fn thread_once(b: i64, bk: i64, p: i64, tgt: i64) -> i64 {
+  let t = term_of(b)
+  let fi = cx_get(CX_FI)
+  let n = ir::blk_get(b, ir::BK_NINSTS)
+  var outs = 0
+  var nonrep = 0
+  var j = 0
+  while j < n {
+    let ii = ir::blk_inst(b, j)
+    let ty = ir::inst_get(ii, ir::IN_TY)
+    if ii != t && ty >= 0 && use_outside(b, bk, ir::inst_get(ii, ir::IN_ID)) == 1 {
+      outs = outs + 1
+      if ty != TY_I32 && ty != TY_I64 && ty != TY_F64 {
+        nonrep = 1
+      }
+    }
+    j = j + 1
+  }
+  if outs > 0 {
+    if nonrep == 1 {
+      return 0
+    }
+    ir::fail(3)
+  }
+  let ip = pidx(b, p)
+  let plbl = ir::blk_get(p, ir::BK_ID)
+  # the phis of b map to their incoming operand from p
+  j = 0
+  while j < n {
+    let ii = ir::blk_inst(b, j)
+    if ir::inst_get(ii, ir::IN_OP) == O_PHI {
+      if ip >= ir::inst_get(ii, ir::IN_NOPS) {
+        ir::fail(3)
+      }
+      mk_set(ir::inst_get(ii, ir::IN_ID), 1)
+      mv_set(ir::inst_get(ii, ir::IN_ID), ir::inst_get(ii, ir::IN_OP_BEGIN) + ip)
+    }
+    j = j + 1
+  }
+  # the body of b, cloned at the end of p (before its branch)
+  j = 0
+  while j < n {
+    let ii = ir::blk_inst(b, j)
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if ii != t && op != O_PHI {
+      let pn = ir::blk_get(p, ir::BK_NINSTS)
+      let ci = ir::insert_inst(fi, p, pn - 1, op)
+      copy_inst(ii, ci)
+      let first = ir::gl_get(ir::G_NOPS)
+      let no = ir::inst_get(ii, ir::IN_NOPS)
+      var k = 0
+      while k < no {
+        add_mapped(ir::inst_get(ii, ir::IN_OP_BEGIN) + k, 0)
+        k = k + 1
+      }
+      ir::inst_set(ci, ir::IN_OP_BEGIN, first)
+      ir::inst_set(ci, ir::IN_NOPS, no)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let oid = ir::inst_get(ii, ir::IN_ID)
+        let nid = ir::inst_get(ci, ir::IN_ID)
+        vm_set(nid, ci)
+        mv_set(oid, nid)
+        mk_set(oid, 2)
+      }
+    }
+    j = j + 1
+  }
+  # the phis of the target take the value from p (mapped); the target gets p as a predecessor
+  let it = pidx(tgt, b)
+  let tn = ir::blk_get(tgt, ir::BK_NINSTS)
+  j = 0
+  while j < tn {
+    let ii = ir::blk_inst(tgt, j)
+    if ir::inst_get(ii, ir::IN_OP) == O_PHI {
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      if it >= nops {
+        ir::fail(3)
+      }
+      let old = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let first = ir::gl_get(ir::G_NOPS)
+      var k = 0
+      while k < nops {
+        copy_op(old + k, ir::op_get(old + k, ir::OP_PRED))
+        k = k + 1
+      }
+      add_mapped(old + it, plbl)
+      ir::inst_set(ii, ir::IN_OP_BEGIN, first)
+      ir::inst_set(ii, ir::IN_NOPS, nops + 1)
+    }
+    j = j + 1
+  }
+  let tb = ir::blk_get(tgt, ir::BK_PRED_BEGIN)
+  let tnp = ir::blk_get(tgt, ir::BK_NPREDS)
+  let tnb = ir::gl_get(ir::G_NPRED)
+  var k2 = 0
+  while k2 < tnp {
+    ir::pred_add(ir::pred_get(tb + k2))
+    k2 = k2 + 1
+  }
+  ir::pred_add(plbl)
+  ir::blk_set(tgt, ir::BK_PRED_BEGIN, tnb)
+  ir::blk_set(tgt, ir::BK_NPREDS, tnp + 1)
+  # b loses p as a predecessor, and the phis of b lose the operand from p
+  let bpb = ir::blk_get(b, ir::BK_PRED_BEGIN)
+  let bnp = ir::blk_get(b, ir::BK_NPREDS)
+  let bnb = ir::gl_get(ir::G_NPRED)
+  k2 = 0
+  while k2 < bnp {
+    if k2 != ip {
+      ir::pred_add(ir::pred_get(bpb + k2))
+    }
+    k2 = k2 + 1
+  }
+  ir::blk_set(b, ir::BK_PRED_BEGIN, bnb)
+  ir::blk_set(b, ir::BK_NPREDS, bnp - 1)
+  j = 0
+  while j < n {
+    let ii = ir::blk_inst(b, j)
+    if ir::inst_get(ii, ir::IN_OP) == O_PHI {
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      let base = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      var m = ip
+      while m + 1 < nops {
+        copy_rec(base + m + 1, base + m)
+        m = m + 1
+      }
+      ir::inst_set(ii, ir::IN_NOPS, nops - 1)
+    }
+    j = j + 1
+  }
+  # p branches to the target
+  ir::inst_set(term_of(p), ir::IN_TARGET0, ir::blk_get(tgt, ir::BK_ID))
+  # the map of b is cleared
+  j = 0
+  while j < n {
+    let ii = ir::blk_inst(b, j)
+    if ii != t && ir::inst_get(ii, ir::IN_TY) >= 0 {
+      mk_set(ir::inst_get(ii, ir::IN_ID), 0)
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+# one step on block bk: 1 when it threads (FTLC's thread loop body)
+fn try_block(bk: i64) -> i64 {
+  let bb = cx_get(CX_BB)
+  let b = bb + bk
+  let t = term_of(b)
+  if bk == 0 || t < 0 {
+    return 0
+  }
+  let op = ir::inst_get(t, ir::IN_OP)
+  if op != O_CONDBR && op != O_SWITCH {
+    return 0
+  }
+  if ir::blk_get(b, ir::BK_NPREDS) < 2 {
+    return 0
+  }
+  if op == O_CONDBR && ir::inst_get(t, ir::IN_TARGET0) == ir::inst_get(t, ir::IN_TARGET1) {
+    return 0
+  }
+  if op == O_SWITCH && nsucc(t) == 1 {
+    return 0
+  }
+  if body_ok(b, t) == 0 {
+    return 0
+  }
+  if preds_back(b, bk) == 0 {
+    return 0
+  }
+  if find_pred(b, t) == 0 {
+    return 0
+  }
+  let p = cx_get(CX_P)
+  let tgt = bb + cx_get(CX_T)
+  if tgt == b || tgt == p {
+    ir::fail(3)
+  }
+  return thread_once(b, bk, p, tgt)
+}
+
+# the pass on function fi
+fn pass_fn(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb < 1 {
+    return 0
+  }
+  if nb > NBLK {
+    ir::fail(4)
+  }
+  cx_set(CX_BB, bb)
+  cx_set(CX_NB, nb)
+  cx_set(CX_FI, fi)
+  cx_set(CX_THR, 0)
+  check_cfg(bb, nb)
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < n {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        vm_set(ir::inst_get(ii, ir::IN_ID), ii)
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  var bk = 0
+  while bk < nb && cx_get(CX_THR) < MAX_THREADS {
+    var again = 1
+    while again == 1 && cx_get(CX_THR) < MAX_THREADS {
+      again = 0
+      if try_block(bk) == 1 {
+        again = 1
+        cx_set(CX_THR, cx_get(CX_THR) + 1)
+      }
+    }
+    bk = bk + 1
+  }
+  # the value map is cleared (the clones are in the blocks now too)
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < n {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        vm_set(ir::inst_get(ii, ir::IN_ID), 0 - 1)
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var v = 0
+  while v < NVAL {
+    vmap[v] = 0 - 1
+    mkind[v] = 0
+    mval[v] = 0
+    v = v + 1
+  }
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    pass_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
