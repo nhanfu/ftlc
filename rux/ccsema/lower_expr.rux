@@ -25,6 +25,11 @@ const TY_F32 = 7
 const TY_F64 = 5
 const OP_FTRUNC = 71
 const OP_NE = 32
+const OP_SELECT = 73
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
 
 # the member offset, adding the offsets of anonymous (unnamed) aggregate members in the path
 fn flat_member_off(n: i64) -> i64 {
@@ -503,19 +508,85 @@ fn e_arg_at(args: i64, idx: i64) -> i64 {
   return -1
 }
 
+# the kind of a libc division call returning a small struct: div 1, ldiv 2, lldiv 3, imaxdiv 4, else 0
+fn div_kind(off: i64, n: i64) -> i64 {
+  if n == 3 && model::src_at(off) == 100 && model::src_at(off + 1) == 105 && model::src_at(off + 2) == 118 {
+    return 1
+  }
+  if n == 4 && model::src_at(off) == 108 && model::src_at(off + 1) == 100 && model::src_at(off + 2) == 105 && model::src_at(off + 3) == 118 {
+    return 2
+  }
+  if n == 5 && model::src_at(off) == 108 && model::src_at(off + 1) == 108 && model::src_at(off + 2) == 100 && model::src_at(off + 3) == 105 && model::src_at(off + 4) == 118 {
+    return 3
+  }
+  if n == 7 && model::src_at(off) == 105 && model::src_at(off + 1) == 109 && model::src_at(off + 2) == 97 && model::src_at(off + 3) == 120 && model::src_at(off + 4) == 100 && model::src_at(off + 5) == 105 && model::src_at(off + 6) == 118 {
+    return 4
+  }
+  return 0
+}
+
+# 1 when t is a pointer to a function
+fn is_funcptr_type(t: i64) -> i64 {
+  if model::ty_kind(t) != model::TK_PTR {
+    return 0
+  }
+  return i64(model::ty_kind(model::ty_base(t)) == model::TK_FUNC)
+}
+
+# the IR memory type of an integer value of size bytes
+fn mem_ty_size(sz: i64) -> i64 {
+  if sz == 1 {
+    return TY_I8
+  }
+  if sz == 2 {
+    return TY_I16
+  }
+  if sz == 4 {
+    return TY_I32
+  }
+  return TY_I64
+}
+
+# store the returned integer h into the struct temp slot retslot
+fn store_ret(tmp: i64, rty: i64, h: i64) -> i64 {
+  var tb = lower_types::uniform_tbaa(rty)
+  if tb < 0 {
+    tb = 0
+  }
+  let si = lower_ctx::emit(ir::O_STORE, -1)
+  ir::inst_mem(si, mem_ty_size(model::ty_size(rty)), 0, tb)
+  lower_ctx::add_h(si, lower_ctx::h_ref(tmp))
+  lower_ctx::add_h(si, h)
+  return h
+}
+
 # a call: each argument is evaluated and pushed in order, then the call takes them from the stack. A struct return
 # carries a hidden pointer to a temp slot as its first argument; a struct argument that is not already a call
-# temporary is copied into its own temp slot and its address is passed.
+# temporary is copied into its own temp slot and its address is passed. An external call returning an 8-byte struct
+# gets the result in rax (the libc div/ldiv/lldiv family is computed here, since ccemit has one result register).
 fn call_expr(n: i64) -> i64 {
+  let nn_off = model::nd_txt_off(n)
+  let nn_len = model::nd_txt_len(n)
+  let is_ext = 1 - lower_ctx::has_root(nn_off, nn_len)
   let base = lower_ctx::arg_top()
   let rty = model::nd_ty(n)
+  var divk = 0
+  if lower_types::is_struct(rty) == 1 && is_ext == 1 {
+    divk = div_kind(nn_off, nn_len)
+  }
+  var skip_sret = 0
   var retslot = -1
   if lower_types::is_struct(rty) == 1 {
     retslot = lower_ctx::amap_get(2 * n)
     if retslot < 0 {
       lower_ctx::refuse()
     }
-    lower_ctx::arg_push(lower_ctx::h_ref(retslot))
+    if is_ext == 1 && (divk > 0 || model::ty_size(rty) <= 8) {
+      skip_sret = 1
+    }
+    if skip_sret == 0 {
+      lower_ctx::arg_push(lower_ctx::h_ref(retslot))
+    }
   }
   let args = model::nd_first(n)
   if e_effects_need_order(args) == 1 && e_all_scalar(args) == 1 {
@@ -572,7 +643,27 @@ fn call_expr(n: i64) -> i64 {
       a = model::nd_next(a)
     }
   }
-  let r = lower_call::emit(model::nd_txt_off(n), model::nd_txt_len(n), base, rty)
+  if lower_types::is_struct(rty) == 1 && skip_sret == 1 {
+    if divk > 0 {
+      let a0 = model::nd_first(n)
+      let at = model::nd_ty(a0)
+      let hq = lower_ctx::arg_at(base)
+      let hr = lower_ctx::arg_at(base + 1)
+      lower_ctx::arg_pop_to(base)
+      let q = lower_arith::binary(model::NK_DIV, hq, hr, at)
+      let r = lower_arith::binary(model::NK_REM, hq, hr, at)
+      let dst = lower_ctx::h_ref(retslot)
+      let a0h = lower_init::offset_h(dst, model::ty_field_off(rty, 0))
+      lower_struct::store_member(a0h, rty, lower_struct::pack_fi(0, 0), q)
+      let a1h = lower_init::offset_h(dst, model::ty_field_off(rty, 1))
+      lower_struct::store_member(a1h, rty, lower_struct::pack_fi(1, 0), r)
+      return dst
+    }
+    let r = lower_call::emit(nn_off, nn_len, base, -77)
+    store_ret(retslot, rty, r)
+    return lower_ctx::h_ref(retslot)
+  }
+  let r = lower_call::emit(nn_off, nn_len, base, rty)
   if lower_types::is_struct(rty) == 1 {
     return lower_ctx::h_ref(retslot)
   }
