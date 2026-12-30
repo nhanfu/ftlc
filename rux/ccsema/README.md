@@ -121,8 +121,39 @@ self-test), 4 inputs rejected, 86 corpus files unsupported (status 3), 0 failed.
 
 - Rux limits: at most 4 parameters per function and 48 record fields; `&&` and `||` evaluate both sides. Records are 16
   words wide; every index is masked to its arena.
-- The lowering program uses 59 of the 64 arenas (ccast 28, irlib 20, the model 9, the adapter 1, lower_ctx 1). A new module
-  that adds arenas must check this; share an existing one first.
+- The lowering program uses 36 of the 64 arenas (ccast 21, irlib 6, the model 8, lower_ctx 1). A new table does not need
+  a new arena: see "Regions" below. Check the count before adding an arena.
+
+## Regions: a new table without a new arena
+
+Rux allows 64 arenas in a program, so a module puts related tables in one arena. Each table is a region of it: a run of
+words that starts at a base constant. The arena is declared once with the sum of the sizes, and the base of each region
+is a `const` after it:
+
+```
+arena ndrec: i64 len 32768
+const NR_NK = 0        # region of the node kinds: 4096 words
+const NR_NV = 4096
+...
+const NR_NT = 28672    # the last region: 4096 words
+```
+
+An access adds the base to the index and keeps the index's own bound (the mask or the guard the table already had):
+`ndrec[(NR_NA) + (i & 4095)]`. The bound proof still has to hold for the whole arena, so the region is always inside
+it; the base must be a constant.
+
+To add a table to a module that already has an arena of the same element type (i64 or u8):
+
+1. Give it a region at the end: `const XX_NEW = <sum of the sizes so far>`.
+2. Make the arena's `len` the old length plus the table's size.
+3. Access the table as `group[(XX_NEW) + (index)]`, with the same bound as before.
+
+Do not make one arena longer than 4194304 words: the bound proofs of ruxc-fast accept an arena up to that length (checked:
+4194304 is accepted; 7045120 and 8388608 are refused). A table that does not fit is put in an arena of its own, as `insts`
+in irlib is. Only an arena of a different element type needs its own arena (for example the u8 output buffers).
+
+Where this is done now: `ccast/ast.rux` (`ndrec` for the nodes, `strec` for the statements), `irlib/ir.rux` (`irrec`
+for the records, `irsmall` for the small tables and the state `gl`, `irfact` for the facts; `insts` is its own arena).
 - Only the module's own functions write its arrays. Tasks that need more state add their own module and call these
   functions.
 - Not done here: qualifiers (`TQ_*` exist, nothing sets them), struct and union members, function parameters as symbols,

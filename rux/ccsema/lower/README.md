@@ -119,7 +119,7 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 - A block that holds only declarations is treated as a declaration list, not a scope (ccast builds `int x, y;` and a
   block `{ int y; }` the same way). A name declared in such a block stays visible after it. Only an invalid program
   can rely on that; the fix is a marker from ccast on the declaration list.
-- The program uses all 64 arenas: ccast 35, irlib 20, the model 8 (its module words share `scm`), lower_ctx 1. A new arena
-  must come from an existing one.
+- The program uses 36 of the 64 arenas: ccast 21, irlib 6, the model 8 (its module words share `scm`), lower_ctx 1. A new
+  table takes a region of an existing arena (ccsema/README.md, "Regions"), not a new arena.
 - Types: the integer types of `lower_types` (char .. unsigned long). Not yet: `bool`, floating point, pointers.
 - A `?:` or `&&` value of a 64-bit type goes through an 8-byte temp slot typed by its value (`store_temp`, `load_temp`).

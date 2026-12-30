@@ -51,8 +51,8 @@ constants `NAME::K_ID`. Inside a module the names are plain.
 | `stmt` | `parse_stmt()`, `parse_items(m, closer)`; `run()` |
 | `unit` | `parse_external()`, `define_function(sym)`; `run()` |
 
-Every node, statement, token and symbol is a record in an arena. The accessors mask the index to the arena size, so each
-access is in bounds; the parsers never index an arena directly.
+Every node, statement, token and symbol is a record in an arena, or in a region of one (ccsema/README.md, "Regions").
+The accessors mask the index to the table size, so each access is in bounds; the parsers never index an arena directly.
 
 ## The dialect of a run
 
