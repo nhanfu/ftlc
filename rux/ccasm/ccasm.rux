@@ -1,0 +1,1376 @@
+# rux/ccasm/ccasm.rux: the AT&T x86-64 assembler of FTLC (src/arch/x64/att_asm.cpp) as a program.
+#
+#   ccasm < FILE.s > OUT
+#
+# It reads an assembly text on stdin and writes, on stdout, the bytes of the two sections and the symbols:
+#
+#   ccasm 1
+#   section .text N
+#   bytes HEX
+#   section .data M
+#   bytes HEX
+#   symbol NAME SECTION OFFSET local|global        (one line per label, in the order they are defined)
+#
+# N and M are the sizes in bytes, HEX is two lowercase hex digits per byte (empty after "bytes " when the size is 0),
+# SECTION is .text or .data, OFFSET is the offset of the label in its section. A label is global when a .globl or
+# .global directive names it.
+#
+# Exit status: 0 the text was assembled; 2 a syntax error (the line is named on stderr); 3 valid input that this
+# program does not support yet (it never guesses, so the output is not written); 4 an arena is too small;
+# 1 a read or write error. The text of the error goes to stderr as "ccasm: line N: REASON".
+#
+# Stage 1: section directives .text, .data and .section .text / .section .data, the data directives .byte .word
+# .short .value .2byte .long .int .4byte .quad .8byte with numeric values, the alignment directives .align .balign
+# .p2align, labels, .globl and .global, and comments from '#' to the end of the line. Instructions, symbols used as
+# values and the other directives end with status 3 (later stages add them).
+#
+# Numbers follow FTLC's expression rules: + - * / % << >> & | ^ and the unary + - ~, decimal, 0x hex and 0 octal
+# numbers, and character literals. Right shift is arithmetic as in FTLC. Relations and && || end with status 3.
+# A number that does not fit in 64 bits ends with status 2, where FTLC would clamp it.
+
+cap STDIO|DIVERGE
+
+# the input text
+arena inp: u8 slot 0 len 16777216
+# the bytes of .text and .data
+arena tb: u8 slot 1 len 1048576
+arena db: u8 slot 2 len 1048576
+# the output
+arena outb: u8 slot 3 len 8388608
+# the names of the symbols and of the globals, one after the other
+arena symn: u8 slot 4 len 65536
+# per symbol: the start of its name in symn, the length, the section (0 .text, 1 .data) and the offset
+arena sat: i64 slot 5 len 4096
+arena sln: i64 slot 6 len 4096
+arena ssec: i64 slot 7 len 4096
+arena soff: i64 slot 8 len 4096
+# per global: the start of its name in symn and the length
+arena gsat: i64 slot 9 len 256
+arena gsln: i64 slot 10 len 256
+# global state, see the G_ constants
+arena gl: i64 slot 11 len 64
+# the start and the length of each message in data group msgs, and of each directive name in data group dirs
+arena mat: i64 slot 12 len 64
+arena mlen: i64 slot 13 len 64
+arena dmat: i64 slot 14 len 32
+arena dmlen: i64 slot 15 len 32
+# the number of bytes of data each data directive emits, by directive number
+arena dwid: i64 slot 16 len 32
+# one byte, for stderr
+arena ebuf: u8 slot 17 len 1
+
+const INMAX = 16777216
+const TMAX = 1048576
+const DMAX = 1048576
+const OMAX = 8388608
+const NSYM = 4096
+const NSMAX = 65536
+const NGLOB = 256
+const NDIR = 18
+const NMSG = 64
+const DEPTHMAX = 1000
+
+const G_N = 0
+const G_LINE = 1
+const G_SEC = 2
+const G_TN = 3
+const G_DN = 4
+const G_NSYM = 5
+const G_SN = 6
+const G_NG = 7
+const G_OUT = 8
+const G_P = 9
+const G_E = 10
+const G_DEPTH = 11
+
+const SEC_TEXT = 0
+const SEC_DATA = 1
+
+# the messages, in data group msgs
+const M_PREFIX = 0
+const M_COLON = 1
+const M_BADCHAR = 2
+const M_BADNUM = 3
+const M_DUP = 4
+const M_BADARGS = 5
+const M_ALIGN = 6
+const M_ALIGNRANGE = 7
+const M_INSN = 8
+const M_DIR = 9
+const M_VALUE = 10
+const M_EXPR = 11
+const M_QUOTE = 12
+const M_CAP = 13
+const M_UNDEF = 14
+const M_SEMI = 15
+const M_DIVZERO = 16
+const M_DEPTH = 17
+const M_TOOMANY = 18
+const M_HEAD = 19
+const M_SECTION = 20
+const M_BYTES = 21
+const M_SYMBOL = 22
+const M_LOCAL = 23
+const M_GLOBAL = 24
+const M_TEXT = 25
+const M_DATA = 26
+
+# the directives, in data group dirs; the data directives are the numbers 0 to 9
+const D_ALIGN = 10
+const D_BALIGN = 11
+const D_P2ALIGN = 12
+const D_TEXT = 13
+const D_DATA = 14
+const D_SECTION = 15
+const D_GLOBL = 16
+const D_GLOBAL = 17
+
+# the names of the messages, separated by @
+data msgs {
+  MSGS = "ccasm: line @: @unexpected character@bad number@duplicate label not supported yet@bad arguments@alignment not a power of two@alignment out of range@instruction not supported yet@directive not supported yet@symbol value not supported yet@expression operator not supported yet@missing closing quote@input or output too large@global symbol not defined@';' statement separator not supported yet@division by zero@expression nested too deeply@too many arguments@ccasm 1@section @bytes@symbol@local@global@.text@.data"
+}
+
+# the names of the directives, separated by @
+data dirs {
+  DIRS = ".byte@.word@.short@.value@.2byte@.long@.int@.4byte@.quad@.8byte@.align@.balign@.p2align@.text@.data@.section@.globl@.global"
+}
+
+data hexd {
+  HEXD = "0123456789abcdef"
+}
+
+# the largest values of a 64 bit number, in decimal and in octal, as digit strings
+data mxdec {
+  MXDEC = "18446744073709551615"
+}
+
+data mxoct {
+  MXOCT = "1777777777777777777777"
+}
+
+fn fail(code: i64, k: i64) -> i64 {
+  msg_err(M_PREFIX)
+  num_err(gl[G_LINE])
+  msg_err(M_COLON)
+  msg_err(k)
+  errc(10)
+  sys_exit(code)
+  return 0
+}
+
+fn errc(c: i64) -> i64 {
+  ebuf[0] = u8(c & 255)
+  let w = sys_write(2, ebuf, 0, 1)
+  return 0
+}
+
+fn msg_err(k: i64) -> i64 {
+  var i = 0
+  let at = mat_get(k)
+  let n = mlen_get(k)
+  while i < n {
+    errc(i64(msg_at(at + i)))
+    i += 1
+  }
+  return 0
+}
+
+fn num_err(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      errc(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# the output, written at the end
+fn put(c: i64) -> i64 {
+  let m = gl[G_OUT]
+  if 0 <= m && m < OMAX {
+    outb[m] = u8(c & 255)
+    gl[G_OUT] = m + 1
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn put_msg(k: i64) -> i64 {
+  var i = 0
+  let at = mat_get(k)
+  let n = mlen_get(k)
+  while i < n {
+    put(i64(msg_at(at + i)))
+    i += 1
+  }
+  return 0
+}
+
+fn put_num(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn flush_out() -> i64 {
+  let n = gl[G_OUT]
+  var off = 0
+  while 0 <= off && off < n && n <= OMAX {
+    let w = sys_write(1, outb, off, n - off)
+    if w <= 0 || n - off < w {
+      sys_exit(1)
+    }
+    off += w
+  }
+  return 0
+}
+
+# the name table of msgs and of dirs: the start and length of each name
+fn tables_init() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "MSGS.len" {
+    if i64(msg_at(i)) == 64 {
+      mat_set(k, at)
+      mlen_set(k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  mat_set(k, at)
+  mlen_set(k, i - at)
+  k = 0
+  at = 0
+  i = 0
+  while i < "DIRS.len" {
+    if i64(dir_at(i)) == 64 {
+      dmat_set(k, at)
+      dmlen_set(k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  dmat_set(k, at)
+  dmlen_set(k, i - at)
+  dwid_set(0, 1)
+  dwid_set(1, 2)
+  dwid_set(2, 2)
+  dwid_set(3, 2)
+  dwid_set(4, 2)
+  dwid_set(5, 4)
+  dwid_set(6, 4)
+  dwid_set(7, 4)
+  dwid_set(8, 8)
+  dwid_set(9, 8)
+  return 0
+}
+
+fn byte_at(i: i64) -> i64 {
+  if 0 <= i && i < gl[G_N] && i < INMAX {
+    return i64(inp[i])
+  }
+  return 0
+}
+
+# checked access to the tables and the arenas: the index is checked before it is used
+fn msg_at(i: i64) -> i64 {
+  if 0 <= i && i < "MSGS.len" {
+    return i64(msgs[i])
+  }
+  return 0
+}
+
+fn dir_at(i: i64) -> i64 {
+  if 0 <= i && i < "DIRS.len" {
+    return i64(dirs[i])
+  }
+  return 0
+}
+
+fn hexd_at(i: i64) -> i64 {
+  if 0 <= i && i < "HEXD.len" {
+    return i64(hexd[i])
+  }
+  return 0
+}
+
+fn mxdec_at(i: i64) -> i64 {
+  if 0 <= i && i < "MXDEC.len" {
+    return i64(mxdec[i])
+  }
+  return 0
+}
+
+fn mxoct_at(i: i64) -> i64 {
+  if 0 <= i && i < "MXOCT.len" {
+    return i64(mxoct[i])
+  }
+  return 0
+}
+
+fn mat_get(k: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    return mat[k]
+  }
+  return 0
+}
+
+fn mlen_get(k: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    return mlen[k]
+  }
+  return 0
+}
+
+fn mat_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    mat[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn mlen_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    mlen[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn dmat_get(k: i64) -> i64 {
+  if 0 <= k && k < 32 {
+    return dmat[k]
+  }
+  return 0
+}
+
+fn dmlen_get(k: i64) -> i64 {
+  if 0 <= k && k < 32 {
+    return dmlen[k]
+  }
+  return 0
+}
+
+fn dmat_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 32 {
+    dmat[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn dmlen_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 32 {
+    dmlen[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn dwid_get(k: i64) -> i64 {
+  if 0 <= k && k < 32 {
+    return dwid[k]
+  }
+  return 0
+}
+
+fn dwid_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 32 {
+    dwid[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn sat_get(k: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    return sat[k]
+  }
+  return 0
+}
+
+fn sln_get(k: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    return sln[k]
+  }
+  return 0
+}
+
+fn ssec_get(k: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    return ssec[k]
+  }
+  return 0
+}
+
+fn soff_get(k: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    return soff[k]
+  }
+  return 0
+}
+
+fn sat_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    sat[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn sln_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    sln[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn ssec_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    ssec[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn soff_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NSYM {
+    soff[k] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn gsat_get(j: i64) -> i64 {
+  if 0 <= j && j < NGLOB {
+    return gsat[j]
+  }
+  return 0
+}
+
+fn gsln_get(j: i64) -> i64 {
+  if 0 <= j && j < NGLOB {
+    return gsln[j]
+  }
+  return 0
+}
+
+fn gsat_set(j: i64, v: i64) -> i64 {
+  if 0 <= j && j < NGLOB {
+    gsat[j] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn gsln_set(j: i64, v: i64) -> i64 {
+  if 0 <= j && j < NGLOB {
+    gsln[j] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn symn_get(i: i64) -> i64 {
+  if 0 <= i && i < NSMAX {
+    return i64(symn[i])
+  }
+  return 0
+}
+
+fn symn_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < NSMAX {
+    symn[i] = u8(v & 255)
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn tb_get(i: i64) -> i64 {
+  if 0 <= i && i < TMAX {
+    return i64(tb[i])
+  }
+  return 0
+}
+
+fn db_get(i: i64) -> i64 {
+  if 0 <= i && i < DMAX {
+    return i64(db[i])
+  }
+  return 0
+}
+
+fn is_letter(c: i64) -> i64 {
+  if (65 <= c && c <= 90) || (97 <= c && c <= 122) {
+    return 1
+  }
+  return 0
+}
+
+fn is_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+# the first character of a name: a letter, '_', '.' or '$'
+fn is_ident_start(c: i64) -> i64 {
+  if is_letter(c) == 1 || c == 95 || c == 46 || c == 36 {
+    return 1
+  }
+  return 0
+}
+
+fn is_ident(c: i64) -> i64 {
+  if is_ident_start(c) == 1 || is_digit(c) == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn is_blank(c: i64) -> i64 {
+  if c == 32 || c == 9 || c == 13 {
+    return 1
+  }
+  return 0
+}
+
+# the value of a digit in base 16 or less, 99 for any other character
+fn digit_value(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 99
+}
+
+# the section buffers
+fn sec_len(sec: i64) -> i64 {
+  if sec == SEC_TEXT {
+    return gl[G_TN]
+  }
+  return gl[G_DN]
+}
+
+fn emit(sec: i64, v: i64) -> i64 {
+  if sec == SEC_TEXT {
+    let n = gl[G_TN]
+    if 0 <= n && n < TMAX {
+      tb[n] = u8(v & 255)
+      gl[G_TN] = n + 1
+    } else {
+      fail(4, M_CAP)
+    }
+  } else {
+    let n = gl[G_DN]
+    if 0 <= n && n < DMAX {
+      db[n] = u8(v & 255)
+      gl[G_DN] = n + 1
+    } else {
+      fail(4, M_CAP)
+    }
+  }
+  return 0
+}
+
+# the symbols: the names are copied into symn
+fn sym_eq(k: i64, p: i64, n: i64) -> i64 {
+  if sln_get(k) != n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if i64(symn_get(sat_get(k) + i)) != i64(byte_at(p + i)) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn sym_find(p: i64, n: i64) -> i64 {
+  var k = 0
+  var found = -1
+  while k < gl[G_NSYM] {
+    if found < 0 && sym_eq(k, p, n) == 1 {
+      found = k
+    }
+    k += 1
+  }
+  return found
+}
+
+fn name_store(p: i64, n: i64) -> i64 {
+  let s = gl[G_SN]
+  if s < 0 || NSMAX < s + n {
+    fail(4, M_CAP)
+  }
+  var i = 0
+  while i < n {
+    symn_set(s + i, byte_at(p + i))
+    i += 1
+  }
+  gl[G_SN] = s + n
+  return s
+}
+
+fn define(p: i64, n: i64) -> i64 {
+  if sym_find(p, n) >= 0 {
+    fail(3, M_DUP)
+  }
+  let k = gl[G_NSYM]
+  if k < 0 || NSYM <= k {
+    fail(4, M_CAP)
+  }
+  let s = name_store(p, n)
+  sat_set(k, s)
+  sln_set(k, n)
+  ssec_set(k, gl[G_SEC])
+  soff_set(k, sec_len(gl[G_SEC]))
+  gl[G_NSYM] = k + 1
+  return 0
+}
+
+fn global_add(p: i64, n: i64) -> i64 {
+  let j = gl[G_NG]
+  if j < 0 || NGLOB <= j {
+    fail(4, M_CAP)
+  }
+  let s = name_store(p, n)
+  gsat_set(j, s)
+  gsln_set(j, n)
+  gl[G_NG] = j + 1
+  return 0
+}
+
+# the global named by global j is the symbol k
+fn names_eq(k: i64, j: i64) -> i64 {
+  if sln_get(k) != gsln_get(j) {
+    return 0
+  }
+  var i = 0
+  while i < sln_get(k) {
+    if i64(symn_get(sat_get(k) + i)) != i64(symn_get(gsat_get(j) + i)) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn is_global(k: i64) -> i64 {
+  var j = 0
+  var found = 0
+  while j < gl[G_NG] {
+    if found == 0 && names_eq(k, j) == 1 {
+      found = 1
+    }
+    j += 1
+  }
+  return found
+}
+
+# the expression: a cursor gl[G_P] in inp, and the end gl[G_E]
+fn cur() -> i64 {
+  let p = gl[G_P]
+  if p < gl[G_E] {
+    return byte_at(p)
+  }
+  return -1
+}
+
+fn next_is(c: i64) -> i64 {
+  let p = gl[G_P] + 1
+  if p < gl[G_E] && byte_at(p) == c {
+    return 1
+  }
+  return 0
+}
+
+fn skip_ws() -> i64 {
+  while gl[G_P] < gl[G_E] && is_blank(byte_at(gl[G_P])) == 1 {
+    gl[G_P] = gl[G_P] + 1
+  }
+  return 0
+}
+
+# arithmetic right shift of v by n, 0 <= n < 64
+fn sar(v: i64, n: i64) -> i64 {
+  if n == 0 {
+    return v
+  }
+  if 63 <= n {
+    if v < 0 {
+      return -1
+    }
+    return 0
+  }
+  let p = 1 << n
+  if p < 2 {
+    return v
+  }
+  var q = v / p
+  if v < 0 && v % p != 0 {
+    q = q - 1
+  }
+  return q
+}
+
+fn ex_sum() -> i64 {
+  var v = ex_bits()
+  skip_ws()
+  while cur() == 43 || cur() == 45 {
+    let add = cur() == 43
+    gl[G_P] = gl[G_P] + 1
+    let w = ex_bits()
+    if add {
+      v = v + w
+    } else {
+      v = v - w
+    }
+    skip_ws()
+  }
+  return v
+}
+
+fn ex_bits() -> i64 {
+  var v = ex_prod()
+  skip_ws()
+  while cur() == 124 || cur() == 38 || cur() == 94 {
+    let c = cur()
+    if (c == 124 || c == 38) && next_is(c) == 1 {
+      fail(3, M_EXPR)
+    }
+    gl[G_P] = gl[G_P] + 1
+    let w = ex_prod()
+    if c == 124 {
+      v = v | w
+    } else if c == 38 {
+      v = v & w
+    } else {
+      v = v ^ w
+    }
+    skip_ws()
+  }
+  return v
+}
+
+# v / d when is_div is 1, else v % d; d is not 0. The case of -1 is kept apart: the least i64 divided by -1 overflows.
+fn divide(v: i64, d: i64, is_div: i64) -> i64 {
+  if 0 < d {
+    if is_div == 1 {
+      return v / d
+    }
+    return v % d
+  }
+  if d < -1 {
+    if is_div == 1 {
+      return v / d
+    }
+    return v % d
+  }
+  if is_div == 1 {
+    return 0 - v
+  }
+  return 0
+}
+
+fn ex_prod() -> i64 {
+  var v = ex_unary()
+  skip_ws()
+  var more = 1
+  while more == 1 {
+    let c = cur()
+    if c == 42 {
+      gl[G_P] = gl[G_P] + 1
+      let w = ex_unary()
+      v = v * w
+    } else if c == 47 || c == 37 {
+      gl[G_P] = gl[G_P] + 1
+      let d = ex_unary()
+      if d == 0 {
+        fail(2, M_DIVZERO)
+      }
+      var is_div = 0
+      if c == 47 {
+        is_div = 1
+      }
+      v = divide(v, d, is_div)
+    } else if c == 60 && next_is(60) == 1 {
+      gl[G_P] = gl[G_P] + 2
+      let w = ex_unary()
+      v = v << (w & 63)
+    } else if c == 62 && next_is(62) == 1 {
+      gl[G_P] = gl[G_P] + 2
+      let w = ex_unary()
+      v = sar(v, w & 63)
+    } else {
+      more = 0
+    }
+    skip_ws()
+  }
+  return v
+}
+
+fn ex_unary() -> i64 {
+  skip_ws()
+  if gl[G_DEPTH] >= DEPTHMAX {
+    fail(2, M_DEPTH)
+  }
+  gl[G_DEPTH] = gl[G_DEPTH] + 1
+  let c = cur()
+  var v = 0
+  if c == 45 {
+    gl[G_P] = gl[G_P] + 1
+    v = 0 - ex_unary()
+  } else if c == 43 {
+    gl[G_P] = gl[G_P] + 1
+    v = ex_unary()
+  } else if c == 126 {
+    gl[G_P] = gl[G_P] + 1
+    v = ex_unary() ^ -1
+  } else if c == 40 {
+    gl[G_P] = gl[G_P] + 1
+    v = ex_sum()
+    skip_ws()
+    if cur() == 41 {
+      gl[G_P] = gl[G_P] + 1
+    } else {
+      fail(2, M_BADARGS)
+    }
+  } else if c == 39 {
+    v = ex_char()
+  } else if is_digit(c) == 1 {
+    v = ex_number()
+  } else if c == -1 {
+    fail(2, M_BADARGS)
+  } else if is_ident_start(c) == 1 {
+    fail(3, M_VALUE)
+  } else {
+    fail(2, M_BADCHAR)
+  }
+  gl[G_DEPTH] = gl[G_DEPTH] - 1
+  return v
+}
+
+# a character literal 'c' or '\c' with the escapes \b \f \n \r \t
+fn ex_char() -> i64 {
+  gl[G_P] = gl[G_P] + 1
+  let p = gl[G_P]
+  if gl[G_E] <= p {
+    fail(2, M_QUOTE)
+  }
+  var v = byte_at(p)
+  gl[G_P] = p + 1
+  if v == 92 {
+    let q = gl[G_P]
+    if gl[G_E] <= q {
+      fail(2, M_QUOTE)
+    }
+    let e = byte_at(q)
+    gl[G_P] = q + 1
+    v = e
+    if e == 98 {
+      v = 8
+    } else if e == 102 {
+      v = 12
+    } else if e == 110 {
+      v = 10
+    } else if e == 114 {
+      v = 13
+    } else if e == 116 {
+      v = 9
+    }
+  }
+  if cur() != 39 {
+    fail(2, M_QUOTE)
+  }
+  gl[G_P] = gl[G_P] + 1
+  return v
+}
+
+# 1 when the significant digits of inp[s0, q) in base b are more than the largest 64 bit number
+fn over_max(b: i64, s0: i64, q: i64) -> i64 {
+  let len = q - s0
+  var mx = 20
+  if b == 16 {
+    mx = 16
+  } else if b == 8 {
+    mx = 22
+  }
+  if len > mx {
+    return 1
+  }
+  if len < mx {
+    return 0
+  }
+  var i = 0
+  while i < len {
+    let d = digit_value(byte_at(s0 + i))
+    var m = 15
+    if b == 10 {
+      m = i64(mxdec_at(i)) - 48
+    } else if b == 8 {
+      m = i64(mxoct_at(i)) - 48
+    }
+    if d < m {
+      return 0
+    }
+    if m < d {
+      return 1
+    }
+    i += 1
+  }
+  return 0
+}
+
+# a number: 0x hex, 0 octal or decimal
+fn ex_number() -> i64 {
+  let p = gl[G_P]
+  var q = p
+  while q < gl[G_E] && (is_letter(byte_at(q)) == 1 || is_digit(byte_at(q)) == 1) {
+    q += 1
+  }
+  gl[G_P] = q
+  var b = 10
+  var s = p
+  if q - p >= 2 && byte_at(p) == 48 && (byte_at(p + 1) == 120 || byte_at(p + 1) == 88) {
+    b = 16
+    s = p + 2
+  } else if q - p >= 2 && byte_at(p) == 48 {
+    b = 8
+    s = p + 1
+  }
+  if s == q {
+    fail(2, M_BADNUM)
+  }
+  var i = s
+  while i < q {
+    if digit_value(byte_at(i)) >= b {
+      fail(2, M_BADNUM)
+    }
+    i += 1
+  }
+  # leading zeros do not count for the range
+  var z = s
+  while z < q - 1 && byte_at(z) == 48 {
+    z += 1
+  }
+  if over_max(b, z, q) == 1 {
+    fail(2, M_BADNUM)
+  }
+  var v = 0
+  i = s
+  while i < q {
+    v = v * b + digit_value(byte_at(i))
+    i += 1
+  }
+  return v
+}
+
+# the value of inp[s, t), a whole argument; it must be one value
+fn value_of(s: i64, t: i64) -> i64 {
+  gl[G_P] = s
+  gl[G_E] = t
+  gl[G_DEPTH] = 0
+  skip_ws()
+  if gl[G_P] >= t {
+    fail(2, M_BADARGS)
+  }
+  let v = ex_sum()
+  skip_ws()
+  if gl[G_P] < t {
+    let c = cur()
+    if c == 60 || c == 62 || c == 61 || c == 33 || c == 38 || c == 124 {
+      fail(3, M_EXPR)
+    }
+    if c == 59 {
+      fail(3, M_SEMI)
+    }
+    fail(2, M_BADCHAR)
+  }
+  return v
+}
+
+# the end of the argument that starts at p: a ',' outside a character literal, or e
+fn arg_end(p: i64, e: i64) -> i64 {
+  var q = p
+  while q < e && byte_at(q) != 44 {
+    if byte_at(q) == 39 {
+      q += 1
+      if q < e && byte_at(q) == 92 {
+        q += 1
+      }
+      q += 1
+      if q < e && byte_at(q) == 39 {
+        q += 1
+      }
+    } else {
+      q += 1
+    }
+  }
+  if e < q {
+    return e
+  }
+  return q
+}
+
+fn blank_range(s: i64, t: i64) -> i64 {
+  var i = s
+  while i < t {
+    if is_blank(byte_at(i)) == 0 {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn dir_index(p: i64, q: i64) -> i64 {
+  var k = 0
+  var found = -1
+  while k < NDIR {
+    if found < 0 && dmlen_get(k) == q - p {
+      var i = 0
+      var same = 1
+      while i < q - p {
+        if i64(dir_at(dmat_get(k) + i)) != i64(byte_at(p + i)) {
+          same = 0
+        }
+        i += 1
+      }
+      if same == 1 {
+        found = k
+      }
+    }
+    k += 1
+  }
+  return found
+}
+
+# the data directives and the alignment directives; a is the start of the arguments, e the end of the line
+fn directive(d: i64, a: i64, e: i64) -> i64 {
+  let sec = gl[G_SEC]
+  if d <= 9 {
+    let w = dwid_get(d)
+    var s = a
+    var more = 1
+    while more == 1 {
+      let t = arg_end(s, e)
+      let v = value_of(s, t)
+      var k = 0
+      while k < w {
+        emit(sec, (v >> (8 * k)) & 255)
+        k += 1
+      }
+      if t < e {
+        s = t + 1
+      } else {
+        more = 0
+      }
+    }
+    return 0
+  }
+  if d == D_ALIGN || d == D_BALIGN || d == D_P2ALIGN {
+    let t1 = arg_end(a, e)
+    let n = value_of(a, t1)
+    var fill = -1
+    var most = 0
+    if t1 < e {
+      let s2 = t1 + 1
+      let t2 = arg_end(s2, e)
+      if blank_range(s2, t2) == 0 {
+        fill = value_of(s2, t2) & 255
+      }
+      if t2 < e {
+        let s3 = t2 + 1
+        let t3 = arg_end(s3, e)
+        if t3 < e {
+          fail(2, M_TOOMANY)
+        }
+        if blank_range(s3, t3) == 0 {
+          most = value_of(s3, t3)
+        }
+      }
+    }
+    var al = 0
+    if d == D_P2ALIGN {
+      if n < 0 || 12 < n {
+        fail(2, M_ALIGNRANGE)
+      }
+      al = 1 << n
+    } else {
+      if n < 0 || 4096 < n {
+        fail(2, M_ALIGNRANGE)
+      }
+      if (n & (n - 1)) != 0 {
+        fail(2, M_ALIGN)
+      }
+      al = n
+      if al < 1 {
+        al = 1
+      }
+    }
+    var f = 0
+    if fill >= 0 {
+      f = fill
+    } else if sec == SEC_TEXT {
+      f = 144
+    }
+    let pad = (0 - sec_len(sec)) & (al - 1)
+    if most <= 0 || pad <= most {
+      var k = 0
+      while k < pad {
+        emit(sec, f)
+        k += 1
+      }
+    }
+    return 0
+  }
+  if d == D_TEXT {
+    gl[G_SEC] = SEC_TEXT
+    return 0
+  }
+  if d == D_DATA {
+    gl[G_SEC] = SEC_DATA
+    return 0
+  }
+  if d == D_SECTION {
+    let t = arg_end(a, e)
+    let sn = dir_index(a, t)
+    if sn == D_TEXT {
+      gl[G_SEC] = SEC_TEXT
+    } else if sn == D_DATA {
+      gl[G_SEC] = SEC_DATA
+    } else {
+      fail(3, M_DIR)
+    }
+    return 0
+  }
+  if d == D_GLOBL || d == D_GLOBAL {
+    let t = arg_end(a, e)
+    var s = a
+    var n = t
+    while s < n && is_blank(byte_at(s)) == 1 {
+      s += 1
+    }
+    while n > s && is_blank(byte_at(n - 1)) == 1 {
+      n -= 1
+    }
+    if n <= s || is_ident_start(byte_at(s)) == 0 {
+      fail(2, M_BADARGS)
+    }
+    var i = s
+    while i < n {
+      if is_ident(byte_at(i)) == 0 {
+        fail(2, M_BADARGS)
+      }
+      i += 1
+    }
+    global_add(s, n - s)
+    if arg_end(a, e) < e {
+      fail(2, M_TOOMANY)
+    }
+    return 0
+  }
+  fail(3, M_DIR)
+  return 0
+}
+
+# one line of the input, from ls to le
+fn line(ls: i64, le: i64) -> i64 {
+  var e = ls
+  while e < le && byte_at(e) != 35 {
+    e += 1
+  }
+  var p = ls
+  var more = 1
+  while more == 1 {
+    while p < e && is_blank(byte_at(p)) == 1 {
+      p += 1
+    }
+    if e <= p {
+      more = 0
+    } else if byte_at(p) == 59 {
+      fail(3, M_SEMI)
+    } else if is_ident_start(byte_at(p)) == 1 {
+      var q = p + 1
+      while q < e && is_ident(byte_at(q)) == 1 {
+        q += 1
+      }
+      if q < e && byte_at(q) == 58 {
+        define(p, q - p)
+        p = q + 1
+      } else if byte_at(p) == 46 {
+        let d = dir_index(p, q)
+        var a = q
+        while a < e && is_blank(byte_at(a)) == 1 {
+          a += 1
+        }
+        if d < 0 {
+          fail(3, M_DIR)
+        }
+        directive(d, a, e)
+        more = 0
+      } else {
+        fail(3, M_INSN)
+      }
+    } else {
+      fail(2, M_BADCHAR)
+    }
+  }
+  return 0
+}
+
+fn put_hex(sec: i64) -> i64 {
+  let n = sec_len(sec)
+  var i = 0
+  while i < n {
+    var v = 0
+    if sec == SEC_TEXT {
+      v = i64(tb_get(i))
+    } else {
+      v = i64(db_get(i))
+    }
+    put(i64(hexd_at((v >> 4) & 15)))
+    put(i64(hexd_at(v & 15)))
+    i += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  tables_init()
+  gl[G_N] = 0
+  gl[G_LINE] = 1
+  gl[G_SEC] = SEC_TEXT
+  gl[G_OUT] = 0
+  var more = 1
+  while more == 1 {
+    let n = gl[G_N]
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got < 0 {
+        sys_exit(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_N] = n + got
+      }
+    } else {
+      fail(4, M_CAP)
+    }
+  }
+  put_msg(M_HEAD)
+  put(10)
+  var ls = 0
+  while ls < gl[G_N] {
+    var le = ls
+    while le < gl[G_N] && byte_at(le) != 10 {
+      le += 1
+    }
+    line(ls, le)
+    gl[G_LINE] = gl[G_LINE] + 1
+    ls = le + 1
+  }
+  var j = 0
+  while j < gl[G_NG] {
+    var k = 0
+    var found = 0
+    while k < gl[G_NSYM] {
+      if names_eq(k, j) == 1 {
+        found = 1
+      }
+      k += 1
+    }
+    if found == 0 {
+      fail(3, M_UNDEF)
+    }
+    j += 1
+  }
+  put_msg(M_SECTION)
+  put_msg(M_TEXT)
+  put(32)
+  put_num(gl[G_TN])
+  put(10)
+  put_msg(M_BYTES)
+  put(32)
+  put_hex(SEC_TEXT)
+  put(10)
+  put_msg(M_SECTION)
+  put_msg(M_DATA)
+  put(32)
+  put_num(gl[G_DN])
+  put(10)
+  put_msg(M_BYTES)
+  put(32)
+  put_hex(SEC_DATA)
+  put(10)
+  var sk = 0
+  while sk < gl[G_NSYM] {
+    put_msg(M_SYMBOL)
+    put(32)
+    var i = 0
+    while i < sln_get(sk) {
+      put(i64(symn_get(sat_get(sk) + i)))
+      i += 1
+    }
+    put(32)
+    if ssec_get(sk) == SEC_TEXT {
+      put_msg(M_TEXT)
+    } else {
+      put_msg(M_DATA)
+    }
+    put(32)
+    put_num(soff_get(sk))
+    put(32)
+    if is_global(sk) == 1 {
+      put_msg(M_GLOBAL)
+    } else {
+      put_msg(M_LOCAL)
+    }
+    put(10)
+    sk += 1
+  }
+  flush_out()
+  sys_exit(0)
+  return 0
+}
