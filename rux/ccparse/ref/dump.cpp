@@ -82,6 +82,10 @@ static void dump_stmt(const Stmt* s, int ind) {
     if (s->expr) dump_expr(s->expr, ind + 1);
     if (s->init) dump_stmt(s->init, ind + 1);
     if (s->body) dump_stmt(s->body, ind + 1);
+    // the union after body: else of an If, step of a For, the case value of a Case (printed so the port covers them)
+    if (s->kind == StmtKind::If && s->els) { pad(ind + 1); std::printf("Else\n"); dump_stmt(s->els, ind + 2); }
+    if (s->kind == StmtKind::For && s->step) { pad(ind + 1); std::printf("Step\n"); dump_expr(s->step, ind + 2); }
+    if (s->kind == StmtKind::Case) { pad(ind + 1); std::printf("Value %lld\n", (long long)s->case_value); }
     if (Stmt::has_list(s->kind)) {
         for (const Stmt* x : s->list()) dump_stmt(x, ind + 1);
     }
