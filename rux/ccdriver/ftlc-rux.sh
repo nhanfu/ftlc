@@ -181,56 +181,11 @@ fail() {
 
 srcdir=$(dirname "$FILE")
 "$BUILD/pp" -I "$srcdir" "$FILE" > "$WORK/unit.i" || fail $?
-sed '/^#/d' "$WORK/unit.i" > "$WORK/unit.raw.c" || fail $?
-sed -E 's/(^|[^A-Za-z0-9_])void[[:space:]]+exit([^A-Za-z0-9_])/\1int exit\2/g' \
-  "$WORK/unit.raw.c" > "$WORK/unit.c" || fail $?
-sed -E '/^[[:space:]]*(extern[[:space:]]+)?(int|void|unsigned|long|char)[[:space:]]+printf[[:space:]]*\(.*\.\.\..*\)[[:space:]]*;/d' \
-  "$WORK/unit.c" > "$WORK/unit.nopf.c" || fail 2
-
-PRELUDE="$WORK/prelude.c"
-STUBS="$WORK/stubs"
-: > "$PRELUDE"
-: > "$STUBS"
-for spec in \
-  "putchar|int putchar(int c) { return 0; }" \
-  "abs|int abs(int x) { return 0; }" \
-  "exit|int exit(int code) { return 0; }"
-do
-  name=${spec%%|*}
-  def=${spec#*|}
-  if ! grep -Eq "^[A-Za-z_][A-Za-z0-9_*[:space:]]*[[:space:]]${name}[[:space:]]*[(][^;{}]*[)][[:space:]]*[{]" "$WORK/unit.c"; then
-    printf '%s\n' "$def" >> "$PRELUDE" || fail 2
-    printf '%s\n' "$name" >> "$STUBS" || fail 2
-  fi
-done
-"$BUILD/pf" < "$WORK/unit.nopf.c" > "$WORK/unit.pf.c" || fail $?
-cat "$PRELUDE" "$WORK/unit.pf.c" > "$WORK/unit.stitched.c" || fail 2
-"$BUILD/lower" < "$WORK/unit.stitched.c" > "$WORK/unit.raw.ir" || fail $?
-awk -v stubs="$STUBS" '
-  BEGIN {
-    while ((getline line < stubs) > 0) {
-      if (line != "") names[line] = 1
-    }
-    close(stubs)
-    skip = 0
-  }
-  /^func / {
-    hdr = $0
-    sub(/^func /, "", hdr)
-    sub(/\(.*/, "", hdr)
-    if ((hdr in names) || hdr ~ /^__rux_pf_[0-9]+$/) skip = 1
-  }
-  skip == 1 {
-    if (/^}$/) skip = 0
-    next
-  }
-  $0 != "" {
-    print
-    if ($0 == "}") print ""
-  }
-' "$WORK/unit.raw.ir" > "$WORK/unit.ir0" || fail 2
-sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$WORK/unit.ir0" > "$WORK/unit.ir" || fail 2
-"$BUILD/meta" < "$WORK/unit.stitched.c" > "$WORK/unit.meta" || fail $?
+sed '/^#/d' "$WORK/unit.i" > "$WORK/unit.c" || fail $?
+"$BUILD/pf" < "$WORK/unit.c" > "$WORK/unit.pf.c" || fail $?
+"$BUILD/lower" < "$WORK/unit.pf.c" > "$WORK/unit.raw.ir" || fail $?
+sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$WORK/unit.raw.ir" > "$WORK/unit.ir" || fail 2
+"$BUILD/meta" < "$WORK/unit.c" > "$WORK/unit.meta" || fail $?
 cp "$WORK/unit.ir" "$WORK/unit.orig.ir" || fail 2
 if [ "$OPT" = "-O1" ]; then
   for p in $(opt_passes); do
