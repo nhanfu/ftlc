@@ -1,0 +1,885 @@
+# rux/ccfn-retire_narrow_counters/retire_narrow_counters.rux: FTLC's pass retire_narrow_counters(Function&)
+# (src/ir/widen.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. Only this pass and
+# the helpers it needs: the dominator tree (compute_rpo, compute_dominators, dominates), the use lists (UseLists) and
+# the edits FTLC makes (set_operand, IRBuilder before / at_index / make, entry_const).
+#
+#   IRREF_FULL=1 irpass-ref retire_narrow_counters FILE.c --before | retire_narrow_counters > after.ir
+#
+# The full format is needed: the nsw flag of an Add is a key of the instruction (`; nsw=1`), not in the plain format.
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-retire_narrow_counters/retire_narrow_counters.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a shape this port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+#
+# Notes on the port:
+#   - A value is found by its id (find_id scans the function): insert_inst moves the records of a block to the end of
+#     the instruction arena, so an index taken before an insertion is not used after it.
+#   - A constant operand is a K_NUM operand (its text is the number). Its value is span_int of the text. A new
+#     constant (FTLC's entry_const) is a K_NUM operand whose text is written in the text area.
+#   - The dominator tree is computed once, before any edit, as FTLC does (the CFG does not change here).
+#   - The use lists are a snapshot taken before any edit (as FTLC's UseLists is built before the twin loop); the
+#     predicates of each use are evaluated on the current IR, as FTLC does when it reaches the use.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the key names of the full format and the value that the nsw key has
+data d0 {
+  KN_NSW = "nsw"
+  KN_ONE = "1"
+}
+
+# the arenas: wk holds the per-block tables (8 regions of STRIDE), sl the successor lists, tw the twins, cd the
+# snapshot of the cmp uses, cl the cmps of one twin, cc the counters
+arena wk: i64 slot 0 len 262400
+arena sl: i64 slot 1 len 131072
+arena tw: i64 slot 2 len 12288
+arena cd: i64 slot 3 len 131072
+arena cl: i64 slot 4 len 131072
+arena cc: i64 slot 5 len 8
+
+const STRIDE = 32800
+const WMAX = 262400
+const NBLK = 32768
+const NPRED = 131072
+const NTW = 1024
+const NCD = 131072
+const NCL = 131072
+const R_IDOM = 0
+const R_RPO = 1
+const R_ORDER = 2
+const R_SEEN = 3
+const R_SSTART = 4
+const R_SCUR = 5
+const R_STKK = 6
+const R_STKI = 7
+const TF_P = 0
+const TF_Q = 1
+const TF_P1 = 2
+const TF_Q1 = 3
+const TF_BACK = 4
+const TF_OK = 5
+const TF_LP_B = 6
+const TF_LP_E = 7
+const TF_LQ_B = 8
+const TF_LQ_E = 9
+const TW_STRIDE = 12
+const CC_CD = 0
+const O_CONST = 0
+const O_ARG = 2
+const O_ADD = 9
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_SEXT = 59
+const O_PHI = 76
+const TY_I32 = 3
+const TY_I64 = 4
+const K_REF = 0
+const K_NUM = 1
+
+# ---- arena accessors: each index is checked against its arena before it is used
+
+# the word k of region r of wk
+fn wget(r: i64, k: i64) -> i64 {
+  let x = r * STRIDE + k
+  if 0 <= k && k < STRIDE && 0 <= x && x < WMAX {
+    return wk[x]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn wset(r: i64, k: i64, v: i64) -> i64 {
+  let x = r * STRIDE + k
+  if 0 <= k && k < STRIDE && 0 <= x && x < WMAX {
+    wk[x] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn sl_get(k: i64) -> i64 {
+  if 0 <= k && k < NPRED {
+    return sl[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn sl_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NPRED {
+    sl[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# field f of twin record t (TW_STRIDE fields each)
+fn twget(t: i64, f: i64) -> i64 {
+  let x = t * TW_STRIDE + f
+  if 0 <= x && x < NTW * TW_STRIDE && 0 <= f && f < TW_STRIDE {
+    return tw[x]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn twset(t: i64, f: i64, v: i64) -> i64 {
+  let x = t * TW_STRIDE + f
+  if 0 <= x && x < NTW * TW_STRIDE && 0 <= f && f < TW_STRIDE {
+    tw[x] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn cd_get(k: i64) -> i64 {
+  if 0 <= k && k < NCD {
+    return cd[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cd_push(v: i64) -> i64 {
+  let n = cc[CC_CD]
+  if 0 <= n && n < NCD {
+    cd[n] = v
+    cc[CC_CD] = n + 1
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn cl_get(k: i64) -> i64 {
+  if 0 <= k && k < NCL {
+    return cl[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cl_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NCL {
+    cl[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# ---- finding values and operands
+
+# the instruction index of the value with id id in function fi, or -1 (a scan: the indices change with insertions)
+fn find_id(fi: i64, id: i64) -> i64 {
+  if id < 0 {
+    return 0 - 1
+  }
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_ID) == id {
+        return ii
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+# the instruction index of the value id, which must exist
+fn need(fi: i64, id: i64) -> i64 {
+  let ii = find_id(fi, id)
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+# the position in block bi of the instruction with id id, or -1
+fn pos_in_block(bi: i64, id: i64) -> i64 {
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    if ir::inst_get(ir::blk_inst(bi, j), ir::IN_ID) == id {
+      return j
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+# the first block index of function fi (the block of index k is this + k, in the module's arrays)
+fn bbase(fi: i64) -> i64 {
+  return ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+}
+
+# the number of leading phi instructions of block bi
+fn nphis(bi: i64) -> i64 {
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) && ir::inst_get(ir::blk_inst(bi, j), ir::IN_OP) == O_PHI {
+    j = j + 1
+  }
+  return j
+}
+
+# 1 when operand oi is a constant (a K_NUM operand)
+fn is_num(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+    return 1
+  }
+  return 0
+}
+
+# 1 when operand oi is the value with id id
+fn opnd_is_val(oi: i64, id: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) == id {
+    return 1
+  }
+  return 0
+}
+
+# the value of a constant operand
+fn num_imm(oi: i64) -> i64 {
+  return ir::span_int(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+}
+
+# the type of operand oi: a value's type, or a constant's (the constant's instruction is named by its id)
+fn opnd_ty(fi: i64, oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF {
+    return ir::inst_get(need(fi, ir::op_get(oi, ir::OP_VAL)), ir::IN_TY)
+  }
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    return ir::inst_get(need(fi, ir::op_get(oi, ir::OP_VAL)), ir::IN_TY)
+  }
+  ir::fail(3)
+  return 0
+}
+
+# 1 when operands a and b are the same value (the same %id, or the same constant)
+fn same_opnd(a: i64, b: i64) -> i64 {
+  let ka = ir::op_get(a, ir::OP_KIND)
+  let kb = ir::op_get(b, ir::OP_KIND)
+  if ka == K_REF && kb == K_REF && ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+    return 1
+  }
+  if ka == K_NUM && kb == K_NUM && ir::op_get(a, ir::OP_CST) == 1 && ir::op_get(b, ir::OP_CST) == 1 {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+  }
+  return 0
+}
+
+# 1 when the instruction ii has the nsw flag (the key `nsw=1`)
+fn has_nsw(ii: i64) -> i64 {
+  let ki = ir::inst_key(ii, "KN_NSW.off", "KN_NSW.len")
+  if ki < 0 {
+    return 0
+  }
+  return ir::kv_is(ki, "KN_ONE.off", "KN_ONE.len")
+}
+
+# the decimal text of v into the text area; returns its offset (the length is text_len of it)
+fn put_dec(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var a = v
+  if a < 0 {
+    ir::text_put(45)
+    a = 0 - a
+  }
+  var p = 1
+  while p * 10 <= a {
+    p = p * 10
+  }
+  while p > 0 {
+    ir::text_put(48 + (a / p) % 10)
+    p = p / 10
+  }
+  return off
+}
+
+# ---- the CFG: successors (from the predecessor lists), the reverse postorder and the dominator tree
+
+# the block index of predecessor j of block bi; the block ids are the indices (checked in retire)
+fn pred_k(bi: i64, j: i64, nb: i64) -> i64 {
+  let p = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + j)
+  if 0 <= p && p < nb {
+    return p
+  }
+  ir::fail(3)
+  return 0
+}
+
+# build the successor lists of the nb blocks of function fi, the reverse postorder (R_RPO, -1 when unreachable) and
+# the immediate dominators (R_IDOM, -1 when unreachable; the entry is its own). Cooper, Harvey and Kennedy.
+fn build_dom(fi: i64, nb: i64) -> i64 {
+  let bb = bbase(fi)
+  var k = 0
+  while k <= nb {
+    wset(R_SSTART, k, 0)
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let h = bb + k
+    var j = 0
+    while j < ir::blk_get(h, ir::BK_NPREDS) {
+      let p = pred_k(h, j, nb)
+      wset(R_SSTART, p + 1, wget(R_SSTART, p + 1) + 1)
+      j = j + 1
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    wset(R_SSTART, k + 1, wget(R_SSTART, k + 1) + wget(R_SSTART, k))
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    wset(R_SCUR, k, wget(R_SSTART, k))
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let h = bb + k
+    var j = 0
+    while j < ir::blk_get(h, ir::BK_NPREDS) {
+      let p = pred_k(h, j, nb)
+      let at = wget(R_SCUR, p)
+      sl_set(at, k)
+      wset(R_SCUR, p, at + 1)
+      j = j + 1
+    }
+    k = k + 1
+  }
+  # the postorder of the blocks reachable from the entry (an explicit stack of block and next successor)
+  k = 0
+  while k < nb {
+    wset(R_SEEN, k, 0)
+    wset(R_RPO, k, 0 - 1)
+    wset(R_IDOM, k, 0 - 1)
+    k = k + 1
+  }
+  wset(R_STKK, 0, 0)
+  wset(R_STKI, 0, 0)
+  wset(R_SEEN, 0, 1)
+  var sp = 1
+  var npo = 0
+  while sp > 0 {
+    let top = sp - 1
+    let b = wget(R_STKK, top)
+    let i = wget(R_STKI, top)
+    let s0 = wget(R_SSTART, b)
+    let cnt = wget(R_SSTART, b + 1) - s0
+    if i < cnt {
+      wset(R_STKI, top, i + 1)
+      let s = sl_get(s0 + i)
+      if wget(R_SEEN, s) == 0 {
+        wset(R_SEEN, s, 1)
+        wset(R_STKK, sp, s)
+        wset(R_STKI, sp, 0)
+        sp = sp + 1
+      }
+    } else {
+      wset(R_ORDER, npo, b)
+      npo = npo + 1
+      sp = sp - 1
+    }
+  }
+  # the reverse postorder numbers
+  var r = 0
+  while r < npo {
+    wset(R_RPO, wget(R_ORDER, r), npo - 1 - r)
+    r = r + 1
+  }
+  wset(R_IDOM, 0, 0)
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    r = 1
+    while r < npo {
+      let b = wget(R_ORDER, npo - 1 - r)
+      let h = bb + b
+      var nd = 0 - 1
+      var j = 0
+      while j < ir::blk_get(h, ir::BK_NPREDS) {
+        let p = pred_k(h, j, nb)
+        if wget(R_IDOM, p) >= 0 {
+          if nd < 0 {
+            nd = p
+          } else {
+            nd = intersect(p, nd)
+          }
+        }
+        j = j + 1
+      }
+      if nd >= 0 && wget(R_IDOM, b) != nd {
+        wset(R_IDOM, b, nd)
+        changed = 1
+      }
+      r = r + 1
+    }
+  }
+  return 0
+}
+
+# the nearest common dominator of the processed blocks a and b
+fn intersect(a0: i64, b0: i64) -> i64 {
+  var a = a0
+  var b = b0
+  while a != b {
+    while wget(R_RPO, a) > wget(R_RPO, b) {
+      a = wget(R_IDOM, a)
+    }
+    while wget(R_RPO, b) > wget(R_RPO, a) {
+      b = wget(R_IDOM, b)
+    }
+  }
+  return a
+}
+
+# dominates(a, b) of FTLC (a and b are block indices): walk the idom chain of b up to a
+fn dominates_k(a: i64, b: i64) -> i64 {
+  var x = b
+  var n = 0
+  while n < NBLK {
+    if x == a {
+      return 1
+    }
+    let d = wget(R_IDOM, x)
+    if d < 0 || d == x {
+      return 0
+    }
+    x = d
+    n = n + 1
+  }
+  return 0
+}
+
+# ---- the twins: an i32 counter p = phi(s, p1), p1 = p + step (nsw), and an i64 phi q = phi(s, q1), q1 = q + step,
+# with the same start and step. retire_narrow_counters rewrites the signed compares of p and p1 to the i64 twin.
+
+# p1 when the phi p (its back edge is operand back) is an i32 counter: the start is a constant, the back value is an
+# nsw Add of p and a constant. Returns the index of p1, or -1.
+fn twin_step(fi: i64, p: i64, back: i64) -> i64 {
+  let ob = ir::inst_get(p, ir::IN_OP_BEGIN)
+  if ir::inst_get(p, ir::IN_NOPS) != 2 {
+    return 0 - 1
+  }
+  if is_num(ob + 1 - back) == 0 {
+    return 0 - 1
+  }
+  if ir::op_get(ob + back, ir::OP_KIND) != K_REF {
+    return 0 - 1
+  }
+  let p1 = find_id(fi, ir::op_get(ob + back, ir::OP_VAL))
+  if p1 < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(p1, ir::IN_OP) != O_ADD || ir::inst_get(p1, ir::IN_NOPS) != 2 {
+    return 0 - 1
+  }
+  if has_nsw(p1) == 0 {
+    return 0 - 1
+  }
+  let a = ir::inst_get(p1, ir::IN_OP_BEGIN)
+  if opnd_is_val(a, ir::inst_get(p, ir::IN_ID)) == 0 || is_num(a + 1) == 0 {
+    return 0 - 1
+  }
+  return p1
+}
+
+# the id of an i64 phi of block h that is q = phi(s, q1) with q1 = q + step, where s and step are the start and the
+# step of the i32 counter p (back is the operand of p's back edge; p is a twin_step, so both are constants).
+# Returns the id, or -1.
+fn find_twin_q(fi: i64, h: i64, p: i64, back: i64) -> i64 {
+  let pob = ir::inst_get(p, ir::IN_OP_BEGIN)
+  let s_imm = num_imm(pob + 1 - back)
+  let p1 = find_id(fi, ir::op_get(pob + back, ir::OP_VAL))
+  let step = num_imm(ir::inst_get(p1, ir::IN_OP_BEGIN) + 1)
+  let np = nphis(h)
+  var j = 0
+  while j < np {
+    let q = ir::blk_inst(h, j)
+    let qo = ir::inst_get(q, ir::IN_OP_BEGIN)
+    if ir::inst_get(q, ir::IN_TY) == TY_I64 && ir::inst_get(q, ir::IN_NOPS) == 2 && is_num(qo + 1 - back) == 1 {
+      if num_imm(qo + 1 - back) == s_imm && ir::op_get(qo + back, ir::OP_KIND) == K_REF {
+        let q1 = find_id(fi, ir::op_get(qo + back, ir::OP_VAL))
+        if q1 >= 0 && ir::inst_get(q1, ir::IN_OP) == O_ADD && ir::inst_get(q1, ir::IN_NOPS) == 2 {
+          let a1 = ir::inst_get(q1, ir::IN_OP_BEGIN)
+          if opnd_is_val(a1, ir::inst_get(q, ir::IN_ID)) == 1 && is_num(a1 + 1) == 1 {
+            if num_imm(a1 + 1) == step {
+              return ir::inst_get(q, ir::IN_ID)
+            }
+          }
+        }
+      }
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+# the twins of function fi with the blocks that have two predecessors, in block and phi order. Each twin is a record
+# (p, q, p1, q1, back); returns their number.
+fn detect(fi: i64) -> i64 {
+  var nt = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let h = ir::fn_block(fi, k)
+    if ir::blk_get(h, ir::BK_NPREDS) == 2 {
+      let np = nphis(h)
+      var j = 0
+      while j < np {
+        let p = ir::blk_inst(h, j)
+        if ir::inst_get(p, ir::IN_TY) == TY_I32 {
+          var back = 0
+          var done = 0
+          while back < 2 && done == 0 {
+            let p1 = twin_step(fi, p, back)
+            if p1 >= 0 {
+              done = 1
+              let q = find_twin_q(fi, h, p, back)
+              if q >= 0 {
+                if nt >= NTW {
+                  ir::fail(4)
+                }
+                let qi = need(fi, q)
+                twset(nt, TF_P, ir::inst_get(p, ir::IN_ID))
+                twset(nt, TF_Q, q)
+                twset(nt, TF_P1, ir::inst_get(p1, ir::IN_ID))
+                twset(nt, TF_Q1, ir::op_get(ir::inst_get(qi, ir::IN_OP_BEGIN) + back, ir::OP_VAL))
+                twset(nt, TF_BACK, back)
+                nt = nt + 1
+              }
+            }
+            back = back + 1
+          }
+        }
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  return nt
+}
+
+# the uses of value v (of twin t) by the instructions of function fi, as FTLC's UseLists gives them: the signed compares
+# go to the snapshot (cd), any other user (other than p and p1 themselves) clears TF_OK
+fn scan_uses(fi: i64, t: i64, v: i64) -> i64 {
+  let pid = twget(t, TF_P)
+  let p1id = twget(t, TF_P1)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let h = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(h, ir::BK_NINSTS) {
+      let u = ir::blk_inst(h, j)
+      let uid = ir::inst_get(u, ir::IN_ID)
+      let uo = ir::inst_get(u, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(u, ir::IN_NOPS) {
+        if ir::op_get(uo + m, ir::OP_KIND) == K_REF && ir::op_get(uo + m, ir::OP_VAL) == v {
+          if uid != pid && uid != p1id {
+            let op = ir::inst_get(u, ir::IN_OP)
+            if op == O_SLT || op == O_SLE || op == O_SGT || op == O_SGE {
+              cd_push(uid)
+            } else {
+              twset(t, TF_OK, 0)
+            }
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the snapshot of the uses of the twin t: the cmps of p are cd[TF_LP_B .. TF_LP_E), those of p1 cd[TF_LQ_B .. TF_LQ_E)
+fn snapshot(fi: i64, t: i64) -> i64 {
+  twset(t, TF_OK, 1)
+  twset(t, TF_LP_B, cc[CC_CD])
+  scan_uses(fi, t, twget(t, TF_P))
+  twset(t, TF_LP_E, cc[CC_CD])
+  twset(t, TF_LQ_B, cc[CC_CD])
+  scan_uses(fi, t, twget(t, TF_P1))
+  twset(t, TF_LQ_E, cc[CC_CD])
+  return 0
+}
+
+# 1 when the operand oi is a value defined before block hk (the blocks are indices), or an Arg, or a constant
+fn before_h(fi: i64, oi: i64, hk: i64) -> i64 {
+  if is_num(oi) == 1 {
+    return 1
+  }
+  let xi = need(fi, ir::op_get(oi, ir::OP_VAL))
+  if ir::inst_get(xi, ir::IN_OP) == O_ARG {
+    return 1
+  }
+  let xk = ir::inst_get(xi, ir::IN_BLK) - bbase(fi)
+  if xk == hk {
+    return 0
+  }
+  return dominates_k(xk, hk)
+}
+
+# the predicate of FTLC's use loop for the compare cid, a use of the value v (p or p1): an i32 signed compare whose
+# other operand is available before the loop, and whose operands differ
+fn cmp_ok(fi: i64, cid: i64, v: i64, hk: i64) -> i64 {
+  let ci = need(fi, cid)
+  let o0 = ir::inst_get(ci, ir::IN_OP_BEGIN)
+  let o1 = o0 + 1
+  var other = o0
+  if opnd_is_val(o0, v) == 1 {
+    other = o1
+  }
+  if opnd_ty(fi, o0) != TY_I32 {
+    return 0
+  }
+  if before_h(fi, other, hk) == 0 {
+    return 0
+  }
+  if same_opnd(o0, o1) == 1 {
+    return 0
+  }
+  return 1
+}
+
+# 1 when the value d reaches the instruction u (FTLC's reaches): d's block dominates u's, or d comes first in the block
+fn reaches(fi: i64, d_id: i64, u_id: i64) -> i64 {
+  let di = need(fi, d_id)
+  let ui = need(fi, u_id)
+  let db = ir::inst_get(di, ir::IN_BLK)
+  let ub = ir::inst_get(ui, ir::IN_BLK)
+  if db != ub {
+    return dominates_k(db - bbase(fi), ub - bbase(fi))
+  }
+  var j = 0
+  while j < ir::blk_get(db, ir::BK_NINSTS) {
+    let x = ir::blk_inst(db, j)
+    if x == di {
+      return 1
+    }
+    if x == ui {
+      return 0
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# the position after the last Arg of block bi (0 when none)
+fn after_last_arg(bi: i64) -> i64 {
+  var at = 0
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    if ir::inst_get(ir::blk_inst(bi, j), ir::IN_OP) == O_ARG {
+      at = j + 1
+    }
+    j = j + 1
+  }
+  return at
+}
+
+# set operand oi to the value with id v
+fn set_ref(oi: i64, v: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_REF)
+  ir::op_set(oi, ir::OP_VAL, v)
+  ir::op_set(oi, ir::OP_OFF, 0)
+  ir::op_set(oi, ir::OP_LEN, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# set operand oi to the number whose text is at off (length len)
+fn set_num(oi: i64, off: i64, len: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_NUM)
+  ir::op_set(oi, ir::OP_VAL, 0)
+  ir::op_set(oi, ir::OP_OFF, off)
+  ir::op_set(oi, ir::OP_LEN, len)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# one twin: FTLC's loop body for the twin t. Returns 1 when the IR changed.
+fn process(fi: i64, t: i64) -> i64 {
+  let pid = twget(t, TF_P)
+  let qid = twget(t, TF_Q)
+  let p1id = twget(t, TF_P1)
+  let q1id = twget(t, TF_Q1)
+  let pi = need(fi, pid)
+  let hk = ir::inst_get(pi, ir::IN_BLK) - bbase(fi)
+  var ok = twget(t, TF_OK)
+  var nc = 0
+  var c = twget(t, TF_LP_B)
+  while c < twget(t, TF_LP_E) {
+    let cid = cd_get(c)
+    if cmp_ok(fi, cid, pid, hk) == 1 {
+      cl_set(nc, cid)
+      nc = nc + 1
+    } else {
+      ok = 0
+    }
+    c = c + 1
+  }
+  c = twget(t, TF_LQ_B)
+  while c < twget(t, TF_LQ_E) {
+    let cid = cd_get(c)
+    if cmp_ok(fi, cid, p1id, hk) == 1 {
+      cl_set(nc, cid)
+      nc = nc + 1
+    } else {
+      ok = 0
+    }
+    c = c + 1
+  }
+  if ok == 0 || nc == 0 {
+    return 0
+  }
+  var q2 = 0 - 1
+  var ch = 0
+  c = 0
+  while c < nc {
+    let cid = cl_get(c)
+    let ci = need(fi, cid)
+    let ob = ir::inst_get(ci, ir::IN_OP_BEGIN)
+    var side = 1
+    if opnd_is_val(ob, pid) == 1 || opnd_is_val(ob, p1id) == 1 {
+      side = 0
+    }
+    let xo = ob + 1 - side
+    # the other operand, as an i64: a constant, or a sign extension placed where the value is available
+    var wx_num = 0
+    var wx_off = 0
+    var wx_len = 0
+    var wx_id = 0 - 1
+    if is_num(xo) == 1 {
+      wx_off = put_dec(num_imm(xo))
+      wx_len = ir::text_len(wx_off)
+      wx_num = 1
+    } else {
+      let xid = ir::op_get(xo, ir::OP_VAL)
+      let xi = need(fi, xid)
+      var xb = ir::inst_get(xi, ir::IN_BLK)
+      var at = 0
+      if ir::inst_get(xi, ir::IN_OP) == O_ARG {
+        xb = ir::fn_block(fi, 0)
+        at = after_last_arg(xb)
+      } else {
+        at = pos_in_block(xb, xid) + 1
+        while at < ir::blk_get(xb, ir::BK_NINSTS) && ir::inst_get(ir::blk_inst(xb, at), ir::IN_OP) == O_PHI {
+          at = at + 1
+        }
+      }
+      let nw = ir::insert_inst(fi, xb, at, O_SEXT)
+      ir::inst_set(nw, ir::IN_TY, TY_I64)
+      ir::op_add_ref(nw, xid)
+      wx_id = ir::inst_get(nw, ir::IN_ID)
+    }
+    let sid = ob + side
+    var far = 0
+    if opnd_is_val(sid, p1id) == 1 {
+      if reaches(fi, q1id, cid) == 0 {
+        far = 1
+      }
+    }
+    if far == 1 {
+      if q2 < 0 {
+        let p1i = need(fi, p1id)
+        let pb = ir::inst_get(p1i, ir::IN_BLK)
+        let pos = pos_in_block(pb, p1id)
+        let q1i = need(fi, q1id)
+        let st = num_imm(ir::inst_get(q1i, ir::IN_OP_BEGIN) + 1)
+        let nw = ir::insert_inst(fi, pb, pos, O_ADD)
+        ir::inst_set(nw, ir::IN_TY, TY_I64)
+        ir::op_add_ref(nw, qid)
+        let off = put_dec(st)
+        ir::op_add_num(nw, off, ir::text_len(off))
+        q2 = ir::inst_get(nw, ir::IN_ID)
+      }
+      set_ref(sid, q2)
+    } else {
+      if opnd_is_val(sid, pid) == 1 {
+        set_ref(sid, qid)
+      } else {
+        set_ref(sid, q1id)
+      }
+    }
+    let oid = ob + 1 - side
+    if wx_num == 1 {
+      set_num(oid, wx_off, wx_len)
+    } else {
+      set_ref(oid, wx_id)
+    }
+    ch = 1
+    c = c + 1
+  }
+  return ch
+}
+
+# FTLC's retire_narrow_counters on function fi; returns 1 when it changed the IR
+fn retire(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb == 0 {
+    return 0
+  }
+  var k = 0
+  while k < nb {
+    if ir::blk_get(ir::fn_block(fi, k), ir::BK_ID) != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  let nt = detect(fi)
+  if nt == 0 {
+    return 0
+  }
+  build_dom(fi, nb)
+  cc[CC_CD] = 0
+  var t = 0
+  while t < nt {
+    snapshot(fi, t)
+    t = t + 1
+  }
+  var ch = 0
+  t = 0
+  while t < nt {
+    if process(fi, t) == 1 {
+      ch = 1
+    }
+    t = t + 1
+  }
+  return ch
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    retire(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
