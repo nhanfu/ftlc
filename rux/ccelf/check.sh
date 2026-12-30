@@ -156,6 +156,59 @@ EOF
   return 0
 }
 
+
+ccasm_input_test() {
+  cat > "$WORK/ca1.s" <<'EOF'
+.text
+.globl foo
+foo:
+ mov $10, %eax
+ ret
+.data
+.globl bar
+bar:
+ .quad 123
+EOF
+  cat > "$WORK/ca2.s" <<'EOF'
+.text
+.globl foo2
+foo2:
+ mov $7, %edi
+ call exit
+ ret
+EOF
+  cat > "$WORK/ca_start.s" <<'EOF'
+.text
+.globl _start
+_start:
+  call foo
+  movl %eax, %edi
+  movl $60, %eax
+  syscall
+EOF
+  cat > "$WORK/ca_start2.s" <<'EOF'
+.text
+.globl _start
+_start:
+  call foo2
+  movl $60, %eax
+  xorl %edi, %edi
+  syscall
+EOF
+  "$RUL_LANG/rux/build/ruxc" rux/ccasm/ccasm.rux "$WORK/ccasm" || return 1
+  "$WORK/ccasm" < "$WORK/ca1.s" > "$WORK/ca1.obj" || return 1
+  "$WORK/ccasm" < "$WORK/ca2.s" > "$WORK/ca2.obj" || return 1
+  as -o "$WORK/ca_start.o" "$WORK/ca_start.s" || return 1
+  as -o "$WORK/ca_start2.o" "$WORK/ca_start2.s" || return 1
+  "$WORK/ccelf" -static -o "$WORK/ca1.exe" "$WORK/ca_start.o" "$WORK/ca1.obj" || return 1
+  "$WORK/ca1.exe"; got=$?
+  [ "$got" -eq 10 ] || { echo "FAIL ccasm static: exit $got, expected 10"; return 1; }
+  "$WORK/ccelf" -o "$WORK/ca2.exe" "$WORK/ca_start2.o" "$WORK/ca2.obj" -lc || return 1
+  "$WORK/ca2.exe"; got=$?
+  [ "$got" -eq 7 ] || { echo "FAIL ccasm dynamic: exit $got, expected 7"; return 1; }
+  return 0
+}
+
 if static_test; then
   pass=$((pass + 1))
   echo "ok static"
@@ -181,6 +234,13 @@ fi
 if dynamic_multi_test; then
   pass=$((pass + 1))
   echo "ok dynamic multi"
+else
+  fail=$((fail + 1))
+fi
+
+if ccasm_input_test; then
+  pass=$((pass + 1))
+  echo "ok ccasm input"
 else
   fail=$((fail + 1))
 fi
