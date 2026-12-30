@@ -53,27 +53,13 @@ Opts: -O0 -O1
 Reduced: `reduced/atexit_link.c`.
 Stage: link, as in `atexit_link`.
 
-## va_int
-
-Opts: -O0 -O1
-Reduced: the program itself (`reduced/va_int.c`).
-Stage: va.rux (the variadic step of the driver), probably. A user variadic function that forwards its arguments with
-`va_list` to `vprintf` reads the integer arguments wrongly: `lg("%d\n", 7)` prints a garbage number, and `%s` after
-`%d` crashes. Floating-point arguments are right, and `va_arg` inside the user function is right (`sum` in
-`20_stdarg.c` is correct), so the packed frame that the user function creates does not match the `va_list` that libc
-reads.
-
-## 20_stdarg
-
-Opts: -O0 -O1
-Reduced: `reduced/va_int.c`.
-Stage: va.rux, as in `va_int`.
-
 ## 33_vfprintf_wrap
 
 Opts: -O0 -O1
-Reduced: `reduced/va_int.c` (a `vfprintf` wrapper with `%s` and `%d` crashes the same way).
-Stage: va.rux, as in `va_int`.
+Reduced: `reduced/va_int.c` (the same forwarding, with `vfprintf`).
+Stage: ccemit. `vprintf` now gets a real va_list (fixed in ccemit, see `rux/ccemit/parts/abi.rux`); `vfprintf`,
+`vsprintf` and `vsnprintf` are not wrapped yet. Adding them exceeded the proof capacity of ccemit (the
+"proof slice ran out of space" limit of ruxc), so they still get the packed frame as a va_list.
 
 ## isnan_macro
 

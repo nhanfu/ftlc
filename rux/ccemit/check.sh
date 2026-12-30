@@ -62,7 +62,7 @@ for f in rux/ccemit/tests/*.c; do
     fi
 
     if [ "$ok" -eq 1 ]; then
-      if "$WORK/pp" -I "$(dirname "$f")" "$f" > "$WORK/$base.i" 2>"$WORK/$name.pp.err" &&
+      if "$WORK/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" -I "$(dirname "$f")" -I "$ROOT/rux/ccast/inc" -I /usr/include/x86_64-linux-gnu -I /usr/include "$f" > "$WORK/$base.i" 2>"$WORK/$name.pp.err" &&
          sed '/^#/d' "$WORK/$base.i" > "$WORK/$base.c" 2>"$WORK/$name.sed.err" &&
          "$WORK/meta" < "$WORK/$base.c" > "$WORK/$name.meta" 2>"$WORK/$name.meta.err"; then
         cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
