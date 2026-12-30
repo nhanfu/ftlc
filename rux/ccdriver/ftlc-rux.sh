@@ -189,7 +189,10 @@ fail() {
 }
 
 srcdir=$(dirname "$FILE")
-"$BUILD/pp" -I "$srcdir" "$FILE" > "$WORK/unit.i" || fail $?
+"$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
+  -I "$srcdir" -I "$ROOT/rux/ccast/inc" \
+  -I /usr/include/x86_64-linux-gnu -I /usr/include \
+  "$FILE" > "$WORK/unit.i" || fail $?
 sed '/^#/d' "$WORK/unit.i" > "$WORK/unit.c" || fail $?
 "$BUILD/pf" < "$WORK/unit.c" > "$WORK/unit.pf.c" || fail $?
 "$BUILD/lower" < "$WORK/unit.pf.c" > "$WORK/unit.raw.ir" || fail $?
@@ -215,5 +218,5 @@ if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$WORK/unit.full.ir" > "$WORK/unit.s" 2>/dev
   fi
 fi
 as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?
-ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$START_OBJ" "$WORK/unit.o" -lc || fail $?
+ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$OUT" "$START_OBJ" "$WORK/unit.o" -lc -lm || fail $?
 exit 0
