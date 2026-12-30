@@ -44,8 +44,17 @@ module cycles (an operator module does not call the expression walk).
 - Control flow (Task 5): `if` and `else`, `while`, `do`, `for`, `break`, `continue`, `switch` with `case` and `default`
   (fallthrough as FTLC), `goto` and labels. A statement after a jump starts a new block, and a function whose last block
   is open ends in `Ret 0`.
+- Pointers and arrays (Task 6): pointers to integer types, address-of (`&`), dereference (`*`), local arrays (including
+  multi-dimensional and arrays of pointers, pointer to array), subscript (on a pointer or an array, either order),
+  array-to-pointer decay, pointer arithmetic and difference (scaled by the element size), pointer comparisons
+  (unsigned), pointer `++`/`--`, and load/store through a pointer (with pointer tbaa 6).
+- Enums, `typedef`, `const` and `volatile` (Task 10): enum constants, enum tags and their underlying integer types
+  (`int`, `uint`, `long`, `ulong` by value range); `typedef` chains of scalars and derived types, including local
+  typedefs and typedefs of enums; `const` scalar locals with a constant initializer folded at their uses; volatile loads
+  and stores through the atomic Syscall, with the truncation and extension of narrower types.
 
-Refused (status 3, nothing printed): `bool` and other non-integer types, globals, pointers, `void`, a unit without `main`.
+Refused (status 3, nothing printed): `bool` and other non-integer types, globals, `void`, structs, floating point, a
+unit without `main`.
 
 ## Control flow (Task 5)
 
@@ -113,6 +122,8 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 | task3_operators | 23 | 0 | 0 |
 | task4_locals | 18 | 0 | 0 |
 | task5_control | 23 | 0 | 0 |
+| task6_pointers | 16 | 0 | 0 |
+| task10_enum_typedef | 16 | 0 | 0 |
 
 ## Limits to know about
 
@@ -121,5 +132,6 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
   can rely on that; the fix is a marker from ccast on the declaration list.
 - The program uses 36 of the 64 arenas: ccast 21, irlib 6, the model 8 (its module words share `scm`), lower_ctx 1. A new
   table takes a region of an existing arena (ccsema/README.md, "Regions"), not a new arena.
-- Types: the integer types of `lower_types` (char .. unsigned long). Not yet: `bool`, floating point, pointers.
+- Types: the integer types of `lower_types` (char .. unsigned long) and pointers to them (plus arrays of them). Not
+  yet: `bool`, floating point, `void`, structs.
 - A `?:` or `&&` value of a 64-bit type goes through an 8-byte temp slot typed by its value (`store_temp`, `load_temp`).

@@ -1,0 +1,443 @@
+# rux/ccfn-sink_single_uses/sink_single_uses.rux: FTLC's pass sink_single_uses(Function&) (src/ir/branches.cpp),
+# run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the
+# pass on every function, and prints the module in the plain format.
+#
+#   sink_single_uses < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-sink_single_uses/sink_single_uses.rux OUT
+#
+# Port of sink_single_uses: a movable integer value used once can be moved just before its user when all its
+# single-use non-constant operands allow it.  Instructions are reordered inside each block by exchanging their
+# records in the instruction arena (the printed IR reflects the new order; value ids stay unchanged).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is
+# written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays
+arena iop: i64 slot 0 len 262144       # value id -> defining instruction op
+arena iblk: i64 slot 1 len 262144      # value id -> defining block (absolute index)
+arena uses: i64 slot 2 len 262144      # value id -> operand use count
+arena user: i64 slot 3 len 262144      # value id -> using instruction (absolute index)
+arena outside: i64 slot 4 len 262144   # value id -> used outside block or by a phi
+arena key: i64 slot 5 len 131072       # instruction index -> sort key
+arena pinned: i64 slot 6 len 131072    # instruction index -> pinned
+arena ord: i64 slot 7 len 131072       # sort order/source positions
+arena ord2: i64 slot 8 len 131072      # merge sort buffer
+arena tmp: i64 slot 9 len 32           # one instruction record
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NCASE = 65536
+const NPARAM = 32768
+const NPRED = 131072
+const NVAL = 262144
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const OP_CONST = 0
+const OP_LOAD = 6
+const OP_STORE = 7
+const OP_ADD = 9
+const OP_SUB = 10
+const OP_MUL = 11
+const OP_AND = 16
+const OP_OR = 17
+const OP_XOR = 18
+const OP_SHL = 19
+const OP_SAR = 20
+const OP_SHR = 21
+const OP_MULHS = 22
+const OP_MULHU = 23
+const OP_ROTL = 24
+const OP_NEG = 29
+const OP_NOT = 30
+const OP_EQ = 31
+const OP_UGE = 40
+const OP_FEQ = 53
+const OP_FGE = 58
+const OP_SEXT = 59
+const OP_ZEXT = 60
+const OP_TRUNC = 61
+const OP_SEXT8 = 62
+const OP_ZEXT8 = 63
+const OP_SEXT16 = 64
+const OP_ZEXT16 = 65
+const OP_SELECT = 73
+const OP_PHI = 76
+const OP_OVF = 87
+const OP_CALLHI = 88
+const OP_CALL = 74
+const OP_SYSCALL = 75
+const OP_MEMCOPY = 77
+const OP_VMEM = 84
+const OP_BR = 89
+const OP_CONDBR = 90
+const OP_SWITCH = 91
+const OP_RET = 92
+const OP_UNREACHABLE = 93
+const MV = 262143
+const MI = 131071
+
+# the operations sink_single_uses moves
+fn movable(op: i64) -> i64 {
+  if op == OP_ADD || op == OP_SUB || op == OP_MUL || op == OP_AND || op == OP_OR || op == OP_XOR {
+    return 1
+  }
+  if op == OP_SHL || op == OP_SAR || op == OP_SHR || op == OP_ROTL || op == OP_NEG || op == OP_NOT {
+    return 1
+  }
+  if op == OP_SEXT || op == OP_ZEXT || op == OP_TRUNC || op == OP_SEXT8 || op == OP_ZEXT8 {
+    return 1
+  }
+  if op == OP_SEXT16 || op == OP_ZEXT16 {
+    return 1
+  }
+  return 0
+}
+
+# is_compare in src/ir/ir.h
+fn is_compare(op: i64) -> i64 {
+  if OP_EQ <= op {
+    if op <= OP_UGE {
+      return 1
+    }
+  }
+  if OP_FEQ <= op {
+    if op <= OP_FGE {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the value id named by operand oi, or -1 when the operand is not an instruction reference
+fn operand_id(oi: i64) -> i64 {
+  if 0 <= oi {
+    if oi < NOPS {
+      let kind = ir::op_get(oi, ir::OP_KIND)
+      if kind == K_REF {
+        return ir::op_get(oi, ir::OP_VAL)
+      }
+      if kind == K_NUM {
+        if ir::op_get(oi, ir::OP_CST) == 1 {
+          return ir::op_get(oi, ir::OP_VAL)
+        }
+      }
+    }
+  }
+  return 0 - 1
+}
+
+# reset the value tables and record each value's defining op and block
+fn prepare_fn(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < ni {
+      let ii = ib + k
+      let ty = ir::inst_get(ii, ir::IN_TY)
+      if ty >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id {
+          let iz = id & MV
+          iop[iz] = ir::inst_get(ii, ir::IN_OP)
+          iblk[iz] = bi
+          uses[iz] = 0
+          user[iz] = 0 - 1
+          outside[iz] = 0
+        } else {
+          ir::fail(4)
+        }
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+# count operand uses, remember the using instruction, and mark uses outside the defining block or in phis
+fn count_uses(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < ni {
+      let ii = ib + k
+      let op = ir::inst_get(ii, ir::IN_OP)
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var m = 0
+      while m < nops {
+        let oid = operand_id(ob + m)
+        if oid >= 0 {
+          let iz = oid & MV
+          uses[iz] = uses[iz] + 1
+          user[iz] = ii
+          if iblk[iz] != bi || op == OP_PHI {
+            outside[iz] = 1
+          }
+        }
+        m = m + 1
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+fn rec_save(src: i64) -> i64 {
+  if 0 <= src {
+    if src < NINST {
+      var f = 0
+      while f < 32 {
+        tmp[f & 31] = ir::inst_get(src, f)
+        f = f + 1
+      }
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn rec_load(dst: i64) -> i64 {
+  if 0 <= dst {
+    if dst < NINST {
+      var f = 0
+      while f < 32 {
+        ir::inst_set(dst, f, tmp[f & 31])
+        f = f + 1
+      }
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn rec_copy(dst: i64, src: i64) -> i64 {
+  if 0 <= dst {
+    if dst < NINST {
+      if 0 <= src {
+        if src < NINST {
+          var f = 0
+          while f < 32 {
+            ir::inst_set(dst, f, ir::inst_get(src, f))
+            f = f + 1
+          }
+          return 0
+        }
+      }
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+# stable sort the first n instructions of the block starting at b0 by key, then permute the records in place
+fn sort_block(b0: i64, n: i64) -> i64 {
+  if n <= 1 {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    ord[k & MI] = b0 + k
+    k = k + 1
+  }
+  var width = 1
+  while width < n {
+    var start = 0
+    while start < n {
+      var mid = start + width
+      if mid > n {
+        mid = n
+      }
+      var end = start + width + width
+      if end > n {
+        end = n
+      }
+      var i = start
+      var j = mid
+      var p = start
+      while i < mid {
+        if j < end {
+          let ka = key[ord[i & MI] & MI]
+          let kb = key[ord[j & MI] & MI]
+          if ka <= kb {
+            ord2[p & MI] = ord[i & MI]
+            i = i + 1
+          } else {
+            ord2[p & MI] = ord[j & MI]
+            j = j + 1
+          }
+        } else {
+          ord2[p & MI] = ord[i & MI]
+          i = i + 1
+        }
+        p = p + 1
+      }
+      while j < end {
+        ord2[p & MI] = ord[j & MI]
+        j = j + 1
+        p = p + 1
+      }
+      start = start + width + width
+    }
+    k = 0
+    while k < n {
+      ord[k & MI] = ord2[k & MI]
+      k = k + 1
+    }
+    width = width + width
+  }
+  k = 0
+  while k < n {
+    ord[k & MI] = ord[k & MI] - b0
+    k = k + 1
+  }
+  var q = 0
+  while q < n {
+    let qz = q & MI
+    if ord[qz] >= 0 {
+      if ord[qz] == q {
+        ord[qz] = 0 - 1
+      } else {
+        rec_save(b0 + q)
+        var cur = q
+        var done = 0
+        while done == 0 {
+          let cz = cur & MI
+          let nxt = ord[cz]
+          if nxt == q {
+            rec_load(b0 + cur)
+            ord[cz] = 0 - 1
+            done = 1
+          } else {
+            rec_copy(b0 + cur, b0 + nxt)
+            ord[cz] = 0 - 1
+            cur = nxt
+          }
+        }
+      }
+    }
+    q = q + 1
+  }
+  return 0
+}
+
+# sink_single_uses on block bi; reorders the block's instruction records when any instruction moves
+fn do_block(bi: i64) -> i64 {
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var k = 0
+  while k < n {
+    let ii = b0 + k
+    key[ii & MI] = (k + 1) * 4294967296
+    pinned[ii & MI] = 0
+    if k > 0 {
+      let pk = ir::inst_get(ii, ir::IN_OP)
+      let pp = ir::inst_get(ii - 1, ir::IN_OP)
+      if pk == OP_OVF || pk == OP_CALLHI || pp == OP_MULHU || pp == OP_MULHS {
+        pinned[ii & MI] = 1
+        pinned[(ii - 1) & MI] = 1
+      }
+    }
+    k = k + 1
+  }
+  var moved = 0
+  k = n
+  while k > 0 {
+    k = k - 1
+    let ii = b0 + k
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if movable(op) == 1 {
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= id {
+        let iz = id & MV
+        if uses[iz] == 1 {
+          if outside[iz] == 0 {
+            if pinned[ii & MI] == 0 {
+              let us = user[iz]
+              if 0 <= us {
+                let usi = us & MI
+                let uop = ir::inst_get(us, ir::IN_OP)
+                if pinned[usi] == 0 {
+                  if is_compare(uop) == 0 {
+                    if uop != OP_SELECT {
+                      if key[usi] - 1 > key[ii & MI] {
+                        var alone = 0
+                        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+                        let nops = ir::inst_get(ii, ir::IN_NOPS)
+                        var m = 0
+                        while m < nops {
+                          let oid = operand_id(ob + m)
+                          if oid >= 0 {
+                            let oz = oid & MV
+                            if iop[oz] != OP_CONST {
+                              if outside[oz] == 0 {
+                                if uses[oz] == 1 {
+                                  alone = alone + 1
+                                }
+                              }
+                            }
+                          }
+                          m = m + 1
+                        }
+                        if alone <= 1 {
+                          key[ii & MI] = key[usi] - 1
+                          moved = 1
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+  if moved == 1 {
+    sort_block(b0, n)
+  }
+  return moved
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  let nf = ir::gl_get(ir::G_NFUNC)
+  while fi < nf {
+    prepare_fn(fi)
+    count_uses(fi)
+    let fb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+    let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+    var b = 0
+    while b < nb {
+      do_block(fb + b)
+      b = b + 1
+    }
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
