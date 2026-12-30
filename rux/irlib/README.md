@@ -107,6 +107,16 @@ Limits and what is not kept up to date
 - The arenas of the module are its own. A pass that needs more arrays declares them in its program with explicit slots
   (the module's slots are given by the compiler, from the top down).
 
+## Build a module (builder)
+
+A program can make a module instead of reading one (rux/ccsema/min/min.rux does it). The functions, in order:
+`module_begin()`; then for each function `fn_new(name_off, name_len, ret)`, for each block `blk_new(fi)`, for each
+instruction `inst_new(fi, bi, op, ty)` followed by its operands `op_add_num(ii, off, len)` or `op_add_ref(ii, id)`; then
+`print_all()`. Names and numbers are text in the module's text area: `text_begin()`, `text_put(c)` for each byte, and
+`text_len(off)` after the bytes. `TY_I32` is the type `i32`. Rules: one function at a time, one block at a time, the
+instructions of a block in order, and each operand added right after its instruction (the functions fail with status 4
+otherwise). Parameters are not built yet. The reader (`read_all`) is unchanged.
+
 ## Files
 
 - `ir.rux`: the module (reader, data layout, printer, accessors, editing functions).
