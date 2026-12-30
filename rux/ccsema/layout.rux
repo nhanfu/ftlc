@@ -1,0 +1,513 @@
+# rux/ccsema/layout.rux: the module ccsema.layout, the sizes, alignments and member offsets of the struct and union
+# types, as FTLC lays them out for C: each member at the next multiple of its alignment, a union's members all at 0, the
+# size rounded up to the alignment of the whole (FTLC: sema_classes.cpp, the member loop and the end of the struct body).
+#
+#   use ccsema.layout
+#   model::reset()
+#   model::src_read()        # the struct text, on stdin
+#   layout::run()            # prints the struct entries; exits 3 on bad input (nothing printed)
+#
+# It is built on ccsema.model: each struct or union is a record of the model's type table (kind TK_STRUCT, base = its
+# index in the struct table below), and the sizes and alignments of the member types are the model's records. Records
+# of arrays and pointers are made with model::ty_array and model::ty_ptr, after the element is laid out.
+#
+# Input (the text is read into the model's source): a header line, then the members of that struct or union.
+#   struct TAG            or    union TAG
+#     field NAME bits 0 TYPE
+# TAG is a tag, or #K for an anonymous struct. NAME is a name, or - for none. TYPE is written as the dump of
+# rux/ccsema/ref writes it (rux/ccsema/ref/README.md: "Type strings"), so the input is the dump's types section with
+# the numbers taken out (rux/ccsema/layout_check.sh does that). A member with bits W, W not 0, is a bit-field: it is not
+# laid out here, and the input is rejected (exit 3).
+#
+# Output: the same struct entries, in the same order, with the layout filled in, byte for byte as the dump's types
+# section prints them:
+#   struct TAG size S align A fields N        (union TAG for a union)
+#     field NAME TYPE offset O bits 0
+#
+# Not done: bit-fields, packed structs, alignas, and the C++ rules. Exit status: 0 printed; 3 the input is not in the
+# format, a member has no layout (a struct that contains itself, a reference type), or it is a bit-field; 4 a table is full;
+# 1 a read or write error (from the model).
+
+use ccsema.model
+
+# the struct table (8 words per struct, at most 512), the members (8 words per member, at most 2048; the members of one
+# struct are consecutive), and the module words
+arena lst: i64 len 4096
+arena lfd: i64 len 16384
+arena lw: i64 len 16
+
+# the module words
+const LW_END = 0      # where the last type parsed ends: read it right after the call that parsed it
+const LW_NS = 1       # the number of structs
+const LW_NF = 2       # the number of members
+
+# a struct (lst)
+const LS_NOFF = 0     # the tag: src[NOFF..NOFF+NLEN)
+const LS_NLEN = 1
+const LS_UNION = 2    # 1 for a union
+const LS_FIRST = 3    # its first member
+const LS_NF = 4       # its number of members
+const LS_STATE = 5    # 0 not laid out, 1 being laid out, 2 done
+const LS_REC = 6      # its record in the model's type table
+
+# a member (lfd)
+const LF_NOFF = 0     # the name: src[NOFF..NOFF+NLEN)
+const LF_NLEN = 1
+const LF_TOFF = 2     # the type: src[TOFF..TOFF+TLEN)
+const LF_TLEN = 3
+const LF_OFF = 4      # its offset, set by lay_struct
+
+# the words of the data group: the keywords of the format, and the lists of names
+data ld0 {
+  KW_STRUCT = "struct "
+  KW_UNION = "union "
+  KW_FIELD = "  field "
+  KW_BITS = " bits "
+  KW_SIZE = " size "
+  KW_ALIGN = " align "
+  KW_FIELDS = " fields "
+  KW_OFFSET = " offset "
+  KW_CONST = "const "
+  KW_VOLATILE = "volatile "
+  KW_STRUCTW = "struct"
+  KW_UNIONW = "union"
+  BASIC = "void|bool|char|uchar|short|ushort|int|uint|long|ulong|float|double"
+  DERIVED = "ptr|array|func|enum|ref"
+}
+
+fn ldch(i: i64) -> i64 {
+  if 0 <= i && i < len(ld0) {
+    return i64(ld0[i])
+  }
+  return 0
+}
+
+fn ls_get(k: i64, f: i64) -> i64 {
+  return lst[(k & 511) * 8 + (f & 7)]
+}
+
+fn ls_set(k: i64, f: i64, v: i64) -> i64 {
+  lst[(k & 511) * 8 + (f & 7)] = v
+  return 0
+}
+
+fn lf_get(m: i64, f: i64) -> i64 {
+  return lfd[(m & 2047) * 8 + (f & 7)]
+}
+
+fn lf_set(m: i64, f: i64, v: i64) -> i64 {
+  lfd[(m & 2047) * 8 + (f & 7)] = v
+  return 0
+}
+
+# the number a multiple of a that is at least off (a is at least 1)
+fn lay_round(off: i64, a: i64) -> i64 {
+  if a < 1 {
+    return off
+  }
+  return (off + a - 1) / a * a
+}
+
+# 1 when src[p..p+n) lies before e and equals the n bytes of the data group at doff
+fn lay_at(p: i64, e: i64, doff: i64, n: i64) -> i64 {
+  if e < p + n {
+    return 0
+  }
+  var i = 0
+  var ok = 1
+  while i < n {
+    if ldch(doff + i) != model::src_at(p + i) {
+      ok = 0
+    }
+    i = i + 1
+  }
+  return ok
+}
+
+# 1 when src[q..q+n) equals the data-group word of dlen bytes at doff
+fn lay_eq(q: i64, n: i64, doff: i64, dlen: i64) -> i64 {
+  if n != dlen {
+    return 0
+  }
+  return lay_at(q, q + n, doff, dlen)
+}
+
+# the index of the item of a '|' separated list in the data group that equals src[q..q+n), or -1
+fn lay_list(loff: i64, llen: i64, q: i64, n: i64) -> i64 {
+  var idx = 0
+  var found = -1
+  var p = 0
+  var start = 0
+  while p <= llen {
+    if p == llen || ldch(loff + p) == 124 {
+      if found < 0 && p - start == n && lay_at(q, q + n, loff + start, n) == 1 {
+        found = idx
+      }
+      idx = idx + 1
+      start = p + 1
+    }
+    p = p + 1
+  }
+  return found
+}
+
+# the end of the run of lower-case letters that starts at p (and stops at e)
+fn lay_word_end(p: i64, e: i64) -> i64 {
+  var q = p
+  while q < e && 97 <= model::src_at(q) && model::src_at(q) <= 122 {
+    q = q + 1
+  }
+  return q
+}
+
+# the index of the struct whose tag is src[q..q+n), or -1
+fn lay_find_struct(q: i64, n: i64) -> i64 {
+  var k = 0
+  while k < lw[LW_NS] {
+    if model::src_same(ls_get(k, LS_NOFF), ls_get(k, LS_NLEN), q, n) == 1 {
+      return k
+    }
+    k = k + 1
+  }
+  return -1
+}
+
+# the type in src[p..e): its record, or -1 when the text is not a type of the format. It stores where the type ends in
+# lw[LW_END]; read that word right after the call, because lay_ensure may parse other types.
+fn lay_type(p: i64, e: i64) -> i64 {
+  var q = p
+  var more = 1
+  while more == 1 {
+    if lay_at(q, e, "KW_CONST.off", "KW_CONST.len") == 1 {
+      q = q + 6
+    } else if lay_at(q, e, "KW_VOLATILE.off", "KW_VOLATILE.len") == 1 {
+      q = q + 9
+    } else {
+      more = 0
+    }
+  }
+  let r = lay_word_end(q, e)
+  let n = r - q
+  if n == 0 {
+    return -1
+  }
+  if r < e && model::src_at(r) == 40 {
+    # a derived type: ptr(T), array(N,T), func(P...)->T, enum(K), ref(T)
+    let d = lay_list("DERIVED.off", "DERIVED.len", q, n)
+    if d == 0 {
+      let inner = lay_type(r + 1, e)
+      if inner < 0 {
+        return -1
+      }
+      let end = lw[LW_END]
+      if end >= e || model::src_at(end) != 41 {
+        return -1
+      }
+      lw[LW_END] = end + 1
+      return model::ty_ptr(inner)
+    }
+    if d == 1 {
+      # array(N,T): N is a count, or ? for an array of unknown size
+      var c = r + 1
+      var cnt = 0
+      var unknown = 0
+      if c < e && model::src_at(c) == 63 {
+        unknown = 1
+        c = c + 1
+      } else {
+        while c < e && 48 <= model::src_at(c) && model::src_at(c) <= 57 {
+          cnt = cnt * 10 + model::src_at(c) - 48
+          c = c + 1
+        }
+        if c == r + 1 {
+          return -1
+        }
+      }
+      if c >= e || model::src_at(c) != 44 {
+        return -1
+      }
+      let base = lay_type(c + 1, e)
+      if base < 0 {
+        return -1
+      }
+      let end = lw[LW_END]
+      lay_ensure(base)
+      if end >= e || model::src_at(end) != 41 {
+        return -1
+      }
+      lw[LW_END] = end + 1
+      var count = cnt
+      if unknown == 1 {
+        count = -1
+      }
+      let a = model::ty_array(base, count)
+      if count < 0 {
+        # FTLC gives an array of unknown size the alignment of its element; the model gives 1
+        model::ty_set(a, model::TY_ALIGN, model::ty_get(base, model::TY_ALIGN))
+      }
+      return a
+    }
+    if d == 2 {
+      # func(P,...)->T: its parameters are not needed for a layout (a pointer to it is 8 bytes); only the return type is read
+      var depth = 1
+      var c = r + 1
+      while c < e && depth > 0 {
+        if model::src_at(c) == 40 {
+          depth = depth + 1
+        }
+        if model::src_at(c) == 41 {
+          depth = depth - 1
+        }
+        c = c + 1
+      }
+      if depth != 0 || c + 2 > e {
+        return -1
+      }
+      if model::src_at(c) != 45 || model::src_at(c + 1) != 62 {
+        return -1
+      }
+      let ret = lay_type(c + 2, e)
+      if ret < 0 {
+        return -1
+      }
+      return model::ty_add(model::TK_FUNC, -1, -1)
+    }
+    if d == 3 {
+      # enum(K) has the layout of its integer kind K
+      let inner = lay_type(r + 1, e)
+      if inner < 0 {
+        return -1
+      }
+      let end = lw[LW_END]
+      if end >= e || model::src_at(end) != 41 {
+        return -1
+      }
+      lw[LW_END] = end + 1
+      return inner
+    }
+    return -1
+  }
+  if (lay_eq(q, n, "KW_STRUCTW.off", "KW_STRUCTW.len") == 1 || lay_eq(q, n, "KW_UNIONW.off", "KW_UNIONW.len") == 1)
+      && r < e && model::src_at(r) == 32 {
+    # struct TAG or union TAG: the tag runs to a space, a comma, a closing bracket or the end
+    var ne = r + 1
+    while ne < e && model::src_at(ne) != 41 && model::src_at(ne) != 44 && model::src_at(ne) != 32 {
+      ne = ne + 1
+    }
+    if ne == r + 1 {
+      return -1
+    }
+    let k = lay_find_struct(r + 1, ne - (r + 1))
+    if k < 0 {
+      return -1
+    }
+    lw[LW_END] = ne
+    return ls_get(k, LS_REC)
+  }
+  let b = lay_list("BASIC.off", "BASIC.len", q, n)
+  if b < 0 {
+    return -1
+  }
+  lw[LW_END] = r
+  return b
+}
+
+# makes the size and alignment of the record t known: a struct is laid out now (and so are the structs it contains by
+# value). A struct that is being laid out already contains itself, which C does not allow: exit 3.
+fn lay_ensure(t: i64) -> i64 {
+  if model::ty_kind(t) == model::TK_STRUCT {
+    return lay_struct(model::ty_get(t, model::TY_BASE))
+  }
+  return 0
+}
+
+# lays out struct k: the members in order, each at the next multiple of its alignment (a union: all at 0)
+fn lay_struct(k: i64) -> i64 {
+  let st = ls_get(k, LS_STATE)
+  if st == 2 {
+    return 0
+  }
+  if st == 1 {
+    model::fail(3)
+  }
+  ls_set(k, LS_STATE, 1)
+  let first = ls_get(k, LS_FIRST)
+  let end = first + ls_get(k, LS_NF)
+  let uni = ls_get(k, LS_UNION)
+  var off = 0
+  var al = 1
+  var usz = 0
+  var m = first
+  while m < end {
+    let toff = lf_get(m, LF_TOFF)
+    let t = lay_type(toff, toff + lf_get(m, LF_TLEN))
+    if t < 0 || lw[LW_END] != toff + lf_get(m, LF_TLEN) {
+      model::fail(3)
+    }
+    lay_ensure(t)
+    let sz = model::ty_get(t, model::TY_SIZE)
+    let fa = model::ty_get(t, model::TY_ALIGN)
+    if uni == 1 {
+      lf_set(m, LF_OFF, 0)
+      if usz < sz {
+        usz = sz
+      }
+    } else {
+      off = lay_round(off, fa)
+      lf_set(m, LF_OFF, off)
+      off = off + sz
+    }
+    if al < fa {
+      al = fa
+    }
+    m = m + 1
+  }
+  if uni == 1 {
+    off = usz
+  }
+  let rec = ls_get(k, LS_REC)
+  model::ty_set(rec, model::TY_SIZE, lay_round(off, al))
+  model::ty_set(rec, model::TY_ALIGN, al)
+  ls_set(k, LS_STATE, 2)
+  return 0
+}
+
+# reads the header lines and the members from the model's source; exits 3 on a line that is not of the format
+fn lay_read() -> i64 {
+  let total = model::gl_get(model::G_SRCN)
+  var p = 0
+  var cur = -1
+  while p < total {
+    var e = p
+    while e < total && model::src_at(e) != 10 {
+      e = e + 1
+    }
+    if lay_at(p, e, "KW_STRUCT.off", "KW_STRUCT.len") == 1 || lay_at(p, e, "KW_UNION.off", "KW_UNION.len") == 1 {
+      var u = 0
+      var nm = p + 7
+      if model::src_at(p) == 117 {
+        u = 1
+        nm = p + 6
+      }
+      let k = lw[LW_NS]
+      if nm >= e || k >= 512 {
+        model::fail(3)
+      }
+      let rec = model::ty_add(model::TK_STRUCT, k, -1)
+      if rec < 0 {
+        model::fail(4)
+      }
+      ls_set(k, LS_NOFF, nm)
+      ls_set(k, LS_NLEN, e - nm)
+      ls_set(k, LS_UNION, u)
+      ls_set(k, LS_FIRST, lw[LW_NF])
+      ls_set(k, LS_NF, 0)
+      ls_set(k, LS_STATE, 0)
+      ls_set(k, LS_REC, rec)
+      lw[LW_NS] = k + 1
+      cur = k
+    } else if lay_at(p, e, "KW_FIELD.off", "KW_FIELD.len") == 1 {
+      if cur < 0 {
+        model::fail(3)
+      }
+      let q = p + 8
+      var s = q
+      while s < e && model::src_at(s) != 32 {
+        s = s + 1
+      }
+      if s == q || s >= e || lay_at(s, e, "KW_BITS.off", "KW_BITS.len") == 0 {
+        model::fail(3)
+      }
+      var w = s + 6
+      let ws = w
+      var bits = 0
+      while w < e && 48 <= model::src_at(w) && model::src_at(w) <= 57 {
+        bits = bits * 10 + model::src_at(w) - 48
+        w = w + 1
+      }
+      if w == ws || bits != 0 || w >= e || model::src_at(w) != 32 {
+        model::fail(3)
+      }
+      let ts = w + 1
+      if ts >= e {
+        model::fail(3)
+      }
+      let m = lw[LW_NF]
+      if m >= 2048 {
+        model::fail(4)
+      }
+      lf_set(m, LF_NOFF, q)
+      lf_set(m, LF_NLEN, s - q)
+      lf_set(m, LF_TOFF, ts)
+      lf_set(m, LF_TLEN, e - ts)
+      lf_set(m, LF_OFF, 0)
+      lw[LW_NF] = m + 1
+      ls_set(cur, LS_NF, ls_get(cur, LS_NF) + 1)
+    } else if p < e {
+      model::fail(3)
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+# writes a word of the data group
+fn lay_out_word(doff: i64, dlen: i64) -> i64 {
+  var i = 0
+  while i < dlen {
+    model::out_byte(ldch(doff + i))
+    i = i + 1
+  }
+  return 0
+}
+
+# writes the struct entries
+fn lay_print() -> i64 {
+  var k = 0
+  while k < lw[LW_NS] {
+    let rec = ls_get(k, LS_REC)
+    if ls_get(k, LS_UNION) == 1 {
+      lay_out_word("KW_UNION.off", "KW_UNION.len")
+    } else {
+      lay_out_word("KW_STRUCT.off", "KW_STRUCT.len")
+    }
+    model::out_src(ls_get(k, LS_NOFF), ls_get(k, LS_NLEN))
+    lay_out_word("KW_SIZE.off", "KW_SIZE.len")
+    model::out_num(model::ty_get(rec, model::TY_SIZE))
+    lay_out_word("KW_ALIGN.off", "KW_ALIGN.len")
+    model::out_num(model::ty_get(rec, model::TY_ALIGN))
+    lay_out_word("KW_FIELDS.off", "KW_FIELDS.len")
+    model::out_num(ls_get(k, LS_NF))
+    model::out_byte(10)
+    var m = ls_get(k, LS_FIRST)
+    while m < ls_get(k, LS_FIRST) + ls_get(k, LS_NF) {
+      lay_out_word("KW_FIELD.off", "KW_FIELD.len")
+      model::out_src(lf_get(m, LF_NOFF), lf_get(m, LF_NLEN))
+      model::out_byte(32)
+      model::out_src(lf_get(m, LF_TOFF), lf_get(m, LF_TLEN))
+      lay_out_word("KW_OFFSET.off", "KW_OFFSET.len")
+      model::out_num(lf_get(m, LF_OFF))
+      lay_out_word("KW_BITS.off", "KW_BITS.len")
+      model::out_byte(48)
+      model::out_byte(10)
+      m = m + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the whole program: reads the source, lays out every struct, then prints. Nothing is printed when the input is bad.
+fn run() -> i64 {
+  lw[LW_END] = 0
+  lw[LW_NS] = 0
+  lw[LW_NF] = 0
+  lay_read()
+  var k = 0
+  while k < lw[LW_NS] {
+    lay_struct(k)
+    k = k + 1
+  }
+  lay_print()
+  return 0
+}

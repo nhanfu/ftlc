@@ -51,7 +51,7 @@ A TYPE is written exactly by these rules (`type_str` in `dump.cpp`):
   - `array(N,TYPE)`, where N is the element count in decimal, or `?` if the count is unknown. Example: `array(4,int)`.
   - `func(P1,P2,...)->RET`. The parameters are separated by `,` with no spaces. A variadic function adds `,...` after
     its parameters (or `...` alone when it has none). Example: `func(int,int)->int`, `func()->void`, `func(int,...)->int`.
-  - `struct TAG`, where TAG is the struct's tag, or `#K` for an anonymous struct (a tag of `__anon_struct`, or one
+  - `struct TAG` (or `union TAG` for a union), where TAG is the struct's tag, or `#K` for an anonymous struct (a tag of `__anon_struct`, or one
     starting with `__anon`, counts as anonymous). K is the struct's index in the struct table (see below).
   - `ref(TYPE)` and `struct ?` (a struct type without a definition, not expected in C).
   - `none` for a missing type (a null pointer).
@@ -69,7 +69,7 @@ printed in order, and printing its fields can add more entries, which are printe
 An entry is two lines (the field lines follow the header):
 
 ```
-struct TAG size S align A fields N
+struct TAG size S align A fields N        (union TAG for a union)
   field NAME TYPE offset O bits W
 ```
 

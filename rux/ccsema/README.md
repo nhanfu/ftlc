@@ -12,6 +12,10 @@ Files:
 - `selftest.rux`: the program that drives the constructors, scopes and symbol table, which `tree.rux` does not use.
 - `check.sh`: the test (below).
 - `min/`: Task 1, `int main(void){return E;}` to IR text, built on this module and on `rux/irlib` (see `min/README.md`).
+- `layout.rux`: the module `ccsema.layout`. Sizes, alignments and member offsets of the struct and union types, on top of
+  `ccsema.model` (each struct is a model record). It does not change `model.rux`.
+- `layout_tool.rux`: the program that reads struct text and prints the laid-out struct entries.
+- `layout_check.sh`: the check of the layout against FTLC (below).
 
 ## Build and run
 
@@ -115,3 +119,19 @@ Last run: 75 corpus files matched the expected trees, 89 unsupported, 4 refused,
   functions.
 - Not done here: qualifiers (`TQ_*` exist, nothing sets them), struct and union members, function parameters as symbols,
   the lookup of `Var` nodes to symbols, and any check against FTLC's own types.
+  functions. A change to `model.rux` goes through the owner of Task 0.
+- Not done here: qualifiers (`TQ_*` exist, no parser sets them), struct and union members, function parameters as symbols,
+  the lookup of `Var` nodes to symbols, and any check against FTLC's own types. The adapter only reads ccparse's text.
+
+## Layout check: `layout_check.sh`
+
+`layout.rux` lays out the struct and union types as FTLC does (members at the next multiple of their alignment, union
+members all at 0, size rounded to the alignment). The check takes the types section that the dump binary (`SYMREF`, default
+`/home/nhanjs/projects/ftlc-oc/_run/sym-ref`) prints for each `rux/ccsema/ref/tests/*.c`, removes the size, alignment and
+offset numbers, lays the structs out again with `layout_tool`, and compares the result byte for byte with the section.
+It also checks that malformed input (a struct that contains itself, a bit-field, an unknown type, a line of no format)
+gives status 3 with no output, and that a pointer to the struct itself lays out.
+
+Build: `ruxc --lib=$PWD/rux rux/ccsema/layout_tool.rux OUT`. Run: `sh rux/ccsema/layout_check.sh` (`TMPDIR` a private directory).
+
+Not done: bit-fields, packed structs, `alignas`, and the C++ rules.

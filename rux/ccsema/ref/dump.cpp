@@ -14,7 +14,7 @@
 
 using namespace Ftl;
 
-static const char* g_user = "";                                   // argv[1]: the only file whose symbols are printed
+static u32 g_pad = 0;  // lines before the user file: every line above this one is in the user file
 static std::vector<const StructDef*> g_struct_defs;                // struct table, in first-use order
 static std::vector<const Type*> g_struct_types;                    // first Type seen for each table entry (size, align)
 
@@ -44,6 +44,9 @@ static const char* tkind_name(TypeKind k) {
     static_assert(sizeof(names) / sizeof(names[0]) == int(TypeKind::Dep) + 1, "TypeKind names out of step");
     return names[int(k)];
 }
+
+// The keyword a struct or union is printed with.
+static std::string struct_keyword(const StructDef* sd) { return sd->is_union ? "union " : "struct "; }
 
 // The name a struct is printed with: its tag, or #K (K = its table index) for an anonymous struct. C gives an
 // anonymous struct the tag "__anon_struct".
@@ -89,7 +92,7 @@ static std::string type_core(const Type* t) {
     case TypeKind::Struct: {
         if (!t->sd) return "struct ?";
         usize k = struct_index(t);
-        return "struct " + struct_name(g_struct_defs[k], k);
+        return struct_keyword(g_struct_defs[k]) + struct_name(g_struct_defs[k], k);
     }
     case TypeKind::Ref:
         return "ref(" + type_str(t->base) + ")";
@@ -169,14 +172,10 @@ static void dump_stmt(std::string& out, const Stmt* s, int ind) {
         for (const Stmt* x : s->list()) dump_stmt(out, x, ind + 1);
 }
 
-// True when the line of the location belongs to the user's file (not the runtime, the prelude or a header).
-static bool in_user_file(SrcLoc loc) {
-    if (loc.line == 0) return false;
-    const char* file = nullptr;
-    u32 file_line = 0;
-    if (!diag_line_file(loc.line, &file, &file_line) || !file) return false;
-    return std::strcmp(file, g_user) == 0;
-}
+// True when the location belongs to the user's file. The lexer numbers the lines of each lex call from 1, so the
+// runtime and prelude lines overlap the user's lines; main() therefore puts g_pad blank lines in front of the
+// user file, and only the user file's lines are above g_pad.
+static bool in_user_file(SrcLoc loc) { return loc.line > g_pad; }
 
 static std::string name_or_dash(u32 sym) {
     std::string s = sv_str(global_interner.name(sym));
@@ -195,7 +194,6 @@ static std::string hex_bytes(const Vec<u8>& data) {
 
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
-    g_user = argv[1];
     String src;
     {
         std::FILE* f = std::fopen(argv[1], "rb");
@@ -218,8 +216,13 @@ int main(int argc, char** argv) {
     for (auto [names, text] : prelude_sections())
         if (names.starts_with("-c") && prelude_section_wanted(names, headers, false)) lex(text, lx);
     usize user_start = lx.tokens.size() - 1;
+    for (const Token& t : lx.tokens)
+        if (t.line > g_pad) g_pad = t.line;
+    // one blank line for each line of the prelude, then the user file: its lines are all above g_pad
+    std::string text(g_pad, '\n');
+    text.append(src.data(), src.size());
     set_diag_file(argv[1]);
-    lex(StringView(src.data(), src.size()), lx, false, nullptr, nullptr);
+    lex(StringView(text.data(), text.size()), lx, false, nullptr, nullptr);
     Program prog = parse(lx, user_start, false);
 
     // Globals and functions are printed first; the struct table fills up as their types are printed, and the
@@ -259,7 +262,7 @@ int main(int argc, char** argv) {
         for (const Field& fd : sd->fields)
             lines += "  field " + name_or_dash(fd.name) + " " + type_str(fd.ty) + " offset " + std::to_string(fd.offset)
                      + " bits " + std::to_string(fd.bit_width) + "\n";
-        types += "struct " + struct_name(sd, k) + " size " + std::to_string(g_struct_types[k]->size) + " align "
+        types += struct_keyword(sd) + struct_name(sd, k) + " size " + std::to_string(g_struct_types[k]->size) + " align "
                  + std::to_string(g_struct_types[k]->align) + " fields " + std::to_string(sd->fields.size()) + "\n";
         types += lines;
     }
