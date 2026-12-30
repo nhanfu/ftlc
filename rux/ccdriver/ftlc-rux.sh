@@ -214,6 +214,7 @@ ccfn-widen_counted_extensions
 ccfn-propagate_equalities
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
+ccfn-combine_sincos
 ccfn-merge_loop_entries
 ccfn-retire_narrow_counters
 ccfn-phi_join_reloads
