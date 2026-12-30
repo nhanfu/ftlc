@@ -6,27 +6,24 @@ The reference is FTLC 0.4.28.
 
 ## Ported
 
-The following functions of `src/ir/branches.cpp` are ported, with the same conditions on operands,
-block counts and CFG shape:
+The program's entry point runs the bare `branches` reference pass:
 
-- `test_remainders_by_mask` (`SRem` by a power of two whose only uses are zero tests becomes `And`).
-- `fold_three_way_compares` (`(a < b) - (a > b)` and `(a > b) - (a < b)` compare folding, including the
-  Phi case; new compares and Phis are inserted at the same positions).
-- `thread_phi_branches` (a two-instruction block `Phi; CondBr` threads predecessor `Br` edges directly to
-  the true/false successors). Unreachable blocks left by the threading are removed and blocks renumbered.
-- `split_branch_compares` and `split_branch_conjunctions` (compares used by branches are cloned to the branch,
-  and `And`/`Or` branch conditions are split into two blocks, updating successor preds and Phi operands).
-- `fold_trunc_phis_and_unit_compares` (called by `sink_increments`)
-- `sink_increments` and `sink_to_successor`
-- `sink_single_uses`
+- `fold_dominated_branches(f, !m.null_checks, nullptr)`, including its call to
+  `fold_edge_decided_compares(f)` from `jumpthread.cpp`:
+  - edge-decided compares of a Phi (constant/select/cast/arithmetic evaluation on the incoming values);
+  - dominator-tree walk with scoped known-compare values and comparison facts;
+  - `same_value` / `mirrored_compare` / `inverted_compare` / `eval_compare`;
+  - fact lookup (`pair_value`, `known_nonzero`), branch condition folding to `Br`, dead block removal and renumbering;
+  - non-null tracking for `Load`/`Store` bases.
+- Mutable-IR support: flat `i64` arenas for records (to stay under the record-field limit), masked field access,
+  linked instruction/operand/pred/succ lists, `set_const_inst`, printing of `Const` operands and skipping `Const` lines,
+  RPO, dominators, and unreachable-block removal.
 
-Support code ported from the headers it uses: `same_value`, `mirrored_compare`, `inverted_compare`,
-`eval_compare`, `is_boolean` (without the hidden `Load.boolean` flag), `known_umax`, `is_pure`,
-`has_side_effects`, `Range`-free parts of `util.h`, `IRBuilder` constant/compare creation and placement,
-`DCE` from `simplify.cpp`, RPO, dominators, loop depth and unreachable-block removal from `cfg.cpp`.
-The passes run per function in the order: remainder mask, three-way compares, thread phi branches, split
-branch compares, split branch conjunctions, sink increments (including its fold-trunc and successor sinking),
-sink single uses.
+The file also contains ports of the other `branches.cpp` functions used while developing
+(`test_remainders_by_mask`, `fold_three_way_compares`, `thread_phi_branches`,
+`split_branch_compares`/`split_branch_conjunctions`, `sink_increments` with
+`fold_trunc_phis_and_unit_compares`/`sink_to_successor`, `sink_single_uses`), but the entry point does not run them:
+the reference bare `branches` pass is only `fold_dominated_branches`.
 
 ## Not ported or limited
 
@@ -35,11 +32,14 @@ Not ported:
 - `thread_constant_branches`: needs `value_on_edge` (from `jumpthread.cpp`), instruction cloning for a whole
   block chain, `Alloca` repair slots and `promote_allocas`.
 - `duplicate_small_joins`: needs block/region cloning, `fold_int_binary`, and block cold/hint flags.
-- `fold_dominated_branches`: needs `fold_edge_decided_compares` and facts not printed in `--emit-ir` text:
-  `nsw`, `inbounds`, block `cold`/`hint_cold`, `sanitize.checks`, `__ftl_ubsan` check classification, and
-  function-pointer identity for `accessed_base`. Running it from text alone would require guessing these
-  flags, so it is not run.
-- `merge_select_diamonds` and `sink_into_arms`: not ported in this version.
+- `fold_dominated_branches` is ported for the reference corpus, but these sub-parts of it are omitted:
+  switch-derived facts, `RangeMeet`/`range_value` bounds, Select/And-Or absorption through `Replacer`,
+  non-negative `Sar`/`Shr` folding, range facts for `Add`/`Sub` guards, and `after_check` (which needs
+  `sanitize.checks`, block `cold`/`hint_cold` and `__ftl_ubsan`). Flags not printed in the text (`nsw`,
+  `inbounds`, `boolean`, `cold`, sanitize) are not guessed. `decided_on_edge` is limited to the
+  constant/Phi paths used by `value_on_edge` here.
+- `thread_constant_branches`, `duplicate_small_joins`, `merge_select_diamonds`, `sink_into_arms`:
+  implemented only if present in the development code above; not run by the bare pass; not compared.
 
 Limitations in the ported part (all conservative; no transformation is invented):
 
