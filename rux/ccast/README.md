@@ -21,15 +21,17 @@ Run from the worktree root. `--lib=<worktree>/rux` is the folder that holds `cca
 ```
 tok   the input, the keywords and kind names (one data group, names), the lexer, the state word, the token arrays
  |
-ast   the node and statement storage, the output buffer, the dump printer, start(mode)
+cty   the integer types (codes TY_*), the promotions, the usual arithmetic conversions, the wrap of a value to a type
  |
-sym   the symbol table (ys, yn, yk, yp; sym_reset, sym_push, sym_find)
+ast   the node and statement storage (with each node's type), the output buffer, the dump printer, start(mode)
  |
-expr  the expression grammar (parse_expr and below); run() is the expression program
+sym   the symbol table (ys, yn, yk, yp, yt; yq holds the parameter types); sym_reset, sym_push, sym_find
+ |
+expr  the expression grammar (parse_expr and below), the conversions and the folding; run() is the expression program
  |
 decl  the declarations inside a block: specifiers, declarators, parameters, local declarations
  |
-stmt  the statement grammar (parse_stmt, parse_items); run() is the statement program
+stmt  the statement grammar (parse_stmt, parse_items, switch, goto); run() is the statement program
  |
 unit  the external declarations and function definitions; run() is the translation unit program
 ```
@@ -97,12 +99,52 @@ Beyond check.sh, the old and new programs were compared byte for byte, stdout an
 repository and on 4,500 random inputs (1,500 expressions, 1,500 statement lists, 1,500 units): 0 differences. The random
 inputs have no hexadecimal, octal or character literals; those are the only inputs that change, see below.
 
+## Types and conversions (added after the first version)
+
+Every node has a type, printed as `: NAME` (int, uint, char, uchar, short, ushort, long, ulong; `long long` prints as
+long). The rules are FTLC's, read from its output (`rux/ccparse/ref/dump.cpp` on probe files):
+
+- An integer literal has the type its suffix and value give (`u`, `l`, `ul`; a decimal without suffix is int, then
+  long). `'a'` is int.
+- The integer promotions give a Cast to int around a char, short or unsigned short operand. The usual arithmetic
+  conversions convert both operands of + - * / % & | ^ and of the comparisons to the common type; a shift converts
+  only its left operand; `&&` and `||` do not convert.
+- A value that changes type is wrapped in a Cast, except a constant, which is retyped and wrapped to the new type
+  (`char c = 300` is `Int 44 : char`). A cast to the type the operand already has is dropped.
+- Two constants are folded into one (`1 + 2`, `1 < 2`, `sizeof(int)`), except `&&` and `||`. A division is folded only
+  by a positive constant (the prover of ruxc needs that; a negative divisor is left unfolded, not covered).
+- Assignment, a local initializer, a call argument, a return and the second and third operands of `?:` are converted
+  to the type they need. A compound assignment is `x = (x op v)` converted to x's type.
+- `!x` is `Eq(x, 0)` with no conversion. `sizeof` is an unsigned long constant. A switch operand is promoted.
+- `long long` has its own type code (TY_LLONG) because FTLC keeps a separate type object for it: a conversion between
+  it and long is a Cast.
+- The expression program converts its expression to int first, as the reference's `return EXPR;` does
+  (`rux/ccparse/ref/gen.sh`).
+
+Switch, case, default, goto and labels are parsed (see stmt.rux for the shape the dump gives them).
+
 ## Behaviour changes
 
 - Octal: `010` is 8 (the old expression and statement programs printed 10).
 - Hexadecimal `0x10` and character constants `'a'` are read (the old expression and statement programs ended with
   status 3). The declaration program already read them.
 - Everything else prints exactly as before.
+
+## Results after the type and switch work
+
+| check | before | after |
+|---|---|---|
+| `ccast/check.sh` expr check | 63 same, 0 different | 63 same, 0 different |
+| `ccast/check.sh` corpus with tu (`ccparse-corpus`) | 75 same, 0 different, 89 unsupported | 85 same, 0 different, 79 unsupported |
+| statement program, old and new on the 164 corpus files | - | identical on all 164 |
+| `rux/ccsema/corpus` (86 inputs, reference dump) with tu | 50 same, 36 unsupported | 86 same, 0 different, 0 unsupported |
+
+The tree that `rux/ccsema/adapter.rux` reads is the same format; the round trip (`tree` on the output of the declaration
+program) is byte for byte on all 171 trees the declaration program produces. The `rux/ccsema/check.sh` build line has
+no `--lib` for `ccast`, so that script fails at its first build, on the unchanged branch as well.
+
+The expression program's test list moved four tests from `tests/unsupported/` to `tests/` (big literals, `(long)`,
+`sizeof`), with expectations from the reference.
 
 ## Next tasks
 
@@ -112,14 +154,14 @@ build and `rux/ccast/check.sh` still passes.
 
 | # | feature | files | corpus | shares with |
 |---|---|---|---|---|
-| 1 | `switch`, `case`, `default` | `stmt.rux`, `ast.rux` (constants, print), `tok.rux` (kind names) | s16, s17, s18, s39 | 2 |
-| 2 | `goto` and labels | `stmt.rux`, `ast.rux`, `tok.rux` (kind names) | s21, s22 | 1 |
+| 1 | `switch`, `case`, `default` | done | s16, s17, s18, s39 | 2 |
+| 2 | `goto` and labels | done | s21, s22 | 1 |
 | 3 | `return` without a value | `stmt.rux` | s04 | none |
 | 4 | string literals | `tok.rux` (lexer), `expr.rux` (primary), `ast.rux` (print) | e05 | 5, 1, 2 |
 | 5 | floating literals (`Float %a`) | `tok.rux` (lexer), `expr.rux`, `ast.rux` | e06 | 4 |
 | 6 | subscript and member access | `expr.rux`, `ast.rux`, `sym.rux` (member names) | e09, e10, e11 | 7, 8 |
 | 7 | address-of and dereference | `expr.rux` (unary), `ast.rux` | e48, e49 | 6, 8 |
-| 8 | casts to other types, `sizeof` | `expr.rux` (is_int_cast, unary), `decl.rux` (type names) | e50–e56 | 6, 7, 9 |
+| 8 | casts to pointer types, `sizeof` of pointers | `expr.rux` (type words, unary); integer casts and `sizeof` of integers are done | e51, e56 | 6, 7, 9 |
 | 9 | `typedef` names | `sym.rux` (kind SY_TYPEDEF), `decl.rux` (is_decl_start, parse_specs) | d30–d34, d52 | 8, 10 |
 | 10 | `struct`, `union`, `enum` tags | new `tag.rux` (module `ccast.tag`), `decl.rux` (one call in parse_specs) | d35–d43, s29–s31 | 9 |
 | 11 | function prototypes, `(void)` and varargs parameters | `unit.rux` (parse_external), `decl.rux` (parse_params) | d16, d18, d19 | 12 |
