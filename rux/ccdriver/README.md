@@ -4,7 +4,8 @@
 
 ```
 C source -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
-         -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccemit -> as -> ld
+         -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccdriver/va.rux
+         -> rux/ccemit -> as -> ld
 ```
 
 No host C/C++ compiler is invoked. The only external tools are `as` and `ld`
@@ -116,6 +117,13 @@ without the passes so compilation still succeeds with the `-O0` IR.
   helper calls are renamed back to `@printf`, `ccemit` types the arguments
   from the literal format (so integer-valued floating constants are still
   passed in `xmm` registers), and the linker resolves libc `printf`.
+  Calls to the other variadic libc functions (`fprintf`, `sprintf`,
+  `snprintf`, `scanf`, `fscanf`, `sscanf`, `open`, ...) keep FTLC's packed
+  argument array in the lowered IR; `va.rux` rewrites each one to standard
+  System V arguments by loading the packed slots (using the store type to
+  choose integer/pointer versus `double`) and appending them to the call.
+  User-defined variadic functions are left on FTLC's packed convention, which
+  their lowered definition expects.
 
 ## Driver-side fixups for neighboring modules
 
@@ -137,6 +145,8 @@ drives do not handle these shapes yet:
    a numbered helper name and adds a matching fixed-signature prototype (no
    function body). Calls are renamed to `@printf` after lowering; `ccemit`
    uses the format string to recover the argument types for the ABI.
+   `va.rux` handles every other variadic libc call from the lowered packed
+   array before `ccemit`, and leaves user-defined variadic functions packed.
 3. The plain lowering text carries globals and strings through side-channel
    `; global`, `; data`, `; reloc` and `; string` lines emitted by `meta.rux`.
    `meta.rux` also puts a `fnid=<id>:<hex name>:<hex key>` token on the
@@ -161,7 +171,7 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 70 programs (70 x 2 optimisation levels = 140 checks) cover return values,
+The 72 programs (72 x 2 optimisation levels = 144 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -177,8 +187,11 @@ and parameter passing, switch fallthrough, constant-folded integer and
 floating conversions, negative zero, string relocations with addends, and
 float-containing structs; the last seven include and exercise the system
 headers `stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`
-and `math.h` (including libc globals and `-lm`); stdout and exit status are
-compared with FTLC.
+and `math.h` (including libc globals and `-lm`); the last two exercise
+variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
+`sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
+`char *` and more than six arguments; stdout and exit status are compared
+with FTLC.
 
 ## Benchmarks
 

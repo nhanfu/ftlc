@@ -42,28 +42,6 @@ int f(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7,
 int main(void) { return f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17); }
 ```
 
-## `rux/ccsema`: variadic calls other than literal-format `printf` pack arguments
-
-Calls to a variadic function that `pf.rux` does not rewrite are lowered as a
-hidden packed byte array rather than C varargs. This affects `printf` with a
-non-literal format and every other variadic libc function (`snprintf`,
-`fprintf` with arguments, ...), even when their format is a literal:
-
-```c
-#include <stdio.h>
-int main(void) {
-  char b[32];
-  int n = snprintf(b, 32, "%d %d", 12, 34);
-  printf("%d [%s]\n", n, b);
-  return 0;
-}
-```
-
-Expected `5 [12 34]`; `lower` emits stores of the values into an `Alloca` and
-then `Call @snprintf %buf, 32, %format, %array`; `pf.rux` only rewrites
-literal-format `printf` calls to fixed-signature stubs, so the program prints
-garbage (`15 [8647072 8652569]` at `-O0`, different garbage at `-O1`).
-
 ## `rux/ccast` parser used by `meta.rux`: compound literal in static/global initializer
 
 The lowering itself handles these initializers (creating an anonymous global),
