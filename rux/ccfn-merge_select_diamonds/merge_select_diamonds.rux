@@ -1,0 +1,1932 @@
+# rux/ccfn-merge_select_diamonds/merge_select_diamonds.rux: FTLC's pass merge_select_diamonds(Function&)
+# (src/ir/branches.cpp), run on the IR that irlib.ir reads and prints. Only this pass and the helpers it uses
+# are ported.
+#
+#   merge_select_diamonds < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-merge_select_diamonds/merge_select_diamonds.rux OUT
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena vmap: i64 slot 0 len 262144
+arena vstamp: i64 slot 1 len 262144
+arena bid2slot: i64 slot 2 len 32768
+arena bl_oldid: i64 slot 3 len 32768
+arena bl_head: i64 slot 4 len 32768
+arena bl_tail: i64 slot 5 len 32768
+arena bl_size: i64 slot 6 len 32768
+arena order: i64 slot 7 len 32768
+arena s_head: i64 slot 8 len 32768
+arena s_tail: i64 slot 9 len 32768
+arena s_n: i64 slot 10 len 32768
+arena s_to: i64 slot 11 len 262144
+arena s_next: i64 slot 12 len 262144
+arena p_head: i64 slot 13 len 32768
+arena p_tail: i64 slot 14 len 32768
+arena p_n: i64 slot 15 len 32768
+arena p_to: i64 slot 16 len 262144
+arena p_next: i64 slot 17 len 262144
+arena in_nxt: i64 slot 18 len 131072
+arena in_prv: i64 slot 19 len 131072
+arena in_blk: i64 slot 20 len 131072
+arena reach: i64 slot 21 len 32768
+arena work: i64 slot 22 len 131072
+arena live: i64 slot 23 len 131072
+arena uses: i64 slot 24 len 262144
+arena outid: i64 slot 25 len 32768
+arena numtmp: i64 slot 26 len 32
+arena st: i64 slot 27 len 16
+
+const NVAL = 262144
+const MVAL = 262143
+const NBLK = 32768
+const MNB = 32767
+const NINST = 131072
+const MNI = 131071
+const NOPS = 262144
+const NEDGE = 262144
+const MEDGE = 262143
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_FCONST = 1
+const O_ARG = 2
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_SUB = 10
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_VCONST = 85
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+const TY_NONE = 0
+const TY_I32 = 3
+const TY_I64 = 4
+const G_NINST = 5
+const G_NOPS = 6
+const G_NPRED = 9
+
+# st slots
+# 0 gen, 1 fi, 2 next_id, 3 uses_ready, 4 uses_size, 5 active_n, 6 succ_pool, 7 pred_pool,
+# 8 merged, 9 sunk, 10 old_pred_start, 11 old_pred_total
+
+fn is_compare(op: i64) -> i64 {
+  if 31 <= op && op <= 40 {
+    return 1
+  }
+  if 53 <= op && op <= 58 {
+    return 1
+  }
+  return 0
+}
+
+fn is_pure(op: i64) -> i64 {
+  if 9 <= op && op <= 11 {
+    return 1
+  }
+  if 16 <= op && op <= 73 {
+    return 1
+  }
+  if op == O_CONST || op == O_FCONST || op == 4 || op == 5 {
+    return 1
+  }
+  if op == 78 || op == 82 || op == 83 || op == O_VCONST || op == 86 || op == 87 {
+    return 1
+  }
+  return 0
+}
+
+fn has_side_effects(op: i64) -> i64 {
+  if op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM {
+    return 1
+  }
+  if O_BR <= op && op <= O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn is_terminator_op(op: i64) -> i64 {
+  if O_BR <= op && op <= O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn is_const_op(op: i64) -> i64 {
+  if op == O_CONST || op == O_FCONST {
+    return 1
+  }
+  return 0
+}
+
+fn pure_call_i(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != O_CALL {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_CALLEE_LEN) <= 0 {
+    return 0
+  }
+  let a = ir::inst_get(ii, ir::IN_CALLEE_ATTRS)
+  if (a & 24) == 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_CALLEE_RET) <= 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_TY) <= 0 {
+    return 0
+  }
+  return 1
+}
+
+# ---- value id map, one function at a time (with generation stamps)
+
+fn map_set(id: i64, ii: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    vmap[id & MVAL] = ii
+    vstamp[id & MVAL] = st[0]
+  }
+  return 0
+}
+
+fn map_get(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    if vstamp[id & MVAL] == st[0] {
+      return vmap[id & MVAL]
+    }
+  }
+  return 0 - 1
+}
+
+fn op_node(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let k = ir::op_get(oi, ir::OP_KIND)
+    if k == K_REF {
+      return map_get(ir::op_get(oi, ir::OP_VAL))
+    }
+    if k == K_NUM {
+      if ir::op_get(oi, ir::OP_CST) == 1 {
+        return map_get(ir::op_get(oi, ir::OP_VAL))
+      }
+    }
+  }
+  return 0 - 1
+}
+
+fn tok_is_int(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    if ir::op_get(oi, ir::OP_KIND) != K_NUM {
+      return 0
+    }
+    let off = ir::op_get(oi, ir::OP_OFF)
+    let n = ir::op_get(oi, ir::OP_LEN)
+    if n <= 0 {
+      return 0
+    }
+    var i = 0
+    if ir::inb(off) == 45 {
+      i = 1
+    }
+    if i >= n {
+      return 0
+    }
+    var ok = 1
+    while i < n && ok == 1 {
+      let c = ir::inb(off + i)
+      if c < 48 || c > 57 {
+        ok = 0
+      }
+      i = i + 1
+    }
+    return ok
+  }
+  return 0
+}
+
+fn tok_int(oi: i64) -> i64 {
+  if 0 <= oi && oi < NOPS {
+    let off = ir::op_get(oi, ir::OP_OFF)
+    let n = ir::op_get(oi, ir::OP_LEN)
+    var i = 0
+    var neg = 0
+    if ir::inb(off) == 45 {
+      neg = 1
+      i = 1
+    }
+    var v = 0
+    while i < n {
+      let c = ir::inb(off + i)
+      v = v * 10 + (c - 48)
+      i = i + 1
+    }
+    if neg == 1 {
+      return 0 - v
+    }
+    return v
+  }
+  return 0
+}
+
+fn op_is_const(oi: i64) -> i64 {
+  let n = op_node(oi)
+  if n >= 0 {
+    if ir::inst_get(n, ir::IN_OP) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  if 0 <= oi && oi < NOPS {
+    if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+      if ir::op_get(oi, ir::OP_CST) == 0 {
+        return tok_is_int(oi)
+      }
+    }
+  }
+  return 0
+}
+
+fn op_int(oi: i64) -> i64 {
+  let n = op_node(oi)
+  if n >= 0 {
+    if ir::inst_get(n, ir::IN_OP) == O_CONST {
+      return ir::inst_get(n, ir::IN_IMM)
+    }
+  }
+  if 0 <= oi && oi < NOPS {
+    if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+      return tok_int(oi)
+    }
+  }
+  return 0
+}
+
+fn op_same_value(oa: i64, ob: i64) -> i64 {
+  let na = op_node(oa)
+  let nb = op_node(ob)
+  if na >= 0 && nb >= 0 {
+    if na == nb {
+      return 1
+    }
+    if ir::inst_get(na, ir::IN_OP) == O_CONST && ir::inst_get(nb, ir::IN_OP) == O_CONST {
+      if ir::inst_get(na, ir::IN_TY) == ir::inst_get(nb, ir::IN_TY) {
+        if ir::inst_get(na, ir::IN_IMM) == ir::inst_get(nb, ir::IN_IMM) {
+          return 1
+        }
+      }
+    }
+    return 0
+  }
+  if op_is_const(oa) == 1 && op_is_const(ob) == 1 {
+    if op_int(oa) == op_int(ob) {
+      return 1
+    }
+  }
+  return 0
+}
+
+# ---- operand records
+
+fn copy_op(dst: i64, src: i64) -> i64 {
+  let k = ir::op_get(src, ir::OP_KIND)
+  let v = ir::op_get(src, ir::OP_VAL)
+  let of = ir::op_get(src, ir::OP_OFF)
+  let ln = ir::op_get(src, ir::OP_LEN)
+  let pr = ir::op_get(src, ir::OP_PRED)
+  let c = ir::op_get(src, ir::OP_CST)
+  let d = ir::op_get(src, ir::OP_DEF)
+  ir::op_set(dst, ir::OP_KIND, k)
+  ir::op_set(dst, ir::OP_VAL, v)
+  ir::op_set(dst, ir::OP_OFF, of)
+  ir::op_set(dst, ir::OP_LEN, ln)
+  ir::op_set(dst, ir::OP_PRED, pr)
+  ir::op_set(dst, ir::OP_CST, c)
+  ir::op_set(dst, ir::OP_DEF, d)
+  return 0
+}
+
+fn set_op_ref(dst: i64, id: i64) -> i64 {
+  ir::op_set(dst, ir::OP_KIND, K_REF)
+  ir::op_set(dst, ir::OP_VAL, id)
+  ir::op_set(dst, ir::OP_OFF, 0)
+  ir::op_set(dst, ir::OP_LEN, 0)
+  ir::op_set(dst, ir::OP_PRED, 0)
+  ir::op_set(dst, ir::OP_CST, 0)
+  ir::op_set(dst, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn set_op_num(dst: i64, off: i64, len: i64) -> i64 {
+  ir::op_set(dst, ir::OP_KIND, K_NUM)
+  ir::op_set(dst, ir::OP_VAL, 0)
+  ir::op_set(dst, ir::OP_OFF, off)
+  ir::op_set(dst, ir::OP_LEN, len)
+  ir::op_set(dst, ir::OP_PRED, 0)
+  ir::op_set(dst, ir::OP_CST, 0)
+  ir::op_set(dst, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn alloc_ops(n: i64) -> i64 {
+  let at = ir::gl_get(G_NOPS)
+  if n < 0 || at < 0 || at + n > NOPS {
+    ir::fail(4)
+  }
+  ir::gl_set(G_NOPS, at + n)
+  return at
+}
+
+fn emit_num_text(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    if x == 0 - 9223372036854775807 - 1 {
+      ir::text_put(57)
+      ir::text_put(50)
+      ir::text_put(50)
+      ir::text_put(51)
+      ir::text_put(51)
+      ir::text_put(55)
+      ir::text_put(50)
+      ir::text_put(48)
+      ir::text_put(51)
+      ir::text_put(54)
+      ir::text_put(56)
+      ir::text_put(53)
+      ir::text_put(52)
+      ir::text_put(55)
+      ir::text_put(55)
+      ir::text_put(53)
+      ir::text_put(56)
+      ir::text_put(48)
+      ir::text_put(56)
+      x = 0
+    } else {
+      x = 0 - x
+    }
+  }
+  var n = 0
+  if x == 0 {
+    numtmp[0] = 48
+    n = 1
+  } else {
+    while x > 0 {
+      let d = x % 10
+      numtmp[n & 31] = 48 + d
+      n = n + 1
+      x = x / 10
+    }
+  }
+  var i = n - 1
+  while i >= 0 {
+    ir::text_put(numtmp[i & 31])
+    i = i - 1
+  }
+  return off
+}
+
+fn put_const_operand(dst: i64, v: i64) -> i64 {
+  let off = emit_num_text(v)
+  let len = ir::text_len(off)
+  set_op_num(dst, off, len)
+  return 0
+}
+
+# ---- block instruction linked lists
+
+fn list_append(slot: i64, ii: i64) -> i64 {
+  let sz = slot & MNB
+  let iz = ii & MNI
+  let last = bl_tail[sz]
+  in_prv[iz] = last
+  in_nxt[iz] = 0 - 1
+  in_blk[iz] = slot
+  if last >= 0 {
+    in_nxt[last & MNI] = ii
+  } else {
+    bl_head[sz] = ii
+  }
+  bl_tail[sz] = ii
+  bl_size[sz] = bl_size[sz] + 1
+  return 0
+}
+
+fn list_at(slot: i64, pos: i64) -> i64 {
+  var cur = bl_head[slot & MNB]
+  var k = 0
+  while cur >= 0 && k < pos {
+    cur = in_nxt[cur & MNI]
+    k = k + 1
+  }
+  return cur
+}
+
+fn list_remove_node(slot: i64, ii: i64) -> i64 {
+  let sz = slot & MNB
+  let iz = ii & MNI
+  let p = in_prv[iz]
+  let n = in_nxt[iz]
+  if p >= 0 {
+    in_nxt[p & MNI] = n
+  } else {
+    bl_head[sz] = n
+  }
+  if n >= 0 {
+    in_prv[n & MNI] = p
+  } else {
+    bl_tail[sz] = p
+  }
+  bl_size[sz] = bl_size[sz] - 1
+  in_nxt[iz] = 0 - 1
+  in_prv[iz] = 0 - 1
+  in_blk[iz] = 0 - 1
+  return 0
+}
+
+fn list_erase_at(slot: i64, pos: i64) -> i64 {
+  let cur = list_at(slot, pos)
+  if cur >= 0 {
+    list_remove_node(slot, cur)
+  }
+  return cur
+}
+
+fn list_take_last(slot: i64) -> i64 {
+  let cur = bl_tail[slot & MNB]
+  if cur >= 0 {
+    list_remove_node(slot, cur)
+  }
+  return cur
+}
+
+fn list_insert_at(slot: i64, pos: i64, ii: i64) -> i64 {
+  let sz = slot & MNB
+  let n = bl_size[sz]
+  if n <= 0 || pos >= n {
+    list_append(slot, ii)
+    return 0
+  }
+  let iz = ii & MNI
+  if pos <= 0 {
+    let cur = bl_head[sz]
+    in_prv[iz] = 0 - 1
+    in_nxt[iz] = cur
+    in_prv[cur & MNI] = ii
+    bl_head[sz] = ii
+  } else {
+    let cur = list_at(slot, pos)
+    let p = in_prv[cur & MNI]
+    in_prv[iz] = p
+    in_nxt[iz] = cur
+    if p >= 0 {
+      in_nxt[p & MNI] = ii
+    } else {
+      bl_head[sz] = ii
+    }
+    in_prv[cur & MNI] = ii
+  }
+  in_blk[iz] = slot
+  bl_size[sz] = bl_size[sz] + 1
+  return 0
+}
+
+fn block_leading_phis(slot: i64) -> i64 {
+  var cur = bl_head[slot & MNB]
+  var k = 0
+  var more = 1
+  while cur >= 0 && more == 1 {
+    if ir::inst_get(cur, ir::IN_OP) == O_PHI {
+      k = k + 1
+      cur = in_nxt[cur & MNI]
+    } else {
+      more = 0
+    }
+  }
+  return k
+}
+
+# ---- succ/pred edge lists
+
+fn append_succ(from: i64, to: i64) -> i64 {
+  if from < 0 || from >= NBLK || to < 0 || to >= NBLK {
+    return 0
+  }
+  let idx = st[6]
+  if idx < 0 || idx >= NEDGE {
+    ir::fail(4)
+  }
+  st[6] = idx + 1
+  s_to[idx & MEDGE] = to
+  s_next[idx & MEDGE] = 0 - 1
+  let t = s_tail[from & MNB]
+  if t >= 0 {
+    s_next[t & MEDGE] = idx
+  } else {
+    s_head[from & MNB] = idx
+  }
+  s_tail[from & MNB] = idx
+  s_n[from & MNB] = s_n[from & MNB] + 1
+  return 0
+}
+
+fn clear_succ(slot: i64) -> i64 {
+  let s = slot & MNB
+  s_head[s] = 0 - 1
+  s_tail[s] = 0 - 1
+  s_n[s] = 0
+  return 0
+}
+
+fn succ_at(slot: i64, k: i64) -> i64 {
+  var e = s_head[slot & MNB]
+  var i = 0
+  while e >= 0 && i < k {
+    e = s_next[e & MEDGE]
+    i = i + 1
+  }
+  if e >= 0 {
+    return s_to[e & MEDGE]
+  }
+  return 0 - 1
+}
+
+fn set_succ(slot: i64, k: i64, to: i64) -> i64 {
+  var e = s_head[slot & MNB]
+  var i = 0
+  while e >= 0 && i < k {
+    e = s_next[e & MEDGE]
+    i = i + 1
+  }
+  if e >= 0 {
+    s_to[e & MEDGE] = to
+  }
+  return 0
+}
+
+fn append_pred(to: i64, from: i64) -> i64 {
+  if to < 0 || to >= NBLK || from < 0 || from >= NBLK {
+    return 0
+  }
+  let idx = st[7]
+  if idx < 0 || idx >= NEDGE {
+    ir::fail(4)
+  }
+  st[7] = idx + 1
+  p_to[idx & MEDGE] = from
+  p_next[idx & MEDGE] = 0 - 1
+  let t = p_tail[to & MNB]
+  if t >= 0 {
+    p_next[t & MEDGE] = idx
+  } else {
+    p_head[to & MNB] = idx
+  }
+  p_tail[to & MNB] = idx
+  p_n[to & MNB] = p_n[to & MNB] + 1
+  return 0
+}
+
+fn clear_pred(slot: i64) -> i64 {
+  let s = slot & MNB
+  p_head[s] = 0 - 1
+  p_tail[s] = 0 - 1
+  p_n[s] = 0
+  return 0
+}
+
+fn pred_at(slot: i64, k: i64) -> i64 {
+  var e = p_head[slot & MNB]
+  var i = 0
+  while e >= 0 && i < k {
+    e = p_next[e & MEDGE]
+    i = i + 1
+  }
+  if e >= 0 {
+    return p_to[e & MEDGE]
+  }
+  return 0 - 1
+}
+
+fn set_pred(slot: i64, k: i64, from: i64) -> i64 {
+  var e = p_head[slot & MNB]
+  var i = 0
+  while e >= 0 && i < k {
+    e = p_next[e & MEDGE]
+    i = i + 1
+  }
+  if e >= 0 {
+    p_to[e & MEDGE] = from
+  }
+  return 0
+}
+
+fn pred_index(slot: i64, from: i64) -> i64 {
+  var e = p_head[slot & MNB]
+  var k = 0
+  while e >= 0 {
+    if p_to[e & MEDGE] == from {
+      return k
+    }
+    e = p_next[e & MEDGE]
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+fn phi_remove_operand(ii: i64, k: i64) -> i64 {
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  if 0 <= k && k < n {
+    let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+    var i = k
+    while i + 1 < n {
+      copy_op(ob + i, ob + i + 1)
+      i = i + 1
+    }
+    ir::inst_set(ii, ir::IN_NOPS, n - 1)
+  }
+  return 0
+}
+
+fn remove_pred(slot: i64, from: i64) -> i64 {
+  let s = slot & MNB
+  var e = p_head[s]
+  var prev = 0 - 1
+  var k = 0
+  var found = 0 - 1
+  var fprev = 0 - 1
+  while e >= 0 && found < 0 {
+    if p_to[e & MEDGE] == from {
+      found = e
+      fprev = prev
+    } else {
+      prev = e
+      e = p_next[e & MEDGE]
+      k = k + 1
+    }
+  }
+  if found < 0 {
+    return 0 - 1
+  }
+  let nxt = p_next[found & MEDGE]
+  if fprev >= 0 {
+    p_next[fprev & MEDGE] = nxt
+  } else {
+    p_head[s] = nxt
+  }
+  if nxt >= 0 {
+    p_next[found & MEDGE] = 0 - 1
+  } else {
+    p_tail[s] = fprev
+  }
+  p_n[s] = p_n[s] - 1
+  var cur = bl_head[s]
+  var more = 1
+  while cur >= 0 && more == 1 {
+    if ir::inst_get(cur, ir::IN_OP) == O_PHI {
+      phi_remove_operand(cur, k)
+      cur = in_nxt[cur & MNI]
+    } else {
+      more = 0
+    }
+  }
+  return k
+}
+
+# ---- load a function into the scratch representation
+
+fn load_edges(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  st[6] = 0
+  st[7] = 0
+  var k = 0
+  while k < nb {
+    let slot = k
+    let t = bl_tail[slot & MNB]
+    if t >= 0 {
+      let op = ir::inst_get(t, ir::IN_OP)
+      if op == O_BR {
+        let id = ir::inst_get(t, ir::IN_TARGET0)
+        if 0 <= id && id < NBLK {
+          append_succ(slot, bid2slot[id & MNB])
+        }
+      }
+      if op == O_CONDBR {
+        let id0 = ir::inst_get(t, ir::IN_TARGET0)
+        let id1 = ir::inst_get(t, ir::IN_TARGET1)
+        if 0 <= id0 && id0 < NBLK {
+          append_succ(slot, bid2slot[id0 & MNB])
+        }
+        if 0 <= id1 && id1 < NBLK {
+          append_succ(slot, bid2slot[id1 & MNB])
+        }
+      }
+      if op == O_SWITCH {
+        let dflt = ir::inst_get(t, ir::IN_SW_DEFAULT)
+        if 0 <= dflt && dflt < NBLK {
+          append_succ(slot, bid2slot[dflt & MNB])
+        }
+        let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+        let nc = ir::inst_get(t, ir::IN_NCASE)
+        var j = 0
+        while j < nc {
+          let s = ir::case_get(cb + j, ir::CS_SUCC)
+          var again = 0
+          if s == dflt {
+            again = 1
+          }
+          var q = 0
+          while q < j {
+            if ir::case_get(cb + q, ir::CS_SUCC) == s {
+              again = 1
+            }
+            q = q + 1
+          }
+          if again == 0 && 0 <= s && s < NBLK {
+            append_succ(slot, bid2slot[s & MNB])
+          }
+          j = j + 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    let np = ir::blk_get(bi, ir::BK_NPREDS)
+    let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+    var j = 0
+    while j < np {
+      let id = ir::pred_get(pb + j)
+      if 0 <= id && id < NBLK {
+        append_pred(k, bid2slot[id & MNB])
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn load_fn(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  st[0] = st[0] + 1
+  st[1] = fi
+  st[3] = 0
+  st[4] = 0
+  st[5] = nb
+  st[8] = 0
+  st[9] = 0
+  if nb > 0 {
+    st[10] = ir::blk_get(bb, ir::BK_PRED_BEGIN)
+  } else {
+    st[10] = ir::gl_get(G_NPRED)
+  }
+  var oldpt = 0
+  var maxid = 0
+  var k = 0
+  while k < nb {
+    let bi = bb + k
+    let id = ir::blk_get(bi, ir::BK_ID)
+    bl_oldid[k & MNB] = id
+    if 0 <= id && id < NBLK {
+      bid2slot[id & MNB] = k
+    }
+    oldpt = oldpt + ir::blk_get(bi, ir::BK_NPREDS)
+    bl_head[k & MNB] = 0 - 1
+    bl_tail[k & MNB] = 0 - 1
+    bl_size[k & MNB] = 0
+    s_head[k & MNB] = 0 - 1
+    s_tail[k & MNB] = 0 - 1
+    s_n[k & MNB] = 0
+    p_head[k & MNB] = 0 - 1
+    p_tail[k & MNB] = 0 - 1
+    p_n[k & MNB] = 0
+    reach[k & MNB] = 0
+    order[k & MNB] = k
+    outid[k & MNB] = 0
+    k = k + 1
+  }
+  st[11] = oldpt
+  k = 0
+  while k < nb {
+    let bi = bb + k
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var last = 0 - 1
+    var cnt = 0
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      let iz = ii & MNI
+      in_nxt[iz] = 0 - 1
+      in_prv[iz] = last
+      in_blk[iz] = k
+      if last >= 0 {
+        in_nxt[last & MNI] = ii
+      } else {
+        bl_head[k & MNB] = ii
+      }
+      last = ii
+      cnt = cnt + 1
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        map_set(id, ii)
+        if id >= maxid {
+          maxid = id + 1
+        }
+      }
+      j = j + 1
+    }
+    bl_tail[k & MNB] = last
+    bl_size[k & MNB] = cnt
+    k = k + 1
+  }
+  let nid = ir::fn_get(fi, ir::FN_NEXT_ID)
+  if nid >= 0 {
+    st[2] = nid
+  } else {
+    st[2] = maxid
+  }
+  load_edges(fi)
+  return 0
+}
+
+# ---- instruction and operand helpers
+
+fn inst_ob(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn inst_operand_node(ii: i64, k: i64) -> i64 {
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  if 0 <= k && k < n {
+    return op_node(inst_ob(ii) + k)
+  }
+  return 0 - 1
+}
+
+fn same_condition(c: i64, c1: i64) -> i64 {
+  if c < 0 || c1 < 0 {
+    return 0
+  }
+  if c == c1 {
+    return 1
+  }
+  if c >= NINST || c1 >= NINST {
+    return 0
+  }
+  let oc = ir::inst_get(c, ir::IN_OP)
+  let oc1 = ir::inst_get(c1, ir::IN_OP)
+  if oc != oc1 {
+    return 0
+  }
+  if is_compare(oc) == 0 {
+    return 0
+  }
+  if ir::inst_get(c, ir::IN_NOPS) < 2 || ir::inst_get(c1, ir::IN_NOPS) < 2 {
+    return 0
+  }
+  let cb = inst_ob(c)
+  let c1b = inst_ob(c1)
+  if op_same_value(cb, c1b) == 1 {
+    if op_same_value(cb + 1, c1b + 1) == 1 {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn empty_arm_block(a: i64, h: i64) -> i64 {
+  if a == h {
+    return 0
+  }
+  if bl_size[a & MNB] == 1 && p_n[a & MNB] == 1 && s_n[a & MNB] == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn empty_arm_join(h: i64) -> i64 {
+  if h < 0 || h >= NBLK {
+    return 0 - 1
+  }
+  let hb = bl_tail[h & MNB]
+  if hb < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(hb, ir::IN_OP) != O_CONDBR {
+    return 0 - 1
+  }
+  let t = succ_at(h, 0)
+  let e = succ_at(h, 1)
+  if t < 0 || e < 0 {
+    return 0 - 1
+  }
+  if empty_arm_block(t, h) == 0 || empty_arm_block(e, h) == 0 {
+    return 0 - 1
+  }
+  let j1 = succ_at(t, 0)
+  let j2 = succ_at(e, 0)
+  if j1 != j2 || j1 == h || j1 < 0 {
+    return 0 - 1
+  }
+  if p_n[j1 & MNB] != 2 {
+    return 0 - 1
+  }
+  return j1
+}
+
+fn new_value_inst(op: i64, ty: i64) -> i64 {
+  let ii = ir::gl_get(G_NINST)
+  if ii < 0 || ii >= NINST {
+    ir::fail(4)
+  }
+  ir::gl_set(G_NINST, ii + 1)
+  var f = 0
+  while f < 32 {
+    ir::inst_set(ii, f, 0)
+    f = f + 1
+  }
+  let id = st[2]
+  st[2] = id + 1
+  ir::inst_set(ii, ir::IN_ID, id)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  ir::inst_set(ii, ir::IN_OP, op)
+  ir::inst_set(ii, ir::IN_DEAD, 0)
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ir::gl_get(G_NOPS))
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  ir::inst_set(ii, ir::IN_BLK, 0 - 1)
+  ir::inst_set(ii, ir::IN_POS, 0 - 1)
+  ir::inst_set(ii, ir::IN_CALLEE_ATTRS, 0 - 1)
+  ir::inst_set(ii, ir::IN_CALLEE_RET, 0 - 1)
+  ir::inst_set(ii, ir::IN_TABLE, 0 - 1)
+  map_set(id, ii)
+  return ii
+}
+
+fn before_term_pos(slot: i64) -> i64 {
+  let sz = bl_size[slot & MNB]
+  if sz > 0 {
+    let t = bl_tail[slot & MNB]
+    if t >= 0 {
+      if is_terminator_op(ir::inst_get(t, ir::IN_OP)) == 1 {
+        return sz - 1
+      }
+    }
+  }
+  return sz
+}
+
+fn make_add_before(slot: i64, uid: i64, x_oi: i64, v_oi: i64) -> i64 {
+  let ni = new_value_inst(ir::inst_get(uid, ir::IN_OP), ir::inst_get(uid, ir::IN_TY))
+  let ob = alloc_ops(2)
+  copy_op(ob, x_oi)
+  copy_op(ob + 1, v_oi)
+  ir::inst_set(ni, ir::IN_OP_BEGIN, ob)
+  ir::inst_set(ni, ir::IN_NOPS, 2)
+  let pos = before_term_pos(slot)
+  list_insert_at(slot, pos, ni)
+  return ni
+}
+
+fn make_add_const_before(slot: i64, ty: i64, x_oi: i64, c: i64) -> i64 {
+  let ni = new_value_inst(O_ADD, ty)
+  let ob = alloc_ops(2)
+  copy_op(ob, x_oi)
+  put_const_operand(ob + 1, c)
+  ir::inst_set(ni, ir::IN_OP_BEGIN, ob)
+  ir::inst_set(ni, ir::IN_NOPS, 2)
+  let pos = before_term_pos(slot)
+  list_insert_at(slot, pos, ni)
+  return ni
+}
+
+# ---- phase 1: merge nested diamonds with the same condition
+
+fn phase_merge() -> i64 {
+  let nb = st[5]
+  var bi = 0
+  while bi < nb {
+    let h = order[bi & MNB]
+    var skip = 0
+    if bi != 0 && p_n[h & MNB] == 0 {
+      skip = 1
+    }
+    var again = 1
+    while skip == 0 && again == 1 {
+      again = 0
+      let j1 = empty_arm_join(h)
+      if j1 >= 0 {
+        let j2 = empty_arm_join(j1)
+        if j2 >= 0 && j2 != h && j2 != j1 {
+          let hb = bl_tail[h & MNB]
+          let jb = bl_tail[j1 & MNB]
+          let c0 = inst_operand_node(hb, 0)
+          let c1 = inst_operand_node(jb, 0)
+          if same_condition(c0, c1) == 1 {
+            let np = block_leading_phis(j1)
+            let sz = bl_size[j1 & MNB]
+            var ok = 1
+            var k = np
+            while ok == 1 && k + 1 < sz {
+              let ii = list_at(j1, k)
+              let n = ir::inst_get(ii, ir::IN_NOPS)
+              let ob = inst_ob(ii)
+              var m = 0
+              while m < n {
+                let on = op_node(ob + m)
+                if on >= 0 && on < NINST {
+                  if in_blk[on & MNI] == j1 {
+                    if ir::inst_get(on, ir::IN_OP) == O_PHI {
+                      ok = 0
+                    }
+                  }
+                }
+                m = m + 1
+              }
+              k = k + 1
+            }
+            if ok == 1 {
+              let t1 = succ_at(h, 0)
+              let e1 = succ_at(h, 1)
+              let t2 = succ_at(j1, 0)
+              let e2 = succ_at(j1, 1)
+              let kt1 = pred_index(j1, t1)
+              let ke1 = pred_index(j1, e1)
+              let kt2 = pred_index(j2, t2)
+              let ke2 = pred_index(j2, e2)
+              if 0 <= kt1 && 0 <= ke1 && 0 <= kt2 && 0 <= ke2 {
+                let hbr = list_take_last(h)
+                while bl_size[j1 & MNB] > np + 1 {
+                  let mv = list_erase_at(j1, np)
+                  list_append(h, mv)
+                }
+                list_append(h, hbr)
+                let np2 = block_leading_phis(j2)
+                var p = 0
+                while p < np2 {
+                  let ph = list_at(j2, p)
+                  var which = 0
+                  while which < 2 {
+                    var kk = ke2
+                    var rk = ke1
+                    if which == 0 {
+                      kk = kt2
+                      rk = kt1
+                    }
+                    let phob = inst_ob(ph)
+                    if 0 <= kk && kk < ir::inst_get(ph, ir::IN_NOPS) {
+                      let on = op_node(phob + kk)
+                      if on >= 0 && on < NINST {
+                        if ir::inst_get(on, ir::IN_OP) == O_PHI {
+                          if in_blk[on & MNI] == j1 {
+                            if 0 <= rk && rk < ir::inst_get(on, ir::IN_NOPS) {
+                              copy_op(phob + kk, inst_ob(on) + rk)
+                            }
+                          }
+                        }
+                      }
+                    }
+                    which = which + 1
+                  }
+                  p = p + 1
+                }
+                var q = 0
+                while q < np {
+                  let ph = list_at(j1, q)
+                  let phob = inst_ob(ph)
+                  if 0 <= kt2 && kt2 < ir::inst_get(ph, ir::IN_NOPS) {
+                    if 0 <= kt1 && kt1 < ir::inst_get(ph, ir::IN_NOPS) {
+                      copy_op(phob + kt2, phob + kt1)
+                    }
+                  }
+                  if 0 <= ke2 && ke2 < ir::inst_get(ph, ir::IN_NOPS) {
+                    if 0 <= ke1 && ke1 < ir::inst_get(ph, ir::IN_NOPS) {
+                      copy_op(phob + ke2, phob + ke1)
+                    }
+                  }
+                  q = q + 1
+                }
+                q = 0
+                while q < np {
+                  let ph = list_erase_at(j1, 0)
+                  list_insert_at(j2, q, ph)
+                  ir::inst_set(ph, ir::IN_BLK, j2)
+                  q = q + 1
+                }
+                set_pred(j2, kt2, t1)
+                set_pred(j2, ke2, e1)
+                set_succ(t1, 0, j2)
+                set_succ(e1, 0, j2)
+                clear_pred(j1)
+                clear_succ(j1)
+                clear_succ(t2)
+                clear_succ(e2)
+                st[8] = 1
+                st[9] = 1
+                again = 1
+              }
+            }
+          }
+        }
+      }
+    }
+    bi = bi + 1
+  }
+  if st[8] == 1 {
+    remove_unreachable()
+  }
+  return 0
+}
+
+# ---- remove_unreachable
+
+fn remove_unreachable() -> i64 {
+  let n = st[5]
+  if n <= 0 {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    let b = order[k & MNB]
+    reach[b & MNB] = 0
+    k = k + 1
+  }
+  let entry = order[0 & MNB]
+  reach[entry & MNB] = 1
+  var head = 0
+  var tail = 1
+  work[0] = entry
+  while head < tail {
+    let b = work[head & MNI]
+    head = head + 1
+    var e = s_head[b & MNB]
+    while e >= 0 {
+      let s = s_to[e & MEDGE]
+      if reach[s & MNB] == 0 {
+        reach[s & MNB] = 1
+        work[tail & MNI] = s
+        tail = tail + 1
+      }
+      e = s_next[e & MEDGE]
+    }
+  }
+  if tail == n {
+    return 0
+  }
+  k = 0
+  while k < n {
+    let b = order[k & MNB]
+    if reach[b & MNB] == 0 {
+      var e = s_head[b & MNB]
+      while e >= 0 {
+        let s = s_to[e & MEDGE]
+        if reach[s & MNB] == 1 {
+          remove_pred(s, b)
+        }
+        e = s_next[e & MEDGE]
+      }
+    }
+    k = k + 1
+  }
+  var w = 0
+  k = 0
+  while k < n {
+    let b = order[k & MNB]
+    if reach[b & MNB] == 1 {
+      order[w & MNB] = b
+      w = w + 1
+    }
+    k = k + 1
+  }
+  st[5] = w
+  return 1
+}
+
+# ---- use counts
+
+fn operand_use_id(oi: i64) -> i64 {
+  let n = op_node(oi)
+  if n >= 0 && n < NINST {
+    return ir::inst_get(n, ir::IN_ID)
+  }
+  return 0 - 1
+}
+
+fn count_operand_uses() -> i64 {
+  let sz = st[2]
+  if sz < 0 || sz > NVAL {
+    ir::fail(4)
+  }
+  st[4] = sz
+  st[3] = 1
+  var i = 0
+  while i < sz {
+    uses[i & MVAL] = 0
+    i = i + 1
+  }
+  let n = st[5]
+  var k = 0
+  while k < n {
+    let b = order[k & MNB]
+    var cur = bl_head[b & MNB]
+    while cur >= 0 {
+      let no = ir::inst_get(cur, ir::IN_NOPS)
+      let ob = inst_ob(cur)
+      var j = 0
+      while j < no {
+        let id = operand_use_id(ob + j)
+        if 0 <= id && id < sz {
+          uses[id & MVAL] = uses[id & MVAL] + 1
+        }
+        j = j + 1
+      }
+      cur = in_nxt[cur & MNI]
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn uses_in_block(slot: i64, ii: i64) -> i64 {
+  var n = 0
+  var cur = bl_head[slot & MNB]
+  while cur >= 0 {
+    let no = ir::inst_get(cur, ir::IN_NOPS)
+    let ob = inst_ob(cur)
+    var j = 0
+    while j < no {
+      if op_node(ob + j) == ii {
+        n = n + 1
+      }
+      j = j + 1
+    }
+    cur = in_nxt[cur & MNI]
+  }
+  return n
+}
+
+# ---- phase 2: sink selects and phis into diamonds, and sink pure values from the head
+
+fn phase_sink() -> i64 {
+  let n = st[5]
+  var hi = 0
+  while hi < n {
+    let h = order[hi & MNB]
+    let j = empty_arm_join(h)
+    if j >= 0 {
+      var np = block_leading_phis(j)
+      let hb = bl_tail[h & MNB]
+      let c = inst_operand_node(hb, 0)
+      var k = np
+      while k + 1 < bl_size[j & MNB] {
+        let sel = list_at(j, k)
+        var take = 0
+        if sel >= 0 && ir::inst_get(sel, ir::IN_OP) == O_SELECT {
+          let sob = inst_ob(sel)
+          let sc = op_node(sob)
+          if same_condition(sc, c) == 1 {
+            let tv_node = op_node(sob + 1)
+            let fv_node = op_node(sob + 2)
+            var bad = 0
+            if tv_node >= 0 && tv_node < NINST {
+              if in_blk[tv_node & MNI] == j {
+                bad = 1
+              }
+            }
+            if fv_node >= 0 && fv_node < NINST {
+              if in_blk[fv_node & MNI] == j {
+                bad = 1
+              }
+            }
+            if bad == 0 {
+              take = 1
+            }
+          }
+        }
+        if take == 1 {
+          let sob = inst_ob(sel)
+          ir::inst_set(sel, ir::IN_OP, O_PHI)
+          let nb2 = alloc_ops(2)
+          let a0 = succ_at(h, 0)
+          var flip = 1
+          if pred_at(j, 0) == a0 {
+            flip = 0
+          }
+          if flip == 0 {
+            copy_op(nb2, sob + 1)
+            copy_op(nb2 + 1, sob + 2)
+          } else {
+            copy_op(nb2, sob + 2)
+            copy_op(nb2 + 1, sob + 1)
+          }
+          ir::inst_set(sel, ir::IN_OP_BEGIN, nb2)
+          ir::inst_set(sel, ir::IN_NOPS, 2)
+          list_erase_at(j, k)
+          list_insert_at(j, np, sel)
+          np = np + 1
+          st[9] = 1
+        }
+        k = k + 1
+      }
+      if np > 0 {
+        let arm0 = succ_at(h, 0)
+        let arm1 = succ_at(h, 1)
+        let at0 = pred_index(j, arm0)
+        let at1 = pred_index(j, arm1)
+        if 0 <= at0 && 0 <= at1 && at0 < 2 && at1 < 2 {
+          k = np
+          while k + 1 < bl_size[j & MNB] {
+            let u = list_at(j, k)
+            var take = 0
+            var p = 0 - 1
+            var x = 0 - 1
+            if u >= 0 {
+              let uop = ir::inst_get(u, ir::IN_OP)
+              if uop == O_ADD || uop == O_SUB {
+                let uob = inst_ob(u)
+                x = op_node(uob)
+                p = op_node(uob + 1)
+                if x >= 0 && x < NINST && p >= 0 && p < NINST {
+                  if ir::inst_get(p, ir::IN_OP) == O_PHI && in_blk[p & MNI] == j {
+                    if in_blk[x & MNI] != j {
+                      if ir::inst_get(p, ir::IN_NOPS) == 2 {
+                        let pob = inst_ob(p)
+                        if op_is_const(pob) == 1 && op_is_const(pob + 1) == 1 {
+                          take = 1
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if take == 1 {
+              if st[3] == 0 {
+                count_operand_uses()
+              }
+              let pid = ir::inst_get(p, ir::IN_ID)
+              let xid = ir::inst_get(x, ir::IN_ID)
+              let usz = st[4]
+              if pid >= 0 && pid < usz {
+                if uses[pid & MVAL] == 1 {
+                  let uop = ir::inst_get(u, ir::IN_OP)
+                  let uty = ir::inst_get(u, ir::IN_TY)
+                  let uob = inst_ob(u)
+                  let dest = alloc_ops(2)
+                  let pob = inst_ob(p)
+                  var s2 = 0
+                  while s2 < 2 {
+                    var arm = arm1
+                    var at = at1
+                    if s2 == 0 {
+                      arm = arm0
+                      at = at0
+                    }
+                    let v_oi = pob + at
+                    if op_is_const(v_oi) == 1 && op_int(v_oi) == 0 {
+                      copy_op(dest + at, uob)
+                    } else {
+                      let ni = make_add_before(arm, u, uob, v_oi)
+                      set_op_ref(dest + at, ir::inst_get(ni, ir::IN_ID))
+                    }
+                    s2 = s2 + 1
+                  }
+                  if xid >= 0 && xid < usz {
+                    uses[xid & MVAL] = uses[xid & MVAL] + 1
+                  }
+                  ir::inst_set(u, ir::IN_OP, O_PHI)
+                  ir::inst_set(u, ir::IN_OP_BEGIN, dest)
+                  ir::inst_set(u, ir::IN_NOPS, 2)
+                  list_erase_at(j, k)
+                  list_insert_at(j, np, u)
+                  np = np + 1
+                  st[9] = 1
+                }
+              }
+            }
+            k = k + 1
+          }
+          var from_h = 0
+          var pk = 0
+          while pk < np && from_h == 0 {
+            let ph = list_at(j, pk)
+            let pn = ir::inst_get(ph, ir::IN_NOPS)
+            let pob = inst_ob(ph)
+            var m = 0
+            while m < pn {
+              let on = op_node(pob + m)
+              if on >= 0 && on < NINST {
+                if in_blk[on & MNI] == h {
+                  if ir::inst_get(on, ir::IN_OP) != O_PHI {
+                    from_h = 1
+                  }
+                }
+              }
+              m = m + 1
+            }
+            pk = pk + 1
+          }
+          if from_h == 1 {
+            if st[3] == 0 {
+              count_operand_uses()
+            }
+            var writes = 0
+            let hsz = bl_size[h & MNB]
+            var first = 0
+            if hsz > 65 {
+              first = hsz - 65
+            }
+            var kk = hsz - 1
+            var more = 1
+            while more == 1 {
+              if kk > first {
+                kk = kk - 1
+                let i = list_at(h, kk)
+                if i >= 0 {
+                  let iop = ir::inst_get(i, ir::IN_OP)
+                  if iop == O_PHI {
+                    more = 0
+                  } else {
+                    if has_side_effects(iop) == 1 {
+                      writes = 1
+                    }
+                    var eligible = 0
+                    if is_pure(iop) == 1 && iop != O_CONST && iop != O_VCONST {
+                      eligible = 1
+                    }
+                    if iop == O_LOAD && writes == 0 {
+                      eligible = 1
+                    }
+                    if eligible == 1 {
+                      let id = ir::inst_get(i, ir::IN_ID)
+                      let usz = st[4]
+                      if id >= 0 && id < usz {
+                        var done = 0
+                        var s = 0
+                        while s < 2 && done == 0 {
+                          var arm = arm1
+                          var at = at1
+                          if s == 0 {
+                            arm = arm0
+                            at = at0
+                          }
+                          var cnt = uses_in_block(arm, i)
+                          var phcount = block_leading_phis(j)
+                          var pc = 0
+                          while pc < phcount {
+                            let ph = list_at(j, pc)
+                            let phob = inst_ob(ph)
+                            if at < ir::inst_get(ph, ir::IN_NOPS) {
+                              if op_node(phob + at) == i {
+                                cnt = cnt + 1
+                              }
+                            }
+                            pc = pc + 1
+                          }
+                          if cnt > 0 && cnt == uses[id & MVAL] {
+                            list_remove_node(h, i)
+                            list_insert_at(arm, 0, i)
+                            st[9] = 1
+                            done = 1
+                          }
+                          s = s + 1
+                        }
+                      }
+                    }
+                  }
+                }
+              } else {
+                more = 0
+              }
+            }
+          }
+        }
+      }
+    }
+    hi = hi + 1
+  }
+  return 0
+}
+
+# ---- phase 3: Add of a ZExt/SExt/phi of constants into a phi of Adds
+
+fn phase_add_phi() -> i64 {
+  let n = st[5]
+  var ji = 0
+  while ji < n {
+    let j = order[ji & MNB]
+    if p_n[j & MNB] >= 2 {
+      var k = 0
+      while k + 1 < bl_size[j & MNB] {
+        let u = list_at(j, k)
+        var take = 0
+        var p = 0 - 1
+        var e = 0 - 1
+        if u >= 0 {
+          if ir::inst_get(u, ir::IN_OP) == O_ADD {
+            let uty = ir::inst_get(u, ir::IN_TY)
+            if uty == TY_I32 || uty == TY_I64 {
+              let uob = inst_ob(u)
+              let x = op_node(uob)
+              var badx = 0
+              if x >= 0 && x < NINST {
+                if in_blk[x & MNI] == j {
+                  badx = 1
+                }
+              }
+              if badx == 0 {
+                e = op_node(uob + 1)
+                if e >= 0 && e < NINST {
+                  p = e
+                  let eop = ir::inst_get(e, ir::IN_OP)
+                  if (eop == O_ZEXT || eop == O_SEXT) && in_blk[e & MNI] == j {
+                    if ir::inst_get(e, ir::IN_NOPS) >= 1 {
+                      p = op_node(inst_ob(e))
+                    }
+                  }
+                  if p >= 0 && p < NINST {
+                    let pop = ir::inst_get(p, ir::IN_OP)
+                    let pty = ir::inst_get(p, ir::IN_TY)
+                    if pop == O_PHI && in_blk[p & MNI] == j {
+                      if pty == TY_I32 || pty == uty {
+                        take = 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        if take == 1 {
+          let uty = ir::inst_get(u, ir::IN_TY)
+          let pn = ir::inst_get(p, ir::IN_NOPS)
+          let pob = inst_ob(p)
+          var at = 0 - 1
+          var ok = 1
+          var q = 0
+          while q < pn && ok == 1 {
+            if op_is_const(pob + q) == 0 {
+              ok = 0
+            } else {
+              if op_int(pob + q) != 0 {
+                let ps = pred_at(j, q)
+                var succok = 0
+                if ps >= 0 && ps < NBLK {
+                  if s_n[ps & MNB] == 1 {
+                    succok = 1
+                  }
+                }
+                if at != 0 - 1 {
+                  ok = 0
+                } else {
+                  if succok == 0 {
+                    ok = 0
+                  }
+                }
+                at = q
+              }
+            }
+            q = q + 1
+          }
+          if ok == 1 && at >= 0 {
+            if st[3] == 0 {
+              count_operand_uses()
+            }
+            let eid = ir::inst_get(e, ir::IN_ID)
+            let pid = ir::inst_get(p, ir::IN_ID)
+            let usz = st[4]
+            var mx = eid
+            if pid > mx {
+              mx = pid
+            }
+            if eid >= 0 && pid >= 0 && mx < usz {
+              if uses[pid & MVAL] == 1 && uses[eid & MVAL] == 1 {
+                var c = op_int(pob + at)
+                if ir::inst_get(e, ir::IN_OP) == O_ZEXT {
+                  c = c & 4294967295
+                }
+                let xoi = inst_ob(u)
+                let dest = alloc_ops(pn)
+                q = 0
+                while q < pn {
+                  if q == at {
+                    let ps = pred_at(j, q)
+                    let ni = make_add_const_before(ps, uty, xoi, c)
+                    set_op_ref(dest + q, ir::inst_get(ni, ir::IN_ID))
+                  } else {
+                    copy_op(dest + q, xoi)
+                  }
+                  q = q + 1
+                }
+                ir::inst_set(u, ir::IN_OP, O_PHI)
+                ir::inst_set(u, ir::IN_OP_BEGIN, dest)
+                ir::inst_set(u, ir::IN_NOPS, pn)
+                list_erase_at(j, k)
+                list_insert_at(j, 0, u)
+                st[9] = 1
+              }
+            }
+          }
+        }
+        k = k + 1
+      }
+    }
+    ji = ji + 1
+  }
+  return 0
+}
+
+# ---- eliminate_dead_code(Function&)
+
+fn eliminate_dead_code() -> i64 {
+  let n = st[5]
+  var k = 0
+  while k < n {
+    let b = order[k & MNB]
+    var cur = bl_head[b & MNB]
+    while cur >= 0 {
+      live[cur & MNI] = 0
+      cur = in_nxt[cur & MNI]
+    }
+    k = k + 1
+  }
+  var sp = 0
+  k = 0
+  while k < n {
+    let b = order[k & MNB]
+    var cur = bl_head[b & MNB]
+    while cur >= 0 {
+      let op = ir::inst_get(cur, ir::IN_OP)
+      var root = 0
+      if op == O_ARG {
+        root = 1
+      }
+      if has_side_effects(op) == 1 && pure_call_i(cur) == 0 {
+        root = 1
+      }
+      if root == 1 {
+        live[cur & MNI] = 1
+        let no = ir::inst_get(cur, ir::IN_NOPS)
+        let ob = inst_ob(cur)
+        var j = 0
+        while j < no {
+          let on = op_node(ob + j)
+          if on >= 0 && on < NINST {
+            if live[on & MNI] == 0 {
+              live[on & MNI] = 1
+              if ir::inst_get(on, ir::IN_NOPS) > 0 {
+                work[sp & MNI] = on
+                sp = sp + 1
+              }
+            }
+          }
+          j = j + 1
+        }
+      }
+      cur = in_nxt[cur & MNI]
+    }
+    k = k + 1
+  }
+  while sp > 0 {
+    sp = sp - 1
+    let i = work[sp & MNI]
+    let no = ir::inst_get(i, ir::IN_NOPS)
+    let ob = inst_ob(i)
+    var j = 0
+    while j < no {
+      let on = op_node(ob + j)
+      if on >= 0 && on < NINST {
+        if live[on & MNI] == 0 {
+          live[on & MNI] = 1
+          if ir::inst_get(on, ir::IN_NOPS) > 0 {
+            work[sp & MNI] = on
+            sp = sp + 1
+          }
+        }
+      }
+      j = j + 1
+    }
+  }
+  k = 0
+  while k < n {
+    let b = order[k & MNB]
+    var cur = bl_head[b & MNB]
+    while cur >= 0 {
+      let nx = in_nxt[cur & MNI]
+      if live[cur & MNI] == 0 {
+        list_remove_node(b, cur)
+      }
+      cur = nx
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- write the changed function back into the irlib records
+
+fn count_out_insts() -> i64 {
+  var total = 0
+  let n = st[5]
+  var k = 0
+  while k < n {
+    let b = order[k & MNB]
+    var cur = bl_head[b & MNB]
+    while cur >= 0 {
+      if is_const_op(ir::inst_get(cur, ir::IN_OP)) == 0 {
+        total = total + 1
+      }
+      cur = in_nxt[cur & MNI]
+    }
+    k = k + 1
+  }
+  return total
+}
+
+fn write_back(fi: i64) -> i64 {
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let n = st[5]
+  var p = 0
+  while p < n {
+    let slot = order[p & MNB]
+    outid[slot & MNB] = p
+    p = p + 1
+  }
+  let total = count_out_insts()
+  let base = ir::gl_get(G_NINST)
+  if total < 0 || base < 0 || base + total > NINST {
+    ir::fail(4)
+  }
+  p = 0
+  while p < n {
+    let bi = bb + p
+    ir::blk_set(bi, ir::BK_ID, p)
+    ir::blk_set(bi, ir::BK_FBASE, bb)
+    p = p + 1
+  }
+  var w = 0
+  p = 0
+  while p < n {
+    let slot = order[p & MNB]
+    let bi = bb + p
+    let wstart = w
+    var cnt = 0
+    var cur = bl_head[slot & MNB]
+    while cur >= 0 {
+      let op = ir::inst_get(cur, ir::IN_OP)
+      if is_const_op(op) == 0 {
+        let dst = base + w
+        var f = 0
+        while f < 32 {
+          ir::inst_set(dst, f, ir::inst_get(cur, f))
+          f = f + 1
+        }
+        ir::inst_set(dst, ir::IN_BLK, bi)
+        ir::inst_set(dst, ir::IN_POS, cnt)
+        ir::inst_set(dst, ir::IN_DEAD, 0)
+        if op == O_BR {
+          let s0 = succ_at(slot, 0)
+          if s0 >= 0 {
+            ir::inst_set(dst, ir::IN_TARGET0, outid[s0 & MNB])
+          }
+        }
+        if op == O_CONDBR {
+          let s0 = succ_at(slot, 0)
+          let s1 = succ_at(slot, 1)
+          if s0 >= 0 {
+            ir::inst_set(dst, ir::IN_TARGET0, outid[s0 & MNB])
+          }
+          if s1 >= 0 {
+            ir::inst_set(dst, ir::IN_TARGET1, outid[s1 & MNB])
+          }
+        }
+        if op == O_SWITCH {
+          let df = ir::inst_get(dst, ir::IN_SW_DEFAULT)
+          if 0 <= df && df < NBLK {
+            let dsl = bid2slot[df & MNB]
+            ir::inst_set(dst, ir::IN_SW_DEFAULT, outid[dsl & MNB])
+          }
+          let swb = ir::inst_get(dst, ir::IN_SW_BEGIN)
+          let swn = ir::inst_get(dst, ir::IN_NCASE)
+          var swj = 0
+          while swj < swn {
+            let oldt = ir::case_get(swb + swj, ir::CS_SUCC)
+            if 0 <= oldt && oldt < NBLK {
+              let tsl = bid2slot[oldt & MNB]
+              if outid[tsl & MNB] != oldt {
+                ir::fail(3)
+              }
+            }
+            swj = swj + 1
+          }
+        }
+        if op == O_PHI {
+          let pn = ir::inst_get(dst, ir::IN_NOPS)
+          let dob = ir::inst_get(dst, ir::IN_OP_BEGIN)
+          var q = 0
+          while q < pn {
+            let ps = pred_at(slot, q)
+            if ps >= 0 {
+              ir::op_set(dob + q, ir::OP_PRED, outid[ps & MNB])
+            }
+            q = q + 1
+          }
+        }
+        w = w + 1
+        cnt = cnt + 1
+      }
+      cur = in_nxt[cur & MNI]
+    }
+    ir::blk_set(bi, ir::BK_INST_BEGIN, base + wstart)
+    ir::blk_set(bi, ir::BK_NINSTS, cnt)
+    p = p + 1
+  }
+  ir::gl_set(G_NINST, base + total)
+  var newpt = 0
+  p = 0
+  while p < n {
+    let slot = order[p & MNB]
+    newpt = newpt + p_n[slot & MNB]
+    p = p + 1
+  }
+  var pbase = st[10]
+  if newpt > st[11] {
+    pbase = ir::gl_get(G_NPRED)
+    if pbase < 0 || pbase + newpt > 131072 {
+      ir::fail(4)
+    }
+    ir::gl_set(G_NPRED, pbase + newpt)
+  }
+  var pw = pbase
+  p = 0
+  while p < n {
+    let slot = order[p & MNB]
+    let bi = bb + p
+    ir::blk_set(bi, ir::BK_PRED_BEGIN, pw)
+    ir::blk_set(bi, ir::BK_NPREDS, 0)
+    let np = p_n[slot & MNB]
+    var q = 0
+    while q < np {
+      let fromslot = pred_at(slot, q)
+      if fromslot >= 0 {
+        let fromabs = bb + outid[fromslot & MNB]
+        ir::cfg_add(fromabs, p, 1)
+      }
+      q = q + 1
+    }
+    pw = pw + ir::blk_get(bi, ir::BK_NPREDS)
+    p = p + 1
+  }
+  ir::fn_set(fi, ir::FN_NBLOCKS, n)
+  ir::fn_set(fi, ir::FN_INST_BEGIN, base)
+  ir::fn_set(fi, ir::FN_NINSTS, total)
+  ir::fn_set(fi, ir::FN_NEXT_ID, st[2])
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var v = 0
+  while v < NVAL {
+    vmap[v & MVAL] = 0 - 1
+    vstamp[v & MVAL] = 0
+    v = v + 1
+  }
+  st[0] = 0
+  st[6] = 0
+  st[7] = 0
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    load_fn(fi)
+    phase_merge()
+    phase_sink()
+    phase_add_phi()
+    if st[8] == 1 || st[9] == 1 {
+      eliminate_dead_code()
+      write_back(fi)
+    }
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

@@ -1,0 +1,583 @@
+# rux/ccfn-lower_bit_builtins/lower_bit_builtins.rux: FTLC's pass lower_bit_builtins(const Module&, Function&)
+# (src/ir/builtins.cpp) and the helpers it needs (call_becomes, become_const, isa_of), run on the IR that the
+# module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format.
+#
+#   lower_bit_builtins < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-lower_bit_builtins/lower_bit_builtins.rux OUT
+#
+# Port of lower_bit_builtin / lower_bit_builtins:
+#   * __builtin_ftl_mulhi_u64 and __builtin_ftl_mulhi_s64 (i64, two operands) become MulHU / MulHS.
+#   * __builtin_ftl_avx2 and __builtin_ftl_gfni (no operands) become the constant 1 when the function's ISA has
+#     the corresponding bit (AVX2 / GFNI); with the bit clear they are left unchanged.
+#   * __builtin_popcount* (when the ISA has Popcnt and the function has no_popcnt clear), and __builtin_ctz* /
+#     __builtin_clz* with a suffix, are lowered: a one-operand i32 call becomes Popcnt / Ctz / Clz; a one-operand
+#     call whose argument is i64 and whose name ends in l or ll becomes a new i64 Popcnt / Ctz / Clz before the
+#     call followed by Trunc to the call's i32 result.  Other names are left unchanged.
+#   * Only calls whose callee function is a runtime function (is_runtime on the callee's function definition) are
+#     touched.
+#
+# The module line and function attributes are read from the full IR text (isa, is_runtime, no_popcnt, raises_isa,
+# target_isa); a plain IR text has none of them and is handled with the default Haswell ISA and the __builtin_
+# prefix as the runtime test.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is
+# written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays: attributes of each function from the full IR header, and the module state
+arena f_flags: i64 slot 0 len 4096
+arena f_isa: i64 slot 1 len 4096
+arena state: i64 slot 2 len 16
+
+const NFUNC = 4096
+const NINST = 131072
+const NOPS = 262144
+const NVAL = 262144
+
+const TY_I32 = 3
+const TY_I64 = 4
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+
+const OP_CONST = 0
+const OP_MULHS = 22
+const OP_MULHU = 23
+const OP_CLZ = 26
+const OP_CTZ = 27
+const OP_POPCNT = 28
+const OP_TRUNC = 61
+const OP_CALL = 74
+
+const ISA_POPCNT = 64
+const ISA_AVX2 = 256
+const ISA_GFNI = 8589934592
+const ISA_HASWELL = 174653439
+
+# the string literals of the pass and the names it looks up
+data d0 {
+  MULHI_U64 = "__builtin_ftl_mulhi_u64"
+  MULHI_S64 = "__builtin_ftl_mulhi_s64"
+  AVX2 = "__builtin_ftl_avx2"
+  GFNI = "__builtin_ftl_gfni"
+  POPCNT = "__builtin_popcount"
+  CTZ = "__builtin_ctz"
+  CLZ = "__builtin_clz"
+  BUILTIN = "__builtin_"
+  SUF_L = "l"
+  SUF_LL = "ll"
+  K_ISA = "isa"
+  K_IS_RUNTIME = "is_runtime"
+  K_NO_POPCNT = "no_popcnt"
+  K_RAISES_ISA = "raises_isa"
+  K_TARGET_ISA = "target_isa"
+  L_MODULE = "; module "
+  L_FUNC = "func "
+}
+
+# the byte of the data group, or 0 outside
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+# the input span at off (length n) equals the literal at loff (length llen)
+fn eq_lit(off: i64, n: i64, loff: i64, llen: i64) -> i64 {
+  if off < 0 || n < 0 || n != llen {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if ir::inb(off + i) != dch(loff + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# the input span at off (length n) starts with the literal at loff (length llen)
+fn starts_lit(off: i64, n: i64, loff: i64, llen: i64) -> i64 {
+  if off < 0 || n < 0 || n < llen {
+    return 0
+  }
+  var i = 0
+  while i < llen {
+    if ir::inb(off + i) != dch(loff + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# two input spans of the same length n are equal
+fn same_input(a: i64, b: i64, n: i64) -> i64 {
+  if a < 0 || b < 0 || n < 0 {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if ir::inb(a + i) != ir::inb(b + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# the offset just after "key=" in the line [s, e), or -1 when the key is not there
+fn find_key(s: i64, e: i64, koff: i64, klen: i64) -> i64 {
+  var p = s
+  while p < e {
+    while p < e && ir::inb(p) == 32 {
+      p = p + 1
+    }
+    if p < e {
+      var q = p
+      while q < e && ir::inb(q) != 32 {
+        q = q + 1
+      }
+      var eq = p
+      while eq < q && ir::inb(eq) != 61 {
+        eq = eq + 1
+      }
+      if eq < q {
+        if eq_lit(p, eq - p, koff, klen) == 1 {
+          return eq + 1
+        }
+      }
+      p = q
+    }
+  }
+  return 0 - 1
+}
+
+# the decimal or 0x hex integer at the start of [v, e)
+fn parse_val(v: i64, e: i64) -> i64 {
+  if v < 0 || v >= e {
+    return 0
+  }
+  var p = v
+  var neg = 0
+  if ir::inb(p) == 45 {
+    neg = 1
+    p = p + 1
+  }
+  var val = 0
+  if p + 1 < e && ir::inb(p) == 48 && (ir::inb(p + 1) == 120 || ir::inb(p + 1) == 88) {
+    p = p + 2
+    var more = 1
+    while more == 1 {
+      if p < e {
+        let c = ir::inb(p)
+        if 48 <= c && c <= 57 {
+          val = val * 16 + (c - 48)
+          p = p + 1
+        } else if 97 <= c && c <= 102 {
+          val = val * 16 + (c - 87)
+          p = p + 1
+        } else if 65 <= c && c <= 70 {
+          val = val * 16 + (c - 55)
+          p = p + 1
+        } else {
+          more = 0
+        }
+      } else {
+        more = 0
+      }
+    }
+  } else {
+    var more = 1
+    while more == 1 {
+      if p < e {
+        let c = ir::inb(p)
+        if 48 <= c && c <= 57 {
+          val = val * 10 + (c - 48)
+          p = p + 1
+        } else {
+          more = 0
+        }
+      } else {
+        more = 0
+      }
+    }
+  }
+  if neg == 1 {
+    val = 0 - val
+  }
+  return val
+}
+
+# read the module ISA and the per-function keys from the full IR text
+fn scan_attrs() -> i64 {
+  state[0] = ISA_HASWELL
+  state[1] = 0
+  var i = 0
+  while i < NFUNC {
+    f_flags[i] = 0
+    f_isa[i] = 0
+    i = i + 1
+  }
+  let n = ir::gl_get(ir::G_N)
+  var p = 0
+  var fi = 0
+  while p < n {
+    let ls = p
+    var e = p
+    while e < n && ir::inb(e) != 10 {
+      e = e + 1
+    }
+    let len = e - ls
+    if len >= 9 && ir::inb(ls) == 59 && starts_lit(ls, len, "L_MODULE.off", "L_MODULE.len") == 1 {
+      state[1] = 1
+      let v = find_key(ls, e, "K_ISA.off", "K_ISA.len")
+      if v >= 0 {
+        state[0] = parse_val(v, e)
+      }
+    }
+    if len >= 5 && starts_lit(ls, len, "L_FUNC.off", "L_FUNC.len") == 1 {
+      if 0 <= fi && fi < NFUNC {
+        var flags = 0
+        let vr = find_key(ls, e, "K_IS_RUNTIME.off", "K_IS_RUNTIME.len")
+        if vr >= 0 && parse_val(vr, e) != 0 {
+          flags = flags | 1
+        }
+        let vn = find_key(ls, e, "K_NO_POPCNT.off", "K_NO_POPCNT.len")
+        if vn >= 0 && parse_val(vn, e) != 0 {
+          flags = flags | 2
+        }
+        let va = find_key(ls, e, "K_RAISES_ISA.off", "K_RAISES_ISA.len")
+        if va >= 0 && parse_val(va, e) != 0 {
+          flags = flags | 4
+        }
+        var tisa = 0
+        let vt = find_key(ls, e, "K_TARGET_ISA.off", "K_TARGET_ISA.len")
+        if vt >= 0 {
+          tisa = parse_val(vt, e)
+        }
+        f_flags[fi] = flags
+        f_isa[fi] = tisa
+        fi = fi + 1
+      }
+    }
+    if e < n {
+      p = e + 1
+    } else {
+      p = e
+    }
+  }
+  return 0
+}
+
+# isa_of(module.isa, function fi)
+fn fn_isa(fi: i64) -> i64 {
+  if 0 <= fi && fi < NFUNC {
+    let fl = f_flags[fi]
+    if (fl & 4) != 0 {
+      let ts = f_isa[fi]
+      if ts != 0 {
+        return ts
+      }
+    }
+  }
+  return state[0]
+}
+
+# 1 when function fi has no_popcnt set
+fn fn_no_popcnt(fi: i64) -> i64 {
+  if 0 <= fi && fi < NFUNC {
+    if (f_flags[fi] & 2) != 0 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# 1 when the callee name span names a runtime function
+fn name_is_runtime(off: i64, n: i64) -> i64 {
+  if state[1] == 0 {
+    if starts_lit(off, n, "BUILTIN.off", "BUILTIN.len") == 1 {
+      return 1
+    }
+    return 0
+  }
+  let nf = ir::gl_get(ir::G_NFUNC)
+  var fj = 0
+  while fj < nf {
+    if 0 <= fj && fj < NFUNC {
+      if (f_flags[fj] & 1) != 0 {
+        let noff = ir::fn_get(fj, ir::FN_NAME_OFF)
+        let nlen = ir::fn_get(fj, ir::FN_NAME_LEN)
+        if nlen == n && same_input(noff, off, n) == 1 {
+          return 1
+        }
+      }
+    }
+    fj = fj + 1
+  }
+  return 0
+}
+
+# 1 when a callee name can be lowered by this pass
+fn may_target(off: i64, n: i64) -> i64 {
+  if eq_lit(off, n, "MULHI_U64.off", "MULHI_U64.len") == 1 {
+    return 1
+  }
+  if eq_lit(off, n, "MULHI_S64.off", "MULHI_S64.len") == 1 {
+    return 1
+  }
+  if eq_lit(off, n, "AVX2.off", "AVX2.len") == 1 {
+    return 1
+  }
+  if eq_lit(off, n, "GFNI.off", "GFNI.len") == 1 {
+    return 1
+  }
+  if starts_lit(off, n, "POPCNT.off", "POPCNT.len") == 1 {
+    return 1
+  }
+  if starts_lit(off, n, "CTZ.off", "CTZ.len") == 1 {
+    return 1
+  }
+  if starts_lit(off, n, "CLZ.off", "CLZ.len") == 1 {
+    return 1
+  }
+  return 0
+}
+
+# the type of operand oi: the defining instruction's type for a value or a full-format constant
+fn operand_ty(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_REF || k == K_NUM {
+    let d = ir::op_get(oi, ir::OP_DEF)
+    if 0 <= d && d < NINST {
+      return ir::inst_get(d, ir::IN_TY)
+    }
+  }
+  ir::fail(3)
+  return 0
+}
+
+# a Call becomes an operation of the same operands (call_becomes): the callee is cleared and the opcode set
+fn set_call_op(ii: i64, op: i64) -> i64 {
+  ir::inst_set(ii, ir::IN_OP, op)
+  ir::inst_set(ii, ir::IN_CALLEE_OFF, 0)
+  ir::inst_set(ii, ir::IN_CALLEE_LEN, 0)
+  return 0
+}
+
+# rewrite every reference to value id in function fi to a numeric operand whose text is at off (length len)
+fn rewrite_const_uses(fi: i64, id: i64, off: i64, len: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var k = 0
+    while k < ni {
+      let jj = ib + k
+      let ob = ir::inst_get(jj, ir::IN_OP_BEGIN)
+      let no = ir::inst_get(jj, ir::IN_NOPS)
+      var m = 0
+      while m < no {
+        let oi = ob + m
+        if ir::op_get(oi, ir::OP_KIND) == K_REF {
+          if ir::op_get(oi, ir::OP_VAL) == id {
+            ir::op_set(oi, ir::OP_KIND, K_NUM)
+            ir::op_set(oi, ir::OP_VAL, 0)
+            ir::op_set(oi, ir::OP_OFF, off)
+            ir::op_set(oi, ir::OP_LEN, len)
+            ir::op_set(oi, ir::OP_CST, 0)
+            ir::op_set(oi, ir::OP_DEF, 0 - 1)
+          }
+        }
+        m = m + 1
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+# become_const(i, 1): the call becomes Const #1 and its uses read the number 1
+fn become_const_one(fi: i64, ii: i64) -> i64 {
+  let id = ir::inst_get(ii, ir::IN_ID)
+  ir::inst_set(ii, ir::IN_OP, OP_CONST)
+  ir::inst_set(ii, ir::IN_IMM, 1)
+  ir::inst_set(ii, ir::IN_HAS_IMM, 1)
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  ir::inst_set(ii, ir::IN_CALLEE_OFF, 0)
+  ir::inst_set(ii, ir::IN_CALLEE_LEN, 0)
+  let start = ir::text_begin()
+  ir::text_put(49)
+  let len = ir::text_begin() - start
+  rewrite_const_uses(fi, id, start, len)
+  return 0
+}
+
+# lower_bit_builtin(m, f, b, k, i): returns 1 when the instruction was changed, -1 for a rejected target, 0 otherwise
+fn lower_bit_builtin(fi: i64, bi: i64, k: i64, ii: i64) -> i64 {
+  let coff = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  let clen = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if nops == 2 && ty == TY_I64 {
+    if eq_lit(coff, clen, "MULHI_U64.off", "MULHI_U64.len") == 1 {
+      set_call_op(ii, OP_MULHU)
+      return 1
+    }
+    if eq_lit(coff, clen, "MULHI_S64.off", "MULHI_S64.len") == 1 {
+      set_call_op(ii, OP_MULHS)
+      return 1
+    }
+  }
+  if nops == 0 {
+    var is_avx = 0
+    var is_gf = 0
+    if eq_lit(coff, clen, "AVX2.off", "AVX2.len") == 1 {
+      is_avx = 1
+    }
+    if eq_lit(coff, clen, "GFNI.off", "GFNI.len") == 1 {
+      is_gf = 1
+    }
+    if is_avx == 1 || is_gf == 1 {
+      let isa = fn_isa(fi)
+      var has = 0
+      if is_avx == 1 {
+        if (isa & ISA_AVX2) != 0 {
+          has = 1
+        }
+      } else {
+        if (isa & ISA_GFNI) != 0 {
+          has = 1
+        }
+      }
+      if has == 0 {
+        return 0 - 1
+      }
+      become_const_one(fi, ii)
+      return 1
+    }
+  }
+  var pop = 0
+  if (fn_isa(fi) & ISA_POPCNT) != 0 && fn_no_popcnt(fi) == 0 {
+    if starts_lit(coff, clen, "POPCNT.off", "POPCNT.len") == 1 {
+      pop = 1
+    }
+  }
+  if nops == 1 && ty == TY_I32 {
+    var ok = 0
+    if pop == 1 {
+      ok = 1
+    } else if clen > 13 {
+      if starts_lit(coff, clen, "CTZ.off", "CTZ.len") == 1 {
+        ok = 1
+      }
+      if starts_lit(coff, clen, "CLZ.off", "CLZ.len") == 1 {
+        ok = 1
+      }
+    }
+    if ok == 1 {
+      var base = 13
+      if pop == 1 {
+        base = 18
+      }
+      let suf_off = coff + base
+      let suf_len = clen - base
+      var op = OP_CLZ
+      if pop == 1 {
+        op = OP_POPCNT
+      } else if ir::inb(coff + 11) == 116 {
+        op = OP_CTZ
+      }
+      let oi = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let xty = operand_ty(oi)
+      var is_var = 0
+      if suf_len == 2 && eq_lit(suf_off, 2, "SUF_LL.off", "SUF_LL.len") == 1 {
+        is_var = 1
+      }
+      if suf_len == 1 && eq_lit(suf_off, 1, "SUF_L.off", "SUF_L.len") == 1 {
+        is_var = 1
+      }
+      if is_var == 1 && xty == TY_I64 {
+        let c_ii = ir::insert_inst(fi, bi, k, op)
+        ir::inst_set(c_ii, ir::IN_TY, TY_I64)
+        let kind = ir::op_get(oi, ir::OP_KIND)
+        if kind == K_REF {
+          ir::op_add_ref(c_ii, ir::op_get(oi, ir::OP_VAL))
+        } else if kind == K_NUM {
+          ir::op_add_num(c_ii, ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+        } else {
+          ir::fail(3)
+        }
+        let cid = ir::inst_get(c_ii, ir::IN_ID)
+        let new_ii = ir::blk_inst(bi, k + 1)
+        let oo = ir::inst_get(new_ii, ir::IN_OP_BEGIN)
+        ir::op_set(oo, ir::OP_KIND, K_REF)
+        ir::op_set(oo, ir::OP_VAL, cid)
+        ir::op_set(oo, ir::OP_OFF, 0)
+        ir::op_set(oo, ir::OP_LEN, 0)
+        ir::op_set(oo, ir::OP_PRED, 0)
+        ir::op_set(oo, ir::OP_CST, 0)
+        ir::op_set(oo, ir::OP_DEF, 0 - 1)
+        set_call_op(new_ii, OP_TRUNC)
+        return 1
+      }
+      if suf_len == 0 && xty == TY_I32 {
+        set_call_op(ii, op)
+        return 1
+      }
+      return 0 - 1
+    }
+  }
+  return 0
+}
+
+# lower_bit_builtins(m, f): lower the bit builtins of function fi
+fn lower_bit_builtins(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    var k = 0
+    while k < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, k)
+      if ir::inst_get(ii, ir::IN_OP) == OP_CALL {
+        let coff = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+        let clen = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+        if may_target(coff, clen) == 1 {
+          if name_is_runtime(coff, clen) == 1 {
+            lower_bit_builtin(fi, bi, k, ii)
+          }
+        }
+      }
+      k = k + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  scan_attrs()
+  var f = 0
+  let nf = ir::gl_get(ir::G_NFUNC)
+  while f < nf {
+    lower_bit_builtins(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
