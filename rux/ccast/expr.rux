@@ -1,0 +1,382 @@
+# rux/ccast/expr.rux: the module ccast.expr, the C expression parser (src/front/parse_expr.cpp) on top of ccast.tok,
+# ccast.ast and ccast.sym. parse_expr reads one expression at the current token and returns its node.
+#
+#   use ccast.expr
+#
+# The names of the expression are int variables (N_VAR) unless tok::MODE_SYM is set; then a name is looked up in
+# ccast.sym and a call needs a declared function. Anything the grammar does not cover ends the program with status 3.
+#
+# run() is the expression program: it parses the whole input as one expression and prints its tree.
+
+use ccast.tok
+use ccast.ast
+use ccast.sym
+
+
+# the binary operators: the precedence of the token k (0 when k is not a binary operator) and its node kind
+fn prec_of(k: i64) -> i64 {
+  if k == tok::K_OROR {
+    return 1
+  }
+  if k == tok::K_ANDAND {
+    return 2
+  }
+  if k == tok::K_PIPE {
+    return 3
+  }
+  if k == tok::K_CARET {
+    return 4
+  }
+  if k == tok::K_AMP {
+    return 5
+  }
+  if k == tok::K_EQ || k == tok::K_NE {
+    return 6
+  }
+  if k == tok::K_LT || k == tok::K_GT || k == tok::K_LE || k == tok::K_GE {
+    return 7
+  }
+  if k == tok::K_SHL || k == tok::K_SHR {
+    return 8
+  }
+  if k == tok::K_PLUS || k == tok::K_MINUS {
+    return 9
+  }
+  if k == tok::K_STAR || k == tok::K_SLASH || k == tok::K_PERCENT {
+    return 10
+  }
+  return 0
+}
+fn binop_node(k: i64) -> i64 {
+  if k == tok::K_OROR {
+    return ast::N_LOGOR
+  }
+  if k == tok::K_ANDAND {
+    return ast::N_LOGAND
+  }
+  if k == tok::K_PIPE {
+    return ast::N_BITOR
+  }
+  if k == tok::K_CARET {
+    return ast::N_BITXOR
+  }
+  if k == tok::K_AMP {
+    return ast::N_BITAND
+  }
+  if k == tok::K_EQ {
+    return ast::N_EQ
+  }
+  if k == tok::K_NE {
+    return ast::N_NE
+  }
+  if k == tok::K_LT {
+    return ast::N_LT
+  }
+  if k == tok::K_GT {
+    return ast::N_GT
+  }
+  if k == tok::K_LE {
+    return ast::N_LE
+  }
+  if k == tok::K_GE {
+    return ast::N_GE
+  }
+  if k == tok::K_SHL {
+    return ast::N_SHL
+  }
+  if k == tok::K_SHR {
+    return ast::N_SHR
+  }
+  if k == tok::K_PLUS {
+    return ast::N_ADD
+  }
+  if k == tok::K_MINUS {
+    return ast::N_SUB
+  }
+  if k == tok::K_STAR {
+    return ast::N_MUL
+  }
+  if k == tok::K_SLASH {
+    return ast::N_DIV
+  }
+  return ast::N_REM
+}
+# the operator of a compound assignment token, as a binary node kind
+fn compound_node(k: i64) -> i64 {
+  if k == tok::K_PLUSEQ {
+    return ast::N_ADD
+  }
+  if k == tok::K_MINUSEQ {
+    return ast::N_SUB
+  }
+  if k == tok::K_STAREQ {
+    return ast::N_MUL
+  }
+  if k == tok::K_SLASHEQ {
+    return ast::N_DIV
+  }
+  if k == tok::K_PERCENTEQ {
+    return ast::N_REM
+  }
+  if k == tok::K_AMPEQ {
+    return ast::N_BITAND
+  }
+  if k == tok::K_PIPEEQ {
+    return ast::N_BITOR
+  }
+  if k == tok::K_CARETEQ {
+    return ast::N_BITXOR
+  }
+  if k == tok::K_SHLEQ {
+    return ast::N_SHL
+  }
+  if k == tok::K_SHREQ {
+    return ast::N_SHR
+  }
+  return -1
+}
+# the primary expression: a number, an identifier or a parenthesized expression
+fn parse_primary() -> i64 {
+  let p = tok::st_get((tok::S_POS))
+  let k = tok::tk_get(p)
+  if k == tok::K_NUM {
+    tok::advance()
+    return ast::new_node(ast::N_INT, tok::tv_get(p), 0, -1)
+  }
+  if k == tok::K_ID {
+    tok::advance()
+    if tok::mode_has(tok::MODE_SYM) == 0 {
+      return ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
+    }
+    # an identifier names a declared symbol: an int object, or a function (only as the callee of a call)
+    let y = sym::sym_find(tok::tv_get(p), tok::tl_get(p))
+    if y < 0 {
+      tok::fail(3)
+      return -1
+    }
+    let yki = sym::yk_get(y)
+    if yki == sym::SY_INT {
+      return ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
+    }
+    if yki == sym::SY_IFUNC || yki == sym::SY_OFUNC {
+      return ast::new_node(ast::N_FUNREF, y, 0, -1)
+    }
+    tok::fail(3)
+    return -1
+  }
+  if k == tok::K_LP {
+    tok::advance()
+    let e = parse_expr()
+    if tok::peek_kind() != tok::K_RP {
+      tok::fail(3)
+    }
+    tok::advance()
+    return e
+  }
+  tok::fail(3)
+  return -1
+}
+# the postfix operators ++ -- and the call of a function
+fn parse_postfix() -> i64 {
+  var e = parse_primary()
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_INC || k == tok::K_DEC {
+      if ast::kind_of(e) != ast::N_VAR {
+        tok::fail(3)
+      }
+      tok::advance()
+      e = ast::new_node(ast::N_POSTINC, 0, 0, e)
+    } else if k == tok::K_LP {
+      # only a function that can be called (see parse_primary) is the callee; its arguments must match its parameters
+      if tok::mode_has(tok::MODE_SYM) == 1 {
+        if ast::kind_of(e) != ast::N_FUNREF {
+          tok::fail(3)
+        }
+        if sym::yk_get(ast::nv_get(e)) != sym::SY_IFUNC {
+          tok::fail(3)
+        }
+      }
+      let fy = ast::nv_get(e)
+      tok::advance()
+      var first = -1
+      var last = -1
+      var cnt = 0
+      if tok::peek_kind() != tok::K_RP {
+        var more2 = 1
+        while more2 == 1 {
+          let arg = parse_assign()
+          cnt += 1
+          if first < 0 {
+            first = arg
+          } else {
+            ast::nx_set(last, arg)
+          }
+          last = arg
+          if tok::peek_kind() == tok::K_COMMA {
+            tok::advance()
+          } else {
+            more2 = 0
+          }
+        }
+      }
+      if tok::peek_kind() != tok::K_RP {
+        tok::fail(3)
+      }
+      if tok::mode_has(tok::MODE_SYM) == 1 && cnt != sym::yp_get(fy) {
+        tok::fail(3)
+      }
+      tok::advance()
+      e = ast::new_node(ast::N_CALL, 0, 0, first)
+    } else {
+      more = 0
+    }
+  }
+  if ast::kind_of(e) == ast::N_FUNREF {
+    tok::fail(3)
+  }
+  return e
+}
+# the unary operators. A minus in front of an integer literal is folded into it, as FTLC does
+fn parse_unary() -> i64 {
+  let k = tok::peek_kind()
+  if k == tok::K_MINUS {
+    tok::advance()
+    let a = parse_unary()
+    if ast::kind_of(a) == ast::N_INT {
+      ast::nv_set(a, 0 - ast::nv_get(a))
+      return a
+    }
+    return ast::new_node(ast::N_NEG, 0, 0, a)
+  }
+  if k == tok::K_PLUS {
+    tok::advance()
+    let a = parse_unary()
+    return ast::new_node(ast::N_CAST, 0, 0, a)
+  }
+  if k == tok::K_NOT {
+    tok::advance()
+    let a = parse_unary()
+    let zero = ast::new_node(ast::N_INT, 0, 0, -1)
+    return ast::new_bin(ast::N_EQ, a, zero)
+  }
+  if k == tok::K_TILDE {
+    tok::advance()
+    let a = parse_unary()
+    return ast::new_node(ast::N_BITNOT, 0, 0, a)
+  }
+  if k == tok::K_INC || k == tok::K_DEC {
+    tok::advance()
+    let a = parse_unary()
+    if ast::kind_of(a) != ast::N_VAR {
+      tok::fail(3)
+    }
+    return ast::new_node(ast::N_PREINC, 0, 0, a)
+  }
+  if k == tok::K_LP && is_int_cast() == 1 {
+    tok::advance()
+    tok::advance()
+    tok::advance()
+    return parse_unary()
+  }
+  return parse_postfix()
+}
+# whether the tokens at the position are `( int )`, a cast to int (dropped from the tree)
+fn is_int_cast() -> i64 {
+  let p = tok::st_get((tok::S_POS))
+  if tok::tk_get((p + 1)) != tok::K_KW || tok::tk_get((p + 2)) != tok::K_RP {
+    return 0
+  }
+  # the keyword index 1 is int (see kw)
+  if tok::tv_get((p + 1)) == 1 {
+    return 1
+  }
+  return 0
+}
+# the binary operators by precedence climbing, all left associative
+fn parse_bin(minp: i64) -> i64 {
+  var left = parse_unary()
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    let p = prec_of(k)
+    if p == 0 || p < minp {
+      more = 0
+    } else {
+      tok::advance()
+      let right = parse_bin(p + 1)
+      left = ast::new_bin(binop_node(k), left, right)
+    }
+  }
+  return left
+}
+# the conditional operator, right associative
+fn parse_cond() -> i64 {
+  let c = parse_bin(1)
+  if tok::peek_kind() == tok::K_QUEST {
+    tok::advance()
+    let b = parse_expr()
+    if tok::peek_kind() != tok::K_COLON {
+      tok::fail(3)
+    }
+    tok::advance()
+    let d = parse_cond()
+    let m = ast::new_node(ast::N_COND, 0, 0, c)
+    ast::nb_set(m, b)
+    ast::nc_set(m, d)
+    return m
+  }
+  return c
+}
+# the assignment operators, right associative. A compound assignment is printed as FTLC lowers it
+fn parse_assign() -> i64 {
+  let lhs = parse_cond()
+  let k = tok::peek_kind()
+  if k == tok::K_ASSIGN {
+    if ast::kind_of(lhs) != ast::N_VAR {
+      tok::fail(3)
+    }
+    tok::advance()
+    let rhs = parse_assign()
+    return ast::new_bin(ast::N_ASSIGN, lhs, rhs)
+  }
+  let cn = compound_node(k)
+  if cn >= 0 {
+    if ast::kind_of(lhs) != ast::N_VAR {
+      tok::fail(3)
+    }
+    tok::advance()
+    let rhs = parse_assign()
+    let op = ast::new_bin(cn, lhs, rhs)
+    return ast::new_bin(ast::N_ASSIGN, lhs, op)
+  }
+  return lhs
+}
+# the expression, the comma operator, left associative
+fn parse_expr() -> i64 {
+  var left = parse_assign()
+  var more = 1
+  while more == 1 {
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+      let right = parse_assign()
+      left = ast::new_bin(ast::N_COMMA, left, right)
+    } else {
+      more = 0
+    }
+  }
+  return left
+}
+
+# the expression program: the whole input is one expression, and its tree is printed
+fn run() -> i64 {
+  ast::start(0)
+  let root = parse_expr()
+  if tok::peek_kind() != tok::K_EOF {
+    tok::fail(3)
+  }
+  ast::print_tree(root, 0)
+  ast::flush()
+  return 0
+}

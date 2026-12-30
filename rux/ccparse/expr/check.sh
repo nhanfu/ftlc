@@ -9,7 +9,7 @@ root=${RUL_LANG:?set RUL_LANG to the Rux checkout (rul-lang), built with bash ru
 scratch=${TMPDIR:-/tmp}/expr-check.$$
 mkdir -p "$scratch" || exit 1
 trap 'rm -rf "$scratch"' EXIT
-timeout 900 "$root/rux/build/ruxc" "$here/expr.rux" "$scratch/expr" || { echo "FAIL build"; exit 1; }
+timeout 900 "$root/rux/build/ruxc" --lib="$here/../.." "$here/expr.rux" "$scratch/expr" || { echo "FAIL build"; exit 1; }
 pass=0; fail=0
 for src in "$here"/tests/*.expr; do
   name=${src%.expr}
