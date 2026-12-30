@@ -3,7 +3,8 @@
 `ftlc-rux.sh` drives the Rux parts end to end:
 
 ```
-C source -> rux/pp -> rux/ccsema/lower/lower.rux -> rux/ccemit -> as -> ld
+C source -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
+         -> rux/ccsema/lower/lower.rux -> rux/ccemit -> as -> ld
 ```
 
 No host C/C++ compiler is invoked. The only external tools are `as` and `ld`
@@ -25,7 +26,7 @@ lowering or `ccemit` refuses the input).
 
 ## Build caching
 
-The script builds `pp`, `lower` and `ccemit` with
+The script builds `pp`, `lower`, `ccemit`, `meta` and `pf` with
 `$RUL_LANG/rux/build/ruxc --lib=<root>/rux` when the binary is missing or older
 than any `.rux` source of the module it uses. Binaries and `start.o` are put in
 `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`.
@@ -35,10 +36,17 @@ than any `.rux` source of the module it uses. Binaries and `start.o` are put in
 - `#define` object and function-like macros.
 - `#include "local.h"` (the directory of the source file is also passed as
   `-I` so angle includes of local headers work).
-- The integer C subset implemented by `rux/ccsema/lower` (arithmetic, locals,
-  control flow, functions, pointers/arrays, enums/typedef/const/volatile).
-- Calls to C library functions, in particular `putchar`, `abs` and `exit`.
-  Linking is dynamic:
+- The C subset implemented by `rux/ccsema/lower` (arithmetic including
+  `float`/`double`, locals, control flow, functions, pointers/arrays,
+  enums/typedef/const/volatile, structs/unions when the lowering provides
+  them). More than six integer arguments are passed on the stack.
+- Global variables, static locals, initializer data, relocations and string
+  literals: `meta.rux` parses the preprocessed unit with `rux/ccast` and writes
+  the full-format `; global`, `; data`, `; reloc` and `; string` metadata lines
+  matching the lowering's global indices (`GLOB_BASE`) and string ordinals
+  (`STR_BASE`). `ccemit` turns the referenced ones into data/rodata sections.
+- Calls to C library functions, in particular `putchar`, `abs`, `exit` and
+  `printf`. Linking is dynamic:
 
   ```sh
   ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o OUT start.o unit.o -lc
@@ -47,13 +55,16 @@ than any `.rux` source of the module it uses. Binaries and `start.o` are put in
   `rux/ccemit/start.s` calls C library `exit` with `main`'s result so buffered
   stdout is flushed before the process ends. `ccemit` permits direct calls to
   symbols that are not defined in the IR module; the linker resolves them.
-- String literals and globals are not lowered yet; programs using them fail
-  with status 3.
+  `printf` is rewritten by `pf.rux` to fixed-signature helper calls chosen from
+  its format string (the lowering has no variadic calls yet); the helper
+  definitions are lowered, removed and each call is renamed back to `@printf`,
+  so `ccemit` emits a real variadic call with `%al` and the linker resolves
+  libc `printf`.
 
 ## Fixups for current neighboring modules
 
-Two small compatibility steps happen in the driver because the Rux modules it
-must call do not handle them yet:
+Compatibility steps happen in the driver because the Rux modules it must call
+do not handle them yet:
 
 1. `rux/pp` emits `# line "file"` markers in its output, and `rux/ccast`'s
    lexer does not accept lines beginning with `#`. The driver strips lines
@@ -67,6 +78,14 @@ must call do not handle them yet:
    `void exit(...)` declaration to `int exit(...)`, lowers, and then removes
    the stub function bodies from the IR before `ccemit`. The calls remain as
    external `Call @putchar`, `Call @abs`, `Call @exit` instructions.
+3. `rux/ccast`/`rux/ccsema` do not parse variadic declarations or calls yet, so
+   `pf.rux` rewrites every `printf` call to a numbered `__rux_pf_N` call with a
+   parameter list derived from the format string, a matching stub definition
+   is prepended, and the variadic `printf` declaration is removed. After
+   lowering, the stubs are dropped and the calls are renamed back to `@printf`.
+4. The metadata for globals and strings is side-channel information that the
+   plain lowering text does not print; `meta.rux` reproduces it from the same
+   preprocessed unit and the driver puts it before the lowered functions.
 
 What would be better from the neighboring modules:
 
@@ -94,7 +113,9 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 15 programs cover return values, `#define`, local `#include` (macros
+The 21 programs cover return values, `#define`, local `#include` (macros
 and a header function), arithmetic, branches, loops, calls/recursion,
-pointers, switch, integer widths, and `putchar`/`abs`/`exit` (including a
-`void exit` declaration) with stdout comparison.
+pointers, switch, integer widths, `putchar`/`abs`/`exit` (including a
+`void exit` declaration), globals, static locals, string literals,
+`float`/`double`, more than six arguments and `printf` (including a
+floating-point argument, which exercises `%al`), with stdout comparison.
