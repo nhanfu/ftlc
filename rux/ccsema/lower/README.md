@@ -11,13 +11,14 @@ Two agents can each add a construct without editing the same file, as long as ea
 
 | module | what it owns | add here |
 |---|---|---|
-| `lower_ctx` | the shared state: the current function and block, the handles (an operand: an IR value or an int constant), the call-argument stack, the emit and operand helpers, `refuse` | new handle kinds, new shared helpers. Don't change a helper's meaning. |
-| `lower_arith` | the binary operators on int: the IR operation of each model kind (`ir_op`), constant folding (`fold`), the instruction (`binary`) | a new operator: a row in `ir_op` and, if it folds, in `fold`. A new type (char, long ...): an `ir_op` row set per type is the next step, see below. |
+| `lower_ctx` | the shared state: the current function and block, the handles (an operand: an IR value or an int constant), the call-argument stack, the emit and operand helpers, the block and branch helpers (`new_block`, `set_block`, `br_to`, `cond_br`), `refuse` | new handle kinds, new shared helpers. Don't change a helper's meaning. |
+| `lower_arith` | the operators on int: the IR operation of each model kind (`ir_op`: arithmetic and comparisons), constant folding (`fold`), the binary instruction (`binary`), the unary ones (`unary`: Neg, Not) | a new operator: a row in `ir_op` (and in `fold` if it folds), or a case in `unary`. A new type: the next step, see below. |
 | `lower_assign` | variables: `load`, `store` (with the tbaa id), `incdec` | a new kind of lvalue (a member, a pointer deref): its load and store here |
 | `lower_call` | a call by name with its arguments on the stack: `emit` | calls through pointers, varargs: here |
-| `lower_expr` | the one walk over expressions, `expr(n)`: one branch per model kind, the order of evaluation | a new expression kind: a branch here that calls its module |
+| `lower_expr` | the one walk over expressions, `expr(n)`: one branch per model kind, the order of evaluation; `cond(n, t, f)` (a branch on a condition: && and \|\| make blocks there) and `conditional_value` (the value of && \|\| ?:, through a temp slot) | a new expression kind: a branch in `expr`. A new condition form: a branch in `cond`. The statements that branch (if, loops) call `cond` for their conditions. |
+| `lower_scan` | the pre-pass that makes the temp slots' Allocas before the body (irlib adds only to the block being filled); it mirrors the walk of `lower_stmt` and `lower_expr` | a new statement kind that holds an expression: a case in `scan_stmt`. A kind it does not know refuses. |
 | `lower_stmt` | the one walk over statements, `stmt(n)`: one branch per model kind | a new statement kind (if, while, for, return inside control flow): a branch here, and its blocks in a module of its own |
-| `lower_func` | which functions are printed and in which order (FTLC's reach), and how one function is built: the allocas, the Arg and Store of the parameters, the body | a new function feature (prototypes, parameters of other types, globals as their own step) |
+| `lower_func` | which functions are printed and in which order (FTLC's reach), and how one function is built: the allocas, the temp slots (`lower_scan`), the Arg and Store of the parameters, the body; then `ir::finish_cfg` (the predecessor lists) | a new function feature (prototypes, parameters of other types, globals as their own step) |
 | `lower.rux` | the program: read, `lower_func::lower_module`, print | nothing, normally |
 
 The order of the evaluation is decided once, in `lower_expr` and `lower_stmt`: the left operand before the right, a call's
@@ -29,13 +30,16 @@ module cycles (an operator module does not call the expression walk).
 
 - int literals and int variables (locals and parameters); declarations with an initializer; assignment (its value is the
   stored value, not a reload); compound assignment (ccast already expands `x op= e` to `x = x op e`); `++` and `--` as
-  prefix and postfix; the int operators `+ - * / % << >> & | ^` (with constant folding of `+ - *`).
+  prefix and postfix; the int operators `+ - * / % << >> & | ^` (with constant folding of `+ - *`); the comparisons
+  `== != < <= > >=`; unary `-` and `~`; `!` (a comparison with 0); the comma operator; `&&`, `||` and `?:`.
+- `&&` and `||` in a condition (`cond`) branch through blocks, as FTLC does; in a value they go through a temp slot
+  (`conditional_value`), with the blocks made in FTLC's order (the three blocks, then the condition's).
 - calls of functions defined in the unit, with int arguments; expression and return statements; blocks.
 - Functions: `main` and what it reaches, in FTLC's order; int parameters.
 
-Refused (status 3, nothing printed): other types (char, short, long, unsigned: Task 2), `if`, loops, `switch`, `goto`
-(Task 5), unary minus and the other unary operators, comparisons, `&&`, `||`, `?:` (Task 3), globals, pointers, a
-unit without `main`, a function that does not end in a return, a statement after a return.
+Refused (status 3, nothing printed): other types (char, short, long, unsigned: the integer-types task), `if`, loops,
+`switch`, `goto` (the control-flow task: they call `cond` for their conditions), globals, pointers, a unit without `main`,
+a function that does not end in a return, a statement after a return.
 
 ## The IR FTLC prints, and the rules it follows
 
@@ -71,12 +75,12 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 | folder | same | different | unsupported |
 |---|---|---|---|
 | task2_integers | 1 | 0 | 21 |
-| task3_operators | 5 | 0 | 18 |
+| task3_operators | 17 | 0 | 6 |
 | task4_locals | 14 | 0 | 4 |
 | task5_control | 0 | 0 | 23 |
 
-The four task4 files refused are 12 (char), 15 (unsigned), 16 (long) and 17 (a `for` loop). The task2 and task3 files are
-mostly other types or operators the lowering does not cover yet.
+The four task4 files refused are 12 (char), 15 (unsigned), 16 (long) and 17 (a `for` loop). The task3 files refused are
+04, 06, 12, 19 and 20 (unsigned and char operands) and 15 (an `if` statement, for its `cond`). The task2 files are other types.
 
 ## Limits to know about
 
