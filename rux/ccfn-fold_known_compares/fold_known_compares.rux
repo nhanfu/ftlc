@@ -7,15 +7,16 @@
 # pass on every function, and prints the result in the same text format (Const instructions are not printed; their uses
 # print the value).  The comparison is byte for byte with the FTLC output after the pass.
 #
-# Ported: the rules of the compare loop that rewrite a compare in place or to a constant: x == x, offset compares,
-# compare-of-compare with != (xor), known-range compares (known_umax, compare_in_range, bounded_op), the sign tests
-# with 0, the mask-to-sign forms, ult 1 as eq 0, and the subtraction-parts folds.  Constant left operands are handled
-# where no rule changes the compare.
+# Ported: the rules of the compare loop: x == x, offset compares, compare-of-compare with == and != (new xor
+# instructions inserted before the compare, the new id is the highest id + 1), known-range compares (known_umax,
+# compare_in_range, bounded_op), the sign tests with 0, the mask-to-sign forms, the and-mask test (a new And),
+# ult 1 as eq 0, and the subtraction-parts folds. The type of a number operand is the type of the other
+# operand of a compare, or the instruction's type for And/Or/Shl/Sar/Shr/Select (FTLC builds its constants so).
 #
-# Not ported (exit 3, no output): any rule that creates an instruction (the mask/sign xor forms with a new operand),
-# nsw/inbounds-dependent facts, Phi and Select facts, known_umax of UDiv/MulHU/VToInt, and any constant operand whose
-# type the text does not give (an operand of unknown width).  Exit status: 0 ok; 3 unsupported input; 4 arena limit;
-# 1 read or write error.
+# Not ported (exit 3, no output): non-negativity facts through Add, Select or Phi (they need known_bound and edge
+# facts), known_umax of UDiv/MulHU/VToInt, a constant operand under Trunc or ZExt (its width is not in the text),
+# and any big number token that a rule needs. Exit status: 0 ok; 3 unsupported input; 4 arena limit; 1 read or
+# write error.
 
 cap STDIO|DIVERGE
 
@@ -1492,12 +1493,10 @@ fn read_input() -> i64 {
 }
 
 # ---- fold_known_compares: the port of FTLC's pass (src/ir/simplify.cpp, FTLC 0.4.28) ----
-# A compare is rewritten only by a rule whose result this port reproduces exactly.  Any rule that would
-# create an instruction, or needs a value or type the text does not give (nsw/inbounds flags, Phi edges,
-# a constant operand of unknown type, a big number token), ends the run with exit 3 before any output.
 
-const G_FB = 20
-const G_FE = 21
+const G_BB = 22
+const G_NB = 23
+const G_NEXTID = 24
 
 const TY_I8 = 1
 const TY_I16 = 2
@@ -1543,7 +1542,7 @@ const O_ZEXT16 = 65
 const O_SELECT = 73
 const O_VTOINT = 83
 
-# the size in bytes of a type, as ty_size of FTLC
+# the sizes of a type, as ty_size of FTLC
 fn ty_size_k(t: i64) -> i64 {
   if t == TY_I8 { return 1 }
   if t == TY_I16 { return 2 }
@@ -1593,6 +1592,14 @@ fn set_inops0(ii: i64) -> i64 {
 fn set_iimm(ii: i64, v: i64) -> i64 {
   insts[(ii) & 131071].imm = v
   return 0
+}
+
+# block j of the function: its first instruction index and its count (the block list moves when one is inserted)
+fn bk_beg(bk: i64) -> i64 {
+  return blks[(bk) & 32767].inst_begin
+}
+fn bk_n(bk: i64) -> i64 {
+  return blks[(bk) & 32767].ninsts
 }
 
 fn opk(oi: i64) -> i64 {
@@ -1679,13 +1686,15 @@ fn kc_wrap32(v: i64) -> i64 {
   return m
 }
 
-# the index of the instruction an operand refers to (it must be an instruction of this function)
+# the instruction index an operand refers to (an instruction of this function)
 fn kc_ref(oi: i64) -> i64 {
   let id = opv(oi)
   if 0 <= id && id < NINST {
     let ii = idxof[id & 131071]
-    if gl[G_FB] <= ii && ii < gl[G_FE] && iid(ii) == id {
-      return ii
+    if 0 <= ii && ii < NINST {
+      if iid(ii) == id {
+        return ii
+      }
     }
   }
   return kc_fail()
@@ -1704,12 +1713,25 @@ fn kc_val(oi: i64) -> i64 {
   return kc_fail()
 }
 
-# the type of an operand: an instruction's type, or the type a rewritten constant kept
-fn kc_opty(oi: i64) -> i64 {
-  let k = opk(oi)
-  if k == K_REF { return ity(kc_ref(oi)) }
-  if k == K_IMM { return opl(oi) }
+# the type of a constant operand of a compare: the type of the other operand (FTLC builds the constant of the
+# compared value's type; the text does not print it)
+fn kc_cmp_opty(ci: i64, s: i64) -> i64 {
+  let a = ibeg(ci) + s
+  let k = opk(a)
+  if k == K_REF { return ity(kc_ref(a)) }
+  if k == K_IMM { return opl(a) }
+  if k == K_NUM {
+    let o = ibeg(ci) + 1 - s
+    if opk(o) == K_REF { return ity(kc_ref(o)) }
+    return kc_fail()
+  }
   return kc_fail()
+}
+
+fn kc_set_ref(oi: i64, id: i64) -> i64 {
+  ops[(oi) & 262143].kind = K_REF
+  ops[(oi) & 262143].val = id
+  return 0
 }
 
 fn kc_set_op_imm(oi: i64, v: i64, t: i64) -> i64 {
@@ -1729,6 +1751,85 @@ fn kc_copy_op(dst: i64, src: i64) -> i64 {
   return 0
 }
 
+fn kc_copy_inst(dst: i64, src: i64) -> i64 {
+  insts[(dst) & 131071].id = insts[(src) & 131071].id
+  insts[(dst) & 131071].ty = insts[(src) & 131071].ty
+  insts[(dst) & 131071].op = insts[(src) & 131071].op
+  insts[(dst) & 131071].mem_ty = insts[(src) & 131071].mem_ty
+  insts[(dst) & 131071].mem_signed = insts[(src) & 131071].mem_signed
+  insts[(dst) & 131071].tbaa = insts[(src) & 131071].tbaa
+  insts[(dst) & 131071].imm = insts[(src) & 131071].imm
+  insts[(dst) & 131071].has_imm = insts[(src) & 131071].has_imm
+  insts[(dst) & 131071].heximm = insts[(src) & 131071].heximm
+  insts[(dst) & 131071].has_hex = insts[(src) & 131071].has_hex
+  insts[(dst) & 131071].callee_off = insts[(src) & 131071].callee_off
+  insts[(dst) & 131071].callee_len = insts[(src) & 131071].callee_len
+  insts[(dst) & 131071].op_begin = insts[(src) & 131071].op_begin
+  insts[(dst) & 131071].nops = insts[(src) & 131071].nops
+  insts[(dst) & 131071].target0 = insts[(src) & 131071].target0
+  insts[(dst) & 131071].target1 = insts[(src) & 131071].target1
+  insts[(dst) & 131071].sw_default = insts[(src) & 131071].sw_default
+  insts[(dst) & 131071].sw_begin = insts[(src) & 131071].sw_begin
+  insts[(dst) & 131071].ncase = insts[(src) & 131071].ncase
+  return 0
+}
+
+# a new instruction of the block bk at position pos: the id is the next free id, its two operands are new
+# (the caller sets them). The block's instructions are moved to the end of the arena with the new one in place.
+# Returns the index of the new instruction.
+fn kc_insert(bk: i64, pos: i64, op: i64, ty: i64) -> i64 {
+  let n = bk_n(bk)
+  let old = bk_beg(bk)
+  let nb = gl[G_NINST]
+  let no = gl[G_NOPS]
+  if nb + n + 1 >= NINST { fail(4) }
+  if no + 2 > NOPS { fail(4) }
+  if gl[G_NEXTID] >= NINST - 1 { fail(4) }
+  gl[G_NOPS] = no + 2
+  gl[G_NINST] = nb + n + 1
+  var j = 0
+  while j <= n {
+    if j == pos {
+      insts[(nb + j) & 131071].id = gl[G_NEXTID]
+      insts[(nb + j) & 131071].ty = ty
+      insts[(nb + j) & 131071].op = op
+      insts[(nb + j) & 131071].mem_ty = 0
+      insts[(nb + j) & 131071].mem_signed = 0
+      insts[(nb + j) & 131071].tbaa = 0
+      insts[(nb + j) & 131071].imm = 0
+      insts[(nb + j) & 131071].has_imm = 0
+      insts[(nb + j) & 131071].heximm = 0
+      insts[(nb + j) & 131071].has_hex = 0
+      insts[(nb + j) & 131071].callee_off = 0
+      insts[(nb + j) & 131071].callee_len = 0
+      insts[(nb + j) & 131071].op_begin = no
+      insts[(nb + j) & 131071].nops = 2
+      insts[(nb + j) & 131071].target0 = 0
+      insts[(nb + j) & 131071].target1 = 0
+      insts[(nb + j) & 131071].sw_default = 0
+      insts[(nb + j) & 131071].sw_begin = 0
+      insts[(nb + j) & 131071].ncase = 0
+      gl[G_NEXTID] = gl[G_NEXTID] + 1
+    } else {
+      var src = old + j
+      if j > pos { src = old + j - 1 }
+      kc_copy_inst(nb + j, src)
+    }
+    j = j + 1
+  }
+  blks[(bk) & 32767].inst_begin = nb
+  blks[(bk) & 32767].ninsts = n + 1
+  j = 0
+  while j <= n {
+    let ii = nb + j
+    if ity(ii) >= 0 {
+      idxof[iid(ii) & 131071] = ii
+    }
+    j = j + 1
+  }
+  return nb + pos
+}
+
 # the instruction becomes a constant; every use of it in this function reads the value
 fn kc_become_const(ii: i64, v: i64) -> i64 {
   let id = iid(ii)
@@ -1736,29 +1837,39 @@ fn kc_become_const(ii: i64, v: i64) -> i64 {
   set_iop(ii, O_CONST)
   set_iimm(ii, v)
   set_inops0(ii)
-  var jj = gl[G_FB]
-  while jj < gl[G_FE] {
-    var k = 0
-    let n = inops(jj)
-    while k < n {
-      let oi = ibeg(jj) + k
-      if opk(oi) == K_REF {
-        if opv(oi) == id {
-          kc_set_op_imm(oi, v, t)
+  var b = 0
+  while b < gl[G_NB] {
+    let bk = gl[G_BB] + b
+    var j = 0
+    while j < bk_n(bk) {
+      let jj = bk_beg(bk) + j
+      var k = 0
+      let n = inops(jj)
+      while k < n {
+        let oi = ibeg(jj) + k
+        if opk(oi) == K_REF {
+          if opv(oi) == id {
+            kc_set_op_imm(oi, v, t)
+          }
         }
+        k = k + 1
       }
-      k = k + 1
+      j = j + 1
     }
-    jj = jj + 1
+    b = b + 1
   }
   return 0
 }
 
-# known_umax of an operand (an instruction or a constant with its own type)
-fn kc_umax_op(oi: i64, depth: i64) -> i64 {
+# known_umax of an operand; ctx is the type of a number operand (-1 when the text does not give it)
+fn kc_umax_op(oi: i64, depth: i64, ctx: i64) -> i64 {
   let k = opk(oi)
   if k == K_REF { return kc_umax_inst(kc_ref(oi), depth) }
   if k == K_IMM { return opv(oi) & kc_all(opl(oi)) }
+  if k == K_NUM {
+    if ctx < 0 { return kc_fail() }
+    return opv(oi) & kc_all(ctx)
+  }
   return kc_fail()
 }
 
@@ -1769,22 +1880,22 @@ fn kc_umax_inst(ii: i64, depth: i64) -> i64 {
   let op = iop(ii)
   if kc_is_cmp(op) == 1 { return 1 }
   let a = ibeg(ii)
-  if op == O_ZEXT { return kc_umax_op(a, depth + 1) & 4294967295 }
+  if op == O_ZEXT { return kc_umax_op(a, depth + 1, 0 - 1) & 4294967295 }
   if op == O_ZEXT8 { return 255 }
   if op == O_ZEXT16 { return 65535 }
-  if op == O_TRUNC { return kc_umin(kc_umax_op(a, depth + 1), all) }
+  if op == O_TRUNC { return kc_umin(kc_umax_op(a, depth + 1, 0 - 1), all) }
   if op == O_AND {
-    let m0 = kc_umax_op(a, depth + 1)
-    let m1 = kc_umax_op(a + 1, depth + 1)
+    let m0 = kc_umax_op(a, depth + 1, t)
+    let m1 = kc_umax_op(a + 1, depth + 1, t)
     return kc_umin(m0, m1)
   }
   if op == O_SELECT {
-    let m1 = kc_umax_op(a + 1, depth + 1)
-    let m2 = kc_umax_op(a + 2, depth + 1)
+    let m1 = kc_umax_op(a + 1, depth + 1, t)
+    let m2 = kc_umax_op(a + 2, depth + 1, t)
     return kc_umax(m1, m2)
   }
   if op == O_SAR {
-    let x = kc_umax_op(a, depth + 1)
+    let x = kc_umax_op(a, depth + 1, t)
     if kc_isconst(a + 1) == 1 {
       var sh = 63
       if t == TY_I32 { sh = 31 }
@@ -1804,12 +1915,12 @@ fn kc_umax_inst(ii: i64, depth: i64) -> i64 {
     if kc_isconst(a + 1) == 1 {
       var sh = 63
       if t == TY_I32 { sh = 31 }
-      return kc_lshr(kc_umax_op(a, depth + 1), kc_val(a + 1) & sh)
+      return kc_lshr(kc_umax_op(a, depth + 1, t), kc_val(a + 1) & sh)
     }
     return all
   }
   if op == O_SHL {
-    let m = kc_umax_op(a, depth + 1)
+    let m = kc_umax_op(a, depth + 1, t)
     if kc_isconst(a + 1) == 1 {
       var sh = 63
       if t == TY_I32 { sh = 31 }
@@ -1821,12 +1932,12 @@ fn kc_umax_inst(ii: i64, depth: i64) -> i64 {
     return all
   }
   if op == O_OR {
-    let m = kc_umax(kc_umax_op(a, depth + 1), kc_umax_op(a + 1, depth + 1))
+    let m = kc_umax(kc_umax_op(a, depth + 1, t), kc_umax_op(a + 1, depth + 1, t))
     if m == 0 { return 0 }
     return kc_smear(m) & all
   }
   if op == O_POPCNT {
-    let m = kc_umax_op(a, depth + 1)
+    let m = kc_umax_op(a, depth + 1, t)
     if m == 0 { return 0 }
     return kc_bitlen(m)
   }
@@ -1834,7 +1945,7 @@ fn kc_umax_inst(ii: i64, depth: i64) -> i64 {
     if kc_isconst(a + 1) == 1 {
       let d = kc_val(a + 1) & all
       if d != 0 {
-        return kc_umin(kc_umax_op(a, depth + 1), d - 1)
+        return kc_umin(kc_umax_op(a, depth + 1, t), d - 1)
       }
     }
     return all
@@ -1936,12 +2047,15 @@ fn kc_known_range(ii: i64, xi: i64) -> i64 {
   return kc_compare_in_range(op, kc_umax_inst(xi, 0), c, wide)
 }
 
-# known_non_negative of FTLC for an instruction (no assumptions are made at the top level)
+# known_non_negative of FTLC (no assumptions at the top level)
 fn kc_nn_op(oi: i64, depth: i64) -> i64 {
   if depth > 8 { return 0 }
   let k = opk(oi)
   if k == K_REF { return kc_nn_inst(kc_ref(oi), depth) }
-  if k == K_IMM || k == K_NUM { if opv(oi) >= 0 { return 1 } return 0 }
+  if k == K_IMM || k == K_NUM {
+    if opv(oi) >= 0 { return 1 }
+    return 0
+  }
   return kc_fail()
 }
 
@@ -1951,7 +2065,9 @@ fn kc_nn_inst(ii: i64, depth: i64) -> i64 {
   let a = ibeg(ii)
   if kc_is_cmp(op) == 1 { return 1 }
   if op == O_LOAD {
-    if imems(ii) == 0 && ty_size_k(imemty(ii)) < 4 { return 1 }
+    if imems(ii) == 0 {
+      if ty_size_k(imemty(ii)) < 4 { return 1 }
+    }
     return 0
   }
   if op == O_ZEXT || op == O_ZEXT8 || op == O_ZEXT16 { return 1 }
@@ -1986,28 +2102,53 @@ fn kc_nn_inst(ii: i64, depth: i64) -> i64 {
     }
     return 0
   }
-  if op == O_SHL || op == O_ADD || op == O_MUL || op == O_SELECT || op == O_PHI {
+  # Shl and Mul need the nsw flag (not in the text) only when their operand checks hold; otherwise they are false
+  if op == O_SHL {
+    if kc_isconst(a + 1) == 0 { return 0 }
+    if kc_nn_op(a, depth + 1) == 0 { return 0 }
+    return kc_fail()
+  }
+  if op == O_MUL {
+    if kc_nn_op(a, depth + 1) == 0 { return 0 }
+    if kc_nn_op(a + 1, depth + 1) == 0 { return 0 }
+    return kc_fail()
+  }
+  if op == O_ADD || op == O_SELECT || op == O_PHI {
     return kc_fail()
   }
   return 0
 }
 
-# the decimal value of a token: [-] and 1..18 digits
+# a plain decimal token: an optional minus and 1..19 digits, within the i64 range
 fn small_dec(off: i64, n: i64) -> i64 {
-  if n > 19 { return 0 }
+  if n > 20 { return 0 }
   var i = off
   var nd = 0
   let end = off + n
-  if inb(off) == 45 { i = off + 1 }
+  var neg = 0
+  if inb(off) == 45 {
+    neg = 1
+    i = off + 1
+  }
   while i < end {
     let c = inb(i)
     if c < 48 || c > 57 { return 0 }
     nd = nd + 1
     i = i + 1
   }
-  if nd < 1 || nd > 18 { return 0 }
+  if nd < 1 || nd > 19 { return 0 }
+  if nd == 19 {
+    var ok = 0
+    if neg == 1 {
+      ok = digits_leq(off + 1, nd, "MINMAG.off", 19)
+    } else {
+      ok = digits_leq(off, nd, "MAXI.off", 19)
+    }
+    if ok == 0 { return 0 }
+  }
   return 1
 }
+# the value of a token that small_dec accepted (a negative token is accumulated downwards, so MINMAG fits)
 fn dec_val(off: i64, n: i64) -> i64 {
   var i = off
   var neg = 0
@@ -2018,10 +2159,14 @@ fn dec_val(off: i64, n: i64) -> i64 {
   var v = 0
   let end = off + n
   while i < end {
-    v = v * 10 + (inb(i) - 48)
+    let d = inb(i) - 48
+    if neg == 1 {
+      v = v * 10 - d
+    } else {
+      v = v * 10 + d
+    }
     i = i + 1
   }
-  if neg == 1 { return 0 - v }
   return v
 }
 
@@ -2029,7 +2174,7 @@ fn dec_val(off: i64, n: i64) -> i64 {
 fn kc_sign_test(ti: i64) -> i64 {
   let a = ibeg(ti)
   if kc_isconst(a + 1) == 0 { return 0 - 1 }
-  let t0 = kc_opty(a)
+  let t0 = kc_cmp_opty(ti, 0)
   if t0 != TY_I32 && t0 != TY_I64 { return 0 - 1 }
   let c = kc_val(a + 1)
   let op = iop(ti)
@@ -2041,7 +2186,7 @@ fn kc_sign_test(ti: i64) -> i64 {
 }
 
 # one half of offset_of_other: c is Add(a, k) with k != 0
-fn kc_off_pair(ao: i64, co: i64) -> i64 {
+fn kc_off_pair(ao: i64, co: i64, ci_ty: i64) -> i64 {
   if opk(co) != K_REF { return 0 }
   let ci = kc_ref(co)
   if iop(ci) != O_ADD { return 0 }
@@ -2057,7 +2202,9 @@ fn kc_off_pair(ao: i64, co: i64) -> i64 {
   }
   if kc_isconst(c1) == 0 { return 0 }
   let v = kc_val(c1)
-  let ta = kc_opty(ao)
+  var ta = ity(ci)
+  if opk(ao) == K_REF { ta = ity(kc_ref(ao)) }
+  if opk(ao) == K_IMM { ta = opl(ao) }
   if ta == TY_I64 {
     if v != 0 { return 1 }
     return 0
@@ -2068,8 +2215,9 @@ fn kc_off_pair(ao: i64, co: i64) -> i64 {
 
 fn kc_offset_of_other(ii: i64) -> i64 {
   let oa = ibeg(ii)
-  if kc_off_pair(oa, oa + 1) == 1 { return 1 }
-  return kc_off_pair(oa + 1, oa)
+  let ci_ty = ity(kc_ref(oa))
+  if kc_off_pair(oa, oa + 1, ci_ty) == 1 { return 1 }
+  return kc_off_pair(oa + 1, oa, ci_ty)
 }
 
 # mask_of(m, x): m is And(x, constant)
@@ -2082,19 +2230,49 @@ fn kc_mask_of(mi: i64, xi: i64) -> i64 {
   return 0
 }
 
-# both operands are compares, for == and !=
-fn kc_both_compares(ii: i64, xi: i64, yi: i64) -> i64 {
+# two compares for == and != (both operands are compares); returns the number of instructions inserted before it
+fn kc_both_compares(bk: i64, j: i64, xi: i64, yi: i64) -> i64 {
+  let ii = bk_beg(bk) + j
   let op = iop(ii)
   let sx = kc_sign_test(xi)
   let sy = kc_sign_test(yi)
   if sx >= 0 {
     if sy >= 0 {
-      let tx = kc_opty(ibeg(xi))
-      let tyy = kc_opty(ibeg(yi))
-      if tx == tyy { return kc_fail() }
+      let t = kc_cmp_opty(xi, 0)
+      if t == kc_cmp_opty(yi, 0) {
+        let xid = iid(xi)
+        let yid = iid(yi)
+        let xb = ibeg(xi)
+        let yb = ibeg(yi)
+        let d = kc_insert(bk, j, O_XOR, t)
+        kc_copy_op(ibeg(d), xb)
+        kc_copy_op(ibeg(d) + 1, yb)
+        let c = bk_beg(bk) + j + 1
+        kc_set_ref(ibeg(c), iid(d))
+        kc_set_op_imm(ibeg(c) + 1, 0, t)
+        var nop = O_SLT
+        var same = 0
+        if op == O_EQ { same = 1 }
+        var sxy = 0
+        if sx == sy { sxy = 1 }
+        if same == sxy { nop = O_SGE }
+        set_iop(c, nop)
+        return 1
+      }
     }
   }
-  if op == O_EQ { return kc_fail() }
+  if op == O_EQ {
+    let xid = iid(xi)
+    let yid = iid(yi)
+    let d = kc_insert(bk, j, O_XOR, TY_I32)
+    kc_set_ref(ibeg(d), xid)
+    kc_set_ref(ibeg(d) + 1, yid)
+    let c = bk_beg(bk) + j + 1
+    kc_set_ref(ibeg(c), iid(d))
+    kc_set_op_imm(ibeg(c) + 1, 1, TY_I32)
+    set_iop(c, O_XOR)
+    return 1
+  }
   set_iop(ii, O_XOR)
   return 0
 }
@@ -2162,8 +2340,10 @@ fn kc_const_rules(ii: i64, xi: i64) -> i64 {
   return 0
 }
 
-# fold_compare_of_parts of FTLC when the right operand is not a constant
-fn kc_fold_parts(ii: i64, xi: i64, yi: i64) -> i64 {
+# fold_compare_of_parts of FTLC when the right operand is not a constant; returns the number of instructions
+# inserted before the compare
+fn kc_fold_parts(bk: i64, j: i64, xi: i64, yi: i64) -> i64 {
+  let ii = bk_beg(bk) + j
   let op = iop(ii)
   let oa = ibeg(ii)
   var s = 0 - 1
@@ -2186,44 +2366,41 @@ fn kc_fold_parts(ii: i64, xi: i64, yi: i64) -> i64 {
       }
     }
   }
-  if s == 0 { subi = xi }
   if s >= 0 {
     kc_copy_op(oa + s, ibeg(subi) + 1)
     return 0
   }
   if op == O_EQ || op == O_NE {
-    if kc_mask_of(xi, yi) == 1 { return kc_fail() }
-    if kc_mask_of(yi, xi) == 1 { return kc_fail() }
-  }
-  return 0
-}
-
-# a compare whose left operand is a constant: no rule of FTLC changes it, except when the answer depends on
-# whether two constant operands are the same object, which the text cannot tell (then exit 3)
-fn kc_const_left(ii: i64) -> i64 {
-  let op = iop(ii)
-  let oa = ibeg(ii)
-  let k0 = opk(oa)
-  if k0 != K_NUM && k0 != K_IMM && k0 != K_BIG { return kc_fail() }
-  if kc_isconst(oa + 1) == 1 { return kc_fail() }
-  if opk(oa + 1) != K_REF { return kc_fail() }
-  let yi = kc_ref(oa + 1)
-  let yop = iop(yi)
-  if op == O_EQ || op == O_NE {
-    if yop == O_ADD {
-      if kc_isconst(ibeg(yi)) == 1 { return kc_fail() }
+    var m = xi
+    var o = yi
+    var found = 0
+    if kc_mask_of(xi, yi) == 1 {
+      found = 1
+    } else {
+      if kc_mask_of(yi, xi) == 1 {
+        found = 1
+        m = yi
+        o = xi
+      }
     }
-  }
-  if op == O_ULT || op == O_UGE {
-    if yop == O_SUB {
-      if kc_isconst(ibeg(yi)) == 1 { return kc_fail() }
+    if found == 1 {
+      let mc = kc_val(ibeg(m) + 1)
+      let t = ity(o)
+      let d = kc_insert(bk, j, O_AND, t)
+      kc_set_ref(ibeg(d), iid(o))
+      kc_set_op_imm(ibeg(d) + 1, 0 - mc - 1, t)
+      let c = bk_beg(bk) + j + 1
+      kc_set_ref(ibeg(c), iid(d))
+      kc_set_op_imm(ibeg(c) + 1, 0, t)
+      return 1
     }
   }
   return 0
 }
 
-# one compare of the block (FTLC's loop body)
-fn kc_cmp(ii: i64) -> i64 {
+# one compare of block bk at position j (FTLC's loop body); returns the number of instructions inserted before it
+fn kc_cmp(bk: i64, j: i64) -> i64 {
+  let ii = bk_beg(bk) + j
   if inops(ii) != 2 { return kc_fail() }
   let op = iop(ii)
   let oa = ibeg(ii)
@@ -2251,52 +2428,88 @@ fn kc_cmp(ii: i64) -> i64 {
   if op == O_EQ || op == O_NE {
     if opk(oa + 1) == K_REF {
       let yi = kc_ref(oa + 1)
-      if kc_is_cmp(iop(xi)) == 1 || iop(xi) == O_FEQ {
-        if kc_is_cmp(iop(yi)) == 1 || iop(yi) == O_FEQ {
-          return kc_both_compares(ii, xi, yi)
+      if kc_is_cmp(iop(xi)) == 1 {
+        if kc_is_cmp(iop(yi)) == 1 {
+          return kc_both_compares(bk, j, xi, yi)
         }
       }
     }
   }
   if kc_isconst(oa + 1) == 1 {
-    return kc_const_rules(ii, xi)
+    kc_const_rules(ii, xi)
+    return 0
   }
   if opk(oa + 1) != K_REF { return kc_fail() }
-  return kc_fold_parts(ii, xi, kc_ref(oa + 1))
+  return kc_fold_parts(bk, j, xi, kc_ref(oa + 1))
+}
+
+# a compare whose left operand is a constant: no rule of FTLC changes it, except when the answer depends on
+# whether two constant operands are the same object, which the text cannot tell (then exit 3)
+fn kc_const_left(ii: i64) -> i64 {
+  let op = iop(ii)
+  let oa = ibeg(ii)
+  let k0 = opk(oa)
+  if k0 != K_NUM && k0 != K_IMM && k0 != K_BIG { return kc_fail() }
+  if kc_isconst(oa + 1) == 1 {
+    # two constants: the same object only when the values are equal, which the text cannot tell
+    if kc_val(oa) == kc_val(oa + 1) { return kc_fail() }
+    return 0
+  }
+  if opk(oa + 1) != K_REF { return kc_fail() }
+  let yi = kc_ref(oa + 1)
+  let yop = iop(yi)
+  if op == O_EQ || op == O_NE {
+    if yop == O_ADD {
+      if kc_isconst(ibeg(yi)) == 1 { return kc_fail() }
+    }
+  }
+  if op == O_ULT || op == O_UGE {
+    if yop == O_SUB {
+      if kc_isconst(ibeg(yi)) == 1 { return kc_fail() }
+    }
+  }
+  return 0
 }
 
 fn kc_function(fi: i64) -> i64 {
   let bb = fns[(fi) & 4095].block_begin
   let nb = fns[(fi) & 4095].nblocks
   if nb <= 0 { return 0 }
-  let fb = blks[(bb) & 32767].inst_begin
-  let lb = bb + nb - 1
-  let fe = blks[(lb) & 32767].inst_begin + blks[(lb) & 32767].ninsts
-  gl[G_FB] = fb
-  gl[G_FE] = fe
-  var ii = fb
-  while ii < fe {
-    if iop(ii) == O_CONST { return kc_fail() }
-    if ity(ii) >= 0 {
-      let id = iid(ii)
-      if 0 <= id && id < NINST {
-        idxof[id & 131071] = ii
-      } else {
-        return kc_fail()
-      }
-    }
-    ii = ii + 1
-  }
+  gl[G_BB] = bb
+  gl[G_NB] = nb
+  var maxid = 0 - 1
   var b = 0
   while b < nb {
-    let ib = blks[(bb + b) & 32767].inst_begin
-    let ni = blks[(bb + b) & 32767].ninsts
+    let bk = bb + b
     var j = 0
-    while j < ni {
-      if kc_is_cmp(iop(ib + j)) == 1 {
-        kc_cmp(ib + j)
+    while j < bk_n(bk) {
+      let ii = bk_beg(bk) + j
+      if iop(ii) == O_CONST { return kc_fail() }
+      if ity(ii) >= 0 {
+        let id = iid(ii)
+        if 0 <= id && id < NINST - 2 {
+          idxof[id & 131071] = ii
+          if id > maxid { maxid = id }
+        } else {
+          return kc_fail()
+        }
       }
       j = j + 1
+    }
+    b = b + 1
+  }
+  gl[G_NEXTID] = maxid + 1
+  b = 0
+  while b < nb {
+    let bk = bb + b
+    var j = 0
+    while j < bk_n(bk) {
+      if kc_is_cmp(iop(bk_beg(bk) + j)) == 1 {
+        let ins = kc_cmp(bk, j)
+        j = j + ins + 1
+      } else {
+        j = j + 1
+      }
     }
     b = b + 1
   }
