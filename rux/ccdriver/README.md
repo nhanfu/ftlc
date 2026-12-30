@@ -52,11 +52,19 @@ later by another driver invocation.
 
 ## Build caching
 
-The script builds `pp`, `lower`, `ccemit`, `meta` and `pf` with
+The script builds `pp`, `lower`, `ccemit`, `meta`, `pf` and `va`, plus (at
+`-O1` and above) every pass program `p_<dir>` from the `opt_passes` list, with
 `$RUL_LANG/rux/build/ruxc --lib=<root>/rux` when the binary is missing or older
-than any `.rux` source of the module it uses. At `-O1` it also builds each pass
-binary lazily (as `p_<dir>`) before running it. Binaries and `start.o` are put
-in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`.
+than its own `.rux` source or any `.rux` source of the module it uses. All
+missing or stale programs needed by an invocation are collected first and
+built in parallel with `xargs -P`, using the number of online CPUs by default
+(`FTLC_RUX_JOBS` overrides the job count). A failing compiler build prints the
+error and the program name and makes the driver exit 2. Binaries and `start.o`
+are put in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`.
+
+On this 12-CPU machine, building all 57 stage programs from scratch with 12
+jobs takes 2.6 s (2.6-2.9 s measured for a full clean `-O1` compile of a
+one-line program), versus about 14.8 s with one job.
 
 ## Optimisation passes at `-O1`
 
