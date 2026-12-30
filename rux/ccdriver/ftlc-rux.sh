@@ -113,9 +113,12 @@ opt_passes() {
   fi
   cat <<'EOF_PASSES'
 ccir-constants
+ccir-mem2reg
 ccfn-lower_bit_builtins
 ccfn-lower_mem_builtins
 ccfn-simplify_cfg
+ccfn-fold_constant_branches
+ccir-branches
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
 ccfn-fold_ranged_checks
@@ -129,13 +132,18 @@ ccfn-combine_byte_stores
 ccfn-merge_loop_entries
 ccfn-retire_narrow_counters
 ccfn-phi_join_reloads
+ccfn-promote_loop_loads
+ccfn-forward_stores_through_joins
+ccfn-widen_sign_extensions
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
 ccir-jumpthread
 ccfn-fold_loop_bound_compares
 ccfn-fold_ranged_checks
 ccfn-eliminate_dead_stores
+ccfn-fold_dominated_branches
 ccfn-combine_byte_loads
+ccfn-reassociate_loop_chains
 ccfn-reassociate_by_height
 ccfn-split_combined_stores
 ccfn-split_reloaded_copies
@@ -154,6 +162,7 @@ ccfn-merge_duplicate_phis
 ccfn-expand_ovf
 ccfn-test_remainders_by_mask
 ccfn-sink_into_arms
+ccfn-narrow_floats
 ccfn-drop_stores_of_loaded_values
 ccfn-sink_single_uses
 ccir-switch

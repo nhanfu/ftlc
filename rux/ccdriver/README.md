@@ -40,15 +40,18 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 `rux/ccfn-*` or `rux/ccir-*` directory:
 
 ```
-ccir-constants ccfn-lower_bit_builtins ccfn-lower_mem_builtins
-ccfn-simplify_cfg ccfn-fold_known_compares ccfn-eliminate_dead_code
-ccfn-fold_ranged_checks ccir-tailrec ccfn-hoist_loop_invariants
-ccfn-thread_constant_branches ccfn-widen_counted_extensions
-ccfn-propagate_equalities ccfn-combine_byte_loads ccfn-combine_byte_stores
-ccfn-merge_loop_entries ccfn-retire_narrow_counters ccfn-phi_join_reloads
+ccir-constants ccir-mem2reg ccfn-lower_bit_builtins ccfn-lower_mem_builtins
+ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
+ccfn-fold_known_compares ccfn-eliminate_dead_code ccfn-fold_ranged_checks
+ccir-tailrec ccfn-hoist_loop_invariants ccfn-thread_constant_branches
+ccfn-widen_counted_extensions ccfn-propagate_equalities
+ccfn-combine_byte_loads ccfn-combine_byte_stores ccfn-merge_loop_entries
+ccfn-retire_narrow_counters ccfn-phi_join_reloads ccfn-promote_loop_loads
+ccfn-forward_stores_through_joins ccfn-widen_sign_extensions
 ccfn-fold_known_compares ccfn-eliminate_dead_code ccir-jumpthread
 ccfn-fold_loop_bound_compares ccfn-fold_ranged_checks
-ccfn-eliminate_dead_stores ccfn-combine_byte_loads
+ccfn-eliminate_dead_stores ccfn-fold_dominated_branches
+ccfn-combine_byte_loads ccfn-reassociate_loop_chains
 ccfn-reassociate_by_height ccfn-split_combined_stores
 ccfn-split_reloaded_copies ccfn-reduce_counter_products
 ccfn-rebase_latch_counters ccir-extend ccfn-fold_three_way_compares
@@ -56,7 +59,8 @@ ccir-jumpthread ccfn-sink_increments ccfn-merge_select_diamonds
 ccfn-merge_constant_stores ccfn-fold_fresh_local_loads
 ccfn-eliminate_dead_code ccfn-merge_zero_stores ccfn-merge_duplicate_phis
 ccfn-expand_ovf ccfn-test_remainders_by_mask ccfn-sink_into_arms
-ccfn-drop_stores_of_loaded_values ccfn-sink_single_uses ccir-switch
+ccfn-narrow_floats ccfn-drop_stores_of_loaded_values
+ccfn-sink_single_uses ccir-switch
 ```
 
 Passes whose program reads the plain lowering text get the current IR
@@ -67,21 +71,10 @@ non-zero (its documented unsupported input shape) is skipped and the IR is
 left as it was; if `ccemit` rejects the final optimised IR, the driver retries
 without the passes so compilation still succeeds with the `-O0` IR.
 
-### Left out
+### Backend note
 
-- `ccir-branches`: produces wrong switch results and invalid IR on the tests;
-  see `PASS-BUGS.md` (examples `tests/09_switch.c`,
-  `ccemit/tests/14_switch_negative.c`, `ccemit/tests/19_mixed.c`).
-- `ccfn-fold_constant_branches`: leaves a dangling `Switch` target after
-  removing unreachable blocks on `ccemit/tests/13_switch.c`; see `PASS-BUGS.md`.
-- `ccfn-forward_stores_through_joins`, `ccfn-fold_dominated_branches`,
-  `ccfn-narrow_floats`, `ccfn-promote_loop_loads`,
-  `ccfn-reassociate_loop_chains`, `ccfn-widen_sign_extensions`: require
-  full-format `Const` instructions / function keys that the Rux lowering text
-  does not print, so they refuse the lowered IR (exit 3) on ordinary inputs;
-  see `PASS-BUGS.md`.
-- `ccir-mem2reg`: `promote_allocas` introduces `Phi` instructions that
-  `ccemit` does not support; see `PASS-BUGS.md`.
+- `ccir-mem2reg` uses `promote_allocas`; when that would introduce `Phi`
+  values, which `ccemit` does not support, it keeps the function unchanged.
 
 `ccir-ref` is a reference harness directory, not an IR pass program.
 
