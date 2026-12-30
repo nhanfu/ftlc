@@ -548,6 +548,144 @@ fn validate_module() -> i64 {
   return 0
 }
 
+const CSE_BUCKETS = 1024
+
+fn cse_op_ok(op: i64) -> i64 {
+  if op == O_GLOBALADDR || op == O_STRADDR {
+    return 1
+  }
+  if op == O_ADD || op == O_SUB || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR {
+    return 1
+  }
+  if op == O_SHL || op == O_SAR || op == O_SHR || op == O_NEG || op == O_NOT {
+    return 1
+  }
+  if O_SEXT <= op && op <= O_ZEXT16 {
+    return 1
+  }
+  return 0
+}
+
+fn cse_canon(v: i64, maxid: i64) -> i64 {
+  var x = v
+  var guard = 0
+  while 0 <= x && x <= maxid && 0 <= vstart[x & 262143] && guard < 32 {
+    x = vstart[x & 262143]
+    guard = guard + 1
+  }
+  return x
+}
+
+fn cse_hash(ii: i64, maxid: i64) -> i64 {
+  var h = ir::inst_get(ii, ir::IN_OP) * 131 + ir::inst_get(ii, ir::IN_TY) * 17
+  h = h + ir::inst_get(ii, ir::IN_IMM) * 31 + ir::inst_get(ii, ir::IN_NOPS) * 7
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  var k = 0
+  while k < n {
+    let oi = ob + k
+    let kind = ir::op_get(oi, ir::OP_KIND)
+    h = h * 5 + kind
+    if kind == K_REF {
+      h = h * 13 + cse_canon(ir::op_get(oi, ir::OP_VAL), maxid)
+    } else if kind == K_NUM {
+      let off = ir::op_get(oi, ir::OP_OFF)
+      let len = ir::op_get(oi, ir::OP_LEN)
+      h = h * 13 + len * 257 + ir::inb(off) * 7
+    }
+    k = k + 1
+  }
+  return h & (CSE_BUCKETS - 1)
+}
+
+fn cse_raw_eq(ao: i64, an: i64, bo: i64, bn: i64) -> i64 {
+  if an != bn {
+    return 0
+  }
+  var i = 0
+  while i < an {
+    if ir::inb(ao + i) != ir::inb(bo + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn cse_same(ii: i64, jj: i64, maxid: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != ir::inst_get(jj, ir::IN_OP) { return 0 }
+  if ir::inst_get(ii, ir::IN_TY) != ir::inst_get(jj, ir::IN_TY) { return 0 }
+  if ir::inst_get(ii, ir::IN_IMM) != ir::inst_get(jj, ir::IN_IMM) { return 0 }
+  if ir::inst_get(ii, ir::IN_NOPS) != ir::inst_get(jj, ir::IN_NOPS) { return 0 }
+  let oi0 = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let oj0 = ir::inst_get(jj, ir::IN_OP_BEGIN)
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  var k = 0
+  while k < n {
+    let oi = oi0 + k
+    let oj = oj0 + k
+    let ki = ir::op_get(oi, ir::OP_KIND)
+    if ki != ir::op_get(oj, ir::OP_KIND) { return 0 }
+    if ki == K_REF {
+      if cse_canon(ir::op_get(oi, ir::OP_VAL), maxid) != cse_canon(ir::op_get(oj, ir::OP_VAL), maxid) {
+        return 0
+      }
+    } else if ki == K_NUM {
+      let li = ir::op_get(oi, ir::OP_LEN)
+      let lj = ir::op_get(oj, ir::OP_LEN)
+      if li != lj { return 0 }
+      if cse_raw_eq(ir::op_get(oi, ir::OP_OFF), li, ir::op_get(oj, ir::OP_OFF), lj) != 1 { return 0 }
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn cse_function(fi: i64, maxid: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    var z = 0
+    while z < CSE_BUCKETS {
+      lstack[z & 32767] = 0 - 1
+      z = z + 1
+    }
+    let bi = ir::fn_block(fi, b)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let op = ir::inst_get(ii, ir::IN_OP)
+        if 0 < ir::inst_get(ii, ir::IN_TY) && cse_op_ok(op) == 1 {
+          let h = cse_hash(ii, maxid)
+          var cur = lstack[h & 32767]
+          var found = 0 - 1
+          while 0 <= cur && found < 0 {
+            if ir::inst_get(cur, ir::IN_DEAD) == 0 && cse_same(ii, cur, maxid) == 1 {
+              found = cur
+            }
+            cur = bnext[cur & 131071]
+          }
+          if 0 <= found {
+            let id = ir::inst_get(ii, ir::IN_ID)
+            let pid = cse_canon(ir::inst_get(found, ir::IN_ID), maxid)
+            vstart[id & 262143] = pid
+            ir::replace_uses(fi, id, pid)
+            ir::kill_inst(ii)
+          } else {
+            bnext[ii & 131071] = lstack[h & 32767]
+            lstack[h & 32767] = ii
+          }
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
 fn prep_function(fi: i64) -> i64 {
   gs[GS_FI] = fi
   let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
@@ -579,6 +717,7 @@ fn prep_function(fi: i64) -> i64 {
   while z <= maxid {
     if 0 <= z && z < NID {
       vty[z] = 0
+      vstart[z] = 0 - 1
     } else {
       fail(3)
     }
@@ -615,6 +754,9 @@ fn prep_function(fi: i64) -> i64 {
       j = j + 1
     }
     b = b + 1
+  }
+  if gs[GS_REGALLOC] == 1 {
+    cse_function(fi, maxid)
   }
   cursor = ((cursor + 7) / 8) * 8
   gs[GS_ARGBASE] = cursor
