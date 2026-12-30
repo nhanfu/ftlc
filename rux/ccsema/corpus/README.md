@@ -8,6 +8,7 @@ input as `NN_name.ir`. Files are ordered simplest first within each folder.
 - `task4_locals/`: local declarations, assignment, compound assignment, `++` and `--` (Task 4).
 - `task5_control/`: `if`, loops, `break`, `continue`, `switch`, `goto`, `return` (Task 5).
 - `task6_pointers/`: pointers, `&`, `*`, arrays, subscript, pointer arithmetic and comparisons (Task 6).
+- `task10_enum_typedef/`: enums, `typedef`, `const` and `volatile` (Task 10).
 
 Every input defines a helper `f` that `main` calls. Lowering only prints functions reachable from `main`, so a
 function that `main` does not call would be missing from the expected output.

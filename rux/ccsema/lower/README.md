@@ -48,6 +48,10 @@ module cycles (an operator module does not call the expression walk).
   multi-dimensional and arrays of pointers, pointer to array), subscript (on a pointer or an array, either order),
   array-to-pointer decay, pointer arithmetic and difference (scaled by the element size), pointer comparisons
   (unsigned), pointer `++`/`--`, and load/store through a pointer (with pointer tbaa 6).
+- Enums, `typedef`, `const` and `volatile` (Task 10): enum constants, enum tags and their underlying integer types
+  (`int`, `uint`, `long`, `ulong` by value range); `typedef` chains of scalars and derived types, including local
+  typedefs and typedefs of enums; `const` scalar locals with a constant initializer folded at their uses; volatile loads
+  and stores through the atomic Syscall, with the truncation and extension of narrower types.
 
 Refused (status 3, nothing printed): `bool` and other non-integer types, globals, `void`, structs, floating point, a
 unit without `main`.
@@ -119,6 +123,7 @@ gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.
 | task4_locals | 18 | 0 | 0 |
 | task5_control | 23 | 0 | 0 |
 | task6_pointers | 16 | 0 | 0 |
+| task10_enum_typedef | 16 | 0 | 0 |
 
 ## Limits to know about
 
