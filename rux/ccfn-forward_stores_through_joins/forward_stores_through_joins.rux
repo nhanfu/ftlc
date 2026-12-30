@@ -1,0 +1,1298 @@
+# rux/ccfn-forward_stores_through_joins/forward_stores_through_joins.rux: FTLC's pass forward_stores_through_joins(Function&)
+# (src/ir/memory.cpp, with the helpers JoinTails, join_fwd_value_at_end, join_fwd_apart, join_fwd_traps_before,
+# join_fwd_load_at_end, join_fwd_make_phi, join_fwd_forward_load), run on the IR that the module irlib.ir
+# (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every function, and prints
+# the module in the plain format.
+#
+#   forward_stores_through_joins < IR.full.txt > IR.plain.txt       (the input is IRREF_FULL=1 --before)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-forward_stores_through_joins/forward_stores_through_joins.rux OUT
+#
+# FTLC's pass starts with compute_rpo: the blocks are put in reverse postorder and renumbered (the label of a block
+# is its RPO position), so the program renumbers the blocks the same way, then runs the pass.  Instructions are named
+# by a handle (field IX_H, a number that stays with the record when it moves); a value is a handle, and a constant
+# operand (K_NUM) names its Const / FConst instruction by OP_DEF.  The Const instructions made by the pass (FTLC's
+# JoinTails::constant) are inserted in the entry block and are not printed.
+#
+# Not ported, exits 3 (the input is left alone):
+#   - the packet path (a V128 load in a loop header from another block; FTLC's join_fwd_forward_packet);
+#   - a block that is not reachable from the entry (FTLC removes it);
+#   - a switch in a function whose blocks change order (the case targets cannot be renumbered);
+#   - is_float_exact of an FConst (FTLC compares the float value; the program has no float parser);
+#   - a Call with no callee attributes, a constant operand without its Const (plain input), or a Store without its
+#     value (the plain format has none of these; the full format has them).
+# The tbaa classes and the keys lifetime, callee_writes_other and callee_written_params are read from the full format.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a case above
+# (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the key names of the full format (read as "KLT.off", "KLT.len" by the module's key lookups)
+data mk {
+  KLT = "lifetime"
+  KCW = "callee_writes_other"
+  KCP = "callee_written_params"
+}
+
+# handle -> instruction index (IX_H stays with the record)
+arena hmap: i64 slot 0 len 262144
+# value id -> handle of the value (-1 when none in the function)
+arena vmap: i64 slot 1 len 262144
+# successor labels of the blocks (sbeg, snum per label)
+arena ssucc: i64 slot 2 len 262144
+arena sbeg: i64 slot 3 len 32768
+arena snum: i64 slot 4 len 32768
+# reverse postorder: the old label at each new position; the new label of each old label
+arena ord: i64 slot 5 len 32768
+arena nl: i64 slot 6 len 32768
+# the depth-first walk: visit stamps, the stack of labels and next successor
+arena vis: i64 slot 7 len 32768
+arena dlab: i64 slot 8 len 32768
+arena dk: i64 slot 9 len 32768
+# the block records saved while they are renumbered
+arena btmp: i64 slot 10 len 262144
+# the join scan cache of FTLC's JoinTails: the epoch, the pool range and the through flag of each block
+arena spep: i64 slot 11 len 32768
+arena spb: i64 slot 12 len 32768
+arena spe: i64 slot 13 len 32768
+arena spthr: i64 slot 14 len 32768
+arena pool: i64 slot 15 len 131072
+# the made loads of FTLC's JoinTails: (phi, address, mem) triples
+arena made: i64 slot 16 len 16384
+# value lists: the predecessor values of a join (from 0) and of the splits (from 8192)
+arena vb: i64 slot 17 len 65536
+# the scalar cells (see the GC_ constants)
+arena gc: i64 slot 18 len 128
+arena tmp32: i64 slot 19 len 32
+# the constants made by the pass (FTLC's JoinTails::consts)
+arena cst: i64 slot 20 len 4096
+arena passed: i64 slot 21 len 8
+arena dgt: i64 slot 22 len 32
+
+const H_MASK = 262143
+const I_MASK = 131071
+const B_MASK = 32767
+const V_MASK = 65535
+const SPLIT_VB = 8192
+
+const GC_J = 0
+const GC_L = 1
+const GC_AB = 2
+const GC_AO = 3
+const GC_SPL = 4
+const GC_PT = 5
+const GC_EP = 6
+const GC_FI = 7
+const GC_FB = 8
+const GC_NM = 9
+const GC_NCST = 10
+const GC_HC = 11
+const GC_SP = 12
+const GC_TOFF = 13
+const GC_TLEN = 14
+
+const IX_H = 29
+
+# the op numbers (FTL_IR_OPS order) that the pass needs; the module has the rest
+const XO_CONST = 0
+const XO_FCONST = 1
+const XO_ARG = 2
+const XO_ALLOCA = 3
+const XO_LOAD = 6
+const XO_STORE = 7
+const XO_ADD = 9
+const XO_SDIV = 12
+const XO_UREM = 15
+const XO_FNEG = 45
+const XO_FROUND32 = 69
+const XO_FEXT = 70
+const XO_CALL = 74
+const XO_SYSCALL = 75
+const XO_PHI = 76
+const XO_MEMCOPY = 77
+const XO_VMEM = 84
+const XO_BR = 89
+const XO_CONDBR = 90
+const XO_SWITCH = 91
+const XO_RET = 92
+const XO_UNREACHABLE = 93
+
+# the type codes (Ty order)
+const T_I8 = 1
+const T_I16 = 2
+const T_I32 = 3
+const T_I64 = 4
+const T_F64 = 5
+const T_F32 = 7
+const T_V128 = 8
+
+# ---- handles and instruction fields
+
+fn ih(ii: i64) -> i64 {
+  return ir::inst_get(ii, IX_H)
+}
+
+fn hidx(h: i64) -> i64 {
+  return hmap[h & H_MASK]
+}
+
+fn fget(h: i64, f: i64) -> i64 {
+  return ir::inst_get(hmap[h & H_MASK], f)
+}
+
+fn fset(h: i64, f: i64, v: i64) -> i64 {
+  ir::inst_set(hmap[h & H_MASK], f, v)
+  return 0
+}
+
+fn hop(h: i64) -> i64 {
+  return fget(h, ir::IN_OP)
+}
+
+fn hty(h: i64) -> i64 {
+  return fget(h, ir::IN_TY)
+}
+
+fn hblk(h: i64) -> i64 {
+  return fget(h, ir::IN_BLK)
+}
+
+# the handle of the instruction at position k of block bi
+fn bh(bi: i64, k: i64) -> i64 {
+  return ih(ir::blk_inst(bi, k))
+}
+
+# the value of operand m of instruction h
+fn opnd(h: i64, m: i64) -> i64 {
+  return val_of(fget(h, ir::IN_OP_BEGIN) + m)
+}
+
+# the handle a operand record names: a value by its id, a number by its Const (OP_DEF, the handle at the start)
+fn val_of(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == ir::K_REF {
+    let v = vmap[ir::op_get(oi, ir::OP_VAL) & V_MASK]
+    if v < 0 {
+      ir::fail(3)
+    }
+    return v
+  }
+  if kind == ir::K_NUM {
+    let d = ir::op_get(oi, ir::OP_DEF)
+    if d < 0 {
+      ir::fail(3)
+    }
+    return d
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the handle's block, label and predecessor / successor counts
+fn label(bi: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_ID)
+}
+
+fn npreds(bi: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_NPREDS)
+}
+
+# the global block index of predecessor j of block bi
+fn pred_bi(bi: i64, j: i64) -> i64 {
+  return gc[GC_FB] + ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + j)
+}
+
+fn refresh(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  while j < n {
+    let ii = ir::blk_inst(bi, j)
+    hmap[ih(ii) & H_MASK] = ii
+    j = j + 1
+  }
+  return 0
+}
+
+# a value id -> handle entry for a value (IN_TY >= 0)
+fn vdef(h: i64) -> i64 {
+  if hty(h) >= 0 {
+    vmap[fget(h, ir::IN_ID) & V_MASK] = h
+  }
+  return 0
+}
+
+# a new instruction with operation op at position pos of block bi: its handle
+fn new_inst(bi: i64, pos: i64, op: i64) -> i64 {
+  let ii = ir::insert_inst(gc[GC_FI], bi, pos, op)
+  let h = gc[GC_HC]
+  if h >= H_MASK {
+    ir::fail(4)
+  }
+  gc[GC_HC] = h + 1
+  hmap[h & H_MASK] = ii
+  ir::inst_set(ii, IX_H, h)
+  refresh(bi)
+  return h
+}
+
+# move the instruction at position k of block bi to position 0 (FTLC: erase_at(k) then insert_at(0))
+fn to_front(bi: i64, k: i64) -> i64 {
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var f = 0
+  while f < 32 {
+    tmp32[f] = ir::inst_get(b0 + k, f)
+    f = f + 1
+  }
+  var j = k
+  while j > 0 {
+    var g = 0
+    while g < 32 {
+      ir::inst_set(b0 + j, g, ir::inst_get(b0 + j - 1, g))
+      g = g + 1
+    }
+    j = j - 1
+  }
+  f = 0
+  while f < 32 {
+    ir::inst_set(b0, f, tmp32[f])
+    f = f + 1
+  }
+  j = 0
+  while j < n {
+    ir::inst_set(b0 + j, ir::IN_POS, j)
+    j = j + 1
+  }
+  refresh(bi)
+  return 0
+}
+
+# ---- operands
+
+# operand record oi names value v (a number when v is a Const or FConst, else a value id)
+fn put_val(oi: i64, v: i64) -> i64 {
+  let op = hop(v)
+  if op == XO_CONST || op == XO_FCONST {
+    ir::op_set(oi, ir::OP_KIND, ir::K_NUM)
+    ir::op_set(oi, ir::OP_OFF, fget(v, ir::IN_CVAL_OFF))
+    ir::op_set(oi, ir::OP_LEN, fget(v, ir::IN_CVAL_LEN))
+  } else {
+    ir::op_set(oi, ir::OP_KIND, ir::K_REF)
+    ir::op_set(oi, ir::OP_OFF, 0)
+    ir::op_set(oi, ir::OP_LEN, 0)
+  }
+  ir::op_set(oi, ir::OP_VAL, fget(v, ir::IN_ID))
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, v)
+  ir::op_set(oi, ir::OP_PRED, 0)
+  return 0
+}
+
+# instruction h gets one operand: value v
+fn setop1(h: i64, v: i64) -> i64 {
+  let o0 = ir::gl_get(ir::G_NOPS)
+  if o0 >= 262143 {
+    ir::fail(4)
+  }
+  put_val(o0, v)
+  ir::gl_set(ir::G_NOPS, o0 + 1)
+  fset(h, ir::IN_OP_BEGIN, o0)
+  fset(h, ir::IN_NOPS, 1)
+  return 0
+}
+
+# instruction h gets n operands from vb[base ..]: operand j names the value and the label of predecessor j of block bi
+fn setops(h: i64, base: i64, n: i64, bi: i64) -> i64 {
+  let o0 = ir::gl_get(ir::G_NOPS)
+  if o0 + n > 262144 || n < 0 {
+    ir::fail(4)
+  }
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < n {
+    let oi = o0 + j
+    put_val(oi, vb[(base + j) & V_MASK])
+    ir::op_set(oi, ir::OP_PRED, ir::pred_get(pb + j))
+    j = j + 1
+  }
+  ir::gl_set(ir::G_NOPS, o0 + n)
+  fset(h, ir::IN_OP_BEGIN, o0)
+  fset(h, ir::IN_NOPS, n)
+  return 0
+}
+
+# ---- FTLC helpers on addresses and memory
+
+# base_offset(a, false, 1): the base value of address a and its constant offset
+fn bo_base(a: i64) -> i64 {
+  if hop(a) == XO_ADD {
+    let c = opnd(a, 1)
+    if hop(c) == XO_CONST {
+      return opnd(a, 0)
+    }
+  }
+  return a
+}
+
+fn bo_off(a: i64) -> i64 {
+  if hop(a) == XO_ADD {
+    let c = opnd(a, 1)
+    if hop(c) == XO_CONST {
+      return fget(c, ir::IN_IMM)
+    }
+  }
+  return 0
+}
+
+fn tsz(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 || t == 7 {
+    return 4
+  }
+  if t == 4 || t == 5 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+fn isint(t: i64) -> i64 {
+  if t >= 1 && t <= 4 {
+    return 1
+  }
+  return 0
+}
+
+fn tbaa_dis(a: i64, b: i64) -> i64 {
+  let ta = fget(a, ir::IN_TBAA)
+  let tb = fget(b, ir::IN_TBAA)
+  if ta != 0 && tb != 0 && ta != tb {
+    return 1
+  }
+  return 0
+}
+
+fn lifetime_of(i: i64) -> i64 {
+  if ir::inst_key(hidx(i), "KLT.off", "KLT.len") >= 0 {
+    return 1
+  }
+  return 0
+}
+
+# writes_unknown_memory (FTLC cfg.h) for instruction h
+fn writes_unk(h: i64) -> i64 {
+  let op = hop(h)
+  if op == XO_CALL {
+    let ii = hidx(h)
+    let kw = ir::inst_key(ii, "KCW.off", "KCW.len")
+    let kp = ir::inst_key(ii, "KCP.off", "KCP.len")
+    if kw >= 0 && kp >= 0 && ir::kv_len(kp) == 3 {
+      if ir::inb(ir::kv_off(kp) + 2) == 48 {
+        return 0
+      }
+    }
+    return 1
+  }
+  if op == XO_MEMCOPY || op == XO_SYSCALL {
+    return 1
+  }
+  if op == XO_VMEM {
+    if fget(h, ir::IN_NOPS) == 1 {
+      return 0
+    }
+    return 1
+  }
+  return 0
+}
+
+# div_may_trap (FTLC util.h)
+fn div_trap(h: i64) -> i64 {
+  if hop(h) >= XO_SDIV && hop(h) <= XO_UREM {
+    let d = opnd(h, 1)
+    if hop(d) == XO_CONST {
+      let v = fget(d, ir::IN_IMM)
+      if v != 0 && v != 0 - 1 {
+        return 0
+      }
+    }
+    return 1
+  }
+  return 0
+}
+
+# is_float_exact (FTLC simplify.cpp); an FConst needs its float value, which this port does not read
+fn fexact(h: i64, depth: i64) -> i64 {
+  let op = hop(h)
+  if op == XO_FROUND32 || op == XO_FEXT {
+    return 1
+  }
+  if op == XO_LOAD {
+    if fget(h, ir::IN_MEM_TY) == T_F32 {
+      return 1
+    }
+    return 0
+  }
+  if op == XO_FCONST {
+    ir::fail(3)
+    return 0
+  }
+  if op == XO_FNEG {
+    return fexact(opnd(h, 0), depth)
+  }
+  if op == XO_PHI {
+    if depth >= 3 {
+      return 0
+    }
+    var j = 0
+    let n = fget(h, ir::IN_NOPS)
+    while j < n {
+      let o = opnd(h, j)
+      if o != h {
+        if fexact(o, depth + 1) == 0 {
+          return 0
+        }
+      }
+      j = j + 1
+    }
+    return 1
+  }
+  return 0
+}
+
+# ---- the made loads (JoinTails::made)
+
+fn made_push(ph: i64, ad: i64, mem: i64) -> i64 {
+  let m = gc[GC_NM]
+  made[(m * 3) & 16383] = ph
+  made[(m * 3 + 1) & 16383] = ad
+  made[(m * 3 + 2) & 16383] = mem
+  gc[GC_NM] = m + 1
+  return 0
+}
+
+fn made_has(v: i64) -> i64 {
+  var m = 0
+  var r = 0
+  while m < gc[GC_NM] {
+    if made[(m * 3) & 16383] == v {
+      r = 1
+    }
+    m = m + 1
+  }
+  return r
+}
+
+# JoinTails::made_at(q, l, at) with l = gc[GC_L] and at = (gc[GC_AB], gc[GC_AO])
+fn made_at(q: i64) -> i64 {
+  let l = gc[GC_L]
+  if hty(q) != hty(l) {
+    return 0
+  }
+  var m = 0
+  while m < gc[GC_NM] {
+    if made[(m * 3) & 16383] == q {
+      let a = made[(m * 3 + 1) & 16383]
+      if made[(m * 3 + 2) & 16383] == fget(l, ir::IN_MEM_TY) {
+        if bo_base(a) == gc[GC_AB] {
+          if bo_off(a) == gc[GC_AO] {
+            return 1
+          }
+        }
+      }
+      return 0
+    }
+    m = m + 1
+  }
+  return 0
+}
+
+# ---- the constants of the pass (JoinTails::constant)
+
+fn put_dec(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  # the digits, least significant first, then written most significant first
+  var nd = 0
+  var y = x
+  dgt[nd & 31] = y % 10
+  nd = nd + 1
+  y = y / 10
+  while y > 0 {
+    dgt[nd & 31] = y % 10
+    nd = nd + 1
+    y = y / 10
+  }
+  var j = nd - 1
+  while j >= 0 {
+    ir::text_put(48 + dgt[j & 31])
+    j = j - 1
+  }
+  gc[GC_TOFF] = off
+  gc[GC_TLEN] = ir::text_len(off)
+  return 0
+}
+
+fn const_of(ty: i64, v0: i64) -> i64 {
+  var v = v0
+  if ty == T_I32 {
+    var w = v & 4294967295
+    if w >= 2147483648 {
+      w = w - 4294967296
+    }
+    v = w
+  }
+  var found = 0 - 1
+  var c = 0
+  while c < gc[GC_NCST] {
+    let h = cst[c & 4095]
+    if hty(h) == ty && fget(h, ir::IN_IMM) == v {
+      if found < 0 {
+        found = h
+      }
+    }
+    c = c + 1
+  }
+  if found >= 0 {
+    return found
+  }
+  let entry = gc[GC_FB]
+  let n = ir::blk_get(entry, ir::BK_NINSTS)
+  var k = 0
+  while k < n {
+    if hop(bh(entry, k)) != XO_ARG {
+      break
+    }
+    k = k + 1
+  }
+  let h = new_inst(entry, k, XO_CONST)
+  fset(h, ir::IN_TY, ty)
+  fset(h, ir::IN_IMM, v)
+  put_dec(v)
+  fset(h, ir::IN_CVAL_OFF, gc[GC_TOFF])
+  fset(h, ir::IN_CVAL_LEN, gc[GC_TLEN])
+  vdef(h)
+  cst[gc[GC_NCST] & 4095] = h
+  gc[GC_NCST] = gc[GC_NCST] + 1
+  return h
+}
+
+# ---- the scan of a block (JoinTails::scan), cached for the call
+
+fn pool_push(h: i64) -> i64 {
+  let n = gc[GC_PT]
+  pool[n & I_MASK] = h
+  gc[GC_PT] = n + 1
+  return 0
+}
+
+fn vb_scan(bi: i64) -> i64 {
+  let ep = gc[GC_EP]
+  if spep[bi & B_MASK] == ep {
+    return 0
+  }
+  spep[bi & B_MASK] = ep
+  spb[bi & B_MASK] = gc[GC_PT]
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var k = n - 1
+  var m = 0
+  var stopped = 0
+  while k >= 0 && m < 16 {
+    let h = bh(bi, k)
+    let op = hop(h)
+    if op == XO_STORE || op == XO_LOAD {
+      pool_push(h)
+    } else {
+      if writes_unk(h) == 1 {
+        stopped = 1
+        break
+      }
+    }
+    k = k - 1
+    m = m + 1
+  }
+  var thr = 0
+  if stopped == 0 && n <= 16 {
+    thr = 1
+  }
+  spthr[bi & B_MASK] = thr
+  spe[bi & B_MASK] = gc[GC_PT]
+  return 0
+}
+
+# ---- join_fwd_value_at_end
+
+# one pool entry i of block q: the value it gives, 0 - 1 for nullptr, or 0 - 2 to go on
+fn vae_one(i: i64, q: i64) -> i64 {
+  let op = hop(i)
+  let l = gc[GC_L]
+  let lmem = fget(l, ir::IN_MEM_TY)
+  let lty = hty(l)
+  let a = opnd(i, 0)
+  let sb = bo_base(a)
+  let so = bo_off(a)
+  let ab = gc[GC_AB]
+  let ao = gc[GC_AO]
+  let imem = fget(i, ir::IN_MEM_TY)
+  let same = (sb == ab && so == ao && imem == lmem)
+  if op == XO_STORE {
+    let vv = opnd(i, 1)
+    if lifetime_of(i) == 0 {
+      if hop(vv) == XO_CONST && sb == ab && so == ao && lmem != lty && isint(lmem) == 1 && isint(lty) == 1 {
+        if isint(imem) == 1 && isint(hty(vv)) == 1 && tsz(imem) >= tsz(lmem) && tbaa_dis(i, l) == 0 {
+          let bits = 8 * tsz(lmem)
+          var v = fget(vv, ir::IN_IMM) & ((1 << bits) - 1)
+          if fget(l, ir::IN_MEM_SIGNED) == 1 {
+            if (v >> (bits - 1)) != 0 {
+              v = v | ((0 - 1) << bits)
+            }
+          }
+          return const_of(lty, v)
+        }
+      }
+      if same && hty(vv) == lty {
+        if lmem == lty {
+          return vv
+        }
+        if fexact(vv, 0) == 1 {
+          return vv
+        }
+      }
+    }
+  }
+  if op == XO_LOAD && same && hty(i) == lty {
+    if fget(i, ir::IN_MEM_SIGNED) == fget(l, ir::IN_MEM_SIGNED) {
+      if q == gc[GC_J] {
+        return 0 - 1
+      }
+      return i
+    }
+  }
+  if op == XO_STORE && tbaa_dis(i, l) == 0 {
+    if sb != ab {
+      return 0 - 1
+    }
+    if so < ao + tsz(lmem) && ao < so + tsz(imem) {
+      return 0 - 1
+    }
+  }
+  return 0 - 2
+}
+
+# join_fwd_value_at_end(t, p, join, l, at, steps): block p (global index), steps so far
+fn vae(p: i64, st0: i64) -> i64 {
+  var q = p
+  var st = st0
+  while st < 8 {
+    if q == gc[GC_J] && st > 0 {
+      return 0 - 1
+    }
+    vb_scan(q)
+    var k = spb[q & B_MASK]
+    let ke = spe[q & B_MASK]
+    var res = 0 - 2
+    while k < ke && res == 0 - 2 {
+      res = vae_one(pool[k & I_MASK], q)
+      k = k + 1
+    }
+    if res != 0 - 2 {
+      return res
+    }
+    if spthr[q & B_MASK] == 0 {
+      return 0 - 1
+    }
+    if gc[GC_NM] > 0 {
+      let n = ir::blk_get(q, ir::BK_NINSTS)
+      var pk = 0
+      var go = 1
+      while go == 1 && pk < n {
+        let h = bh(q, pk)
+        if hop(h) == XO_PHI {
+          if made_at(h) == 1 {
+            return h
+          }
+          pk = pk + 1
+        } else {
+          go = 0
+        }
+      }
+    }
+    let np = npreds(q)
+    if np != 1 {
+      if np == 0 || np > 4 || gc[GC_SPL] == 0 || q == gc[GC_J] {
+        return 0 - 1
+      }
+      gc[GC_SPL] = gc[GC_SPL] - 1
+      let base = SPLIT_VB + st * 4
+      var same = 1
+      var j = 0
+      while j < np {
+        let pb = pred_bi(q, j)
+        var w = 0 - 1
+        if label(pb) < label(q) {
+          w = vae(pb, st + 1)
+        }
+        if w < 0 {
+          return 0 - 1
+        }
+        vb[(base + j) & V_MASK] = w
+        if j > 0 {
+          if w != vb[base & V_MASK] {
+            same = 0
+          }
+        }
+        j = j + 1
+      }
+      if same == 1 {
+        return vb[base & V_MASK]
+      }
+      let phi = new_inst(q, 0, XO_PHI)
+      fset(phi, ir::IN_TY, lty_of_load())
+      vdef(phi)
+      setops(phi, base, np, q)
+      return phi
+    }
+    q = pred_bi(q, 0)
+    st = st + 1
+  }
+  return 0 - 1
+}
+
+fn lty_of_load() -> i64 {
+  return hty(gc[GC_L])
+}
+
+fn vae_top(p: i64) -> i64 {
+  gc[GC_SPL] = 2
+  return vae(p, 0)
+}
+
+# ---- join_fwd_apart, join_fwd_traps_before, join_fwd_load_at_end
+
+fn apart_f(s: i64, l: i64) -> i64 {
+  if tbaa_dis(s, l) == 1 {
+    return 1
+  }
+  let sa = opnd(s, 0)
+  let la = opnd(l, 0)
+  let ab = bo_base(sa)
+  let aoff = bo_off(sa)
+  let bb = bo_base(la)
+  let boff = bo_off(la)
+  if ab == bb {
+    if aoff + tsz(fget(s, ir::IN_MEM_TY)) <= boff {
+      return 1
+    }
+    if boff + tsz(fget(l, ir::IN_MEM_TY)) <= aoff {
+      return 1
+    }
+    return 0
+  }
+  if hop(ab) == XO_ALLOCA {
+    if hop(bb) == XO_ALLOCA {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn traps_before(bi: i64, k: i64) -> i64 {
+  var j = 0
+  while j < k {
+    if div_trap(bh(bi, j)) == 1 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn load_at_end(p: i64, l: i64) -> i64 {
+  let n = ir::blk_get(p, ir::BK_NINSTS)
+  let h = new_inst(p, n - 1, XO_LOAD)
+  fset(h, ir::IN_TY, hty(l))
+  fset(h, ir::IN_MEM_TY, fget(l, ir::IN_MEM_TY))
+  fset(h, ir::IN_MEM_SIGNED, fget(l, ir::IN_MEM_SIGNED))
+  fset(h, ir::IN_TBAA, fget(l, ir::IN_TBAA))
+  setop1(h, opnd(l, 0))
+  vdef(h)
+  return h
+}
+
+# ---- join_fwd_forward_load (scalar path)
+
+# block b (global index), the load at position k; header is loop_header(b). Returns 1 when the load became a phi.
+fn fwd_load(b: i64, k: i64, header: i64) -> i64 {
+  let h = bh(b, k)
+  gc[GC_J] = b
+  gc[GC_L] = h
+  let a = opnd(h, 0)
+  gc[GC_AB] = bo_base(a)
+  gc[GC_AO] = bo_off(a)
+  let n = npreds(b)
+  let lb = label(b)
+  var back = 0
+  var missing = 0
+  var j = 0
+  while j < n {
+    let p = pred_bi(b, j)
+    let v = vae_top(p)
+    let pl = label(p)
+    if v < 0 {
+      if header == 0 || pl >= lb {
+        return 0
+      }
+      if nsucc_of(p) != 1 {
+        return 0
+      }
+      missing = 1
+    } else {
+      if pl >= lb {
+        if hop(v) != XO_LOAD {
+          if made_has(v) == 0 {
+            back = 1
+          }
+        }
+      }
+    }
+    vb[j & V_MASK] = v
+    j = j + 1
+  }
+  if missing == 1 {
+    if back == 0 || traps_before(b, k) == 1 {
+      return 0
+    }
+  }
+  if header == 0 {
+    j = 0
+    while j < n {
+      let v = vb[j & V_MASK]
+      if v >= 0 && hop(v) == XO_LOAD {
+        let vblk = hblk(v)
+        let vl = label(vblk)
+        if lb - vl > 64 {
+          return 0
+        }
+        var r = vl
+        while r < lb {
+          let x = gc[GC_FB] + r
+          var after = 0
+          if x != vblk {
+            after = 1
+          }
+          let nx = ir::blk_get(x, ir::BK_NINSTS)
+          var q = 0
+          while q < nx {
+            let ih2 = bh(x, q)
+            if after == 1 {
+              if hop(ih2) == XO_CALL || hop(ih2) == XO_SYSCALL {
+                return 0
+              }
+            }
+            if ih2 == v {
+              after = 1
+            }
+            q = q + 1
+          }
+          r = r + 1
+        }
+      }
+      j = j + 1
+    }
+  }
+  j = 0
+  while j < n {
+    if vb[j & V_MASK] < 0 {
+      vb[j & V_MASK] = load_at_end(pred_bi(b, j), h)
+    }
+    j = j + 1
+  }
+  let ty = hty(h)
+  let mem = fget(h, ir::IN_MEM_TY)
+  if mem == ty || mem == T_F32 {
+    made_push(h, a, mem)
+  }
+  make_phi(b, k, 0, n)
+  return 1
+}
+
+# l becomes a phi at the front of block bi with the n values vb[base ..] (join_fwd_make_phi)
+fn make_phi(bi: i64, k: i64, base: i64, n: i64) -> i64 {
+  let h = bh(bi, k)
+  fset(h, ir::IN_OP, XO_PHI)
+  fset(h, ir::IN_MEM_TY, 0)
+  fset(h, ir::IN_MEM_SIGNED, 0)
+  fset(h, ir::IN_TBAA, 0)
+  to_front(bi, k)
+  setops(h, base, n, bi)
+  return 0
+}
+
+fn loop_header(b: i64) -> i64 {
+  var j = 0
+  var r = 0
+  let lb = label(b)
+  while j < npreds(b) {
+    if label(pred_bi(b, j)) >= lb {
+      r = 1
+    }
+    j = j + 1
+  }
+  return r
+}
+
+fn nsucc_of(bi: i64) -> i64 {
+  return snum[label(bi) & B_MASK]
+}
+
+# ---- the blocks: successors (FTLC's succs, in the order the links are made), reverse postorder, renumbering
+
+fn push_succ(v: i64) -> i64 {
+  let sp = gc[GC_SP]
+  ssucc[sp & H_MASK] = v
+  gc[GC_SP] = sp + 1
+  return 0
+}
+
+fn build_succ(fb: i64, nb: i64) -> i64 {
+  gc[GC_SP] = 0
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    if n <= 0 {
+      ir::fail(3)
+    }
+    let t = bh(bi, n - 1)
+    let op = hop(t)
+    sbeg[k & B_MASK] = gc[GC_SP]
+    if op == XO_BR {
+      push_succ(fget(t, ir::IN_TARGET0))
+    } else if op == XO_CONDBR {
+      push_succ(fget(t, ir::IN_TARGET0))
+      push_succ(fget(t, ir::IN_TARGET1))
+    } else if op == XO_SWITCH {
+      let d = fget(t, ir::IN_SW_DEFAULT)
+      push_succ(d)
+      let cb = fget(t, ir::IN_SW_BEGIN)
+      let nc = fget(t, ir::IN_NCASE)
+      var j = 0
+      while j < nc {
+        let tj = ir::case_get(cb + j, ir::CS_SUCC)
+        var again = 0
+        if tj == d {
+          again = 1
+        }
+        var q = 0
+        while q < j {
+          if ir::case_get(cb + q, ir::CS_SUCC) == tj {
+            again = 1
+          }
+          q = q + 1
+        }
+        if again == 0 {
+          push_succ(tj)
+        }
+        j = j + 1
+      }
+    } else if op != XO_RET && op != XO_UNREACHABLE {
+      ir::fail(3)
+    }
+    snum[k & B_MASK] = gc[GC_SP] - sbeg[k & B_MASK]
+    k = k + 1
+  }
+  return 0
+}
+
+# reverse postorder from the entry into ord; a block the entry does not reach is not handled (exit 3)
+fn rpo_order(nb: i64) -> i64 {
+  let ep = gc[GC_EP]
+  var top = 0
+  dlab[0] = 0
+  dk[0] = 0
+  vis[0] = ep
+  var out = nb
+  var go = 1
+  while go == 1 {
+    let b = dlab[top & B_MASK]
+    let kk = dk[top & B_MASK]
+    if kk < snum[b & B_MASK] {
+      let s = ssucc[(sbeg[b & B_MASK] + kk) & H_MASK]
+      dk[top & B_MASK] = kk + 1
+      if s < 0 || s >= nb {
+        ir::fail(3)
+      }
+      if vis[s & B_MASK] != ep {
+        vis[s & B_MASK] = ep
+        top = top + 1
+        dlab[top & B_MASK] = s
+        dk[top & B_MASK] = 0
+      }
+    } else {
+      out = out - 1
+      ord[out & B_MASK] = b
+      if top == 0 {
+        go = 0
+      } else {
+        top = top - 1
+      }
+    }
+  }
+  if out != 0 {
+    ir::fail(3)
+  }
+  return 0
+}
+
+# block records in reverse postorder; the labels follow the positions (FTLC's number_blocks after compute_rpo)
+fn renumber(fb: i64, nb: i64) -> i64 {
+  var identity = 1
+  var pos = 0
+  while pos < nb {
+    nl[ord[pos & B_MASK] & B_MASK] = pos
+    if ord[pos & B_MASK] != pos {
+      identity = 0
+    }
+    pos = pos + 1
+  }
+  if identity == 1 {
+    return 0
+  }
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < n {
+      if hop(bh(bi, j)) == XO_SWITCH {
+        ir::fail(3)
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  pos = 0
+  while pos < nb {
+    let old = ord[pos & B_MASK]
+    var f = 0
+    while f < 8 {
+      btmp[(pos * 8 + f) & H_MASK] = ir::blk_get(fb + old, f)
+      f = f + 1
+    }
+    pos = pos + 1
+  }
+  pos = 0
+  while pos < nb {
+    let opb = btmp[(pos * 8 + ir::BK_PRED_BEGIN) & H_MASK]
+    let onp = btmp[(pos * 8 + ir::BK_NPREDS) & H_MASK]
+    let start = ir::gl_get(ir::G_NPRED)
+    var j = 0
+    while j < onp {
+      ir::pred_add(nl[ir::pred_get(opb + j) & B_MASK])
+      j = j + 1
+    }
+    dk[pos & B_MASK] = start
+    pos = pos + 1
+  }
+  pos = 0
+  while pos < nb {
+    let bi = fb + pos
+    var f = 0
+    while f < 8 {
+      ir::blk_set(bi, f, btmp[(pos * 8 + f) & H_MASK])
+      f = f + 1
+    }
+    ir::blk_set(bi, ir::BK_ID, pos)
+    ir::blk_set(bi, ir::BK_PRED_BEGIN, dk[pos & B_MASK])
+    pos = pos + 1
+  }
+  pos = 0
+  while pos < nb {
+    let bi = fb + pos
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < n {
+      let h = bh(bi, j)
+      let ii = hidx(h)
+      ir::inst_set(ii, ir::IN_BLK, bi)
+      let op = hop(h)
+      if op == XO_BR {
+        ir::inst_set(ii, ir::IN_TARGET0, nl[ir::inst_get(ii, ir::IN_TARGET0) & B_MASK])
+      } else if op == XO_CONDBR {
+        ir::inst_set(ii, ir::IN_TARGET0, nl[ir::inst_get(ii, ir::IN_TARGET0) & B_MASK])
+        ir::inst_set(ii, ir::IN_TARGET1, nl[ir::inst_get(ii, ir::IN_TARGET1) & B_MASK])
+      } else if op == XO_PHI {
+        let o0 = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let on = ir::inst_get(ii, ir::IN_NOPS)
+        var m = 0
+        while m < on {
+          let oi = o0 + m
+          ir::op_set(oi, ir::OP_PRED, nl[ir::op_get(oi, ir::OP_PRED) & B_MASK])
+          m = m + 1
+        }
+      }
+      j = j + 1
+    }
+    pos = pos + 1
+  }
+  return 0
+}
+
+# ---- the pass on one function (FTLC's forward_stores_through_joins)
+
+fn fwd_fn(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  gc[GC_FI] = fi
+  gc[GC_FB] = fb
+  gc[GC_EP] = gc[GC_EP] + 1
+  gc[GC_PT] = 0
+  gc[GC_NM] = 0
+  gc[GC_NCST] = 0
+  gc[GC_SPL] = 2
+  var k = 0
+  while k < nb {
+    if ir::blk_get(fb + k, ir::BK_ID) != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  let nid = ir::fn_get(fi, ir::FN_NEXT_ID)
+  if nid < 0 || nid > H_MASK {
+    ir::fail(3)
+  }
+  var i = 0
+  while i < nid {
+    vmap[i & V_MASK] = 0 - 1
+    i = i + 1
+  }
+  build_succ(fb, nb)
+  rpo_order(nb)
+  renumber(fb, nb)
+  build_succ(fb, nb)
+  k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < n {
+      vdef(bh(bi, j))
+      j = j + 1
+    }
+    k = k + 1
+  }
+  var lab = 0
+  while lab < nb {
+    let b = fb + lab
+    if npreds(b) >= 2 {
+      let header = loop_header(b)
+      var npassed = 0
+      let nn0 = ir::blk_get(b, ir::BK_NINSTS)
+      var n = nn0
+      if n > 32 {
+        n = 32
+      }
+      var kk = 0
+      while kk < n {
+        let h = bh(b, kk)
+        let op = hop(h)
+        var cont = 0
+        if op == XO_PHI {
+          cont = 1
+        }
+        if cont == 0 && op == XO_STORE && npassed < 4 {
+          passed[npassed & 7] = h
+          npassed = npassed + 1
+          cont = 1
+        }
+        if cont == 0 && op == XO_LOAD && npassed > 0 {
+          var apart = 1
+          var j = 0
+          while j < npassed && apart == 1 {
+            apart = apart_f(passed[j & 7], h)
+            j = j + 1
+          }
+          if apart == 0 {
+            cont = 1
+          }
+        }
+        if cont == 0 {
+          if op == XO_LOAD && hty(h) == T_V128 {
+            let ad = opnd(h, 0)
+            if header == 1 && fget(h, ir::IN_MEM_TY) == T_V128 && hblk(ad) != b {
+              ir::fail(3)
+            }
+          } else if op == XO_LOAD && kk < 8 {
+            let ty = hty(h)
+            let mem = fget(h, ir::IN_MEM_TY)
+            let c1 = (ty == mem && (ty == T_I32 || ty == T_I64 || ty == T_F64 || ty == T_F32))
+            let c2 = (ty == T_F64 && mem == T_F32)
+            let c3 = ((ty == T_I32 || ty == T_I64) && isint(mem) == 1 && mem != ty)
+            let ad = opnd(h, 0)
+            if (c1 || c2 || c3) && hblk(ad) != b {
+              fwd_load(b, kk, header)
+            }
+          } else if has_effects(op) == 1 {
+            break
+          }
+        }
+        kk = kk + 1
+      }
+    }
+    lab = lab + 1
+  }
+  return 0
+}
+
+# has_side_effects (FTLC ir.h)
+fn has_effects(op: i64) -> i64 {
+  if op == XO_STORE || op == XO_CALL || op == XO_SYSCALL || op == XO_MEMCOPY || op == XO_VMEM {
+    return 1
+  }
+  if op == XO_BR || op == XO_CONDBR || op == XO_SWITCH || op == XO_RET || op == XO_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  let ni = ir::gl_get(ir::G_NINST)
+  var i = 0
+  while i < ni {
+    hmap[i & H_MASK] = i
+    ir::inst_set(i, IX_H, i)
+    i = i + 1
+  }
+  gc[GC_HC] = ni
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    fwd_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

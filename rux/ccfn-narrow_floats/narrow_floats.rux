@@ -1,0 +1,1947 @@
+# rux/ccfn-narrow_floats/narrow_floats.rux: FTLC's pass narrow_floats(Function&) (src/ir/narrow.cpp, class Narrower), run on
+# the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format.
+#
+#   narrow_floats < IR.txt > IR.txt        (the input is the full format: IRREF_FULL=1 irpass-ref ... --before)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-narrow_floats/narrow_floats.rux OUT
+#
+# Port notes:
+#  - Instructions are named by a key: a value's IN_ID, and a void instruction's key (NVAL + n, set in IN_ID at the start
+#    of the function; the printer does not print the id of a void instruction). irlib's insert_inst moves the instructions
+#    of a block, so the index of an instruction is looked up from its key (kst, field KF_VM) after every insertion.
+#  - A constant operand is a K_NUM operand with OP_CST = 1 and OP_VAL = the constant's key. FTLC prints a constant
+#    with %.17g (FConst) or as an integer (Const); the port keeps the text of the operand, which is the same text.
+#  - exact_const (is the double f32-exact): decided from the decimal text, which FTLC printed with %.17g. The candidate is
+#    the 24-bit mantissa nearest the value; it is accepted when %.17g of that f32 is the same text (exact bignum digits).
+#  - loop_depth (used by ext) is computed here from the dominators (natural loops), the same as compute_loop_depth.
+#  - Operand descriptors: a live reference (LIVE + operand index) reads the operand record; a captured one (dsc) is a copy
+#    that survives later edits. Anything kept across an edit is captured (dcap).
+#  - Not ported: the dedupe of created constants (FTLC's consts_ map); it changes no printed text.
+#  - Exit 3 (not ported): a nonzero F64 Const is narrowed (its %.17g text would need a rendering of the double); a
+#    constant operand with no @%id (the plain format does not say which definition it has); a K_NULL operand.
+#  - The input is the full format (IRREF_FULL=1 irpass-ref PASS FILE.c --before); cmp.sh FULL=1 gives that.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a case this port does
+# not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# keys: kst[(k & 524287) * 8 + field], k = a value id (< NVAL) or a void key (NVAL + n)
+arena kst: i64 slot 0 len 4194304
+# descriptors: dsc[(d & 65535) * 8 + field]
+arena dsc: i64 slot 1 len 524288
+# use edges of an operand oi (oi & 262143): eg[(oi & 262143) * 2] = next edge (+1), eg[... * 2 + 1] = owner key
+arena eg: i64 slot 2 len 524288
+# blocks (index & 32767): bk[(bi & 32767) * 4 + field]: loop depth, reached, reached avoiding a header, loop mark
+arena bk: i64 slot 3 len 131072
+arena lmap: i64 slot 4 len 32768
+arena stk: i64 slot 5 len 131072
+arena body: i64 slot 6 len 32768
+arena lat: i64 slot 7 len 32768
+arena allk: i64 slot 8 len 131072
+# decimal digits, little-endian: number 0 at base 0, number 1 at base 512; lengths in bnl
+arena bn: i64 slot 9 len 1024
+arena bnl: i64 slot 10 len 4
+arena tdig: i64 slot 11 len 128
+arena tdg: i64 slot 12 len 32
+# globals: gv[G_*]
+arena gv: i64 slot 13 len 16
+
+const NVAL = 262144
+const NINST = 131072
+const NOPS = 262144
+const NBLK = 32768
+const NDSC = 65536
+const KEYS = 524288
+const LIVE = 1048576
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const O_CONST = 0
+const O_FCONST = 1
+const O_LOAD = 6
+const O_STORE = 7
+const O_COPY = 8
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_FADD = 41
+const O_FSUB = 42
+const O_FMUL = 43
+const O_FDIV = 44
+const O_FNEG = 45
+const O_FSQRT = 46
+const O_FMIN = 48
+const O_FMAX = 49
+const O_FROUND = 50
+const O_FEQ = 53
+const O_FGE = 58
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const O_SITOF = 66
+const O_FTOSI = 68
+const O_FROUND32 = 69
+const O_FEXT = 70
+const O_FTRUNC = 71
+const O_BITCAST = 72
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+
+# key fields
+const KF_VM = 0
+const KF_MEM = 1
+const KF_BLF = 2
+const KF_ALX = 3
+const KF_EXC = 4
+const KF_FXC = 5
+const KF_HD = 6
+# descriptor fields
+const DF_KIND = 0
+const DF_VAL = 1
+const DF_OFF = 2
+const DF_LEN = 3
+const DF_CST = 4
+# block fields
+const BF_DEP = 0
+const BF_SEEN = 1
+const BF_RCH = 2
+const BF_BMK = 3
+# globals
+const G_NDSC = 0
+const G_NONE = 1
+const G_FN = 2
+const G_FB = 3
+const G_NB = 4
+const G_ANYALIAS = 5
+const G_NVOID = 6
+
+# ---- keyed state
+
+fn kg(k: i64, f: i64) -> i64 {
+  return kst[((k & 524287) * 8) + (f & 7)]
+}
+
+fn ks(k: i64, f: i64, v: i64) -> i64 {
+  kst[((k & 524287) * 8) + (f & 7)] = v
+  return 0
+}
+
+# the instruction index of a key (fails when the key is not in the function)
+fn vidx(k: i64) -> i64 {
+  let r = kg(k, KF_VM) - 1
+  if r < 0 {
+    ir::fail(3)
+  }
+  return r
+}
+
+# the first edge of the value: the operand index + 1 (0 none)
+fn bg(bi: i64, f: i64) -> i64 {
+  return bk[((bi & 32767) * 4) + (f & 3)]
+}
+
+fn bs(bi: i64, f: i64, v: i64) -> i64 {
+  bk[((bi & 32767) * 4) + (f & 3)] = v
+  return 0
+}
+
+# ---- descriptors
+
+fn dnew(kind: i64, val: i64, off: i64, len: i64) -> i64 {
+  let d = gv[G_NDSC]
+  if d >= NDSC {
+    ir::fail(4)
+  }
+  gv[G_NDSC] = d + 1
+  dsc[((d & 65535) * 8) + DF_KIND] = kind
+  dsc[((d & 65535) * 8) + DF_VAL] = val
+  dsc[((d & 65535) * 8) + DF_OFF] = off
+  dsc[((d & 65535) * 8) + DF_LEN] = len
+  if kind == K_NUM {
+    dsc[((d & 65535) * 8) + DF_CST] = 1
+  } else {
+    dsc[((d & 65535) * 8) + DF_CST] = 0
+  }
+  return d
+}
+
+fn lmap(f: i64) -> i64 {
+  if f == DF_KIND {
+    return ir::OP_KIND
+  }
+  if f == DF_VAL {
+    return ir::OP_VAL
+  }
+  if f == DF_OFF {
+    return ir::OP_OFF
+  }
+  if f == DF_LEN {
+    return ir::OP_LEN
+  }
+  return ir::OP_CST
+}
+
+fn dg(d: i64, f: i64) -> i64 {
+  if d >= LIVE {
+    return ir::op_get((d - LIVE) & 262143, lmap(f))
+  }
+  return dsc[((d & 65535) * 8) + (f & 7)]
+}
+
+fn dkind(d: i64) -> i64 {
+  return dg(d, DF_KIND)
+}
+
+fn dval(d: i64) -> i64 {
+  return dg(d, DF_VAL)
+}
+
+fn dref(key: i64) -> i64 {
+  return dnew(K_REF, key, 0, 0)
+}
+
+fn dconst(key: i64, off: i64, len: i64) -> i64 {
+  return dnew(K_NUM, key, off, len)
+}
+
+# a captured copy of d (it survives the edits that change the operand it reads)
+fn dcap(d: i64) -> i64 {
+  if d < LIVE {
+    return d
+  }
+  return dnew(dg(d, DF_KIND), dg(d, DF_VAL), dg(d, DF_OFF), dg(d, DF_LEN))
+}
+
+# the live reference to operand k of the instruction at index ii (the none descriptor when k is out of range)
+fn opd(ii: i64, k: i64) -> i64 {
+  if k >= 0 {
+    if k < ir::inst_get(ii, ir::IN_NOPS) {
+      return LIVE + ((ir::inst_get(ii, ir::IN_OP_BEGIN) + k) & 262143)
+    }
+  }
+  return gv[G_NONE]
+}
+
+# the instruction index that defines the descriptor's value (-1 for the none descriptor)
+fn defii(d: i64) -> i64 {
+  if dkind(d) == K_NULL {
+    return 0 - 1
+  }
+  let r = kg(dval(d), KF_VM) - 1
+  return r
+}
+
+fn dop(d: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    return 0 - 1
+  }
+  return ir::inst_get(di, ir::IN_OP)
+}
+
+fn dty(d: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    return 0 - 1
+  }
+  return ir::inst_get(di, ir::IN_TY)
+}
+
+fn dimm(d: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    return 0
+  }
+  return ir::inst_get(di, ir::IN_IMM)
+}
+
+fn nops(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+# ---- the members and the constants
+
+fn is_member(d: i64) -> i64 {
+  if dkind(d) == K_REF {
+    return kg(dval(d), KF_MEM)
+  }
+  return 0
+}
+
+fn rounded(op: i64) -> i64 {
+  if op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_FSQRT {
+    return 1
+  }
+  return 0
+}
+
+# the exact decimal test of a double literal (see the header): 1 when the double is exact in f32
+fn exact_text(off: i64, n: i64) -> i64 {
+  var p = off
+  let e = off + n
+  if n <= 0 {
+    ir::fail(3)
+  }
+  if ir::inb(off) == 45 {
+    p = off + 1
+  }
+  if p >= e {
+    return 0
+  }
+  let c0 = ir::inb(p)
+  if c0 == 110 || c0 == 105 {
+    return 1
+  }
+  var cnt = 0
+  var frac = 0
+  var point = 0
+  var expo = 0
+  var j = p
+  var done = 0
+  while j < e && done == 0 {
+    let c = ir::inb(j)
+    if c >= 48 && c <= 57 {
+      if cnt >= 128 {
+        ir::fail(3)
+      }
+      tdig[cnt & 127] = c - 48
+      cnt = cnt + 1
+      if point == 1 {
+        frac = frac + 1
+      }
+    } else if c == 46 {
+      point = 1
+    } else if c == 101 || c == 69 {
+      var q = j + 1
+      var neg = 0
+      if q < e {
+        if ir::inb(q) == 45 {
+          neg = 1
+          q = q + 1
+        } else if ir::inb(q) == 43 {
+          q = q + 1
+        }
+      }
+      while q < e {
+        let d = ir::inb(q)
+        if d < 48 || d > 57 {
+          ir::fail(3)
+        }
+        expo = expo * 10 + (d - 48)
+        q = q + 1
+      }
+      if neg == 1 {
+        expo = 0 - expo
+      }
+      done = 1
+    } else {
+      ir::fail(3)
+    }
+    j = j + 1
+  }
+  let e0 = expo - frac
+  var st = 0
+  while st < cnt && tdig[st & 127] == 0 {
+    st = st + 1
+  }
+  if st >= cnt {
+    return 1
+  }
+  var en = cnt - 1
+  while tdig[en & 127] == 0 {
+    en = en - 1
+  }
+  let nl = en - st + 1
+  let ex = e0 + (cnt - 1 - en)
+  var i = 0
+  while i < nl {
+    bn[i & 511] = tdig[(en - i) & 127]
+    i = i + 1
+  }
+  bnl[0] = nl
+  let dexp = nl - 1 + ex
+  if dexp < 0 - 46 || dexp > 39 {
+    return 0
+  }
+  var s = 23 - ((dexp * 3322) / 1000)
+  var tries = 0
+  var go = 1
+  var q2 = 0
+  while go == 1 {
+    nf_copy01()
+    if s >= 0 {
+      var t = 0
+      while t < s {
+        nf_bmul(1, 2)
+        t = t + 1
+      }
+      q2 = ex
+    } else {
+      var t2 = 0
+      while t2 < 0 - s {
+        nf_bmul(1, 5)
+        t2 = t2 + 1
+      }
+      q2 = ex + s
+    }
+    let ip = nf_intpart(q2)
+    if ip < 8388608 {
+      s = s + 1
+    } else if ip >= 16777216 {
+      s = s - 1
+    } else {
+      go = 0
+    }
+    tries = tries + 1
+    if tries > 40 {
+      return 0
+    }
+  }
+  var m = nf_intpart(q2)
+  if q2 < 0 {
+    let nd = 0 - q2
+    if nd - 1 < bnl[1] {
+      if bn[(512 + nd - 1) & 1023] >= 5 {
+        m = m + 1
+      }
+    }
+  }
+  if m == 16777216 {
+    m = 8388608
+    s = s - 1
+  }
+  if 23 - s > 127 {
+    return 0
+  }
+  var mm = m
+  var tz = 0
+  while (mm & 1) == 0 {
+    mm = mm >> 1
+    tz = tz + 1
+  }
+  if tz - s < 0 - 149 {
+    return 0
+  }
+  # the value m * 2^-s rendered in decimal digits (number 1)
+  var x = m
+  var nn = 0
+  while x > 0 {
+    bn[(512 + nn) & 1023] = x % 10
+    x = x / 10
+    nn = nn + 1
+  }
+  bnl[1] = nn
+  var qc = 0
+  if s <= 0 {
+    var t3 = 0
+    while t3 < 0 - s {
+      nf_bmul(1, 2)
+      t3 = t3 + 1
+    }
+  } else {
+    var t4 = 0
+    while t4 < s {
+      nf_bmul(1, 5)
+      t4 = t4 + 1
+    }
+    qc = 0 - s
+  }
+  # round to 17 significant digits (half to even on the exact tail)
+  let n1 = bnl[1]
+  var b0 = qc
+  var nk = n1
+  if n1 > 17 {
+    let sh = n1 - 17
+    let rd = bn[(512 + sh - 1) & 1023]
+    var sticky = 0
+    var t5 = 0
+    while t5 < sh - 1 {
+      if bn[(512 + t5) & 1023] != 0 {
+        sticky = 1
+      }
+      t5 = t5 + 1
+    }
+    let last = bn[(512 + sh) & 1023]
+    var up = 0
+    if rd > 5 {
+      up = 1
+    } else if rd == 5 {
+      if sticky == 1 {
+        up = 1
+      } else if last % 2 == 1 {
+        up = 1
+      }
+    }
+    var t6 = 0
+    while t6 < 17 {
+      bn[(512 + t6) & 1023] = bn[(512 + sh + t6) & 1023]
+      t6 = t6 + 1
+    }
+    nk = 17
+    b0 = qc + sh
+    if up == 1 {
+      var carry = 1
+      var t7 = 0
+      while carry == 1 && t7 < 17 {
+        let v = bn[(512 + t7) & 1023] + 1
+        if v == 10 {
+          bn[(512 + t7) & 1023] = 0
+        } else {
+          bn[(512 + t7) & 1023] = v
+          carry = 0
+        }
+        t7 = t7 + 1
+      }
+      if carry == 1 {
+        bn[(512 + 17) & 1023] = 1
+        nk = 18
+      }
+    }
+  }
+  var z = 0
+  while z < nk && bn[(512 + z) & 1023] == 0 {
+    z = z + 1
+  }
+  if nk - z != nl {
+    return 0
+  }
+  if b0 + z != ex {
+    return 0
+  }
+  var q = 0
+  while q < nl {
+    if bn[(512 + z + q) & 1023] != bn[q & 1023] {
+      return 0
+    }
+    q = q + 1
+  }
+  return 1
+}
+
+# number 1 := number 0
+fn nf_copy01() -> i64 {
+  let nl = bnl[0]
+  var i = 0
+  while i < nl {
+    bn[(512 + i) & 1023] = bn[i & 511]
+    i = i + 1
+  }
+  bnl[1] = nl
+  return 0
+}
+
+# number li := number li * k (k = 2 or 5), little-endian decimal digits
+fn nf_bmul(li: i64, k: i64) -> i64 {
+  let b = (li & 1) * 512
+  let n = bnl[li & 1]
+  var carry = 0
+  var j = 0
+  while j < n {
+    let v = bn[(b + j) & 1023] * k + carry
+    bn[(b + j) & 1023] = v % 10
+    carry = v / 10
+    j = j + 1
+  }
+  var m = n
+  while carry > 0 {
+    bn[(b + m) & 1023] = carry % 10
+    carry = carry / 10
+    m = m + 1
+  }
+  bnl[li & 1] = m
+  return 0
+}
+
+# the integer part of number 1 * 10^q (1 << 40 when it is too big to matter)
+fn nf_intpart(q: i64) -> i64 {
+  let n1 = bnl[1]
+  if q >= 0 {
+    if n1 + q > 9 {
+      return 1 << 40
+    }
+    var v = 0
+    var j = n1 - 1
+    while j >= 0 {
+      v = v * 10 + bn[(512 + j) & 1023]
+      j = j - 1
+    }
+    var t = 0
+    while t < q {
+      v = v * 10
+      t = t + 1
+    }
+    return v
+  }
+  let nd = 0 - q
+  if nd >= n1 {
+    return 0
+  }
+  if n1 - nd > 9 {
+    return 1 << 40
+  }
+  var v2 = 0
+  var j2 = n1 - 1
+  while j2 >= nd {
+    v2 = v2 * 10 + bn[(512 + j2) & 1023]
+    j2 = j2 - 1
+  }
+  return v2
+}
+
+# the value of a double bit pattern is exact in f32 (the test f64(f32(d)) == d for a non-NaN d)
+fn exact_bits(v: i64) -> i64 {
+  let e = (v >> 52) & 2047
+  let f = v & 4503599627370495
+  if e == 2047 {
+    if f == 0 {
+      return 1
+    }
+    return 0
+  }
+  if e == 0 {
+    if f == 0 {
+      return 1
+    }
+    return 0
+  }
+  let u = e - 1023
+  let sig = f | 4503599627370496
+  var tz = 0
+  while ((sig >> tz) & 1) == 0 {
+    tz = tz + 1
+  }
+  let lo = u - 52 + tz
+  if u > 127 {
+    return 0
+  }
+  if lo < 0 - 149 {
+    return 0
+  }
+  if u - lo > 23 {
+    return 0
+  }
+  return 1
+}
+
+# the f32 bit pattern of an f32-exact double bit pattern
+fn f32bits(v: i64) -> i64 {
+  let sign = (v >> 63) & 1
+  let e = (v >> 52) & 2047
+  let f = v & 4503599627370495
+  let r = sign << 31
+  if e == 2047 {
+    return r | 2139095040
+  }
+  if e == 0 {
+    return r
+  }
+  let u = e - 1023
+  if u >= 0 - 126 {
+    return r | ((u + 127) << 23) | (f >> 29)
+  }
+  let sig = f | 4503599627370496
+  let sh = 0 - (u + 97)
+  return r | (sig >> sh)
+}
+
+# the decimal text of v (signed) in the text area; returns its offset (the length is text_len)
+fn text_int(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  var n = 0
+  var y = x
+  while y > 0 || n == 0 {
+    tdg[n & 31] = y % 10
+    y = y / 10
+    n = n + 1
+  }
+  var j = n - 1
+  while j >= 0 {
+    ir::text_put(48 + tdg[j & 31])
+    j = j - 1
+  }
+  return off
+}
+
+# the f32 value of a constant descriptor (an FConst with the text of d; a Const F64 is 0.0)
+fn exact_const(d: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    return 0
+  }
+  let op = ir::inst_get(di, ir::IN_OP)
+  if op == O_FCONST {
+    let key = ir::inst_get(di, ir::IN_ID)
+    let c = kg(key, KF_FXC)
+    if c == 1 {
+      return 1
+    }
+    if c == 2 {
+      return 0
+    }
+    let r = exact_text(ir::inst_get(di, ir::IN_CVAL_OFF), ir::inst_get(di, ir::IN_CVAL_LEN))
+    if r == 1 {
+      ks(key, KF_FXC, 1)
+    } else {
+      ks(key, KF_FXC, 2)
+    }
+    return r
+  }
+  if op == O_CONST {
+    if ir::inst_get(di, ir::IN_TY) == TY_F64 {
+      # an F64 Const is a bit pattern (fimm is the union with imm)
+      return exact_f64bits(ir::inst_get(di, ir::IN_IMM))
+    }
+  }
+  return 0
+}
+
+# the double with bit pattern v is exact in f32 (fimm of an F64 Const; a NaN is exact when its low payload bits are 0)
+fn exact_f64bits(v: i64) -> i64 {
+  let e = (v >> 52) & 2047
+  let f = v & 4503599627370495
+  if e == 2047 {
+    if f != 0 {
+      if (f & 536870911) == 0 {
+        return 1
+      }
+      return 0
+    }
+  }
+  return exact_bits(v)
+}
+
+fn floatish(d: i64) -> i64 {
+  if is_member(d) == 1 {
+    return 1
+  }
+  return exact_const(d)
+}
+
+# ---- the candidates (narrow_float_candidate)
+
+fn is_cand(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_TY) != TY_F64 {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_FEXT || op == O_FROUND32 || op == O_FNEG || op == O_FMIN || op == O_FMAX || op == O_FROUND || op == O_PHI {
+    return 1
+  }
+  if op == O_LOAD {
+    if ir::inst_get(ii, ir::IN_MEM_TY) == TY_F32 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_BITCAST {
+    let o = dop(opd(ii, 0))
+    if o == O_AND || o == O_OR || o == O_XOR {
+      return 1
+    }
+  }
+  return 0
+}
+
+# mark_bits_leaves
+fn mark_leaves(d: i64, depth: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    return 0
+  }
+  if ir::inst_get(di, ir::IN_TY) != TY_I64 {
+    return 0
+  }
+  if depth > 4 {
+    return 0
+  }
+  let op = ir::inst_get(di, ir::IN_OP)
+  if op == O_BITCAST {
+    ks(dval(d), KF_BLF, 1)
+  }
+  if op == O_AND || op == O_OR || op == O_XOR {
+    var k = 0
+    let n = nops(di)
+    while k < n {
+      mark_leaves(opd(di, k), depth + 1)
+      k = k + 1
+    }
+  }
+  return 0
+}
+
+# sign_mask: the first operand that is a Const with imm INT64_MAX or INT64_MIN (the none descriptor -1 when there is none)
+fn sign_mask(ii: i64) -> i64 {
+  var r = 0 - 1
+  var k = 0
+  let n = nops(ii)
+  while k < n {
+    let d = opd(ii, k)
+    if r < 0 {
+      if dop(d) == O_CONST {
+        let imm = dimm(d)
+        if imm == 9223372036854775807 || imm == 0 - 9223372036854775807 - 1 {
+          r = d
+        }
+      }
+    }
+    k = k + 1
+  }
+  return r
+}
+
+# sign_bits: 0 No, 1 Magnitude, 2 SignOnly
+fn sign_bits(d: i64, depth: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    return 0
+  }
+  if ir::inst_get(di, ir::IN_TY) != TY_I64 {
+    return 0
+  }
+  if depth > 4 {
+    return 0
+  }
+  let op = ir::inst_get(di, ir::IN_OP)
+  if op == O_BITCAST {
+    if floatish(opd(di, 0)) == 1 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_CONST {
+    let v = ir::inst_get(di, ir::IN_IMM)
+    if exact_bits(v) == 0 {
+      return 0
+    }
+    if (v & 9223372036854775807) == 0 {
+      return 2
+    }
+    return 1
+  }
+  if op == O_AND {
+    let m = sign_mask(di)
+    if m < 0 {
+      return 0
+    }
+    var idx = 1
+    if dval(opd(di, 0)) == dval(m) {
+      idx = 0
+    }
+    let x = sign_bits(opd(di, idx), depth + 1)
+    if x == 0 {
+      return 0
+    }
+    if dimm(m) == 9223372036854775807 {
+      return x
+    }
+    return 2
+  }
+  if op == O_OR || op == O_XOR {
+    let a = sign_bits(opd(di, 0), depth + 1)
+    let b = sign_bits(opd(di, 1), depth + 1)
+    if a == 0 || b == 0 {
+      return 0
+    }
+    if a == 1 && b == 1 {
+      return 0
+    }
+    if a == 2 {
+      return b
+    }
+    return a
+  }
+  return 0
+}
+
+# exact_in_double
+fn exact_in_double(d: i64) -> i64 {
+  if dty(d) != TY_I64 {
+    return 1
+  }
+  let di = defii(d)
+  if di < 0 {
+    return 0
+  }
+  let op = ir::inst_get(di, ir::IN_OP)
+  if op == O_SEXT || op == O_ZEXT {
+    if dty(opd(di, 0)) != TY_I64 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_SEXT8 || op == O_ZEXT8 || op == O_SEXT16 || op == O_ZEXT16 {
+    return 1
+  }
+  if op == O_CONST {
+    let v = ir::inst_get(di, ir::IN_IMM)
+    if v >= 0 - 9007199254740992 && v <= 9007199254740992 {
+      return 1
+    }
+    return 0
+  }
+  return 0
+}
+
+# the first use edge of key k (0 none) and the owner of an edge
+fn owner_of(oi: i64) -> i64 {
+  return eg[((oi & 262143) * 2) + 1]
+}
+
+fn next_of(oi: i64) -> i64 {
+  return eg[((oi & 262143) * 2)]
+}
+
+# reads_float(u, v): u is the instruction keyed ukey, v the value keyed vkey
+fn reads_float(ukey: i64, vkey: i64) -> i64 {
+  if kg(ukey, KF_MEM) == 1 {
+    return 1
+  }
+  let ui = vidx(ukey)
+  let uop = ir::inst_get(ui, ir::IN_OP)
+  if uop >= O_FEQ && uop <= O_FGE {
+    if floatish(opd(ui, 0)) == 0 {
+      return 0
+    }
+    return floatish(opd(ui, 1))
+  }
+  if rounded(uop) == 1 {
+    var all = 1
+    var e = kg(ukey, KF_HD)
+    while e != 0 {
+      let w = vidx(owner_of(e - 1))
+      if ir::inst_get(w, ir::IN_OP) != O_FROUND32 {
+        all = 0
+      }
+      e = next_of(e - 1)
+    }
+    if all == 0 {
+      return 0
+    }
+    var k = 0
+    let n = nops(ui)
+    while k < n {
+      if floatish(opd(ui, k)) == 0 {
+        return 0
+      }
+      k = k + 1
+    }
+    return 1
+  }
+  if uop == O_STORE {
+    if ir::inst_get(ui, ir::IN_MEM_TY) == TY_F32 {
+      if dval(opd(ui, 1)) == vkey {
+        return 1
+      }
+    }
+    return 0
+  }
+  if uop == O_FTOSI || uop == O_FTRUNC {
+    return 1
+  }
+  if uop == O_BITCAST {
+    return kg(ukey, KF_BLF)
+  }
+  return 0
+}
+
+# the uses of the value keyed key all read a float (the load is kept)
+fn load_kept(key: i64) -> i64 {
+  var e = kg(key, KF_HD)
+  while e != 0 {
+    if reads_float(owner_of(e - 1), key) == 1 {
+      return 1
+    }
+    e = next_of(e - 1)
+  }
+  return 0
+}
+
+# keep(i) for the member at index ii
+fn keep(ii: i64) -> i64 {
+  let key = ir::inst_get(ii, ir::IN_ID)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_BITCAST {
+    if sign_bits(opd(ii, 0), 0) != 0 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_FNEG || op == O_FROUND {
+    return floatish(opd(ii, 0))
+  }
+  if op == O_FMIN || op == O_FMAX {
+    if floatish(opd(ii, 0)) == 0 {
+      return 0
+    }
+    return floatish(opd(ii, 1))
+  }
+  if op == O_PHI {
+    var anyvar = 0
+    var k = 0
+    let n = nops(ii)
+    while k < n {
+      let o = opd(ii, k)
+      if dkind(o) == K_REF && dval(o) == key {
+        k = k + 1
+      } else {
+        if floatish(o) == 0 {
+          return 0
+        }
+        if is_member(o) == 1 {
+          anyvar = 1
+        }
+        k = k + 1
+      }
+    }
+    if anyvar == 1 {
+      return 1
+    }
+    return load_kept(key)
+  }
+  if op == O_LOAD {
+    return load_kept(key)
+  }
+  return 1
+}
+
+# narrow(o): a member stays; a constant becomes the f32 constant with the same text
+fn narrow(d: i64) -> i64 {
+  if is_member(d) == 1 {
+    return d
+  }
+  return f32_const(d)
+}
+
+# f32_const: a new FConst F32 at the start of the entry block (or the none for a non-constant)
+fn f32_const(d: i64) -> i64 {
+  let di = defii(d)
+  if di < 0 {
+    ir::fail(3)
+  }
+  let op = ir::inst_get(di, ir::IN_OP)
+  if op == O_FCONST {
+    let key = mk_at(gv[G_FB], 0, O_FCONST, TY_F32)
+    let ni = vidx(key)
+    let di2 = defii(d)
+    ir::inst_set(ni, ir::IN_CVAL_OFF, ir::inst_get(di2, ir::IN_CVAL_OFF))
+    ir::inst_set(ni, ir::IN_CVAL_LEN, ir::inst_get(di2, ir::IN_CVAL_LEN))
+    return dconst(key, dg(d, DF_OFF), dg(d, DF_LEN))
+  }
+  if op == O_CONST {
+    let imm = ir::inst_get(di, ir::IN_IMM)
+    if imm == 0 || imm == 0 - 9223372036854775807 - 1 {
+      # the zero constants print as 0 and -0 (%.17g of 0.0 and -0.0)
+      var negz = 0
+      if imm != 0 {
+        negz = 1
+      }
+      let t = text_zero(negz)
+      let key = mk_at(gv[G_FB], 0, O_FCONST, TY_F32)
+      let ni = vidx(key)
+      ir::inst_set(ni, ir::IN_CVAL_OFF, t)
+      ir::inst_set(ni, ir::IN_CVAL_LEN, ir::text_len(t))
+      return dconst(key, t, ir::text_len(t))
+    }
+  }
+  # a nonzero F64 Const: its %.17g text is not ported
+  ir::fail(3)
+  return 0
+}
+
+# the text "0" (or "-0" when neg) in the text area; returns its offset
+fn text_zero(neg: i64) -> i64 {
+  let off = ir::text_begin()
+  if neg == 1 {
+    ir::text_put(45)
+  }
+  ir::text_put(48)
+  return off
+}
+
+# ---- creating instructions (the keys stay; the indices are looked up again)
+
+# re-number the instructions of block bi (after an insertion moved them)
+fn reindex(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var p = 0
+  while p < n {
+    let ii = ir::blk_inst(bi, p)
+    ks(ir::inst_get(ii, ir::IN_ID), KF_VM, ii + 1)
+    p = p + 1
+  }
+  return 0
+}
+
+# a new instruction of operation op and type ty at position pos of block bi; returns its key
+fn mk_at(bi: i64, pos: i64, op: i64, ty: i64) -> i64 {
+  let ii = ir::insert_inst(gv[G_FN], bi, pos, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  let key = ir::inst_get(ii, ir::IN_ID)
+  reindex(bi)
+  return key
+}
+
+# a new instruction before the instruction keyed bk
+fn mk_before(bk: i64, op: i64, ty: i64) -> i64 {
+  let vi = vidx(bk)
+  return mk_at(ir::inst_get(vi, ir::IN_BLK), ir::inst_get(vi, ir::IN_POS), op, ty)
+}
+
+# append operand d to the instruction at index ii
+fn op_push(ii: i64, d: i64) -> i64 {
+  let rec = ir::gl_get(ir::G_NOPS)
+  if rec >= NOPS {
+    ir::fail(4)
+  }
+  let kind = dg(d, DF_KIND)
+  let val = dg(d, DF_VAL)
+  let off = dg(d, DF_OFF)
+  let len = dg(d, DF_LEN)
+  let cst = dg(d, DF_CST)
+  ir::op_set(rec, ir::OP_KIND, kind)
+  ir::op_set(rec, ir::OP_VAL, val)
+  ir::op_set(rec, ir::OP_OFF, off)
+  ir::op_set(rec, ir::OP_LEN, len)
+  ir::op_set(rec, ir::OP_PRED, 0)
+  ir::op_set(rec, ir::OP_CST, cst)
+  ir::op_set(rec, ir::OP_DEF, 0 - 1)
+  ir::gl_set(ir::G_NOPS, rec + 1)
+  ir::inst_set(ii, ir::IN_NOPS, ir::inst_get(ii, ir::IN_NOPS) + 1)
+  return 0
+}
+
+# start a new operand run for the instruction keyed key (its operands are then pushed)
+fn ops_restart(key: i64, op: i64) -> i64 {
+  let ii = vidx(key)
+  ir::inst_set(ii, ir::IN_OP, op)
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ir::gl_get(ir::G_NOPS))
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  return 0
+}
+
+# set operand k of the instruction keyed key to d
+fn set_operand(key: i64, k: i64, d: i64) -> i64 {
+  let ii = vidx(key)
+  let rec = ir::inst_get(ii, ir::IN_OP_BEGIN) + k
+  let kind = dg(d, DF_KIND)
+  let val = dg(d, DF_VAL)
+  let off = dg(d, DF_OFF)
+  let len = dg(d, DF_LEN)
+  let cst = dg(d, DF_CST)
+  ir::op_set(rec, ir::OP_KIND, kind)
+  ir::op_set(rec, ir::OP_VAL, val)
+  ir::op_set(rec, ir::OP_OFF, off)
+  ir::op_set(rec, ir::OP_LEN, len)
+  ir::op_set(rec, ir::OP_CST, cst)
+  ir::op_set(rec, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# ---- the rewrite of FTLC's Narrower
+
+# ext(v): the FExt of member v for a user outside the loops (before the user), else after v
+fn ext(vkey: i64) -> i64 {
+  let c = kg(vkey, KF_EXC)
+  if c != 0 {
+    return c - 1
+  }
+  let vi = vidx(vkey)
+  let b = ir::inst_get(vi, ir::IN_BLK)
+  var only = 0 - 1
+  var e = kg(vkey, KF_HD)
+  while e != 0 {
+    let ukey = owner_of(e - 1)
+    let uop = ir::inst_get(vidx(ukey), ir::IN_OP)
+    var cond = 0
+    if reads_float(ukey, vkey) == 0 {
+      cond = 1
+    }
+    if uop == O_BITCAST {
+      cond = 1
+    }
+    if cond == 1 {
+      if only != 0 - 1 || uop == O_PHI {
+        only = 0 - 2
+      } else {
+        only = ukey
+      }
+    }
+    e = next_of(e - 1)
+  }
+  if only >= 0 {
+    if only != vkey {
+      let oi2 = vidx(only)
+      let ob2 = ir::inst_get(oi2, ir::IN_BLK)
+      if bg(ob2, BF_DEP) == 0 {
+        if bg(b, BF_DEP) > 0 {
+          let pos = ir::inst_get(oi2, ir::IN_POS)
+          let nk = mk_at(ob2, pos, O_FEXT, TY_F64)
+          op_push(vidx(nk), dref(vkey))
+          let d = dref(nk)
+          ks(vkey, KF_EXC, d + 1)
+          return d
+        }
+      }
+    }
+  }
+  var pos2 = 0
+  if ir::inst_get(vi, ir::IN_OP) == O_PHI {
+    pos2 = count_leading_phi(b)
+  } else {
+    pos2 = ir::inst_get(vi, ir::IN_POS) + 1
+  }
+  let nk2 = mk_at(b, pos2, O_FEXT, TY_F64)
+  op_push(vidx(nk2), dref(vkey))
+  let d2 = dref(nk2)
+  ks(vkey, KF_EXC, d2 + 1)
+  return d2
+}
+
+fn count_leading_phi(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var p = 0
+  while p < n {
+    if ir::inst_get(ir::blk_inst(bi, p), ir::IN_OP) != O_PHI {
+      return p
+    }
+    p = p + 1
+  }
+  return n
+}
+
+# alias(v, x): v becomes a copy of x (the final pass replaces its uses)
+fn alias(vkey: i64, d: i64) -> i64 {
+  ks(vkey, KF_ALX, dcap(d) + 1)
+  ir::inst_set(vidx(vkey), ir::IN_OP, O_COPY)
+  gv[G_ANYALIAS] = 1
+  return 0
+}
+
+fn fext_member(o: i64) -> i64 {
+  let di = defii(o)
+  if di < 0 {
+    return 0
+  }
+  if ir::inst_get(di, ir::IN_OP) != O_FEXT {
+    return 0
+  }
+  if nops(di) <= 0 {
+    return 0
+  }
+  return is_member(opd(di, 0))
+}
+
+# narrow_bits(e, before): the i32 value of the bits of e (e is an And/Or/Xor/Const), made before the instruction keyed bk
+fn narrow_bits(e: i64, bk: i64) -> i64 {
+  let op = dop(e)
+  if op == O_BITCAST {
+    let x0 = dcap(opd(defii(e), 0))
+    var x = x0
+    if dop(x0) == O_FEXT {
+      if fext_member(x0) == 1 {
+        x = dcap(opd(defii(x0), 0))
+      }
+    }
+    let nx = narrow(x)
+    let key = mk_before(bk, O_BITCAST, TY_I32)
+    op_push(vidx(key), nx)
+    return dref(key)
+  }
+  if op == O_CONST {
+    let bits = f32bits(dimm(e))
+    var imm = bits
+    if bits >= 2147483648 {
+      imm = bits - 4294967296
+    }
+    return mk_const_before(bk, TY_I32, imm)
+  }
+  if op == O_AND {
+    let m = dcap(sign_mask(defii(e)))
+    var idx = 1
+    if dval(opd(defii(e), 0)) == dval(m) {
+      idx = 0
+    }
+    let x = narrow_bits(dcap(opd(defii(e), idx)), bk)
+    var c = 0 - 2147483648
+    if dimm(m) == 9223372036854775807 {
+      c = 2147483647
+    }
+    let m32 = mk_const_before(bk, TY_I32, c)
+    let key = mk_before(bk, O_AND, TY_I32)
+    op_push(vidx(key), x)
+    op_push(vidx(key), m32)
+    return dref(key)
+  }
+  if op == O_OR || op == O_XOR {
+    let a = narrow_bits(dcap(opd(defii(e), 0)), bk)
+    let b = narrow_bits(dcap(opd(defii(e), 1)), bk)
+    let key2 = mk_before(bk, op, TY_I32)
+    op_push(vidx(key2), a)
+    op_push(vidx(key2), b)
+    return dref(key2)
+  }
+  ir::fail(3)
+  return 0
+}
+
+# an i32 constant of value imm before the instruction keyed bk (its text is the decimal of imm)
+fn mk_const_before(bk: i64, ty: i64, imm: i64) -> i64 {
+  let t = text_int(imm)
+  let len = ir::text_len(t)
+  let key = mk_before(bk, O_CONST, ty)
+  let ni = vidx(key)
+  ir::inst_set(ni, ir::IN_IMM, imm)
+  ir::inst_set(ni, ir::IN_CVAL_OFF, t)
+  ir::inst_set(ni, ir::IN_CVAL_LEN, len)
+  return dconst(key, t, len)
+}
+
+# fix_user(u) for a user (not a member) keyed ukey
+fn fix_user(ukey: i64) -> i64 {
+  let ui = vidx(ukey)
+  let op = ir::inst_get(ui, ir::IN_OP)
+  if op == O_FTRUNC {
+    let x0 = opd(ui, 0)
+    if is_member(x0) == 1 {
+      alias(ukey, x0)
+      return 0
+    }
+  }
+  if op >= O_FEQ && op <= O_FGE {
+    let a = opd(ui, 0)
+    let b = opd(ui, 1)
+    if floatish(a) == 1 {
+      if floatish(b) == 1 {
+        if is_member(a) == 1 || is_member(b) == 1 {
+          let na = narrow(a)
+          set_operand(ukey, 0, na)
+          let nb = narrow(b)
+          set_operand(ukey, 1, nb)
+          return 0
+        }
+      }
+    }
+  }
+  if op == O_STORE {
+    if ir::inst_get(ui, ir::IN_MEM_TY) == TY_F32 {
+      if is_member(opd(ui, 1)) == 1 {
+        return 0
+      }
+    }
+  } else if op == O_FTOSI {
+    if is_member(opd(ui, 0)) == 1 {
+      return 0
+    }
+  }
+  var k = 0
+  let n = nops(ui)
+  while k < n {
+    let o = opd(vidx(ukey), k)
+    if is_member(o) == 1 {
+      let e = ext(dval(o))
+      set_operand(ukey, k, e)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# rewrite(v) for a member keyed vkey
+fn rewrite(vkey: i64) -> i64 {
+  ir::inst_set(vidx(vkey), ir::IN_TY, TY_F32)
+  let op = ir::inst_get(vidx(vkey), ir::IN_OP)
+  if op == O_LOAD {
+    return 0
+  }
+  if op == O_FEXT {
+    alias(vkey, opd(vidx(vkey), 0))
+    return 0
+  }
+  if op == O_BITCAST {
+    let x = narrow_bits(dcap(opd(vidx(vkey), 0)), vkey)
+    set_operand(vkey, 0, x)
+    return 0
+  }
+  if op == O_FNEG || op == O_FROUND || op == O_FMIN || op == O_FMAX || op == O_PHI {
+    var k = 0
+    let n = nops(vidx(vkey))
+    while k < n {
+      let o = opd(vidx(vkey), k)
+      if dval(o) != vkey || dkind(o) != K_REF {
+        let nn = narrow(o)
+        set_operand(vkey, k, nn)
+      }
+      k = k + 1
+    }
+    return 0
+  }
+  let x = dcap(opd(vidx(vkey), 0))
+  if is_member(x) == 1 {
+    alias(vkey, x)
+    return 0
+  }
+  let xkey = dval(x)
+  let xi = defii(x)
+  if xi >= 0 {
+    let xop = ir::inst_get(xi, ir::IN_OP)
+    if rounded(xop) == 1 {
+      if ir::inst_get(xi, ir::IN_TY) == TY_F64 {
+        var ok = 1
+        var k = 0
+        let xn = nops(xi)
+        while k < xn {
+          let o = opd(xi, k)
+          if floatish(o) == 0 {
+            if fext_member(o) == 0 {
+              ok = 0
+            }
+          }
+          k = k + 1
+        }
+        if ok == 1 {
+          ops_restart(vkey, xop)
+          var j = 0
+          while j < xn {
+            let o2 = opd(vidx(xkey), j)
+            var dd = 0
+            if dop(o2) == O_FEXT {
+              dd = dcap(opd(defii(o2), 0))
+            } else {
+              dd = narrow(o2)
+            }
+            op_push(vidx(vkey), dd)
+            j = j + 1
+          }
+          return 0
+        }
+      }
+    }
+    if xop == O_SITOF {
+      if exact_in_double(opd(xi, 0)) == 1 {
+        let y = dcap(opd(xi, 0))
+        ops_restart(vkey, O_SITOF)
+        op_push(vidx(vkey), y)
+        return 0
+      }
+    }
+  }
+  if exact_const(x) == 1 {
+    let nc = f32_const(x)
+    alias(vkey, nc)
+    return 0
+  }
+  ir::inst_set(vidx(vkey), ir::IN_OP, O_FTRUNC)
+  return 0
+}
+
+# ---- loop depth (compute_loop_depth): natural loops of the dominator tree, by block index
+
+# the label of a block index (the block with that label in the function)
+fn succ_count(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n <= 0 {
+    return 0
+  }
+  let ii = ir::blk_inst(bi, n - 1)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_BR {
+    return 1
+  }
+  if op == O_CONDBR {
+    return 2
+  }
+  if op == O_SWITCH {
+    return 1 + ir::inst_get(ii, ir::IN_NCASE)
+  }
+  return 0
+}
+
+# the j-th successor (a block index) of block bi
+fn succ_of(bi: i64, j: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let ii = ir::blk_inst(bi, n - 1)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  var lab = ir::inst_get(ii, ir::IN_TARGET0)
+  if op == O_CONDBR {
+    if j == 1 {
+      lab = ir::inst_get(ii, ir::IN_TARGET1)
+    }
+  }
+  if op == O_SWITCH {
+    if j == 0 {
+      lab = ir::inst_get(ii, ir::IN_SW_DEFAULT)
+    } else {
+      lab = ir::case_get(ir::inst_get(ii, ir::IN_SW_BEGIN) + j - 1, ir::CS_SUCC)
+    }
+  }
+  return lmap[lab & 32767] - 1
+}
+
+# the reach of the entry (avoiding block h, or none when h < 0), into field f
+fn reach(fb: i64, h: i64, f: i64) -> i64 {
+  var k = 0
+  let nb = gv[G_NB]
+  while k < nb {
+    bs(fb + k, f, 0)
+    k = k + 1
+  }
+  var sp = 0
+  if h != fb {
+    stk[0] = fb
+    sp = 1
+    bs(fb, f, 1)
+  }
+  while sp > 0 {
+    sp = sp - 1
+    let x = stk[sp & 131071]
+    let ns = succ_count(x)
+    var j = 0
+    while j < ns {
+      let s = succ_of(x, j)
+      if s != h {
+        if bg(s, f) == 0 {
+          bs(s, f, 1)
+          if sp >= 131072 {
+            ir::fail(4)
+          }
+          stk[sp & 131071] = s
+          sp = sp + 1
+        }
+      }
+      j = j + 1
+    }
+  }
+  return 0
+}
+
+fn compute_loops(fb: i64) -> i64 {
+  let nb = gv[G_NB]
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    bs(bi, BF_DEP, 0)
+    bs(bi, BF_BMK, 0)
+    lmap[ir::blk_get(bi, ir::BK_ID) & 32767] = bi + 1
+    k = k + 1
+  }
+  reach(fb, 0 - 1, BF_SEEN)
+  var h = 0
+  while h < nb {
+    let hb = fb + h
+    var nlat = 0
+    var haspred = 0
+    let np = ir::blk_get(hb, ir::BK_NPREDS)
+    var j = 0
+    while j < np {
+      let p = lmap[ir::pred_get(ir::blk_get(hb, ir::BK_PRED_BEGIN) + j) & 32767] - 1
+      if bg(p, BF_SEEN) == 1 {
+        haspred = 1
+      }
+      j = j + 1
+    }
+    if haspred == 1 {
+      reach(fb, hb, BF_RCH)
+      var jj = 0
+      while jj < np {
+        let p2 = lmap[ir::pred_get(ir::blk_get(hb, ir::BK_PRED_BEGIN) + jj) & 32767] - 1
+        if bg(p2, BF_SEEN) == 1 {
+          var dom = 0
+          if p2 == hb {
+            dom = 1
+          } else if bg(p2, BF_RCH) == 0 {
+            dom = 1
+          }
+          if dom == 1 {
+            lat[nlat & 32767] = p2
+            nlat = nlat + 1
+          }
+        }
+        jj = jj + 1
+      }
+    }
+    if nlat > 0 {
+      var nbod = 1
+      body[0] = hb
+      bs(hb, BF_BMK, 1)
+      var sp = 0
+      var q = 0
+      while q < nlat {
+        if sp >= 131072 {
+          ir::fail(4)
+        }
+        stk[sp & 131071] = lat[q & 32767]
+        sp = sp + 1
+        q = q + 1
+      }
+      while sp > 0 {
+        sp = sp - 1
+        let x = stk[sp & 131071]
+        if bg(x, BF_BMK) == 0 {
+          bs(x, BF_BMK, 1)
+          body[nbod & 32767] = x
+          nbod = nbod + 1
+          let npx = ir::blk_get(x, ir::BK_NPREDS)
+          var r = 0
+          while r < npx {
+            let pp = lmap[ir::pred_get(ir::blk_get(x, ir::BK_PRED_BEGIN) + r) & 32767] - 1
+            if bg(pp, BF_BMK) == 0 {
+              if sp >= 131072 {
+                ir::fail(4)
+              }
+              stk[sp & 131071] = pp
+              sp = sp + 1
+            }
+            r = r + 1
+          }
+        }
+      }
+      var t = 0
+      while t < nbod {
+        let xb = body[t & 32767]
+        bs(xb, BF_DEP, bg(xb, BF_DEP) + 1)
+        bs(xb, BF_BMK, 0)
+        t = t + 1
+      }
+    }
+    h = h + 1
+  }
+  return 0
+}
+
+# ---- the pass (Narrower::run) on function fi
+
+# the keys of the function: values keep their ids, void instructions get NVAL + n
+fn assign_keys(fb: i64, nb: i64) -> i64 {
+  var nv = 0
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var p = 0
+    while p < n {
+      let ii = ir::blk_inst(bi, p)
+      var key = 0
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        key = ir::inst_get(ii, ir::IN_ID)
+        if key < 0 || key >= NVAL {
+          ir::fail(3)
+        }
+      } else {
+        key = NVAL + nv
+        nv = nv + 1
+        if nv >= NINST {
+          ir::fail(4)
+        }
+        ir::inst_set(ii, ir::IN_ID, key)
+      }
+      if kg(key, KF_VM) != 0 {
+        ir::fail(3)
+      }
+      ks(key, KF_VM, ii + 1)
+      p = p + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# every operand must name a defined value or be a constant with a definition (the port reads the full format)
+fn check_ops(fb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var p = 0
+    while p < n {
+      let ii = ir::blk_inst(bi, p)
+      let no = nops(ii)
+      var j = 0
+      while j < no {
+        let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + j
+        let kind = ir::op_get(oi, ir::OP_KIND)
+        if kind == K_NULL {
+          ir::fail(3)
+        }
+        if kind == K_NUM {
+          if ir::op_get(oi, ir::OP_CST) != 1 {
+            ir::fail(3)
+          }
+        }
+        if kind == K_REF || kind == K_NUM {
+          if kg(ir::op_get(oi, ir::OP_VAL), KF_VM) == 0 {
+            ir::fail(3)
+          }
+        }
+        j = j + 1
+      }
+      p = p + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the edges of the uses: for every K_REF operand, a use of its value (in the order FTLC's uses_ has them)
+fn build_edges(fb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var p = 0
+    while p < n {
+      let ii = ir::blk_inst(bi, p)
+      let owner = ir::inst_get(ii, ir::IN_ID)
+      let no = nops(ii)
+      var j = 0
+      while j < no {
+        let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + j
+        if ir::op_get(oi, ir::OP_KIND) == K_REF {
+          let v = ir::op_get(oi, ir::OP_VAL)
+          eg[((oi & 262143) * 2)] = kg(v, KF_HD)
+          eg[((oi & 262143) * 2) + 1] = owner
+          ks(v, KF_HD, (oi & 262143) + 1)
+        }
+        j = j + 1
+      }
+      p = p + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the instructions of the function in order (their keys): members and the users of members (allk); returns the count
+fn collect_all(fb: i64, nb: i64) -> i64 {
+  var na = 0
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var p = 0
+    while p < n {
+      let ii = ir::blk_inst(bi, p)
+      let key = ir::inst_get(ii, ir::IN_ID)
+      var take = kg(key, KF_MEM)
+      var j = 0
+      let no = nops(ii)
+      while j < no {
+        if is_member(opd(ii, j)) == 1 {
+          take = 1
+        }
+        j = j + 1
+      }
+      if take == 1 {
+        allk[na & 131071] = key
+        na = na + 1
+      }
+      p = p + 1
+    }
+    k = k + 1
+  }
+  return na
+}
+
+# the reset of the keyed state of the function (every key of its instructions)
+fn clear_keys(fb: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var p = 0
+    while p < n {
+      let key = ir::inst_get(ir::blk_inst(bi, p), ir::IN_ID)
+      var f = 0
+      while f < 8 {
+        ks(key, f, 0)
+        f = f + 1
+      }
+      p = p + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn narrow_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  let fb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  gv[G_FN] = fi
+  gv[G_FB] = fb
+  gv[G_NB] = nb
+  gv[G_NDSC] = 0
+  gv[G_ANYALIAS] = 0
+  if ir::fn_get(fi, ir::FN_NEXT_ID) < 0 {
+    var mx = 0
+    var k0 = 0
+    while k0 < nb {
+      let bi0 = fb + k0
+      var p0 = 0
+      while p0 < ir::blk_get(bi0, ir::BK_NINSTS) {
+        let ii0 = ir::blk_inst(bi0, p0)
+        if ir::inst_get(ii0, ir::IN_TY) >= 0 {
+          if ir::inst_get(ii0, ir::IN_ID) + 1 > mx {
+            mx = ir::inst_get(ii0, ir::IN_ID) + 1
+          }
+        }
+        p0 = p0 + 1
+      }
+      k0 = k0 + 1
+    }
+    ir::fn_set(fi, ir::FN_NEXT_ID, mx)
+  }
+  if ir::fn_get(fi, ir::FN_NEXT_ID) > NVAL {
+    ir::fail(4)
+  }
+  assign_keys(fb, nb)
+  check_ops(fb, nb)
+  gv[G_NONE] = dnew(K_NULL, 0, 0, 0)
+  # candidates (in_ and the bits leaves)
+  var any = 0
+  var k = 0
+  while k < nb {
+    let bi = fb + k
+    var p = 0
+    while p < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, p)
+      if is_cand(ii) == 1 {
+        ks(ir::inst_get(ii, ir::IN_ID), KF_MEM, 1)
+        any = 1
+        if ir::inst_get(ii, ir::IN_OP) == O_BITCAST {
+          mark_leaves(opd(ii, 0), 0)
+        }
+      }
+      p = p + 1
+    }
+    k = k + 1
+  }
+  if any == 0 {
+    clear_keys(fb, nb)
+    return 0
+  }
+  build_edges(fb, nb)
+  # keep: a fixed point over the members
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    var k2 = 0
+    while k2 < nb {
+      let bi2 = fb + k2
+      var p2 = 0
+      while p2 < ir::blk_get(bi2, ir::BK_NINSTS) {
+        let ii2 = ir::blk_inst(bi2, p2)
+        let key2 = ir::inst_get(ii2, ir::IN_ID)
+        if kg(key2, KF_MEM) == 1 {
+          if keep(ii2) == 0 {
+            ks(key2, KF_MEM, 0)
+            changed = 1
+          }
+        }
+        p2 = p2 + 1
+      }
+      k2 = k2 + 1
+    }
+  }
+  var anym = 0
+  var k3 = 0
+  while k3 < nb {
+    let bi3 = fb + k3
+    var p3 = 0
+    while p3 < ir::blk_get(bi3, ir::BK_NINSTS) {
+      if kg(ir::inst_get(ir::blk_inst(bi3, p3), ir::IN_ID), KF_MEM) == 1 {
+        anym = 1
+      }
+      p3 = p3 + 1
+    }
+    k3 = k3 + 1
+  }
+  if anym == 0 {
+    clear_keys(fb, nb)
+    return 0
+  }
+  compute_loops(fb)
+  let na = collect_all(fb, nb)
+  var i = 0
+  while i < na {
+    let u = allk[i & 131071]
+    if kg(u, KF_MEM) == 0 {
+      fix_user(u)
+    }
+    i = i + 1
+  }
+  var j = 0
+  while j < na {
+    let v = allk[j & 131071]
+    if kg(v, KF_MEM) == 1 {
+      rewrite(v)
+    }
+    j = j + 1
+  }
+  # the final pass: every operand that names an alias takes the alias (the chain is followed)
+  if gv[G_ANYALIAS] == 1 {
+    var k4 = 0
+    while k4 < nb {
+      let bi4 = fb + k4
+      var p4 = 0
+      while p4 < ir::blk_get(bi4, ir::BK_NINSTS) {
+        let key4 = ir::inst_get(ir::blk_inst(bi4, p4), ir::IN_ID)
+        var j4 = 0
+        while j4 < nops(vidx(key4)) {
+          var guard = 0
+          var follow = 1
+          while follow == 1 {
+            let oi4 = ir::inst_get(vidx(key4), ir::IN_OP_BEGIN) + j4
+            let cur = ir::op_get(oi4, ir::OP_VAL)
+            let al = kg(cur, KF_ALX)
+            if al == 0 {
+              follow = 0
+            } else {
+              set_operand(key4, j4, al - 1)
+              guard = guard + 1
+              if guard > 64 {
+                ir::fail(3)
+              }
+            }
+          }
+          j4 = j4 + 1
+        }
+        p4 = p4 + 1
+      }
+      k4 = k4 + 1
+    }
+  }
+  clear_keys(fb, nb)
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    narrow_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

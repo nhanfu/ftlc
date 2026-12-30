@@ -1,0 +1,1356 @@
+# rux/ccfn-reassociate_loop_chains/reassociate_loop_chains.rux: FTLC's pass reassociate_loop_chains
+# (src/ir/reassoc.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   reassociate_loop_chains < IR.txt > IR.txt
+#
+# Only reassociate_loop_chains(f, false) and the helpers it needs are ported (assoc_vop, assoc_op, same_op, Tree,
+# long_recurrence, carried, reaches, remade, join_flags, place_made). reassociate_by_height is not ported.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is
+# written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# key names of the full format that the pass reads
+data d0 {
+  KN_RPO = "rpo"
+}
+
+# all pass arrays in one arena; each region is a flat table
+arena mem: i64 slot 0 len 2688896
+arena st: i64 slot 1 len 64
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NVAL = 262144
+const NRAW = 131072
+const NCAND = 524288
+const NLEAF = 128
+const NINNER = 131072
+const NIT = 128
+const NSTK = 128
+const NMADE = 128
+const NTSTK = 262144
+
+const B_USES = 0
+const B_USER = 262144
+const B_SEEN = 524288
+const B_POS = 786432
+const B_ID2II = 1048576
+const B_BMAP = 1310720
+const B_BRPO = 1343488
+const B_CAND = 1376256
+const B_LEAVES = 1900544
+const B_INNER = 1900672
+const B_ITV = 2031744
+const B_ITK = 2031872
+const B_ITH = 2032000
+const B_STKV = 2032128
+const B_STKK = 2032256
+const B_STKH = 2032384
+const B_MADE_ID = 2032512
+const B_MADE_KEY = 2032640
+const B_MADE_OP = 2032768
+const B_MADE_TY = 2032896
+const B_MADE_IMM = 2033024
+const B_MADE_TBA = 2033152
+const B_MADE_X = 2033280
+const B_MADE_Y = 2033408
+const B_LRAW = 2033536
+const B_TSTK = 2164608
+const B_TSD = 2426752
+const TOTAL = 2688896
+
+const ST_FI = 0
+const ST_BB = 1
+const ST_NB = 2
+const ST_NEXT = 3
+const ST_STAMP = 4
+const ST_BUDGET = 5
+const ST_LEAFN = 6
+const ST_INNERN = 7
+const ST_ITEMN = 8
+const ST_STKN = 9
+const ST_MADEN = 10
+const ST_PHIS = 11
+const ST_PHIDEP = 12
+const ST_TOOBIG = 13
+const ST_FIRST = 14
+const ST_B = 15
+const ST_LIVEN = 16
+
+const K_REF = 0
+const K_NUM = 1
+const O_CONST = 0
+const O_FCONST = 1
+const O_LOAD = 6
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_CALL = 74
+const O_PHI = 76
+const O_ZEXT = 60
+const O_VOP = 82
+const TY_I32 = 3
+const TY_I64 = 4
+
+# ---- arena accessors (every index checked)
+
+fn mget(k: i64) -> i64 {
+  if 0 <= k {
+    if k < TOTAL {
+      return mem[k]
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn mset(k: i64, v: i64) -> i64 {
+  if 0 <= k {
+    if k < TOTAL {
+      mem[k] = v
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn rget(base: i64, len: i64, idx: i64) -> i64 {
+  if 0 <= idx {
+    if idx < len {
+      return mget(base + idx)
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn rset(base: i64, len: i64, idx: i64, v: i64) -> i64 {
+  if 0 <= idx {
+    if idx < len {
+      return mset(base + idx, v)
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn sg(k: i64) -> i64 {
+  if 0 <= k {
+    if k < 64 {
+      return st[k]
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn ss(k: i64, v: i64) -> i64 {
+  if 0 <= k {
+    if k < 64 {
+      st[k] = v
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+# instruction and operand fields, checked
+fn ig(ii: i64, f: i64) -> i64 {
+  if 0 <= ii {
+    if ii < NINST {
+      return ir::inst_get(ii, f)
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn iset(ii: i64, f: i64, v: i64) -> i64 {
+  if 0 <= ii {
+    if ii < NINST {
+      ir::inst_set(ii, f, v)
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn og(oi: i64, f: i64) -> i64 {
+  if 0 <= oi {
+    if oi < NOPS {
+      return ir::op_get(oi, f)
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn oset(oi: i64, f: i64, v: i64) -> i64 {
+  if 0 <= oi {
+    if oi < NOPS {
+      ir::op_set(oi, f, v)
+      return 0
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+# the value id of an operand: a %id reference or a constant (value@%id in the full format)
+fn opnd_id(oi: i64) -> i64 {
+  let k = og(oi, ir::OP_KIND)
+  if k == K_REF {
+    return og(oi, ir::OP_VAL)
+  }
+  if k == K_NUM {
+    if og(oi, ir::OP_CST) == 1 {
+      return og(oi, ir::OP_VAL)
+    }
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn id_of(id: i64) -> i64 {
+  if 0 <= id {
+    if id < NVAL {
+      return rget(B_ID2II, NVAL, id)
+    }
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn set_id_of(id: i64, ii: i64) -> i64 {
+  return rset(B_ID2II, NVAL, id, ii)
+}
+
+fn need(id: i64) -> i64 {
+  let ii = id_of(id)
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+fn uses_get(id: i64) -> i64 {
+  return rget(B_USES, NVAL, id)
+}
+
+fn uses_set(id: i64, v: i64) -> i64 {
+  return rset(B_USES, NVAL, id, v)
+}
+
+fn user_get(id: i64) -> i64 {
+  return rget(B_USER, NVAL, id)
+}
+
+fn user_set(id: i64, v: i64) -> i64 {
+  return rset(B_USER, NVAL, id, v)
+}
+
+# 1 when op is one of the opcodes the pass considers (Add, Mul, And, Or, Xor, VOp)
+fn op_in_set(op: i64) -> i64 {
+  if op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR {
+    return 1
+  }
+  if op == O_VOP {
+    return 1
+  }
+  return 0
+}
+
+fn is_compare(op: i64) -> i64 {
+  if 31 <= op {
+    if op <= 40 {
+      return 1
+    }
+  }
+  if 53 <= op {
+    if op <= 58 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# assoc_vop (src/ir/reassoc.cpp, x86_vops.h flags)
+fn assoc_vop(enc: i64) -> i64 {
+  if (enc & 4096) != 0 {
+    return 0
+  }
+  if (enc & 8192) != 0 {
+    return 0
+  }
+  if (enc & 16384) != 0 {
+    return 0
+  }
+  if (enc & 4294967296) != 0 {
+    return 0
+  }
+  if (enc & 17179869184) != 0 {
+    return 0
+  }
+  if (enc & 34359738368) != 0 {
+    return 0
+  }
+  if (enc & 4398046511104) != 0 {
+    return 0
+  }
+  if (enc & 8796093022208) != 0 {
+    return 0
+  }
+  if (enc & 17592186044416) != 0 {
+    return 0
+  }
+  if (enc & 35184372088832) != 0 {
+    return 0
+  }
+  if (enc & 70368744177664) != 0 {
+    return 0
+  }
+  if (enc & 140737488355328) != 0 {
+    return 0
+  }
+  if ((enc >> 10) & 3) != 0 {
+    return 0
+  }
+  var d256 = 0
+  if (enc & 536870912) != 0 {
+    d256 = 1
+  }
+  var d512 = 0
+  if (enc & 549755813888) != 0 {
+    d512 = 1
+  }
+  var x = 0
+  if (enc & 1073741824) != 0 {
+    x = 1
+  }
+  if x != d256 {
+    return 0
+  }
+  x = 0
+  if (enc & 2147483648) != 0 {
+    x = 1
+  }
+  if x != d256 {
+    return 0
+  }
+  x = 0
+  if (enc & 1099511627776) != 0 {
+    x = 1
+  }
+  if x != d512 {
+    return 0
+  }
+  x = 0
+  if (enc & 2199023255552) != 0 {
+    x = 1
+  }
+  if x != d512 {
+    return 0
+  }
+  let op = enc & 255
+  let map = (enc >> 8) & 3
+  if map == 1 {
+    if op == 64 {
+      return 1
+    }
+    return 0
+  }
+  if map == 0 {
+    if op == 252 || op == 253 || op == 254 || op == 212 || op == 213 || op == 219 || op == 235 || op == 239 {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn assoc_op_ii(ii: i64) -> i64 {
+  let op = ig(ii, ir::IN_OP)
+  if op == O_ADD || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR {
+    let ty = ig(ii, ir::IN_TY)
+    if ty == TY_I32 || ty == TY_I64 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_VOP {
+    if ig(ii, ir::IN_NOPS) != 2 {
+      return 0
+    }
+    return assoc_vop(ig(ii, ir::IN_HEXIMM))
+  }
+  return 0
+}
+
+fn same_op_ii(a: i64, n: i64) -> i64 {
+  if ig(n, ir::IN_OP) != ig(a, ir::IN_OP) {
+    return 0
+  }
+  if ig(n, ir::IN_TY) != ig(a, ir::IN_TY) {
+    return 0
+  }
+  if ig(n, ir::IN_BLK) != ig(a, ir::IN_BLK) {
+    return 0
+  }
+  if ig(n, ir::IN_DEAD) != 0 {
+    return 0
+  }
+  if ig(a, ir::IN_OP) == O_VOP {
+    if ig(n, ir::IN_HEXIMM) != ig(a, ir::IN_HEXIMM) {
+      return 0
+    }
+  }
+  return 1
+}
+
+fn same_op_ids(a_id: i64, n_id: i64) -> i64 {
+  return same_op_ii(need(a_id), need(n_id))
+}
+
+fn is_const_ii(ii: i64) -> i64 {
+  if ig(ii, ir::IN_OP) == O_CONST {
+    return 1
+  }
+  return 0
+}
+
+fn is_const_or_fconst_ii(ii: i64) -> i64 {
+  let op = ig(ii, ir::IN_OP)
+  if op == O_CONST || op == O_FCONST {
+    return 1
+  }
+  return 0
+}
+
+fn is_const_id(id: i64) -> i64 {
+  let ii = id_of(id)
+  if ii < 0 {
+    return 0
+  }
+  return is_const_or_fconst_ii(ii)
+}
+
+# phi_term(i): one operand is a Phi and the other is not a Const
+fn phi_term_ii(ii: i64) -> i64 {
+  let ob = ig(ii, ir::IN_OP_BEGIN)
+  let x = need(opnd_id(ob))
+  let y = need(opnd_id(ob + 1))
+  let xp = ig(x, ir::IN_OP)
+  let yp = ig(y, ir::IN_OP)
+  if xp == O_PHI && yp != O_CONST {
+    return 1
+  }
+  if yp == O_PHI && xp != O_CONST {
+    return 1
+  }
+  return 0
+}
+
+# ---- the CFG facts: block id -> absolute block index, rpo from the full format
+
+fn loop_header(bi: i64) -> i64 {
+  let hr = rget(B_BRPO, NBLK, bi)
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  let np = ir::blk_get(bi, ir::BK_NPREDS)
+  var j = 0
+  while j < np {
+    let pid = ir::pred_get(pb + j)
+    let pbi = rget(B_BMAP, NBLK, pid)
+    if rget(B_BRPO, NBLK, pbi) >= hr {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# long_recurrence(q)
+fn long_recurrence(q_id: i64) -> i64 {
+  let qi = need(q_id)
+  let qb = ig(qi, ir::IN_BLK)
+  if loop_header(qb) == 0 {
+    return 0
+  }
+  let qr = rget(B_BRPO, NBLK, qb)
+  let pb = ir::blk_get(qb, ir::BK_PRED_BEGIN)
+  let ob = ig(qi, ir::IN_OP_BEGIN)
+  let nops = ig(qi, ir::IN_NOPS)
+  var k = 0
+  while k < nops {
+    let pid = ir::pred_get(pb + k)
+    let pbi = rget(B_BMAP, NBLK, pid)
+    if rget(B_BRPO, NBLK, pbi) >= qr {
+      let vid = opnd_id(ob + k)
+      if vid != q_id {
+        let vii = need(vid)
+        let vop = ig(vii, ir::IN_OP)
+        var ok = 0
+        if vop == O_ADD || vop == O_SUB {
+          let vob = ig(vii, ir::IN_OP_BEGIN)
+          if opnd_id(vob) == q_id {
+            let o1 = need(opnd_id(vob + 1))
+            if ig(o1, ir::IN_BLK) != ig(vii, ir::IN_BLK) {
+              ok = 1
+            }
+          }
+          if ok == 0 && vop == O_ADD {
+            if opnd_id(vob + 1) == q_id {
+              let o0 = need(opnd_id(vob))
+              if ig(o0, ir::IN_BLK) != ig(vii, ir::IN_BLK) {
+                ok = 1
+              }
+            }
+          }
+        }
+        if ok == 0 {
+          return 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- iterative DFS helpers (the stack lives in B_TSTK / B_TSD)
+
+# 1 when x reaches target (reaches in src/ir/reassoc.cpp); budget in steps, seen stamped with ST_STAMP
+fn reaches_call(start_id: i64, target_id: i64, steps: i64) -> i64 {
+  var sp = 0
+  rset(B_TSTK, NTSTK, 0, start_id)
+  sp = 1
+  var budget = steps
+  let stamp = sg(ST_STAMP)
+  while sp > 0 {
+    sp = sp - 1
+    let xid = rget(B_TSTK, NTSTK, sp)
+    if xid == target_id {
+      return 1
+    }
+    let xii = need(xid)
+    let op = ig(xii, ir::IN_OP)
+    if op == O_PHI || op == O_LOAD {
+      continue
+    }
+    if rget(B_SEEN, NVAL, xid) == stamp {
+      continue
+    }
+    budget = budget - 1
+    if budget < 0 {
+      continue
+    }
+    rset(B_SEEN, NVAL, xid, stamp)
+    let nops = ig(xii, ir::IN_NOPS)
+    let ob = ig(xii, ir::IN_OP_BEGIN)
+    var m = nops - 1
+    while m >= 0 {
+      let oid = opnd_id(ob + m)
+      if sp >= NTSTK {
+        ir::fail(4)
+      }
+      rset(B_TSTK, NTSTK, sp, oid)
+      sp = sp + 1
+      m = m - 1
+    }
+  }
+  return 0
+}
+
+# one root of carried(v, b, p, budget, seen, stamp); the budget and stamp are in st
+fn carried_root(root_id: i64, b_abs: i64, p_id: i64) -> i64 {
+  var sp = 0
+  rset(B_TSTK, NTSTK, 0, root_id)
+  sp = 1
+  let stamp = sg(ST_STAMP)
+  while sp > 0 {
+    sp = sp - 1
+    let vid = rget(B_TSTK, NTSTK, sp)
+    let vii = need(vid)
+    if ig(vii, ir::IN_BLK) == b_abs {
+      if rget(B_SEEN, NVAL, vid) != stamp {
+        rset(B_SEEN, NVAL, vid, stamp)
+        let bd = sg(ST_BUDGET) - 1
+        ss(ST_BUDGET, bd)
+        if bd < 0 {
+          return 1
+        }
+        let op = ig(vii, ir::IN_OP)
+        if op == O_PHI {
+          if vid == p_id {
+            return 1
+          }
+          if long_recurrence(vid) == 1 {
+            return 1
+          }
+        } else {
+          if op == O_LOAD || op == O_CALL {
+            continue
+          }
+          let nops = ig(vii, ir::IN_NOPS)
+          let ob = ig(vii, ir::IN_OP_BEGIN)
+          var m = nops - 1
+          while m >= 0 {
+            let oid = opnd_id(ob + m)
+            if sp >= NTSTK {
+              ir::fail(4)
+            }
+            rset(B_TSTK, NTSTK, sp, oid)
+            sp = sp + 1
+            m = m - 1
+          }
+        }
+      }
+    }
+  }
+  return 0
+}
+
+# ---- the Tree walk (iterative, pre-order; leaves left to right)
+
+fn do_walk(root_id: i64, phi_id: i64) -> i64 {
+  ss(ST_LEAFN, 0)
+  ss(ST_INNERN, 0)
+  ss(ST_PHIS, 0)
+  ss(ST_PHIDEP, 0)
+  ss(ST_TOOBIG, 0)
+  rset(B_TSTK, NTSTK, 0, root_id)
+  rset(B_TSD, NTSTK, 0, 0)
+  var sp = 1
+  while sp > 0 {
+    sp = sp - 1
+    let nid = rget(B_TSTK, NTSTK, sp)
+    let dep = rget(B_TSD, NTSTK, sp)
+    if sg(ST_TOOBIG) == 0 {
+      var leaf = 0
+      if dep > 0 {
+        let nii = need(nid)
+        let rii = need(root_id)
+        var cont = 0
+        if same_op_ii(rii, nii) == 1 {
+          if uses_get(nid) == 1 {
+            cont = 1
+          }
+        }
+        if cont == 0 {
+          leaf = 1
+          if nid == phi_id {
+            ss(ST_PHIS, sg(ST_PHIS) + 1)
+            ss(ST_PHIDEP, dep)
+          }
+          let lc = sg(ST_LEAFN)
+          if lc >= NLEAF {
+            ir::fail(4)
+          }
+          rset(B_LEAVES, NLEAF, lc, nid)
+          ss(ST_LEAFN, lc + 1)
+          if lc + 1 > 64 {
+            ss(ST_TOOBIG, 1)
+          }
+        }
+      }
+      if leaf == 0 {
+        if dep > 0 {
+          let ic = sg(ST_INNERN)
+          if ic >= NINNER {
+            ir::fail(4)
+          }
+          rset(B_INNER, NINNER, ic, nid)
+          ss(ST_INNERN, ic + 1)
+        }
+        let nii = need(nid)
+        let ob = ig(nii, ir::IN_OP_BEGIN)
+        let o0 = opnd_id(ob)
+        let o1 = opnd_id(ob + 1)
+        if sp >= NTSTK {
+          ir::fail(4)
+        }
+        rset(B_TSTK, NTSTK, sp, o1)
+        rset(B_TSD, NTSTK, sp, dep + 1)
+        sp = sp + 1
+        if sp >= NTSTK {
+          ir::fail(4)
+        }
+        rset(B_TSTK, NTSTK, sp, o0)
+        rset(B_TSD, NTSTK, sp, dep + 1)
+        sp = sp + 1
+      }
+    }
+  }
+  return 0
+}
+
+# ---- editing helpers
+
+# allocate a fresh value id for the current function
+fn alloc_id() -> i64 {
+  let id = sg(ST_NEXT)
+  if id < 0 || id >= NVAL {
+    ir::fail(4)
+  }
+  ss(ST_NEXT, id + 1)
+  uses_set(id, 0)
+  user_set(id, 0 - 1)
+  rset(B_SEEN, NVAL, id, 0)
+  set_id_of(id, 0 - 1)
+  return id
+}
+
+# set operand number idx of instruction ii to the instruction with id target_id (a constant stays inline)
+fn set_operand_to(ii: i64, idx: i64, target_id: i64) -> i64 {
+  let oi = ig(ii, ir::IN_OP_BEGIN) + idx
+  let tii = id_of(target_id)
+  var isc = 0
+  if tii >= 0 {
+    isc = is_const_or_fconst_ii(tii)
+  }
+  if isc == 1 {
+    oset(oi, ir::OP_KIND, K_NUM)
+    oset(oi, ir::OP_VAL, target_id)
+    oset(oi, ir::OP_OFF, ig(tii, ir::IN_CVAL_OFF))
+    oset(oi, ir::OP_LEN, ig(tii, ir::IN_CVAL_LEN))
+    oset(oi, ir::OP_CST, 1)
+    oset(oi, ir::OP_DEF, 0 - 1)
+  } else {
+    oset(oi, ir::OP_KIND, K_REF)
+    oset(oi, ir::OP_VAL, target_id)
+    oset(oi, ir::OP_OFF, 0)
+    oset(oi, ir::OP_LEN, 0)
+    oset(oi, ir::OP_CST, 0)
+    oset(oi, ir::OP_DEF, 0 - 1)
+  }
+  return 0
+}
+
+# append an operand to a fresh instruction ii (its operands are empty)
+fn add_operand_to(ii: i64, target_id: i64) -> i64 {
+  let tii = id_of(target_id)
+  var isc = 0
+  if tii >= 0 {
+    isc = is_const_or_fconst_ii(tii)
+  }
+  if isc == 1 {
+    let at = ir::op_add_num(ii, ig(tii, ir::IN_CVAL_OFF), ig(tii, ir::IN_CVAL_LEN))
+    oset(at, ir::OP_CST, 1)
+    oset(at, ir::OP_VAL, target_id)
+  } else {
+    ir::op_add_ref(ii, target_id)
+  }
+  return 0
+}
+
+# remade(f, b, seq, v, x, y, uses, user): allocates the new instruction and records it in made; returns its id
+fn remade(v_id: i64, x_id: i64, y_id: i64) -> i64 {
+  let vii = need(v_id)
+  let nid = alloc_id()
+  let mi = sg(ST_MADEN)
+  if mi >= NMADE {
+    ir::fail(4)
+  }
+  rset(B_MADE_ID, NMADE, mi, nid)
+  rset(B_MADE_KEY, NMADE, mi, 0 - 1)
+  rset(B_MADE_OP, NMADE, mi, ig(vii, ir::IN_OP))
+  rset(B_MADE_TY, NMADE, mi, ig(vii, ir::IN_TY))
+  rset(B_MADE_IMM, NMADE, mi, ig(vii, ir::IN_HEXIMM))
+  rset(B_MADE_TBA, NMADE, mi, ig(vii, ir::IN_TBAA))
+  rset(B_MADE_X, NMADE, mi, x_id)
+  rset(B_MADE_Y, NMADE, mi, y_id)
+  ss(ST_MADEN, mi + 1)
+  uses_set(nid, 1)
+  user_set(x_id, nid)
+  user_set(y_id, nid)
+  return nid
+}
+
+# one merge of the two top stack items (x below y) for root v_id
+fn merge_step(v_id: i64) -> i64 {
+  var sn = sg(ST_STKN)
+  if sn < 2 {
+    ir::fail(4)
+  }
+  let yidx = sn - 1
+  let ykey = rget(B_STKK, NSTK, yidx)
+  sn = yidx
+  let xidx = sn - 1
+  let xid = rget(B_STKV, NSTK, xidx)
+  let xkey = rget(B_STKK, NSTK, xidx)
+  let xh = rget(B_STKH, NSTK, xidx)
+  let yid = rget(B_STKV, NSTK, yidx)
+  let nid = remade(v_id, xid, yid)
+  var nk = xkey
+  if ykey > nk {
+    nk = ykey
+  }
+  rset(B_STKV, NSTK, xidx, nid)
+  rset(B_STKK, NSTK, xidx, nk)
+  rset(B_STKH, NSTK, xidx, xh + 1)
+  ss(ST_STKN, sn)
+  let mi = sg(ST_MADEN) - 1
+  rset(B_MADE_KEY, NMADE, mi, nk)
+  return 0
+}
+
+# stable insertion sort of items by key
+fn sort_items(n: i64) -> i64 {
+  var i = 1
+  while i < n {
+    let kv = rget(B_ITK, NIT, i)
+    let vv = rget(B_ITV, NIT, i)
+    let hv = rget(B_ITH, NIT, i)
+    var j = i
+    var go = 1
+    while j > 0 && go == 1 {
+      let kp = rget(B_ITK, NIT, j - 1)
+      if kp > kv {
+        rset(B_ITK, NIT, j, kp)
+        rset(B_ITV, NIT, j, rget(B_ITV, NIT, j - 1))
+        rset(B_ITH, NIT, j, rget(B_ITH, NIT, j - 1))
+        j = j - 1
+      } else {
+        go = 0
+      }
+    }
+    rset(B_ITK, NIT, j, kv)
+    rset(B_ITV, NIT, j, vv)
+    rset(B_ITH, NIT, j, hv)
+    i = i + 1
+  }
+  return 0
+}
+
+fn swap_made(i: i64, j: i64) -> i64 {
+  var t = rget(B_MADE_ID, NMADE, i)
+  rset(B_MADE_ID, NMADE, i, rget(B_MADE_ID, NMADE, j))
+  rset(B_MADE_ID, NMADE, j, t)
+  t = rget(B_MADE_KEY, NMADE, i)
+  rset(B_MADE_KEY, NMADE, i, rget(B_MADE_KEY, NMADE, j))
+  rset(B_MADE_KEY, NMADE, j, t)
+  t = rget(B_MADE_OP, NMADE, i)
+  rset(B_MADE_OP, NMADE, i, rget(B_MADE_OP, NMADE, j))
+  rset(B_MADE_OP, NMADE, j, t)
+  t = rget(B_MADE_TY, NMADE, i)
+  rset(B_MADE_TY, NMADE, i, rget(B_MADE_TY, NMADE, j))
+  rset(B_MADE_TY, NMADE, j, t)
+  t = rget(B_MADE_IMM, NMADE, i)
+  rset(B_MADE_IMM, NMADE, i, rget(B_MADE_IMM, NMADE, j))
+  rset(B_MADE_IMM, NMADE, j, t)
+  t = rget(B_MADE_TBA, NMADE, i)
+  rset(B_MADE_TBA, NMADE, i, rget(B_MADE_TBA, NMADE, j))
+  rset(B_MADE_TBA, NMADE, j, t)
+  t = rget(B_MADE_X, NMADE, i)
+  rset(B_MADE_X, NMADE, i, rget(B_MADE_X, NMADE, j))
+  rset(B_MADE_X, NMADE, j, t)
+  t = rget(B_MADE_Y, NMADE, i)
+  rset(B_MADE_Y, NMADE, i, rget(B_MADE_Y, NMADE, j))
+  rset(B_MADE_Y, NMADE, j, t)
+  return 0
+}
+
+# stable sort made by key
+fn sort_made(n: i64) -> i64 {
+  var i = 1
+  while i < n {
+    var j = i
+    var go = 1
+    while j > 0 && go == 1 {
+      let kprev = rget(B_MADE_KEY, NMADE, j - 1)
+      let kcur = rget(B_MADE_KEY, NMADE, j)
+      if kprev > kcur {
+        swap_made(j - 1, j)
+        j = j - 1
+      } else {
+        go = 0
+      }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# key(l) for the current candidate (first and block in st, pos array)
+fn leaf_key(lid: i64) -> i64 {
+  let lii = need(lid)
+  let lb = ig(lii, ir::IN_BLK)
+  var k = 0 - 1
+  if lb == sg(ST_B) {
+    k = rget(B_POS, NVAL, lid)
+  }
+  let f1 = sg(ST_FIRST) - 1
+  if f1 > k {
+    k = f1
+  }
+  return k
+}
+
+# place_made(b, made, seq): insert the made instructions of the candidate at their final positions
+fn place_made(fi: i64) -> i64 {
+  let n = sg(ST_MADEN)
+  sort_made(n)
+  let b = sg(ST_B)
+  let liven = sg(ST_LIVEN)
+  var mi = 0
+  while mi < n {
+    let key = rget(B_MADE_KEY, NMADE, mi)
+    var gap = 0
+    if key >= 0 {
+      if key >= liven {
+        ir::fail(4)
+      }
+      gap = rget(B_LRAW, NRAW, key) + 1
+    }
+    let at = gap + mi
+    let nid = rget(B_MADE_ID, NMADE, mi)
+    ir::fn_set(fi, ir::FN_NEXT_ID, nid)
+    let ii = ir::insert_inst(fi, b, at, rget(B_MADE_OP, NMADE, mi))
+    iset(ii, ir::IN_ID, nid)
+    iset(ii, ir::IN_TY, rget(B_MADE_TY, NMADE, mi))
+    iset(ii, ir::IN_HEXIMM, rget(B_MADE_IMM, NMADE, mi))
+    iset(ii, ir::IN_TBAA, rget(B_MADE_TBA, NMADE, mi))
+    add_operand_to(ii, rget(B_MADE_X, NMADE, mi))
+    add_operand_to(ii, rget(B_MADE_Y, NMADE, mi))
+    mi = mi + 1
+  }
+  # restore next id to the next free id (after all ids allocated in this candidate and before)
+  ir::fn_set(fi, ir::FN_NEXT_ID, sg(ST_NEXT))
+  # the block moved in the instruction arena: update the id -> instruction map for it
+  let b0 = ir::blk_get(b, ir::BK_INST_BEGIN)
+  let bn = ir::blk_get(b, ir::BK_NINSTS)
+  var j = 0
+  while j < bn {
+    let ii = b0 + j
+    if ig(ii, ir::IN_TY) >= 0 {
+      set_id_of(ig(ii, ir::IN_ID), ii)
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# one candidate pair (p0, v0); returns 1 when the IR changed
+fn process_candidate(p0: i64, v0: i64) -> i64 {
+  var v_id = v0
+  let vii0 = need(v_id)
+  if ig(vii0, ir::IN_DEAD) != 0 || assoc_op_ii(vii0) == 0 {
+    return 0
+  }
+  # climb single-use same-op users
+  var more = 1
+  while more == 1 {
+    if uses_get(v_id) != 1 {
+      more = 0
+    } else {
+      let uc = user_get(v_id)
+      if uc < 0 {
+        more = 0
+      } else {
+        let vi = need(v_id)
+        let ui = id_of(uc)
+        if ui >= 0 && same_op_ii(vi, ui) == 1 {
+          v_id = uc
+        } else {
+          more = 0
+        }
+      }
+    }
+  }
+  let v_ii = need(v_id)
+  do_walk(v_id, p0)
+  if sg(ST_TOOBIG) != 0 {
+    return 0
+  }
+  if sg(ST_PHIS) != 1 || sg(ST_PHIDEP) < 2 {
+    return 0
+  }
+  let p_ii = need(p0)
+  let p_blk = ig(p_ii, ir::IN_BLK)
+  let p_ops = ig(p_ii, ir::IN_NOPS)
+  let p_ob = ig(p_ii, ir::IN_OP_BEGIN)
+  let p_rpo = rget(B_BRPO, NBLK, p_blk)
+  let pred_b = ir::blk_get(p_blk, ir::BK_PRED_BEGIN)
+  var cycle = 0
+  var e = 0
+  while e < p_ops && cycle == 0 {
+    let pid = ir::pred_get(pred_b + e)
+    let pbi = rget(B_BMAP, NBLK, pid)
+    if rget(B_BRPO, NBLK, pbi) >= p_rpo {
+      ss(ST_STAMP, sg(ST_STAMP) + 1)
+      let oid = opnd_id(p_ob + e)
+      if reaches_call(oid, v_id, 512) == 1 {
+        cycle = 1
+      }
+    }
+    e = e + 1
+  }
+  if cycle == 0 {
+    return 0
+  }
+  # carried scan over leaves (any_of stops at the first true)
+  ss(ST_STAMP, sg(ST_STAMP) + 1)
+  ss(ST_BUDGET, 512)
+  let vblk = ig(v_ii, ir::IN_BLK)
+  let leafn = sg(ST_LEAFN)
+  var li = 0
+  while li < leafn {
+    let lid = rget(B_LEAVES, NLEAF, li)
+    if lid != p0 {
+      if carried_root(lid, vblk, p0) == 1 {
+        return 0
+      }
+    }
+    li = li + 1
+  }
+  # positions in the current block b: live index of every live instruction
+  let b = vblk
+  ss(ST_B, b)
+  let b0 = ir::blk_get(b, ir::BK_INST_BEGIN)
+  let bn = ir::blk_get(b, ir::BK_NINSTS)
+  var liven = 0
+  var j = 0
+  while j < bn {
+    let ii = b0 + j
+    if ig(ii, ir::IN_DEAD) == 0 {
+      if liven >= NRAW {
+        ir::fail(4)
+      }
+      rset(B_LRAW, NRAW, liven, j)
+      if ig(ii, ir::IN_TY) >= 0 {
+        rset(B_POS, NVAL, ig(ii, ir::IN_ID), liven)
+      }
+      liven = liven + 1
+    }
+    j = j + 1
+  }
+  ss(ST_LIVEN, liven)
+  var first = rget(B_POS, NVAL, v_id)
+  let innern = sg(ST_INNERN)
+  var ni = 0
+  while ni < innern {
+    let iid = rget(B_INNER, NINNER, ni)
+    let pp = rget(B_POS, NVAL, iid)
+    if pp < first {
+      first = pp
+    }
+    ni = ni + 1
+  }
+  ss(ST_FIRST, first)
+  var add = 0
+  if ig(v_ii, ir::IN_OP) == O_ADD {
+    add = 1
+  }
+  var konst = 0 - 1
+  var consts = 0
+  ss(ST_ITEMN, 0)
+  var lx = 0
+  while lx < leafn {
+    let lid = rget(B_LEAVES, NLEAF, lx)
+    if lid != p0 {
+      let lii = need(lid)
+      let lop = ig(lii, ir::IN_OP)
+      if add == 1 {
+        if is_compare(lop) == 1 {
+          consts = 1
+        } else {
+          if lop == O_ZEXT {
+            if ig(lii, ir::IN_NOPS) >= 1 {
+              let lob = ig(lii, ir::IN_OP_BEGIN)
+              let oi = need(opnd_id(lob))
+              if is_compare(ig(oi, ir::IN_OP)) == 1 {
+                consts = 1
+              }
+            }
+          }
+        }
+        if is_const_ii(lii) == 1 {
+          if konst >= 0 {
+            consts = 1
+          }
+          konst = lid
+        } else {
+          let it = sg(ST_ITEMN)
+          if it >= NIT {
+            ir::fail(4)
+          }
+          rset(B_ITV, NIT, it, lid)
+          rset(B_ITK, NIT, it, leaf_key(lid))
+          rset(B_ITH, NIT, it, 0)
+          ss(ST_ITEMN, it + 1)
+        }
+      } else {
+        let it = sg(ST_ITEMN)
+        if it >= NIT {
+          ir::fail(4)
+        }
+        rset(B_ITV, NIT, it, lid)
+        rset(B_ITK, NIT, it, leaf_key(lid))
+        rset(B_ITH, NIT, it, 0)
+        ss(ST_ITEMN, it + 1)
+      }
+    }
+    lx = lx + 1
+  }
+  let itemn = sg(ST_ITEMN)
+  var needn = 1
+  if konst >= 0 {
+    needn = 2
+  }
+  if consts != 0 || itemn < needn {
+    return 0
+  }
+  sort_items(itemn)
+  ss(ST_MADEN, 0)
+  ss(ST_STKN, 0)
+  # build the balanced tree
+  var it = 0
+  while it < itemn {
+    let stn = sg(ST_STKN)
+    if stn >= NSTK {
+      ir::fail(4)
+    }
+    rset(B_STKV, NSTK, stn, rget(B_ITV, NIT, it))
+    rset(B_STKK, NSTK, stn, rget(B_ITK, NIT, it))
+    rset(B_STKH, NSTK, stn, 0)
+    ss(ST_STKN, stn + 1)
+    var go = 1
+    while go == 1 {
+      let sn = sg(ST_STKN)
+      if sn >= 2 {
+        let h1 = rget(B_STKH, NSTK, sn - 2)
+        let h2 = rget(B_STKH, NSTK, sn - 1)
+        if h1 == h2 {
+          merge_step(v_id)
+        } else {
+          go = 0
+        }
+      } else {
+        go = 0
+      }
+    }
+    it = it + 1
+  }
+  while sg(ST_STKN) >= 2 {
+    merge_step(v_id)
+  }
+  let topi = sg(ST_STKN) - 1
+  var rest_id = rget(B_STKV, NSTK, topi)
+  user_set(rest_id, v_id)
+  var p_set = p0
+  if konst >= 0 {
+    let sn = sg(ST_STKN)
+    if sn >= NSTK {
+      ir::fail(4)
+    }
+    rset(B_STKV, NSTK, sn, p0)
+    rset(B_STKK, NSTK, sn, rget(B_STKK, NSTK, sn - 1))
+    rset(B_STKH, NSTK, sn, 0)
+    ss(ST_STKN, sn + 1)
+    merge_step(v_id)
+    let mi = sg(ST_MADEN) - 1
+    let tx = rget(B_MADE_X, NMADE, mi)
+    let ty = rget(B_MADE_Y, NMADE, mi)
+    rset(B_MADE_X, NMADE, mi, ty)
+    rset(B_MADE_Y, NMADE, mi, tx)
+    p_set = rget(B_MADE_ID, NMADE, mi)
+    user_set(p_set, v_id)
+    rest_id = konst
+  }
+  # truncate and kill the inner instructions
+  var ki = 0
+  while ki < innern {
+    let iid = rget(B_INNER, NINNER, ki)
+    let iii = need(iid)
+    iset(iii, ir::IN_NOPS, 0)
+    ir::kill_inst(iii)
+    ki = ki + 1
+  }
+  # set v's operands to {p, rest}
+  let v_i = need(v_id)
+  set_operand_to(v_i, 0, p_set)
+  set_operand_to(v_i, 1, rest_id)
+  place_made(sg(ST_FI))
+  return 1
+}
+
+# ---- the pass over one function
+
+fn init_fn(fi: i64) -> i64 {
+  ss(ST_FI, fi)
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  ss(ST_BB, bb)
+  ss(ST_NB, nb)
+  var nid = ir::fn_get(fi, ir::FN_NEXT_ID)
+  if nid < 0 {
+    # plain input: one past the largest id of a value instruction
+    nid = 0
+    var k = 0
+    while k < nb {
+      let bi = bb + k
+      let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+      let ni = ir::blk_get(bi, ir::BK_NINSTS)
+      var j = 0
+      while j < ni {
+        let ii = ib + j
+        if ig(ii, ir::IN_TY) >= 0 {
+          let x = ig(ii, ir::IN_ID) + 1
+          if x > nid {
+            nid = x
+          }
+        }
+        j = j + 1
+      }
+      k = k + 1
+    }
+  }
+  ss(ST_NEXT, nid)
+  ss(ST_STAMP, 0)
+  # init per-id tables
+  var v = 0
+  while v < nid {
+    uses_set(v, 0)
+    user_set(v, 0 - 1)
+    rset(B_SEEN, NVAL, v, 0)
+    set_id_of(v, 0 - 1)
+    v = v + 1
+  }
+  # block maps and rpo
+  var b = 0
+  while b < nb {
+    let bi = bb + b
+    let bid = ir::blk_get(bi, ir::BK_ID)
+    if bid < 0 || bid >= NBLK {
+      ir::fail(3)
+    }
+    rset(B_BMAP, NBLK, bid, bi)
+    let ki = ir::blk_key(bi, "KN_RPO.off", "KN_RPO.len")
+    let rp = ir::kv_int(ki, 0 - 1)
+    rset(B_BRPO, NBLK, bi, rp)
+    b = b + 1
+  }
+  # id -> instruction map
+  b = 0
+  while b < nb {
+    let bi = bb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      if ig(ii, ir::IN_TY) >= 0 {
+        let id = ig(ii, ir::IN_ID)
+        set_id_of(id, ii)
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+# uses/user and the candidate pairs of function fi (initial scan, before any edit)
+fn scan_candidates(fi: i64) -> i64 {
+  let bb = sg(ST_BB)
+  let nb = sg(ST_NB)
+  var nc = 0
+  var b = 0
+  while b < nb {
+    let bi = bb + b
+    let ib = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      let ob = ig(ii, ir::IN_OP_BEGIN)
+      let nops = ig(ii, ir::IN_NOPS)
+      var uid = 0 - 2
+      if ig(ii, ir::IN_TY) >= 0 {
+        uid = ig(ii, ir::IN_ID)
+      }
+      var m = 0
+      while m < nops {
+        let oid = opnd_id(ob + m)
+        uses_set(oid, uses_get(oid) + 1)
+        if uid >= 0 {
+          user_set(oid, uid)
+        } else {
+          user_set(oid, 0 - 2)
+        }
+        m = m + 1
+      }
+      let op = ig(ii, ir::IN_OP)
+      if op_in_set(op) == 1 && nops == 2 {
+        if assoc_op_ii(ii) == 1 {
+          var kk = 0
+          while kk < 2 {
+            let oi = ob + kk
+            let xid = opnd_id(oi)
+            let xii = need(xid)
+            if ig(xii, ir::IN_OP) == O_PHI {
+              if ig(xii, ir::IN_TY) == ig(ii, ir::IN_TY) {
+                let oother = opnd_id(ob + 1 - kk)
+                let oii = need(oother)
+                if ig(oii, ir::IN_OP) != O_CONST {
+                  if loop_header(ig(xii, ir::IN_BLK)) == 1 {
+                    if nc + 1 >= NCAND {
+                      ir::fail(4)
+                    }
+                    rset(B_CAND, NCAND, nc, xid)
+                    rset(B_CAND, NCAND, nc + 1, ig(ii, ir::IN_ID))
+                    nc = nc + 2
+                  }
+                }
+              }
+            }
+            kk = kk + 1
+          }
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return nc
+}
+
+fn run_fn(fi: i64) -> i64 {
+  init_fn(fi)
+  let nc = scan_candidates(fi)
+  if nc == 0 {
+    return 0
+  }
+  var k = 0
+  while k < nc {
+    let p0 = rget(B_CAND, NCAND, k)
+    let v0 = rget(B_CAND, NCAND, k + 1)
+    process_candidate(p0, v0)
+    k = k + 2
+  }
+  ir::fn_set(fi, ir::FN_NEXT_ID, sg(ST_NEXT))
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    run_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

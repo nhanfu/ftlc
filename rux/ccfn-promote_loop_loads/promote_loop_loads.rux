@@ -1,0 +1,1714 @@
+# rux/ccfn-promote_loop_loads/promote_loop_loads.rux: FTLC's pass promote_loop_loads(Function&) with reuse_only = false
+# (src/ir/loadpromote.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads
+# the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   promote_loop_loads < IR.txt > IR.txt        (the input is the full format: IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-promote_loop_loads/promote_loop_loads.rux OUT
+#
+# What is ported: for each natural loop (header h, one outside predecessor with one successor, latches = back edges, body
+# of at most 160 instructions): the carried-store forwarding (forward_carried_store) and the promotion of loop loads of
+# an address that is loop-invariant (promote_loop_loads, the body of the header loop in FTLC), with its phi-simplification
+# and the final cleanup.  reuse_only (reuse_carried_loads) is not ported.
+#
+# Not ported, so the input exits 3 (no output is written) when a loop that is examined has one of these: a Call,
+# Syscall, MemCopy, VMem or Switch in its body, or a Switch as its preheader (FTLC decides these with callee attributes
+# that the printed IR does not carry); a latch with two successors that needs a load on a split edge; an
+# address of a promoted load that is not an Add; a function whose blocks are not in reverse postorder or are not all
+# reachable (FTLC's compute_rpo would reorder them); a plain-format number operand (no Const instruction: the full
+# format, IRREF_FULL=1, is the input the comparison uses).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not supported (see above) or not IR in the supported
+# format; 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the value id -> instruction map (index + 1, 0 none), the killed flag and the replacement of a value id
+arena vmap: i64 slot 0 len 262144
+arena kl: i64 slot 1 len 262144
+arena rp: i64 slot 2 len 262144
+# the candidate of a load of the current header (index + 1, 0 none), the forwarding replacement (-1 none)
+arena lc: i64 slot 3 len 262144
+arena fw: i64 slot 4 len 262144
+# per block label: the loop stamp (in the body), the out stamp and value of a walk, the idom, the stop flag
+arena bst: i64 slot 5 len 32768
+arena ost: i64 slot 6 len 32768
+arena ov: i64 slot 7 len 32768
+arena bd: i64 slot 8 len 32768
+arena stp: i64 slot 9 len 32768
+# the body (labels), the latches, the exiting blocks, the work stack of the body walk
+arena bodyA: i64 slot 10 len 32768
+arena latA: i64 slot 11 len 32768
+arena exA: i64 slot 12 len 32768
+arena workA: i64 slot 13 len 131072
+# the candidates (8 fields each: addr, base, off, ty, tbaa, ok), the candidate loads (pairs: candidate, load id)
+arena cnd: i64 slot 14 len 262144
+arena ldA: i64 slot 15 len 262144
+# the phis of a candidate (pairs: block label, phi id), the new phis of the pass, the forward loads
+arena phA: i64 slot 16 len 131072
+arena newph: i64 slot 17 len 131072
+arena flA: i64 slot 18 len 131072
+# the scalar state (sv), the DFS of the order check and the postorder
+arena sv: i64 slot 19 len 64
+arena dfs: i64 slot 20 len 32768
+arena dfk: i64 slot 21 len 32768
+arena dmk: i64 slot 22 len 32768
+arena ordA: i64 slot 23 len 32768
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_MUL = 11
+const O_SHL = 19
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const TY_I64 = 4
+const LIMIT = 40
+const FWD_LIMIT = 160
+const MAXPROMO = 8
+const LEV_INF = 1073741824
+const BIG_OFF = 1099511627776
+const BIG_SC = 1048576
+const NOPS = 262144
+const M_ID = 262143
+const M_B = 32767
+const M_L = 262143
+const M_P = 131071
+
+# scalar slots
+const SV_FI = 0
+const SV_BB0 = 1
+const SV_NB = 2
+const SV_HS = 3
+const SV_WALK = 4
+const SV_NLAT = 5
+const SV_NBODY = 6
+const SV_NEXP = 7
+const SV_NLD = 8
+const SV_NNEW = 9
+const SV_CHG = 10
+const SV_IV = 11
+const SV_AB = 12
+const SV_AS = 13
+const SV_AO = 14
+const SV_FTY = 15
+const SV_FTB = 16
+const SV_NFL = 17
+const SV_BO_B = 18
+const SV_BO_O = 19
+const SV_FA_B = 20
+const SV_FA_I = 21
+const SV_FA_S = 22
+const SV_FA_O = 23
+const SV_DIST = 24
+const SV_TXO = 25
+const SV_TXL = 26
+const SV_MLTB = 27
+
+# ---- scalar state
+
+fn sg(k: i64) -> i64 {
+  return sv[k & 63]
+}
+
+fn ss(k: i64, v: i64) -> i64 {
+  sv[k & 63] = v
+  return 0
+}
+
+fn big(v: i64, lim: i64) -> i64 {
+  if v > lim {
+    ir::fail(3)
+  }
+  if 0 - v > lim {
+    ir::fail(3)
+  }
+  return 0
+}
+
+# ---- blocks (by label l: the block is bbi(l)); the instructions of a block are iiof(l, 0) ..
+
+fn bbi(l: i64) -> i64 {
+  return sg(SV_BB0) + l
+}
+
+fn bnp(l: i64) -> i64 {
+  return ir::blk_get(bbi(l), ir::BK_NPREDS)
+}
+
+fn bpr(l: i64, k: i64) -> i64 {
+  return ir::pred_get(ir::blk_get(bbi(l), ir::BK_PRED_BEGIN) + k)
+}
+
+fn bni(l: i64) -> i64 {
+  return ir::blk_get(bbi(l), ir::BK_NINSTS)
+}
+
+fn bib(l: i64) -> i64 {
+  return ir::blk_get(bbi(l), ir::BK_INST_BEGIN)
+}
+
+fn iiof(l: i64, j: i64) -> i64 {
+  return bib(l) + j
+}
+
+fn bterm(l: i64) -> i64 {
+  return bib(l) + bni(l) - 1
+}
+
+# the opcode of the terminator of block l
+fn bterm_op(l: i64) -> i64 {
+  return ir::inst_get(bterm(l), ir::IN_OP)
+}
+
+# the number of successors of block l (Br 1, CondBr 2, a Switch its default and one per case, the others 0)
+fn bnsu(l: i64) -> i64 {
+  let op = bterm_op(l)
+  if op == O_BR {
+    return 1
+  }
+  if op == O_CONDBR {
+    return 2
+  }
+  if op == O_SWITCH {
+    return 1 + ir::inst_get(bterm(l), ir::IN_NCASE)
+  }
+  return 0
+}
+
+# successor k of block l: for a Switch, the default is 0 and case j is j + 1
+fn bsu(l: i64, k: i64) -> i64 {
+  if bterm_op(l) == O_SWITCH {
+    if k == 0 {
+      return ir::inst_get(bterm(l), ir::IN_SW_DEFAULT)
+    }
+    return ir::case_get(ir::inst_get(bterm(l), ir::IN_SW_BEGIN) + k - 1, ir::CS_SUCC)
+  }
+  if k == 0 {
+    return ir::inst_get(bterm(l), ir::IN_TARGET0)
+  }
+  return ir::inst_get(bterm(l), ir::IN_TARGET1)
+}
+
+# the number of live (not removed) instructions of block l: FTLC's insts.size()
+fn live_n(l: i64) -> i64 {
+  var n = 0
+  var j = 0
+  while j < bni(l) {
+    if ir::inst_get(iiof(l, j), ir::IN_DEAD) == 0 {
+      n = n + 1
+    }
+    j = j + 1
+  }
+  return n
+}
+
+# the physical index of the live instruction at logical position pos of block l (the block's end when pos is the count)
+fn phys_pos(l: i64, pos: i64) -> i64 {
+  var j = 0
+  var cnt = 0
+  var res = bni(l)
+  var found = 0
+  while j < bni(l) {
+    if ir::inst_get(iiof(l, j), ir::IN_DEAD) == 0 {
+      if found == 0 && cnt == pos {
+        res = j
+        found = 1
+      }
+      cnt = cnt + 1
+    }
+    j = j + 1
+  }
+  return res
+}
+
+# the logical position before the terminator of block l
+fn pos_term(l: i64) -> i64 {
+  return live_n(l) - 1
+}
+
+# ---- values (by value id)
+
+fn vix(id: i64) -> i64 {
+  return vmap[id & M_ID] - 1
+}
+
+fn iop(id: i64) -> i64 {
+  return ir::inst_get(vix(id), ir::IN_OP)
+}
+
+fn ity(id: i64) -> i64 {
+  return ir::inst_get(vix(id), ir::IN_TY)
+}
+
+fn imem(id: i64) -> i64 {
+  return ir::inst_get(vix(id), ir::IN_MEM_TY)
+}
+
+fn itb(id: i64) -> i64 {
+  return ir::inst_get(vix(id), ir::IN_TBAA)
+}
+
+fn iimm(id: i64) -> i64 {
+  return ir::inst_get(vix(id), ir::IN_IMM)
+}
+
+# the block label of value id
+fn iblk(id: i64) -> i64 {
+  return ir::inst_get(vix(id), ir::IN_BLK) - sg(SV_BB0)
+}
+
+# 1 when value id is a constant (a Const instruction, printed as a number)
+fn iconst(id: i64) -> i64 {
+  if iop(id) == O_CONST {
+    return 1
+  }
+  return 0
+}
+
+# the value id of operand oi (every operand is validated: a value reference or a constant)
+fn oid(oi: i64) -> i64 {
+  return ir::op_get(oi, ir::OP_VAL)
+}
+
+# operand k of instruction ii, and the operand-array begin of ii
+fn ob(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn va(ii: i64, k: i64) -> i64 {
+  return oid(ob(ii) + k)
+}
+
+# operand k of value id
+fn arg(id: i64, k: i64) -> i64 {
+  return va(vix(id), k)
+}
+
+fn lpw(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 {
+    return 4
+  }
+  if t == 4 {
+    return 8
+  }
+  if t == 5 {
+    return 8
+  }
+  if t == 7 {
+    return 4
+  }
+  return 0
+}
+
+# 1 when the label l is in the current loop body
+fn inl(l: i64) -> i64 {
+  if bst[l & M_B] == sg(SV_HS) {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's outside_def: the value is not defined in the body (no block, or a block outside the loop)
+fn outside_def(id: i64) -> i64 {
+  if inl(iblk(id)) == 1 {
+    return 0
+  }
+  return 1
+}
+
+# the out value of a walk (-1 none; -2 the differ marker of walk(false))
+fn getout(l: i64) -> i64 {
+  if ost[l & M_B] == sg(SV_WALK) {
+    return ov[l & M_B]
+  }
+  return -1
+}
+
+fn setout(l: i64, v: i64) -> i64 {
+  ost[l & M_B] = sg(SV_WALK)
+  ov[l & M_B] = v
+  return 0
+}
+
+# ---- dominators
+
+fn isect(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  while x != y {
+    while x > y {
+      x = bd[x & M_B]
+    }
+    while y > x {
+      y = bd[y & M_B]
+    }
+  }
+  return x
+}
+
+# dominates(a, b): a is on the idom chain of b
+fn dom(a: i64, b: i64) -> i64 {
+  var x = b
+  var r = 0
+  var go = 1
+  while go == 1 {
+    if x == a {
+      r = 1
+      go = 0
+    } else {
+      if x == 0 {
+        go = 0
+      } else {
+        x = bd[x & M_B]
+      }
+    }
+  }
+  return r
+}
+
+# is_back_edge(h, p)
+fn isback(h: i64, p: i64) -> i64 {
+  if p == h || p > h {
+    return dom(h, p)
+  }
+  return 0
+}
+
+# ---- addresses: base_offset (sets BO_B, BO_O), address_form and carried_form (set FA_*)
+
+fn base_off(a0: i64, i64only: i64, levels: i64) -> i64 {
+  var a = a0
+  var off = 0
+  var lv = levels
+  var go = 1
+  while go == 1 {
+    go = 0
+    if lv > 0 && iop(a) == O_ADD && (i64only == 0 || ity(a) == TY_I64) && iconst(arg(a, 1)) == 1 {
+      let imm = iimm(arg(a, 1))
+      big(imm, BIG_OFF)
+      off = off + imm
+      a = arg(a, 0)
+      lv = lv - 1
+      go = 1
+    }
+  }
+  ss(SV_BO_B, a)
+  ss(SV_BO_O, off)
+  return 0
+}
+
+fn pow2(c: i64) -> i64 {
+  var r = 1
+  var k = 0
+  while k < c {
+    r = r * 2
+    k = k + 1
+  }
+  return r
+}
+
+# address_form(a0): the root base, the scaled index and the offset
+fn addr_form(a0: i64) -> i64 {
+  base_off(a0, 1, LEV_INF)
+  let a = sg(SV_BO_B)
+  let off0 = sg(SV_BO_O)
+  var fb = a
+  var fi = -1
+  var fs = 0
+  var off = off0
+  var found = 0
+  if iop(a) == O_ADD && ity(a) == TY_I64 {
+    var s = 0
+    while s < 2 {
+      let m = arg(a, s)
+      if found == 0 && (iop(m) == O_MUL || iop(m) == O_SHL) && iconst(arg(m, 1)) == 1 {
+        let c = iimm(arg(m, 1))
+        var sc = 0
+        if iop(m) == O_MUL {
+          if c > 0 {
+            sc = c
+          }
+        } else {
+          if c > 0 && c < 32 {
+            sc = pow2(c)
+          }
+        }
+        if sc != 0 {
+          base_off(arg(a, 1 - s), 1, LEV_INF)
+          fb = sg(SV_BO_B)
+          off = off + sg(SV_BO_O)
+          fi = arg(m, 0)
+          fs = sc
+          found = 1
+        }
+      }
+      s = s + 1
+    }
+  }
+  ss(SV_FA_B, fb)
+  ss(SV_FA_I, fi)
+  ss(SV_FA_S, fs)
+  ss(SV_FA_O, off)
+  return 0
+}
+
+# carried_form(a0): address_form, then the constant of an index Add folded into the offset
+fn carried(a0: i64) -> i64 {
+  addr_form(a0)
+  let fi = sg(SV_FA_I)
+  if fi >= 0 && iop(fi) == O_ADD && ity(fi) == TY_I64 && iconst(arg(fi, 1)) == 1 {
+    let c = iimm(arg(fi, 1))
+    big(c, BIG_OFF)
+    big(sg(SV_FA_S), BIG_SC)
+    ss(SV_FA_O, sg(SV_FA_O) + sg(SV_FA_S) * c)
+    ss(SV_FA_I, arg(fi, 0))
+  }
+  return 0
+}
+
+# back_edge_step(h, iv): the common constant step of the back edges, 0 when there is none
+fn back_step(h: i64, iv: i64) -> i64 {
+  var step = 0
+  var k = 0
+  while k < bnp(h) {
+    if isback(h, bpr(h, k)) == 1 {
+      let n = arg(iv, k)
+      var c = 0
+      if iop(n) == O_ADD && arg(n, 0) == iv && iconst(arg(n, 1)) == 1 {
+        c = iimm(arg(n, 1))
+      }
+      if c == 0 {
+        return 0
+      }
+      if step != 0 && c != step {
+        return 0
+      }
+      step = c
+    }
+    k = k + 1
+  }
+  return step
+}
+
+# ---- creating instructions and operands
+
+# digits of v into the text area (sets TXO and TXL)
+fn put_text(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var a = v
+  if v < 0 {
+    ir::text_put(45)
+    a = 0 - v
+  }
+  var p = 1
+  while p * 10 <= a {
+    p = p * 10
+  }
+  while p > 0 {
+    let d = (a / p) % 10
+    ir::text_put(48 + d)
+    p = p / 10
+  }
+  ss(SV_TXO, off)
+  ss(SV_TXL, ir::text_len(off))
+  return 0
+}
+
+# operand oi := value id t (a constant is printed as its number)
+fn set_opnd(oi: i64, t: i64) -> i64 {
+  if iconst(t) == 1 {
+    put_text(iimm(t))
+    ir::op_set(oi, ir::OP_KIND, K_NUM)
+    ir::op_set(oi, ir::OP_OFF, sg(SV_TXO))
+    ir::op_set(oi, ir::OP_LEN, sg(SV_TXL))
+    ir::op_set(oi, ir::OP_CST, 1)
+    ir::op_set(oi, ir::OP_VAL, t)
+  } else {
+    ir::op_set(oi, ir::OP_KIND, K_REF)
+    ir::op_set(oi, ir::OP_VAL, t)
+    ir::op_set(oi, ir::OP_CST, 0)
+  }
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# refresh the map of the value ids of block l (its instructions moved)
+fn refresh(l: i64) -> i64 {
+  var j = 0
+  while j < bni(l) {
+    let ii = iiof(l, j)
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      vmap[ir::inst_get(ii, ir::IN_ID) & M_ID] = ii + 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# a new instruction with operation op and type ty at logical position pos of block l; returns its value id
+fn new_inst(l: i64, pos: i64, op: i64, ty: i64) -> i64 {
+  let ph = phys_pos(l, pos)
+  let ii = ir::insert_inst(sg(SV_FI), bbi(l), ph, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  if id < 0 || id > M_ID {
+    ir::fail(4)
+  }
+  kl[id & M_L] = 0
+  rp[id & M_L] = 0 - 1
+  fw[id & M_L] = 0 - 1
+  lc[id & M_L] = 0
+  refresh(l)
+  return id
+}
+
+# a constant of type ty and value v at logical position pos of block l
+fn new_const(l: i64, pos: i64, ty: i64, v: i64) -> i64 {
+  let id = new_inst(l, pos, O_CONST, ty)
+  ir::inst_set(vix(id), ir::IN_IMM, v)
+  return id
+}
+
+# reserve k operands for value id; returns the first operand index
+fn alloc_ops(id: i64, k: i64) -> i64 {
+  let ii = vix(id)
+  let off = ir::gl_get(ir::G_NOPS)
+  if off < 0 || off + k > NOPS {
+    ir::fail(4)
+  }
+  ir::gl_set(ir::G_NOPS, off + k)
+  ir::inst_set(ii, ir::IN_OP_BEGIN, off)
+  ir::inst_set(ii, ir::IN_NOPS, k)
+  return off
+}
+
+fn set_mem(id: i64, ty: i64, tb: i64) -> i64 {
+  let ii = vix(id)
+  ir::inst_set(ii, ir::IN_MEM_TY, ty)
+  ir::inst_set(ii, ir::IN_MEM_SIGNED, 0)
+  ir::inst_set(ii, ir::IN_TBAA, tb)
+  return 0
+}
+
+# a phi of type ty in block l with n operands (one per predecessor, filled by phi_fill)
+fn new_phi(l: i64, ty: i64, n: i64) -> i64 {
+  let id = new_inst(l, 0, O_PHI, ty)
+  alloc_ops(id, n)
+  return id
+}
+
+# operand k of phi id (in block l) := value val, from predecessor k
+fn phi_fill(id: i64, l: i64, k: i64, val: i64) -> i64 {
+  if val < 0 {
+    ir::fail(3)
+  }
+  let oi = ob(vix(id)) + k
+  ir::op_set(oi, ir::OP_PRED, bpr(l, k))
+  set_opnd(oi, val)
+  return 0
+}
+
+# a load of type ty from addr at logical position pos of block l; its tbaa is the slot SV_MLTB
+fn make_load(l: i64, pos: i64, ty: i64, addr: i64) -> i64 {
+  let id = new_inst(l, pos, O_LOAD, ty)
+  set_mem(id, ty, sg(SV_MLTB))
+  let o = alloc_ops(id, 1)
+  set_opnd(o, addr)
+  return id
+}
+
+# ---- the function: index, validation, order, dominators
+
+fn index_fn(nb: i64) -> i64 {
+  var mx = ir::fn_get(sg(SV_FI), ir::FN_NEXT_ID)
+  if mx < 0 {
+    ir::fail(3)
+  }
+  var b = 0
+  while b < nb {
+    var j = 0
+    while j < bni(b) {
+      let ii = iiof(b, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if id < 0 || id > M_ID {
+          ir::fail(3)
+        }
+        if id + 1 > mx {
+          mx = id + 1
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  if mx > M_ID {
+    ir::fail(3)
+  }
+  var r = 0
+  while r < mx {
+    vmap[r & M_ID] = 0
+    kl[r & M_ID] = 0
+    rp[r & M_ID] = 0 - 1
+    fw[r & M_ID] = 0 - 1
+    lc[r & M_ID] = 0
+    r = r + 1
+  }
+  b = 0
+  while b < nb {
+    var j = 0
+    while j < bni(b) {
+      let ii = iiof(b, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if vmap[id & M_ID] != 0 {
+          ir::fail(3)
+        }
+        vmap[id & M_ID] = ii + 1
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  ss(SV_NB, nb)
+  return mx
+}
+
+# the input is supported: every operand is a value or a constant, the blocks are as the pass expects
+fn validate(nb: i64, mx: i64) -> i64 {
+  var b = 0
+  while b < nb {
+    let n = bni(b)
+    if n <= 0 {
+      ir::fail(3)
+    }
+    if ir::blk_get(bbi(b), ir::BK_ID) != b {
+      ir::fail(3)
+    }
+    var j = 0
+    while j < n {
+      let ii = iiof(b, j)
+      let op = ir::inst_get(ii, ir::IN_OP)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      if ir::inst_get(ii, ir::IN_DEAD) != 0 {
+        ir::fail(3)
+      }
+      if j < n - 1 && op >= O_BR {
+        ir::fail(3)
+      }
+      if j == n - 1 && op < O_BR {
+        ir::fail(3)
+      }
+      if op == O_ADD || op == O_MUL || op == O_SHL {
+        if nops != 2 {
+          ir::fail(3)
+        }
+      }
+      if op == O_LOAD && nops != 1 {
+        ir::fail(3)
+      }
+      if op == O_STORE && nops != 2 {
+        ir::fail(3)
+      }
+      if op == O_PHI && nops != bnp(b) {
+        ir::fail(3)
+      }
+      var k = 0
+      while k < nops {
+        let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + k
+        let kind = ir::op_get(oi, ir::OP_KIND)
+        if kind == K_NULL {
+          ir::fail(3)
+        }
+        if kind == K_NUM && ir::op_get(oi, ir::OP_CST) != 1 {
+          ir::fail(3)
+        }
+        if kind == K_REF || kind == K_NUM {
+          let id = ir::op_get(oi, ir::OP_VAL)
+          if id < 0 || id >= mx {
+            ir::fail(3)
+          }
+          if vmap[id & M_ID] == 0 {
+            ir::fail(3)
+          }
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    var s = 0
+    while s < bnsu(b) {
+      let t = bsu(b, s)
+      if t < 0 || t >= nb {
+        ir::fail(3)
+      }
+      s = s + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+# the blocks are in reverse postorder of the DFS from the entry (FTLC's compute_rpo keeps this order), all reachable
+fn check_order(nb: i64) -> i64 {
+  var b = 0
+  while b < nb {
+    dmk[b & M_B] = 0
+    b = b + 1
+  }
+  dfs[0 & M_B] = 0
+  dfk[0 & M_B] = 0
+  dmk[0 & M_B] = 1
+  var sp = 1
+  var post = 0
+  while sp > 0 {
+    let top = sp - 1
+    let x = dfs[top & M_B]
+    let k = dfk[top & M_B]
+    if k < bnsu(x) {
+      dfk[top & M_B] = k + 1
+      let s = bsu(x, k)
+      if dmk[s & M_B] == 0 {
+        dmk[s & M_B] = 1
+        dfs[sp & M_B] = s
+        dfk[sp & M_B] = 0
+        sp = sp + 1
+      }
+    } else {
+      ordA[post & M_B] = x
+      post = post + 1
+      sp = sp - 1
+    }
+  }
+  if post != nb {
+    ir::fail(3)
+  }
+  var i = 0
+  while i < nb {
+    if ordA[(post - 1 - i) & M_B] != i {
+      ir::fail(3)
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# the immediate dominators (Cooper, Harvey, Kennedy) on the labels, which are the reverse postorder
+fn compute_dom(nb: i64) -> i64 {
+  var b = 0
+  while b < nb {
+    bd[b & M_B] = 0 - 1
+    b = b + 1
+  }
+  bd[0 & M_B] = 0
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    b = 1
+    while b < nb {
+      var nd = 0 - 1
+      var k = 0
+      while k < bnp(b) {
+        let p = bpr(b, k)
+        if bd[p & M_B] != 0 - 1 {
+          if nd == 0 - 1 {
+            nd = p
+          } else {
+            nd = isect(p, nd)
+          }
+        }
+        k = k + 1
+      }
+      if nd != bd[b & M_B] {
+        bd[b & M_B] = nd
+        changed = 1
+      }
+      b = b + 1
+    }
+  }
+  return 0
+}
+
+# ---- the loop: lists, the forward path, the promotion
+
+# clears the candidate marks of the loads of the previous header (their list is NLD long)
+fn reset_lc() -> i64 {
+  let n = sg(SV_NLD)
+  var j = 0
+  while j < n {
+    lc[ldA[(2 * j + 1) & M_L] & M_L] = 0
+    j = j + 1
+  }
+  ss(SV_NLD, 0)
+  return 0
+}
+
+# the stop flags and the exiting blocks of the body
+fn body_lists(h: i64) -> i64 {
+  let nbd = sg(SV_NBODY)
+  var ne = 0
+  var k = 0
+  while k < nbd {
+    let x = bodyA[k & M_B]
+    stp[x & M_B] = 0
+    if x != h {
+      var q = 0
+      while q < bnp(x) {
+        if isback(x, bpr(x, q)) == 1 {
+          stp[x & M_B] = 1
+        }
+        q = q + 1
+      }
+    }
+    var exits = 0
+    var s = 0
+    while s < bnsu(x) {
+      if inl(bsu(x, s)) == 0 {
+        exits = 1
+      }
+      s = s + 1
+    }
+    if exits == 1 {
+      exA[ne & M_B] = x
+      ne = ne + 1
+    }
+    k = k + 1
+  }
+  ss(SV_NEXP, ne)
+  return 0
+}
+
+# runs_on_entry(x) (no call in the body): x dominates the exits and the latches, and every stop block of the body
+fn runs_on(x: i64) -> i64 {
+  var k = 0
+  while k < sg(SV_NEXP) {
+    if dom(x, exA[k & M_B]) == 0 {
+      return 0
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < sg(SV_NLAT) {
+    if dom(x, latA[k & M_B]) == 0 {
+      return 0
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < sg(SV_NBODY) {
+    let y = bodyA[k & M_B]
+    if y != x && stp[y & M_B] == 1 && dom(x, y) == 0 {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# is the instruction ii (a Store) a store of the carried address of the forward walk
+fn is_same(ii: i64) -> i64 {
+  carried(va(ii, 0))
+  if sg(SV_FA_B) == sg(SV_AB) && sg(SV_FA_I) == sg(SV_IV) && sg(SV_FA_S) == sg(SV_AS) && sg(SV_FA_O) == sg(SV_AO) {
+    return 1
+  }
+  return 0
+}
+
+# tbaa_disjoint_classes(a, b)
+fn tbdis(a: i64, b: i64) -> i64 {
+  if a != 0 && b != 0 && a != b {
+    return 1
+  }
+  return 0
+}
+
+# walk over the body in order (make 0: the phis are not made; make 1: they are): the value stored last in each block
+fn fwd_walk(h: i64, ty: i64, mk: i64) -> i64 {
+  ss(SV_WALK, sg(SV_WALK) + 1)
+  var ok = 1
+  var x_i = 0
+  while x_i < sg(SV_NBODY) {
+    let x = bodyA[x_i & M_B]
+    var v = 0 - 1
+    if x != h {
+      let np = bnp(x)
+      v = getout(bpr(x, 0))
+      var all = 1
+      if v == 0 - 1 {
+        all = 0
+      }
+      var k = 0
+      while k < np {
+        let o = getout(bpr(x, k))
+        if o == 0 - 1 {
+          all = 0
+        }
+        if o != v {
+          v = 0 - 2
+        }
+        k = k + 1
+      }
+      if all == 0 {
+        v = 0 - 1
+      }
+      if v == 0 - 2 && mk == 1 {
+        let phi = new_phi(x, ty, np)
+        var q = 0
+        while q < np {
+          phi_fill(phi, x, q, getout(bpr(x, q)))
+          q = q + 1
+        }
+        v = phi
+      }
+    }
+    var j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == O_STORE && is_same(ii) == 1 {
+        v = va(ii, 1)
+      }
+      j = j + 1
+    }
+    setout(x, v)
+    var s = 0
+    while s < bnsu(x) {
+      if inl(bsu(x, s)) == 0 && v == 0 - 1 {
+        ok = 0
+      }
+      s = s + 1
+    }
+    x_i = x_i + 1
+  }
+  var l = 0
+  while l < sg(SV_NLAT) {
+    if getout(latA[l & M_B]) == 0 - 1 {
+      ok = 0
+    }
+    l = l + 1
+  }
+  return ok
+}
+
+# carried_phi(h, pre, off, ty): the load of the first trip (in pre), and the header phi that carries the stored value
+fn carried_phi(h: i64, pre: i64, off: i64, ty: i64) -> i64 {
+  var pk = 0 - 1
+  var k = 0
+  while k < bnp(h) {
+    if pk == 0 - 1 && bpr(h, k) == pre {
+      pk = k
+    }
+    k = k + 1
+  }
+  let ivinit = arg(sg(SV_IV), pk)
+  let sc = new_const(pre, pos_term(pre), TY_I64, sg(SV_AS))
+  let scaled = new_inst(pre, pos_term(pre), O_MUL, TY_I64)
+  let o1 = alloc_ops(scaled, 2)
+  set_opnd(o1, ivinit)
+  set_opnd(o1 + 1, sc)
+  let addb = new_inst(pre, pos_term(pre), O_ADD, TY_I64)
+  let o2 = alloc_ops(addb, 2)
+  set_opnd(o2, sg(SV_AB))
+  set_opnd(o2 + 1, scaled)
+  var addr = addb
+  if off != 0 {
+    let cst = new_const(pre, pos_term(pre), TY_I64, off)
+    let a2 = new_inst(pre, pos_term(pre), O_ADD, TY_I64)
+    let o3 = alloc_ops(a2, 2)
+    set_opnd(o3, addb)
+    set_opnd(o3 + 1, cst)
+    addr = a2
+  }
+  ss(SV_MLTB, sg(SV_FTB))
+  let first = make_load(pre, pos_term(pre), ty, addr)
+  let phi = new_phi(h, ty, bnp(h))
+  var q = 0
+  while q < bnp(h) {
+    let p = bpr(h, q)
+    var val = first
+    if inl(p) == 1 {
+      val = getout(p)
+    }
+    phi_fill(phi, h, q, val)
+    q = q + 1
+  }
+  return phi
+}
+
+# forward_carried_store: a store of the carried value of an induction address, read by a load one step back
+fn fwd_store(h: i64, pre: i64) -> i64 {
+  var iv = 0 - 1
+  var ty = 0
+  var ok = 1
+  var ab = 0 - 1
+  var ao = 0
+  var asc = 0
+  var step = 0
+  var x_i = 0
+  while x_i < sg(SV_NBODY) {
+    let x = bodyA[x_i & M_B]
+    var j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ok == 1 && ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == O_STORE {
+        carried(va(ii, 0))
+        let fb = sg(SV_FA_B)
+        let fi = sg(SV_FA_I)
+        if iv == 0 - 1 && fi >= 0 && iop(fi) == O_PHI && iblk(fi) == h && ity(fi) == TY_I64 && outside_def(fb) == 1 && lpw(ir::inst_get(ii, ir::IN_MEM_TY)) != 0 && ity(va(ii, 1)) == ir::inst_get(ii, ir::IN_MEM_TY) {
+          iv = fi
+          ab = fb
+          ao = sg(SV_FA_O)
+          asc = sg(SV_FA_S)
+          ty = ir::inst_get(ii, ir::IN_MEM_TY)
+          step = back_step(h, iv)
+          if step == 0 {
+            ok = 0
+          }
+        }
+      }
+      j = j + 1
+    }
+    x_i = x_i + 1
+  }
+  if ok == 0 || iv == 0 - 1 {
+    return 0
+  }
+  let w = lpw(ty)
+  big(asc, BIG_SC)
+  big(step, BIG_OFF)
+  let dist = asc * step
+  if dist <= 0 - 64 || dist >= 64 {
+    return 0
+  }
+  var adist = dist
+  if dist < 0 {
+    adist = 0 - dist
+  }
+  if adist < w {
+    return 0
+  }
+  ss(SV_IV, iv)
+  ss(SV_AB, ab)
+  ss(SV_AS, asc)
+  ss(SV_AO, ao)
+  ss(SV_FTY, ty)
+  ss(SV_DIST, dist)
+  # the loads one step back, and the checks of the stores
+  var nfl = 0
+  x_i = 0
+  while x_i < sg(SV_NBODY) {
+    let x = bodyA[x_i & M_B]
+    var j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        if ir::inst_get(ii, ir::IN_OP) == O_STORE {
+          if is_same(ii) == 1 {
+            if ir::inst_get(ii, ir::IN_MEM_TY) != ty || ity(va(ii, 1)) != ty {
+              ok = 0
+            }
+          }
+        } else {
+          if ir::inst_get(ii, ir::IN_OP) == O_LOAD && ir::inst_get(ii, ir::IN_TY) == ty && ir::inst_get(ii, ir::IN_MEM_TY) == ty {
+            carried(va(ii, 0))
+            if sg(SV_FA_B) == ab && sg(SV_FA_I) == iv && sg(SV_FA_S) == asc && sg(SV_FA_O) == ao - dist {
+              flA[nfl & M_P] = ir::inst_get(ii, ir::IN_ID)
+              nfl = nfl + 1
+            }
+          }
+        }
+      }
+      j = j + 1
+    }
+    x_i = x_i + 1
+  }
+  ss(SV_NFL, nfl)
+  if ok == 0 || nfl == 0 {
+    return 0
+  }
+  # some load runs first on every trip
+  var anyrun = 0
+  var q = 0
+  while q < nfl {
+    if runs_on(iblk(flA[q & M_P])) == 1 {
+      anyrun = 1
+    }
+    q = q + 1
+  }
+  if anyrun == 0 {
+    return 0
+  }
+  # the other stores do not alias (tbaa) the stores and the loads
+  x_i = 0
+  while x_i < sg(SV_NBODY) {
+    let x = bodyA[x_i & M_B]
+    var j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == O_STORE && is_same(ii) == 0 {
+        var x2 = 0
+        while x2 < sg(SV_NBODY) {
+          let y = bodyA[x2 & M_B]
+          var j2 = 0
+          while j2 < bni(y) {
+            let s = iiof(y, j2)
+            if ir::inst_get(s, ir::IN_DEAD) == 0 && ir::inst_get(s, ir::IN_OP) == O_STORE && is_same(s) == 1 {
+              if tbdis(ir::inst_get(ii, ir::IN_TBAA), ir::inst_get(s, ir::IN_TBAA)) == 0 {
+                ok = 0
+              }
+            }
+            j2 = j2 + 1
+          }
+          x2 = x2 + 1
+        }
+        q = 0
+        while q < nfl {
+          if tbdis(ir::inst_get(ii, ir::IN_TBAA), itb(flA[q & M_P])) == 0 {
+            ok = 0
+          }
+          q = q + 1
+        }
+      }
+      j = j + 1
+    }
+    x_i = x_i + 1
+  }
+  if ok == 0 {
+    return 0
+  }
+  if fwd_walk(h, ty, 0) == 0 {
+    return 0
+  }
+  fwd_walk(h, ty, 1)
+  ss(SV_FTB, itb(flA[0 & M_P]))
+  let phi = carried_phi(h, pre, ao - dist, ty)
+  # the loads are replaced by the phi, and removed
+  q = 0
+  while q < nfl {
+    fw[flA[q & M_P] & M_L] = phi
+    q = q + 1
+  }
+  var b = 0
+  while b < sg(SV_NB) {
+    var j = 0
+    while j < bni(b) {
+      let ii = iiof(b, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        var k = 0
+        let n = ir::inst_get(ii, ir::IN_NOPS)
+        while k < n {
+          let oi = ob(ii) + k
+          let t = oid(oi)
+          if fw[t & M_L] != 0 - 1 {
+            set_opnd(oi, fw[t & M_L])
+          }
+          k = k + 1
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  b = 0
+  while b < sg(SV_NB) {
+    var j = 0
+    while j < bni(b) {
+      let ii = iiof(b, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == O_LOAD && ir::inst_get(ii, ir::IN_TY) >= 0 {
+        if fw[ir::inst_get(ii, ir::IN_ID) & M_L] != 0 - 1 {
+          ir::inst_set(ii, ir::IN_DEAD, 1)
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  q = 0
+  while q < nfl {
+    fw[flA[q & M_P] & M_L] = 0 - 1
+    q = q + 1
+  }
+  return 1
+}
+
+# the promotion of the loads of one loop-invariant address (promote_loop_loads, after the forward path)
+fn main_promote(h: i64, pre: i64) -> i64 {
+  var nc = 0
+  var nld = 0
+  var anys = 0
+  var x_i = 0
+  while x_i < sg(SV_NBODY) {
+    let x = bodyA[x_i & M_B]
+    var j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        if ir::inst_get(ii, ir::IN_OP) == O_STORE {
+          anys = 1
+        }
+        if ir::inst_get(ii, ir::IN_OP) == O_LOAD && ir::inst_get(ii, ir::IN_TY) == ir::inst_get(ii, ir::IN_MEM_TY) && lpw(ir::inst_get(ii, ir::IN_TY)) != 0 {
+          let a = va(ii, 0)
+          base_off(a, 0, 1)
+          let ab = sg(SV_BO_B)
+          let ao = sg(SV_BO_O)
+          if outside_def(ab) == 1 {
+            var c = 0 - 1
+            var k = 0
+            while k < nc {
+              if cnd[(k * 8 + 1) & M_L] == ab && cnd[(k * 8 + 2) & M_L] == ao {
+                c = k
+              }
+              k = k + 1
+            }
+            let ity_l = ir::inst_get(ii, ir::IN_TY)
+            let tb_l = ir::inst_get(ii, ir::IN_TBAA)
+            if c < 0 {
+              c = nc
+              cnd[(c * 8 + 0) & M_L] = a
+              cnd[(c * 8 + 1) & M_L] = ab
+              cnd[(c * 8 + 2) & M_L] = ao
+              cnd[(c * 8 + 3) & M_L] = ity_l
+              cnd[(c * 8 + 4) & M_L] = tb_l
+              cnd[(c * 8 + 5) & M_L] = 1
+              nc = nc + 1
+            }
+            if cnd[(c * 8 + 3) & M_L] != ity_l {
+              cnd[(c * 8 + 5) & M_L] = 0
+            }
+            if cnd[(c * 8 + 4) & M_L] != tb_l {
+              cnd[(c * 8 + 4) & M_L] = 0
+            }
+            if outside_def(a) == 1 {
+              cnd[(c * 8 + 0) & M_L] = a
+            }
+            ldA[(2 * nld) & M_L] = c
+            ldA[(2 * nld + 1) & M_L] = ir::inst_get(ii, ir::IN_ID)
+            lc[ir::inst_get(ii, ir::IN_ID) & M_L] = c + 1
+            nld = nld + 1
+          }
+        }
+      }
+      j = j + 1
+    }
+    x_i = x_i + 1
+  }
+  ss(SV_NLD, nld)
+  if nc == 0 || anys == 0 {
+    return 0
+  }
+  # the stores: a store to the same cell must have the type; a store of another cell must not alias
+  x_i = 0
+  while x_i < sg(SV_NBODY) {
+    let x = bodyA[x_i & M_B]
+    var j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == O_STORE {
+        base_off(va(ii, 0), 0, 1)
+        let sb = sg(SV_BO_B)
+        let so = sg(SV_BO_O)
+        let sw = lpw(ir::inst_get(ii, ir::IN_MEM_TY))
+        var ci = 0
+        while ci < nc {
+          if cnd[(ci * 8 + 5) & M_L] == 1 {
+            let cw = lpw(cnd[(ci * 8 + 3) & M_L])
+            let cb = cnd[(ci * 8 + 1) & M_L]
+            let co = cnd[(ci * 8 + 2) & M_L]
+            var disjoint = 0
+            if sb == cb && so == co {
+              if ir::inst_get(ii, ir::IN_MEM_TY) != cnd[(ci * 8 + 3) & M_L] || ity(va(ii, 1)) != cnd[(ci * 8 + 3) & M_L] {
+                cnd[(ci * 8 + 5) & M_L] = 0
+              }
+              disjoint = 2
+            }
+            if sb == cb && sw != 0 && (so + sw <= co || co + cw <= so) {
+              disjoint = 2
+            }
+            if disjoint == 0 && tbdis(ir::inst_get(ii, ir::IN_TBAA), cnd[(ci * 8 + 4) & M_L]) == 0 {
+              cnd[(ci * 8 + 5) & M_L] = 0
+            }
+          }
+          ci = ci + 1
+        }
+      }
+      j = j + 1
+    }
+    x_i = x_i + 1
+  }
+  # a candidate needs a load that runs first on every trip
+  var c = 0
+  while c < nc {
+    if cnd[(c * 8 + 5) & M_L] == 1 {
+      var anyl = 0
+      var q = 0
+      while q < nld {
+        if ldA[(2 * q) & M_L] == c && runs_on(iblk(ldA[(2 * q + 1) & M_L])) == 1 {
+          anyl = 1
+        }
+        q = q + 1
+      }
+      if anyl == 0 {
+        cnd[(c * 8 + 5) & M_L] = 0
+      }
+    }
+    c = c + 1
+  }
+  var changed = 0
+  var promoted = 0
+  c = 0
+  while c < nc {
+    if cnd[(c * 8 + 5) & M_L] == 1 && promoted < MAXPROMO {
+      promoted = promoted + 1
+      changed = 1
+      let cb = cnd[(c * 8 + 1) & M_L]
+      let co = cnd[(c * 8 + 2) & M_L]
+      let cty = cnd[(c * 8 + 3) & M_L]
+      let ctb = cnd[(c * 8 + 4) & M_L]
+      var addr = cnd[(c * 8 + 0) & M_L]
+      if outside_def(addr) == 0 {
+        if iop(addr) != O_ADD {
+          ir::fail(3)
+        }
+        var k = arg(addr, 1)
+        if iconst(k) == 1 && outside_def(k) == 0 {
+          k = new_const(0, 0, TY_I64, iimm(k))
+        }
+        addr = new_inst(pre, pos_term(pre), O_ADD, TY_I64)
+        let ob2 = alloc_ops(addr, 2)
+        set_opnd(ob2, cb)
+        set_opnd(ob2 + 1, k)
+      }
+      ss(SV_MLTB, ctb)
+      let init = make_load(pre, pos_term(pre), cty, addr)
+      ss(SV_WALK, sg(SV_WALK) + 1)
+      var nph = 0
+      var x_i2 = 0
+      while x_i2 < sg(SV_NBODY) {
+        let bx = bodyA[x_i2 & M_B]
+        var cur = 0 - 1
+        var allset = 1
+        var pq = 0
+        while pq < bnp(bx) {
+          if getout(bpr(bx, pq)) == 0 - 1 {
+            allset = 0
+          }
+          pq = pq + 1
+        }
+        if bx == h || (bnp(bx) > 1 && allset == 1) {
+          cur = new_phi(bx, cty, bnp(bx))
+          phA[(2 * nph) & M_P] = bx
+          phA[(2 * nph + 1) & M_P] = cur
+          nph = nph + 1
+        } else {
+          if bnp(bx) == 1 {
+            cur = getout(bpr(bx, 0))
+          }
+        }
+        var j = 0
+        while j < bni(bx) {
+          let ii = iiof(bx, j)
+          if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+            let id = ir::inst_get(ii, ir::IN_ID)
+            if ir::inst_get(ii, ir::IN_OP) == O_LOAD && lc[id & M_L] == c + 1 {
+              if cur == 0 - 1 {
+                cur = id
+              } else {
+                rp[id & M_L] = cur
+                kl[id & M_L] = 1
+              }
+            } else {
+              if ir::inst_get(ii, ir::IN_OP) == O_STORE {
+                base_off(va(ii, 0), 0, 1)
+                if sg(SV_BO_B) == cb && sg(SV_BO_O) == co {
+                  cur = va(ii, 1)
+                }
+              }
+            }
+          }
+          j = j + 1
+        }
+        setout(bx, cur)
+        x_i2 = x_i2 + 1
+      }
+      var q = 0
+      while q < sg(SV_NLAT) {
+        let l = latA[q & M_B]
+        if getout(l) == 0 - 1 {
+          if bnsu(l) > 1 {
+            ir::fail(3)
+          }
+          ss(SV_MLTB, ctb)
+          setout(l, make_load(l, pos_term(l), cty, addr))
+        }
+        q = q + 1
+      }
+      q = 0
+      while q < nph {
+        let bx = phA[(2 * q) & M_P]
+        let ph = phA[(2 * q + 1) & M_P]
+        var k = 0
+        while k < bnp(bx) {
+          let p = bpr(bx, k)
+          var val = init
+          if inl(p) == 1 {
+            val = getout(p)
+          }
+          phi_fill(ph, bx, k, val)
+          k = k + 1
+        }
+        newph[sg(SV_NNEW) & M_P] = ph
+        ss(SV_NNEW, sg(SV_NNEW) + 1)
+        q = q + 1
+      }
+    }
+    c = c + 1
+  }
+  return changed
+}
+
+# one header: the loop (its body, forward path and promotion)
+fn do_header(h: i64) -> i64 {
+  reset_lc()
+  var nlat = 0
+  var pre = 0 - 1
+  var outside = 0
+  var k = 0
+  while k < bnp(h) {
+    let p = bpr(h, k)
+    if isback(h, p) == 1 {
+      latA[nlat & M_B] = p
+      nlat = nlat + 1
+    } else {
+      pre = p
+      outside = outside + 1
+    }
+    k = k + 1
+  }
+  if nlat == 0 || outside != 1 {
+    return 0
+  }
+  if bterm_op(pre) == O_SWITCH {
+    ir::fail(3)
+  }
+  if bnsu(pre) != 1 {
+    return 0
+  }
+  ss(SV_NLAT, nlat)
+  # the body: the latches and what reaches them, up to the limit
+  let hs = sg(SV_HS) + 1
+  ss(SV_HS, hs)
+  bst[h & M_B] = hs
+  bodyA[0 & M_B] = h
+  var nbd = 1
+  var size = live_n(h)
+  var wk = 0
+  k = 0
+  while k < nlat {
+    workA[wk & M_P] = latA[k & M_B]
+    wk = wk + 1
+    k = k + 1
+  }
+  while wk > 0 && size <= FWD_LIMIT {
+    wk = wk - 1
+    let x = workA[wk & M_P]
+    if bst[x & M_B] != hs {
+      bst[x & M_B] = hs
+      bodyA[nbd & M_B] = x
+      nbd = nbd + 1
+      size = size + live_n(x)
+      var q = 0
+      while q < bnp(x) {
+        workA[wk & M_P] = bpr(x, q)
+        wk = wk + 1
+        q = q + 1
+      }
+    }
+  }
+  if size > FWD_LIMIT {
+    return 0
+  }
+  ss(SV_NBODY, nbd)
+  # the body in reverse postorder (the labels, ascending)
+  var i = 1
+  while i < nbd {
+    let v = bodyA[i & M_B]
+    var j = i
+    while j > 0 && bodyA[(j - 1) & M_B] > v {
+      bodyA[j & M_B] = bodyA[(j - 1) & M_B]
+      j = j - 1
+    }
+    bodyA[j & M_B] = v
+    i = i + 1
+  }
+  # the body must not call or touch memory unknown to the pass
+  i = 0
+  while i < nbd {
+    let x = bodyA[i & M_B]
+    var j = 0
+    while j < bni(x) {
+      let op = ir::inst_get(iiof(x, j), ir::IN_OP)
+      if ir::inst_get(iiof(x, j), ir::IN_DEAD) == 0 && (op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM || op == O_SWITCH) {
+        ir::fail(3)
+      }
+      j = j + 1
+    }
+    i = i + 1
+  }
+  body_lists(h)
+  if fwd_store(h, pre) == 1 {
+    ss(SV_CHG, 1)
+  }
+  if size > LIMIT {
+    return 0
+  }
+  if main_promote(h, pre) == 1 {
+    ss(SV_CHG, 1)
+  }
+  return 0
+}
+
+# ---- the end of the function: phi simplification, removal, operand map
+
+fn resolve(v: i64) -> i64 {
+  var r = v
+  var go = 1
+  while go == 1 {
+    if rp[r & M_L] == 0 - 1 {
+      go = 0
+    } else {
+      r = rp[r & M_L]
+    }
+  }
+  return r
+}
+
+fn finalize(nb: i64) -> i64 {
+  var again = 1
+  while again == 1 {
+    again = 0
+    var q = 0
+    while q < sg(SV_NNEW) {
+      let id = newph[q & M_P]
+      if kl[id & M_L] == 0 {
+        let ii = vix(id)
+        let o0 = ob(ii)
+        let n = ir::inst_get(ii, ir::IN_NOPS)
+        var same = 0 - 1
+        var one = 1
+        var k = 0
+        while k < n {
+          let o = resolve(oid(o0 + k))
+          if o != id && o != same {
+            if same != 0 - 1 {
+              one = 0
+            }
+            same = o
+          }
+          k = k + 1
+        }
+        if one == 1 && same != 0 - 1 {
+          rp[id & M_L] = same
+          kl[id & M_L] = 1
+          again = 1
+        }
+      }
+      q = q + 1
+    }
+  }
+  # the killed loads and phis that have a replacement are removed
+  var b = 0
+  while b < nb {
+    var j = 0
+    while j < bni(b) {
+      let ii = iiof(b, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        let op = ir::inst_get(ii, ir::IN_OP)
+        if (op == O_LOAD || op == O_PHI) && kl[id & M_L] == 1 && rp[id & M_L] != 0 - 1 {
+          ir::inst_set(ii, ir::IN_DEAD, 1)
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  # every live operand takes its resolved value
+  b = 0
+  while b < nb {
+    var j = 0
+    while j < bni(b) {
+      let ii = iiof(b, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        var k = 0
+        let n = ir::inst_get(ii, ir::IN_NOPS)
+        while k < n {
+          let oi = ob(ii) + k
+          let t = oid(oi)
+          let r = resolve(t)
+          if r != t {
+            set_opnd(oi, r)
+          }
+          k = k + 1
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+fn promote_fn(fi: i64) -> i64 {
+  let nbk = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nbk <= 0 {
+    return 0
+  }
+  ss(SV_FI, fi)
+  ss(SV_BB0, ir::fn_get(fi, ir::FN_BLOCK_BEGIN))
+  ss(SV_CHG, 0)
+  ss(SV_NLD, 0)
+  ss(SV_NNEW, 0)
+  let mx = index_fn(nbk)
+  validate(nbk, mx)
+  check_order(nbk)
+  compute_dom(nbk)
+  var h = 0
+  while h < nbk {
+    do_header(h)
+    h = h + 1
+  }
+  if sg(SV_CHG) == 1 {
+    finalize(nbk)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    promote_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

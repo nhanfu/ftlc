@@ -1,0 +1,2208 @@
+# rux/ccfn-sink_increments/sink_increments.rux: FTLC's pass sink_increments (src/ir/branches.cpp), with
+# fold_trunc_phis_and_unit_compares, sink_to_successor and the helpers they call, on the IR that the module
+# irlib.ir (rux/irlib/ir.rux) reads and prints.  The program reads the module, runs the pass on every function,
+# and prints the module in the plain format.
+#
+#   sink_increments < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-sink_increments/sink_increments.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format; 4 an arena is
+# too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena nodes: i64 slot 0 len 8388608
+arena blks: i64 slot 1 len 524288
+arena ops: i64 slot 2 len 2097152
+arena cas: i64 slot 3 len 262144
+arena fns: i64 slot 4 len 65536
+arena seqpool: i64 slot 5 len 1048576
+arena predpool: i64 slot 6 len 131072
+arena parampool: i64 slot 7 len 32768
+arena uses_a: i64 slot 8 len 262144
+arena user_a: i64 slot 9 len 262144
+arena total_a: i64 slot 10 len 262144
+arena moved_a: i64 slot 11 len 262144
+arena live_a: i64 slot 12 len 262144
+arena cand_a: i64 slot 13 len 262144
+arena only_a: i64 slot 14 len 262144
+arena idmap: i64 slot 15 len 262144
+arena stack_a: i64 slot 16 len 262144
+arena digits: i64 slot 17 len 64
+arena work: i64 slot 18 len 64
+arena stack_b: i64 slot 19 len 32768
+arena rpo_a: i64 slot 20 len 32768
+
+const NODEMAX = 262144
+const NODEMASK = 262143
+const BLKMAX = 32768
+const BLKMASK = 32767
+const OPMAX = 524288
+const OPMASK = 524287
+const CASMAX = 65536
+const CASMASK = 65535
+const FNMAX = 4096
+const FNMASK = 4095
+const SEQPMAX = 1048576
+const SEQPMASK = 1048575
+const PREDMAX = 131072
+const PREDMASK = 131071
+const PARAMMAX = 32768
+const PARAMMASK = 32767
+const NIDMAX = 262144
+const NIDMASK = 262143
+
+# work words
+const W_SEQTOP = 0
+const W_OPTOP = 1
+const W_NODE_N = 2
+const W_BLK_N = 3
+const W_FN_N = 4
+const W_CASE_N = 5
+const W_PRED_N = 6
+const W_PARAM_N = 7
+const W_FI = 8
+const W_FB = 9
+const W_NB = 10
+const W_NODE_START = 11
+const W_FOLD_BUILT = 12
+const W_FOLD_LIM = 13
+const W_INC_BUILT = 14
+const W_INC_LIM = 15
+const W_TOTAL_BUILT = 16
+const W_TOTAL_LIM = 17
+const W_NFOUND = 18
+const W_CAND_LIM = 19
+const W_MANY = 20
+
+# type numbers
+const TY_I32 = 3
+const TY_I64 = 4
+
+# operand kinds
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+
+# FTLC Op numbers
+const O_CONST = 0
+const O_FCONST = 1
+const O_ARG = 2
+const O_ALLOCA = 3
+const O_GLOBALADDR = 4
+const O_STRADDR = 5
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_SDIV = 12
+const O_UDIV = 13
+const O_UREM = 15
+const O_AND = 16
+const O_OR = 17
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_MULHU = 23
+const O_POPCNT = 28
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_UGT = 39
+const O_FEQ = 53
+const O_FGE = 58
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VOP = 82
+const O_VTOINT = 83
+const O_VMEM = 84
+const O_VCONST = 85
+const O_OVF = 87
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn wget(k: i64) -> i64 {
+  return work[k & 63]
+}
+
+fn wset(k: i64, v: i64) -> i64 {
+  work[k & 63] = v
+  return 0
+}
+
+# ---- unsigned helpers on i64 bit patterns
+
+fn ult64(a: i64, b: i64) -> i64 {
+  let sa = (a >> 63) & 1
+  let sb = (b >> 63) & 1
+  if sa != sb {
+    if sa == 0 { return 1 }
+    return 0
+  }
+  if a < b { return 1 }
+  return 0
+}
+
+fn ule64(a: i64, b: i64) -> i64 {
+  if ult64(b, a) == 1 { return 0 }
+  return 1
+}
+
+fn ugt64(a: i64, b: i64) -> i64 {
+  if ult64(b, a) == 1 { return 1 }
+  return 0
+}
+
+fn uge64(a: i64, b: i64) -> i64 {
+  if ult64(a, b) == 1 { return 0 }
+  return 1
+}
+
+fn umin64(a: i64, b: i64) -> i64 {
+  if ult64(a, b) == 1 { return a }
+  return b
+}
+
+fn umax64(a: i64, b: i64) -> i64 {
+  if ult64(a, b) == 1 { return b }
+  return a
+}
+
+fn lshr64(x: i64, s: i64) -> i64 {
+  if s <= 0 { return x }
+  if s >= 64 { return 0 }
+  let m = wrapping_sub((1 << (wrapping_sub(64, s))), 1)
+  return (x >> s) & m
+}
+
+fn shl64(x: i64, s: i64) -> i64 {
+  if s <= 0 { return x }
+  if s >= 64 { return 0 }
+  return x << s
+}
+
+fn smear64(m: i64) -> i64 {
+  var x = m
+  x = x | lshr64(x, 1)
+  x = x | lshr64(x, 2)
+  x = x | lshr64(x, 4)
+  x = x | lshr64(x, 8)
+  x = x | lshr64(x, 16)
+  x = x | lshr64(x, 32)
+  return x
+}
+
+fn bitlen64(m: i64) -> i64 {
+  var bit = 63
+  while bit > 0 && ((m >> bit) & 1) == 0 {
+    bit = wrapping_sub(bit, 1)
+  }
+  if m == 0 { return 0 }
+  return wrapping_add(bit, 1)
+}
+
+fn udiv64(a: i64, b: i64) -> i64 {
+  var q = 0
+  var r = 0
+  var bit = 63
+  while bit >= 0 {
+    r = shl64(r, 1)
+    if ((a >> bit) & 1) != 0 { r = r | 1 }
+    if uge64(r, b) == 1 {
+      r = wrapping_sub(r, b)
+      q = q | shl64(1, bit)
+    }
+    bit = wrapping_sub(bit, 1)
+  }
+  return q
+}
+
+fn umulhi64(a: i64, b: i64) -> i64 {
+  # product of two 64-bit unsigned values, high 64 bits, using 16-bit limbs
+  var limbs = 0
+  # store 8 16-bit result limbs in stack_a[0..7] temporarily
+  var i = 0
+  while i < 8 {
+    stack_a[i & 262143] = 0
+    i = wrapping_add(i, 1)
+  }
+  # a0..a3, b0..b3
+  var ai = 0
+  while ai < 4 {
+    let av = lshr64(a, wrapping_mul(ai, 16)) & 65535
+    var bi = 0
+    while bi < 4 {
+      let bv = lshr64(b, wrapping_mul(bi, 16)) & 65535
+      let p = wrapping_mul(av, bv)
+      var pos = wrapping_add(ai, bi)
+      var carry = 0
+      var v = wrapping_add(stack_a[pos & 262143], (p & 65535))
+      stack_a[pos & 262143] = v & 65535
+      carry = v >> 16
+      var c2 = wrapping_add(carry, (p >> 16))
+      while c2 > 0 && wrapping_add(pos, 1) < 8 {
+        pos = wrapping_add(pos, 1)
+        let nv = wrapping_add(stack_a[pos & 262143], (c2 & 65535))
+        stack_a[pos & 262143] = nv & 65535
+        c2 = wrapping_add((c2 >> 16), (nv >> 16))
+      }
+      bi = wrapping_add(bi, 1)
+    }
+    ai = wrapping_add(ai, 1)
+  }
+  # high = limbs 4..7
+  var h = 0
+  var k = 7
+  while k >= 4 {
+    h = shl64(h, 16)
+    h = h | (stack_a[k & 262143] & 65535)
+    k = wrapping_sub(k, 1)
+  }
+  return h
+}
+
+# ---- text append (decimal i64)
+
+fn append_dec(v: i64) -> i64 {
+  let start = ir::text_begin()
+  if v == 0 {
+    ir::text_put(48)
+    return start
+  }
+  var neg = 0
+  var x = v
+  if x < 0 { neg = 1 }
+  var nd = 0
+  if x == wrapping_sub(wrapping_sub(0, 9223372036854775807), 1) {
+    # INT64_MIN: digits of 9223372036854775808 reversed
+    digits[0] = 56
+    digits[1] = 48
+    digits[2] = 56
+    digits[3] = 53
+    digits[4] = 55
+    digits[5] = 55
+    digits[6] = 52
+    digits[7] = 53
+    digits[8] = 56
+    digits[9] = 54
+    digits[10] = 51
+    digits[11] = 48
+    digits[12] = 50
+    digits[13] = 55
+    digits[14] = 51
+    digits[15] = 51
+    digits[16] = 50
+    digits[17] = 50
+    digits[18] = 57
+    ir::text_put(45)
+    var q = 18
+    while q >= 0 {
+      ir::text_put(digits[q & 63])
+      q = wrapping_sub(q, 1)
+    }
+    return start
+  }
+  var t = x
+  while t != 0 {
+    let d = t % 10
+    var ad = d
+    if ad < 0 { ad = wrapping_sub(0, ad) }
+    digits[nd & 63] = wrapping_add(48, ad)
+    nd = wrapping_add(nd, 1)
+    t = t / 10
+  }
+  if neg == 1 { ir::text_put(45) }
+  var k = wrapping_sub(nd, 1)
+  while k >= 0 {
+    ir::text_put(digits[k & 63])
+    k = wrapping_sub(k, 1)
+  }
+  return start
+}
+
+fn parse_num_tok(off: i64, len: i64) -> i64 {
+  var i = 0
+  var neg = 0
+  if len <= 0 { return 0 }
+  if ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  if wrapping_add(i, 1) < len && ir::inb(wrapping_add(off, i)) == 48 && (ir::inb(wrapping_add(wrapping_add(off, i), 1)) == 120 || ir::inb(wrapping_add(wrapping_add(off, i), 1)) == 88) {
+    i = wrapping_add(i, 2)
+    var v = 0
+    while i < len {
+      let c = ir::inb(wrapping_add(off, i))
+      var d = 0
+      if 48 <= c && c <= 57 { d = wrapping_sub(c, 48) }
+      else if 97 <= c && c <= 102 { d = wrapping_sub(c, 87) }
+      else if 65 <= c && c <= 70 { d = wrapping_sub(c, 55) }
+      v = wrapping_add(wrapping_mul(v, 16), d)
+      i = wrapping_add(i, 1)
+    }
+    if neg == 1 { return wrapping_sub(0, v) }
+    return v
+  }
+  var v = 0
+  while i < len {
+    let c = ir::inb(wrapping_add(off, i))
+    if 48 <= c && c <= 57 {
+      v = wrapping_add(wrapping_mul(v, 10), (wrapping_sub(c, 48)))
+    }
+    i = wrapping_add(i, 1)
+  }
+  if neg == 1 { return wrapping_sub(0, v) }
+  return v
+}
+
+# ---- block sequences
+
+fn blk_seq_len(bi: i64) -> i64 {
+  return blks[(wrapping_add(wrapping_mul((bi & BLKMASK), 16), 4)) & 524287]
+}
+
+fn blk_seq_get(bi: i64, pos: i64) -> i64 {
+  let idx = wrapping_add(blks[(wrapping_add(wrapping_mul((bi & BLKMASK), 16), 3)) & 524287], pos)
+  return seqpool[idx & SEQPMASK]
+}
+
+fn blk_seq_set(bi: i64, pos: i64, v: i64) -> i64 {
+  seqpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bi & BLKMASK), 16), 3)) & 524287], pos)) & SEQPMASK] = v
+  return 0
+}
+
+fn seq_alloc(n: i64) -> i64 {
+  let top = wget(W_SEQTOP)
+  if n < 0 || top < 0 || wrapping_add(top, n) > SEQPMAX { fail(4) }
+  wset(W_SEQTOP, wrapping_add(top, n))
+  return top
+}
+
+fn seq_reserve(bi: i64, need: i64) -> i64 {
+  let bk = bi & BLKMASK
+  if need <= blks[(wrapping_add(wrapping_mul((bk), 16), 5)) & 524287] { return 0 }
+  var newcap = wrapping_mul(blks[(wrapping_add(wrapping_mul((bk), 16), 5)) & 524287], 2)
+  if newcap < need { newcap = need }
+  if newcap < 4 { newcap = 4 }
+  let nb = seq_alloc(newcap)
+  var j = 0
+  while j < blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287] {
+    seqpool[(wrapping_add(nb, j)) & SEQPMASK] = seqpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287], j)) & SEQPMASK]
+    j = wrapping_add(j, 1)
+  }
+  blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287] = nb
+  blks[(wrapping_add(wrapping_mul((bk), 16), 5)) & 524287] = newcap
+  return 0
+}
+
+fn seq_insert(bi: i64, pos: i64, n: i64) -> i64 {
+  let bk = bi & BLKMASK
+  let len = blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287]
+  if pos < 0 || pos > len { fail(4) }
+  seq_reserve(bi, wrapping_add(len, 1))
+  var j = len
+  while j > pos {
+    seqpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287], j)) & SEQPMASK] = seqpool[(wrapping_sub(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287], j), 1)) & SEQPMASK]
+    j = wrapping_sub(j, 1)
+  }
+  seqpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287], pos)) & SEQPMASK] = n
+  blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287] = wrapping_add(len, 1)
+  nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 21)) & 8388607] = bi
+  return 0
+}
+
+fn seq_erase(bi: i64, pos: i64) -> i64 {
+  let bk = bi & BLKMASK
+  let len = blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287]
+  var j = pos
+  while wrapping_add(j, 1) < len {
+    seqpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287], j)) & SEQPMASK] = seqpool[(wrapping_add(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 3)) & 524287], j), 1)) & SEQPMASK]
+    j = wrapping_add(j, 1)
+  }
+  blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287] = wrapping_sub(len, 1)
+  return 0
+}
+
+fn seq_find(bi: i64, n: i64) -> i64 {
+  let len = blk_seq_len(bi)
+  var j = 0
+  while j < len {
+    if blk_seq_get(bi, j) == n { return j }
+    j = wrapping_add(j, 1)
+  }
+  return wrapping_sub(0, 1)
+}
+
+fn leading_phi(bi: i64) -> i64 {
+  var n = 0
+  let len = blk_seq_len(bi)
+  while n < len {
+    let x = blk_seq_get(bi, n)
+    if nodes[(wrapping_add(wrapping_mul((x & NODEMASK), 32), 2)) & 8388607] != O_PHI { return n }
+    n = wrapping_add(n, 1)
+  }
+  return n
+}
+
+fn terminator(bi: i64) -> i64 {
+  let len = blk_seq_len(bi)
+  if len <= 0 { return wrapping_sub(0, 1) }
+  return blk_seq_get(bi, wrapping_sub(len, 1))
+}
+
+fn seq_has(bi: i64, n: i64) -> i64 {
+  let len = blk_seq_len(bi)
+  var j = 0
+  while j < len {
+    if blk_seq_get(bi, j) == n { return 1 }
+    j = wrapping_add(j, 1)
+  }
+  return 0
+}
+
+# ---- operands of a node
+
+fn node_op_at(n: i64, k: i64) -> i64 {
+  let nk = n & NODEMASK
+  if k < 0 || k >= nodes[(wrapping_add(wrapping_mul((nk), 32), 20)) & 8388607] { return wrapping_sub(0, 1) }
+  return ops[(wrapping_add(wrapping_mul(((wrapping_add(nodes[(wrapping_add(wrapping_mul((nk), 32), 19)) & 8388607], k)) & OPMASK), 4), 1)) & 2097151]
+}
+
+fn node_op_pred(n: i64, k: i64) -> i64 {
+  let nk = n & NODEMASK
+  if k < 0 || k >= nodes[(wrapping_add(wrapping_mul((nk), 32), 20)) & 8388607] { return 0 }
+  return ops[(wrapping_add(wrapping_mul(((wrapping_add(nodes[(wrapping_add(wrapping_mul((nk), 32), 19)) & 8388607], k)) & OPMASK), 4), 2)) & 2097151]
+}
+
+fn node_op_kind(n: i64, k: i64) -> i64 {
+  let nk = n & NODEMASK
+  if k < 0 || k >= nodes[(wrapping_add(wrapping_mul((nk), 32), 20)) & 8388607] { return 0 }
+  return ops[(wrapping_add(wrapping_mul(((wrapping_add(nodes[(wrapping_add(wrapping_mul((nk), 32), 19)) & 8388607], k)) & OPMASK), 4), 0)) & 2097151]
+}
+
+fn ops_contains(n: i64, target: i64) -> i64 {
+  let nk = n & NODEMASK
+  let ob = nodes[(wrapping_add(wrapping_mul((nk), 32), 19)) & 8388607]
+  let nl = nodes[(wrapping_add(wrapping_mul((nk), 32), 20)) & 8388607]
+  var k = 0
+  while k < nl {
+    if ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, k)) & OPMASK), 4), 1)) & 2097151] == target { return 1 }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+fn set_op_count(n: i64, cnt: i64) -> i64 {
+  let top = wget(W_OPTOP)
+  if cnt < 0 || top < 0 || wrapping_add(top, cnt) > OPMAX { fail(4) }
+  wset(W_OPTOP, wrapping_add(top, cnt))
+  nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 19)) & 8388607] = top
+  nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 20)) & 8388607] = cnt
+  return top
+}
+
+fn alloc_ops(n: i64, cnt: i64) -> i64 {
+  let top = set_op_count(n, cnt)
+  var k = 0
+  while k < cnt {
+    ops[(wrapping_add(wrapping_mul(((wrapping_add(top, k)) & OPMASK), 4), 0)) & 2097151] = 0
+    ops[(wrapping_add(wrapping_mul(((wrapping_add(top, k)) & OPMASK), 4), 1)) & 2097151] = wrapping_sub(0, 1)
+    ops[(wrapping_add(wrapping_mul(((wrapping_add(top, k)) & OPMASK), 4), 2)) & 2097151] = 0
+    k = wrapping_add(k, 1)
+  }
+  return top
+}
+
+fn node_alloc() -> i64 {
+  let n = wget(W_NODE_N)
+  if n < 0 || n >= NODEMAX { fail(4) }
+  wset(W_NODE_N, wrapping_add(n, 1))
+  let k = n & NODEMASK
+  nodes[(wrapping_add(wrapping_mul((k), 32), 0)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 1)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 2)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 3)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 4)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 5)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 6)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 7)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 8)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 9)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 10)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 11)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 12)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 13)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 14)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 15)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 16)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 17)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 18)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 19)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 20)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 21)) & 8388607] = wrapping_sub(0, 1)
+  uses_a[k] = 0
+  user_a[k] = wrapping_sub(0, 1)
+  total_a[k] = 0
+  moved_a[k] = 0
+  live_a[k] = 0
+  cand_a[k] = 0
+  only_a[k] = wrapping_sub(0, 1)
+  return n
+}
+
+fn new_inst(fi: i64, op: i64, ty: i64) -> i64 {
+  let n = node_alloc()
+  let id = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 7)) & 65535]
+  fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 7)) & 65535] = wrapping_add(id, 1)
+  let k = n & NODEMASK
+  nodes[(wrapping_add(wrapping_mul((k), 32), 0)) & 8388607] = id
+  nodes[(wrapping_add(wrapping_mul((k), 32), 1)) & 8388607] = ty
+  nodes[(wrapping_add(wrapping_mul((k), 32), 2)) & 8388607] = op
+  nodes[(wrapping_add(wrapping_mul((k), 32), 3)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 13)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 14)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 10)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 11)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 12)) & 8388607] = wrapping_sub(0, 1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 17)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 19)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 20)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 21)) & 8388607] = wrapping_sub(0, 1)
+  return n
+}
+
+# capture the decimal text of a new constant
+fn new_const(fi: i64, ty: i64, v: i64) -> i64 {
+  let n = new_inst(fi, O_CONST, ty)
+  let off = append_dec(v)
+  let k = n & NODEMASK
+  nodes[(wrapping_add(wrapping_mul((k), 32), 6)) & 8388607] = v
+  nodes[(wrapping_add(wrapping_mul((k), 32), 15)) & 8388607] = off
+  nodes[(wrapping_add(wrapping_mul((k), 32), 16)) & 8388607] = ir::text_len(off)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 3)) & 8388607] = wrapping_sub(0, 1)
+  return n
+}
+
+# ---- loading the parsed module into the pass's own mutable model
+
+fn make_synth_const(off: i64, len: i64) -> i64 {
+  let n = node_alloc()
+  let k = n & NODEMASK
+  nodes[(wrapping_add(wrapping_mul((k), 32), 2)) & 8388607] = O_CONST
+  nodes[(wrapping_add(wrapping_mul((k), 32), 1)) & 8388607] = TY_I64
+  nodes[(wrapping_add(wrapping_mul((k), 32), 0)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 6)) & 8388607] = parse_num_tok(off, len)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 15)) & 8388607] = off
+  nodes[(wrapping_add(wrapping_mul((k), 32), 16)) & 8388607] = len
+  nodes[(wrapping_add(wrapping_mul((k), 32), 21)) & 8388607] = wrapping_sub(0, 1)
+  return n
+}
+
+fn load_node(ii: i64, sbi: i64) -> i64 {
+  let n = node_alloc()
+  let k = n & NODEMASK
+  nodes[(wrapping_add(wrapping_mul((k), 32), 0)) & 8388607] = ir::inst_get(ii, ir::IN_ID)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 1)) & 8388607] = ir::inst_get(ii, ir::IN_TY)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 2)) & 8388607] = ir::inst_get(ii, ir::IN_OP)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 3)) & 8388607] = ir::inst_get(ii, ir::IN_MEM_TY)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 4)) & 8388607] = ir::inst_get(ii, ir::IN_MEM_SIGNED)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 5)) & 8388607] = ir::inst_get(ii, ir::IN_TBAA)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 6)) & 8388607] = ir::inst_get(ii, ir::IN_IMM)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 7)) & 8388607] = ir::inst_get(ii, ir::IN_HEXIMM)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 8)) & 8388607] = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 9)) & 8388607] = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 10)) & 8388607] = ir::inst_get(ii, ir::IN_TARGET0)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 11)) & 8388607] = ir::inst_get(ii, ir::IN_TARGET1)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 12)) & 8388607] = ir::inst_get(ii, ir::IN_SW_DEFAULT)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 13)) & 8388607] = ir::inst_get(ii, ir::IN_CALLEE_ATTRS)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 14)) & 8388607] = ir::inst_get(ii, ir::IN_CALLEE_RET)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 15)) & 8388607] = ir::inst_get(ii, ir::IN_CVAL_OFF)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 16)) & 8388607] = ir::inst_get(ii, ir::IN_CVAL_LEN)
+  nodes[(wrapping_add(wrapping_mul((k), 32), 21)) & 8388607] = sbi
+  nodes[(wrapping_add(wrapping_mul((k), 32), 17)) & 8388607] = 0
+  nodes[(wrapping_add(wrapping_mul((k), 32), 18)) & 8388607] = 0
+  if nodes[(wrapping_add(wrapping_mul((k), 32), 2)) & 8388607] == O_SWITCH {
+    let nc = ir::inst_get(ii, ir::IN_NCASE)
+    let cb = ir::inst_get(ii, ir::IN_SW_BEGIN)
+    let dst = wget(W_CASE_N)
+    if dst < 0 || wrapping_add(dst, nc) > CASMAX { fail(4) }
+    wset(W_CASE_N, wrapping_add(dst, nc))
+    nodes[(wrapping_add(wrapping_mul((k), 32), 17)) & 8388607] = dst
+    nodes[(wrapping_add(wrapping_mul((k), 32), 18)) & 8388607] = nc
+    var j = 0
+    while j < nc {
+      let ci = wrapping_add(cb, j)
+      cas[(wrapping_add(wrapping_mul(((wrapping_add(dst, j)) & CASMASK), 4), 0)) & 262143] = ir::case_get(ci, ir::CS_LO)
+      cas[(wrapping_add(wrapping_mul(((wrapping_add(dst, j)) & CASMASK), 4), 1)) & 262143] = ir::case_get(ci, ir::CS_HI)
+      cas[(wrapping_add(wrapping_mul(((wrapping_add(dst, j)) & CASMASK), 4), 2)) & 262143] = ir::case_get(ci, ir::CS_SUCC)
+      j = wrapping_add(j, 1)
+    }
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  let top = wget(W_OPTOP)
+  if nops < 0 || top < 0 || wrapping_add(top, nops) > OPMAX { fail(4) }
+  wset(W_OPTOP, wrapping_add(top, nops))
+  nodes[(wrapping_add(wrapping_mul((k), 32), 19)) & 8388607] = top
+  nodes[(wrapping_add(wrapping_mul((k), 32), 20)) & 8388607] = nops
+  var m = 0
+  while m < nops {
+    let oi = wrapping_add(ob, m)
+    let okind = ir::op_get(oi, ir::OP_KIND)
+    let pred = ir::op_get(oi, ir::OP_PRED)
+    let ridx = (wrapping_add(top, m)) & OPMASK
+    ops[(wrapping_add(wrapping_mul((ridx), 4), 2)) & 2097151] = pred
+    if okind == K_REF {
+      ops[(wrapping_add(wrapping_mul((ridx), 4), 0)) & 2097151] = 0
+      ops[(wrapping_add(wrapping_mul((ridx), 4), 1)) & 2097151] = ir::op_get(oi, ir::OP_VAL)
+    } else if okind == K_NULL {
+      ops[(wrapping_add(wrapping_mul((ridx), 4), 0)) & 2097151] = 2
+      ops[(wrapping_add(wrapping_mul((ridx), 4), 1)) & 2097151] = wrapping_sub(0, 1)
+    } else {
+      if ir::op_get(oi, ir::OP_CST) == 1 {
+        ops[(wrapping_add(wrapping_mul((ridx), 4), 0)) & 2097151] = 10
+        ops[(wrapping_add(wrapping_mul((ridx), 4), 1)) & 2097151] = ir::op_get(oi, ir::OP_VAL)
+      } else {
+        let off = ir::op_get(oi, ir::OP_OFF)
+        let len = ir::op_get(oi, ir::OP_LEN)
+        let sn = make_synth_const(off, len)
+        ops[(wrapping_add(wrapping_mul((ridx), 4), 0)) & 2097151] = 1
+        ops[(wrapping_add(wrapping_mul((ridx), 4), 1)) & 2097151] = sn
+      }
+    }
+    m = wrapping_add(m, 1)
+  }
+  if nodes[(wrapping_add(wrapping_mul((k), 32), 1)) & 8388607] >= 0 {
+    let id = nodes[(wrapping_add(wrapping_mul((k), 32), 0)) & 8388607]
+    if id < 0 || id >= NIDMAX { fail(4) }
+    idmap[id & NIDMASK] = n
+  }
+  return n
+}
+fn resolve_ands_node(n: i64) -> i64 {
+  let ob = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 19)) & 8388607]
+  let nl = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 20)) & 8388607]
+  var m = 0
+  while m < nl {
+    let oi = (wrapping_add(ob, m)) & OPMASK
+    let kd = ops[(wrapping_add(wrapping_mul((oi), 4), 0)) & 2097151]
+    if kd == 0 || kd == 10 {
+      let raw = ops[(wrapping_add(wrapping_mul((oi), 4), 1)) & 2097151]
+      if raw < 0 || raw >= NIDMAX { fail(3) }
+      let target = idmap[raw & NIDMASK]
+      if target < 0 || target >= wget(W_NODE_N) { fail(3) }
+      if kd == 10 { ops[(wrapping_add(wrapping_mul((oi), 4), 0)) & 2097151] = 1 } else { ops[(wrapping_add(wrapping_mul((oi), 4), 0)) & 2097151] = 0 }
+      ops[(wrapping_add(wrapping_mul((oi), 4), 1)) & 2097151] = target
+    }
+    m = wrapping_add(m, 1)
+  }
+  return 0
+}
+
+fn load_function(fi: i64) -> i64 {
+  let nfn = wget(W_FN_N)
+  if nfn < 0 || nfn >= FNMAX { fail(4) }
+  let fk = fi & FNMASK
+  fns[(wrapping_add(wrapping_mul((fk), 16), 0)) & 65535] = ir::fn_get(fi, ir::FN_NAME_OFF)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 1)) & 65535] = ir::fn_get(fi, ir::FN_NAME_LEN)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 2)) & 65535] = ir::fn_get(fi, ir::FN_RET_TY)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 4)) & 65535] = ir::fn_get(fi, ir::FN_NPARAMS)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 7)) & 65535] = ir::fn_get(fi, ir::FN_NEXT_ID)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 5)) & 65535] = wget(W_BLK_N)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 6)) & 65535] = ir::fn_get(fi, ir::FN_NBLOCKS)
+  fns[(wrapping_add(wrapping_mul((fk), 16), 8)) & 65535] = wget(W_NODE_N)
+  let pb = ir::fn_get(fi, ir::FN_PARAM_BEGIN)
+  let ptop = wget(W_PARAM_N)
+  let np = fns[(wrapping_add(wrapping_mul((fk), 16), 4)) & 65535]
+  if ptop < 0 || wrapping_add(ptop, np) > PARAMMAX { fail(4) }
+  wset(W_PARAM_N, wrapping_add(ptop, np))
+  fns[(wrapping_add(wrapping_mul((fk), 16), 3)) & 65535] = ptop
+  var i = 0
+  while i < np {
+    parampool[(wrapping_add(ptop, i)) & PARAMMASK] = ir::param_get(wrapping_add(pb, i))
+    i = wrapping_add(i, 1)
+  }
+  wset(W_FI, fi)
+  let bb = fns[(wrapping_add(wrapping_mul((fk), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fk), 16), 6)) & 65535]
+  let fnode0 = fns[(wrapping_add(wrapping_mul((fk), 16), 8)) & 65535]
+  var k = 0
+  var maxid = wrapping_sub(0, 1)
+  while k < nb {
+    let ibi = ir::fn_block(fi, k)
+    let bid = ir::blk_get(ibi, ir::BK_ID)
+    if bid != k { fail(3) }
+    let sbi = wget(W_BLK_N)
+    if sbi < 0 || sbi >= BLKMAX { fail(4) }
+    wset(W_BLK_N, wrapping_add(sbi, 1))
+    let sbk = sbi & BLKMASK
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 0)) & 524287] = bid
+    let npreds = ir::blk_get(ibi, ir::BK_NPREDS)
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 2)) & 524287] = npreds
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 6)) & 524287] = 0
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 7)) & 524287] = wrapping_sub(0, 1)
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 8)) & 524287] = k
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 9)) & 524287] = 0
+    let ptop2 = wget(W_PRED_N)
+    if ptop2 < 0 || wrapping_add(ptop2, npreds) > PREDMAX { fail(4) }
+    wset(W_PRED_N, wrapping_add(ptop2, npreds))
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 1)) & 524287] = ptop2
+    let pbeg = ir::blk_get(ibi, ir::BK_PRED_BEGIN)
+    var j = 0
+    while j < npreds {
+      predpool[(wrapping_add(ptop2, j)) & PREDMASK] = ir::pred_get(wrapping_add(pbeg, j))
+      j = wrapping_add(j, 1)
+    }
+    let ni = ir::blk_get(ibi, ir::BK_NINSTS)
+    let s0 = seq_alloc(ni)
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 3)) & 524287] = s0
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 4)) & 524287] = 0
+    blks[(wrapping_add(wrapping_mul((sbk), 16), 5)) & 524287] = ni
+    let ib = ir::blk_get(ibi, ir::BK_INST_BEGIN)
+    j = 0
+    while j < ni {
+      let ii = wrapping_add(ib, j)
+      let n = load_node(ii, sbi)
+      seqpool[(wrapping_add(s0, j)) & SEQPMASK] = n
+      let idv = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 0)) & 8388607]
+      if idv > maxid { maxid = idv }
+      j = wrapping_add(j, 1)
+    }
+    blks[(wrapping_add(wrapping_mul((sbi & BLKMASK), 16), 4)) & 524287] = ni
+    k = wrapping_add(k, 1)
+  }
+  # fallback next_id when the format did not carry it (plain format)
+  if fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 7)) & 65535] < 0 {
+    fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 7)) & 65535] = wrapping_add(maxid, 1)
+  }
+  # resolve operand targets
+  let nend = wget(W_NODE_N)
+  let nstart = fnode0
+  var b = bb
+  while b < wrapping_add(bb, nb) {
+    let len = blk_seq_len(b)
+    var q = 0
+    while q < len {
+      let n = blk_seq_get(b, q)
+      resolve_ands_node(n)
+      q = wrapping_add(q, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+# ---- emitting the model back through irlib's builder
+
+fn emit_node(nfi: i64, cbi: i64, n: i64) -> i64 {
+  let k = n & NODEMASK
+  let op = nodes[(wrapping_add(wrapping_mul((k), 32), 2)) & 8388607]
+  let ii = ir::inst_new(nfi, cbi, op, nodes[(wrapping_add(wrapping_mul((k), 32), 1)) & 8388607])
+  ir::inst_set(ii, ir::IN_ID, nodes[(wrapping_add(wrapping_mul((k), 32), 0)) & 8388607])
+  ir::inst_set(ii, ir::IN_MEM_TY, nodes[(wrapping_add(wrapping_mul((k), 32), 3)) & 8388607])
+  ir::inst_set(ii, ir::IN_MEM_SIGNED, nodes[(wrapping_add(wrapping_mul((k), 32), 4)) & 8388607])
+  ir::inst_set(ii, ir::IN_TBAA, nodes[(wrapping_add(wrapping_mul((k), 32), 5)) & 8388607])
+  ir::inst_set(ii, ir::IN_IMM, nodes[(wrapping_add(wrapping_mul((k), 32), 6)) & 8388607])
+  ir::inst_set(ii, ir::IN_HEXIMM, nodes[(wrapping_add(wrapping_mul((k), 32), 7)) & 8388607])
+  ir::inst_set(ii, ir::IN_CALLEE_OFF, nodes[(wrapping_add(wrapping_mul((k), 32), 8)) & 8388607])
+  ir::inst_set(ii, ir::IN_CALLEE_LEN, nodes[(wrapping_add(wrapping_mul((k), 32), 9)) & 8388607])
+  ir::inst_set(ii, ir::IN_TARGET0, nodes[(wrapping_add(wrapping_mul((k), 32), 10)) & 8388607])
+  ir::inst_set(ii, ir::IN_TARGET1, nodes[(wrapping_add(wrapping_mul((k), 32), 11)) & 8388607])
+  ir::inst_set(ii, ir::IN_SW_DEFAULT, nodes[(wrapping_add(wrapping_mul((k), 32), 12)) & 8388607])
+  ir::inst_set(ii, ir::IN_DEAD, 0)
+  if op == O_SWITCH {
+    let nc = nodes[(wrapping_add(wrapping_mul((k), 32), 18)) & 8388607]
+    let cb0 = nodes[(wrapping_add(wrapping_mul((k), 32), 17)) & 8388607]
+    let mb = ir::gl_get(ir::G_NCASE)
+    var j = 0
+    while j < nc {
+      ir::add_case(cas[(wrapping_add(wrapping_mul(((wrapping_add(cb0, j)) & CASMASK), 4), 0)) & 262143], cas[(wrapping_add(wrapping_mul(((wrapping_add(cb0, j)) & CASMASK), 4), 1)) & 262143], cas[(wrapping_add(wrapping_mul(((wrapping_add(cb0, j)) & CASMASK), 4), 2)) & 262143])
+      j = wrapping_add(j, 1)
+    }
+    ir::inst_set(ii, ir::IN_SW_BEGIN, mb)
+    ir::inst_set(ii, ir::IN_NCASE, nc)
+  } else {
+    ir::inst_set(ii, ir::IN_SW_BEGIN, 0)
+    ir::inst_set(ii, ir::IN_NCASE, 0)
+  }
+  let ob = nodes[(wrapping_add(wrapping_mul((k), 32), 19)) & 8388607]
+  let nl = nodes[(wrapping_add(wrapping_mul((k), 32), 20)) & 8388607]
+  var m = 0
+  while m < nl {
+    let oi = (wrapping_add(ob, m)) & OPMASK
+    let at = ir::gl_get(ir::G_NOPS)
+    if ops[(wrapping_add(wrapping_mul((oi), 4), 0)) & 2097151] == 2 {
+      ir::op_add_ref(ii, 0)
+      ir::op_set(at, ir::OP_KIND, 2)
+      ir::op_set(at, ir::OP_VAL, 0)
+    } else {
+      let t = ops[(wrapping_add(wrapping_mul((oi), 4), 1)) & 2097151]
+      var is_const = 0
+      if t >= 0 && t < NODEMAX {
+        let top = nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 2)) & 8388607]
+        if top == O_CONST || top == O_FCONST { is_const = 1 }
+      }
+      if is_const == 1 {
+        let toff = nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 15)) & 8388607]
+        var tlen = nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 16)) & 8388607]
+        if tlen <= 0 {
+          let off = append_dec(nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 6)) & 8388607])
+          nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 15)) & 8388607] = off
+          nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 16)) & 8388607] = ir::text_len(off)
+        }
+        ir::op_add_num(ii, nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 15)) & 8388607], nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 16)) & 8388607])
+      } else {
+        if t < 0 || t >= NODEMAX { fail(3) }
+        ir::op_add_ref(ii, nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 0)) & 8388607])
+      }
+    }
+    if op == O_PHI {
+      ir::op_set(at, ir::OP_PRED, ops[(wrapping_add(wrapping_mul((oi), 4), 2)) & 2097151])
+    }
+    m = wrapping_add(m, 1)
+  }
+  return 0
+}
+
+fn emit_function(fi: i64) -> i64 {
+  let fk = fi & FNMASK
+  let nfi = ir::fn_new(fns[(wrapping_add(wrapping_mul((fk), 16), 0)) & 65535], fns[(wrapping_add(wrapping_mul((fk), 16), 1)) & 65535], fns[(wrapping_add(wrapping_mul((fk), 16), 2)) & 65535])
+  var p = 0
+  while p < fns[(wrapping_add(wrapping_mul((fk), 16), 4)) & 65535] {
+    ir::fn_param(nfi, parampool[(wrapping_add(fns[(wrapping_add(wrapping_mul((fk), 16), 3)) & 65535], p)) & PARAMMASK])
+    p = wrapping_add(p, 1)
+  }
+  var k = 0
+  while k < fns[(wrapping_add(wrapping_mul((fk), 16), 6)) & 65535] {
+    let sbi = wrapping_add(fns[(wrapping_add(wrapping_mul((fk), 16), 5)) & 65535], k)
+    let cbi = ir::blk_new(nfi)
+    let len = blk_seq_len(sbi)
+    var j = 0
+    while j < len {
+      let n = blk_seq_get(sbi, j)
+      let op = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 2)) & 8388607]
+      if op != O_CONST && op != O_FCONST {
+        emit_node(nfi, cbi, n)
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# ---- known_umax and comparisons
+
+fn is_int_cmp(op: i64) -> i64 {
+  if O_EQ <= op && op <= wrapping_add(O_UGT, 1) { return 1 }
+  return 0
+}
+
+fn is_cmp_op(op: i64) -> i64 {
+  if O_EQ <= op && op <= wrapping_add(O_UGT, 1) { return 1 }
+  if O_FEQ <= op && op <= O_FGE { return 1 }
+  return 0
+}
+
+fn mirrored_cmp(op: i64) -> i64 {
+  if op == O_EQ { return O_EQ }
+  if op == O_NE { return O_NE }
+  if op == O_SLT { return O_SGT }
+  if op == O_SLE { return O_SGE }
+  if op == O_SGT { return O_SLT }
+  if op == O_SGE { return O_SLE }
+  if op == 37 { return O_UGT }
+  if op == 38 { return wrapping_add(O_UGT, 1) }
+  if op == O_UGT { return 37 }
+  if op == wrapping_add(O_UGT, 1) { return 38 }
+  return op
+}
+
+fn node_is_const(n: i64) -> i64 {
+  if 0 <= n && n < NODEMAX {
+    if nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 2)) & 8388607] == O_CONST { return 1 }
+  }
+  return 0
+}
+
+fn known_umax(n: i64, depth: i64) -> i64 {
+  if n < 0 || n >= NODEMAX { return wrapping_sub(0, 1) }
+  let nk = n & NODEMASK
+  let ty = nodes[(wrapping_add(wrapping_mul((nk), 32), 1)) & 8388607]
+  var all = 255
+  if ty == TY_I64 { all = wrapping_sub(0, 1) }
+  else if ty == TY_I32 { all = 4294967295 }
+  else if ty == 2 { all = 65535 }
+  if depth > 6 { return all }
+  let op = nodes[(wrapping_add(wrapping_mul((nk), 32), 2)) & 8388607]
+  if is_cmp_op(op) == 1 { return 1 }
+  if op == O_CONST { return nodes[(wrapping_add(wrapping_mul((nk), 32), 6)) & 8388607] & all }
+  if op == O_ZEXT {
+    let a = node_op_at(n, 0)
+    if a < 0 { return all }
+    return known_umax(a, wrapping_add(depth, 1)) & 4294967295
+  }
+  if op == O_ZEXT8 { return 255 }
+  if op == O_ZEXT16 { return 65535 }
+  if op == O_TRUNC {
+    let a = node_op_at(n, 0)
+    if a < 0 { return all }
+    return umin64(known_umax(a, wrapping_add(depth, 1)), all)
+  }
+  if op == O_AND {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    return umin64(known_umax(a, wrapping_add(depth, 1)), known_umax(b, wrapping_add(depth, 1)))
+  }
+  if op == O_SELECT {
+    let a = node_op_at(n, 1)
+    let b = node_op_at(n, 2)
+    if a < 0 || b < 0 { return all }
+    return umax64(known_umax(a, wrapping_add(depth, 1)), known_umax(b, wrapping_add(depth, 1)))
+  }
+  if op == O_SAR {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    let x = known_umax(a, wrapping_add(depth, 1))
+    if node_is_const(b) == 1 && ule64(x, lshr64(all, 1)) == 1 {
+      var sh = nodes[(wrapping_add(wrapping_mul((b & NODEMASK), 32), 6)) & 8388607]
+      if ty == TY_I32 { sh = sh & 31 } else { sh = sh & 63 }
+      return lshr64(x, sh)
+    }
+    return all
+  }
+  if op == O_LOAD {
+    if nodes[(wrapping_add(wrapping_mul((nk), 32), 4)) & 8388607] != 0 { return all }
+    let mt = nodes[(wrapping_add(wrapping_mul((nk), 32), 3)) & 8388607]
+    if mt == 1 { return 255 }
+    if mt == 2 { return 65535 }
+    return all
+  }
+  if op == O_UDIV {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    if node_is_const(b) == 1 {
+      let d = nodes[(wrapping_add(wrapping_mul((b & NODEMASK), 32), 6)) & 8388607] & all
+      if d != 0 {
+        let num = known_umax(a, wrapping_add(depth, 1))
+        return udiv64(num, d)
+      }
+    }
+    return all
+  }
+  if op == O_UREM {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    if node_is_const(b) == 1 {
+      let d = nodes[(wrapping_add(wrapping_mul((b & NODEMASK), 32), 6)) & 8388607] & all
+      if d != 0 {
+        return umin64(known_umax(a, wrapping_add(depth, 1)), wrapping_sub(d, 1))
+      }
+    }
+    return all
+  }
+  if op == O_SHR {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    if node_is_const(b) == 1 {
+      var sh = nodes[(wrapping_add(wrapping_mul((b & NODEMASK), 32), 6)) & 8388607]
+      if ty == TY_I32 { sh = sh & 31 } else { sh = sh & 63 }
+      return lshr64(known_umax(a, wrapping_add(depth, 1)), sh)
+    }
+    return all
+  }
+  if op == O_SHL {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    let m = known_umax(a, wrapping_add(depth, 1))
+    if node_is_const(b) == 1 {
+      var c = nodes[(wrapping_add(wrapping_mul((b & NODEMASK), 32), 6)) & 8388607]
+      if ty == TY_I32 { c = c & 31 } else { c = c & 63 }
+      if ule64(m, lshr64(all, c)) == 1 {
+        return shl64(m, c)
+      }
+    }
+    return all
+  }
+  if op == O_OR {
+    let a = node_op_at(n, 0)
+    let b = node_op_at(n, 1)
+    if a < 0 || b < 0 { return all }
+    let m = umax64(known_umax(a, wrapping_add(depth, 1)), known_umax(b, wrapping_add(depth, 1)))
+    if m == 0 { return 0 }
+    return smear64(m) & all
+  }
+  if op == O_MULHU {
+    if ty == TY_I64 && node_is_const(node_op_at(n, 1)) == 1 {
+      let a = node_op_at(n, 0)
+      if a >= 0 {
+        let b = node_op_at(n, 1)
+        return umulhi64(known_umax(a, wrapping_add(depth, 1)), nodes[(wrapping_add(wrapping_mul((b & NODEMASK), 32), 6)) & 8388607])
+      }
+    }
+    return all
+  }
+  if op == O_POPCNT {
+    let a = node_op_at(n, 0)
+    if a < 0 { return all }
+    let m = known_umax(a, wrapping_add(depth, 1))
+    if m == 0 { return 0 }
+    return bitlen64(m)
+  }
+  return all
+}
+
+# ---- CFG: successors, predecessors, analyses
+
+fn block_succ_n(bi: i64) -> i64 {
+  let t = terminator(bi)
+  if t < 0 { return 0 }
+  let op = nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 2)) & 8388607]
+  if op == O_BR { return 1 }
+  if op == O_CONDBR { return 2 }
+  if op == O_SWITCH {
+    let nk = t & NODEMASK
+    let def = nodes[(wrapping_add(wrapping_mul((nk), 32), 12)) & 8388607]
+    let cb = nodes[(wrapping_add(wrapping_mul((nk), 32), 17)) & 8388607]
+    let nc = nodes[(wrapping_add(wrapping_mul((nk), 32), 18)) & 8388607]
+    var cnt = 1
+    var j = 0
+    while j < nc {
+      let tgt = cas[(wrapping_add(wrapping_mul(((wrapping_add(cb, j)) & CASMASK), 4), 2)) & 262143]
+      if tgt != def {
+        var dup = 0
+        var q = 0
+        while q < j {
+          if cas[(wrapping_add(wrapping_mul(((wrapping_add(cb, q)) & CASMASK), 4), 2)) & 262143] == tgt { dup = 1 }
+          q = wrapping_add(q, 1)
+        }
+        if dup == 0 { cnt = wrapping_add(cnt, 1) }
+      }
+      j = wrapping_add(j, 1)
+    }
+    return cnt
+  }
+  return 0
+}
+
+fn block_succ_at(bi: i64, k: i64) -> i64 {
+  let fb = wget(W_FB)
+  let t = terminator(bi)
+  if t < 0 { return wrapping_sub(0, 1) }
+  let op = nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 2)) & 8388607]
+  if op == O_BR {
+    if k == 0 { return wrapping_add(fb, nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 10)) & 8388607]) }
+    return wrapping_sub(0, 1)
+  }
+  if op == O_CONDBR {
+    if k == 0 { return wrapping_add(fb, nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 10)) & 8388607]) }
+    if k == 1 { return wrapping_add(fb, nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 11)) & 8388607]) }
+    return wrapping_sub(0, 1)
+  }
+  if op == O_SWITCH {
+    let nk = t & NODEMASK
+    let def = nodes[(wrapping_add(wrapping_mul((nk), 32), 12)) & 8388607]
+    if k == 0 { return wrapping_add(fb, def) }
+    let cb = nodes[(wrapping_add(wrapping_mul((nk), 32), 17)) & 8388607]
+    let nc = nodes[(wrapping_add(wrapping_mul((nk), 32), 18)) & 8388607]
+    var idx = 0
+    var j = 0
+    while j < nc {
+      let tgt = cas[(wrapping_add(wrapping_mul(((wrapping_add(cb, j)) & CASMASK), 4), 2)) & 262143]
+      if tgt != def {
+        var dup = 0
+        var q = 0
+        while q < j {
+          if cas[(wrapping_add(wrapping_mul(((wrapping_add(cb, q)) & CASMASK), 4), 2)) & 262143] == tgt { dup = 1 }
+          q = wrapping_add(q, 1)
+        }
+        if dup == 0 {
+          idx = wrapping_add(idx, 1)
+          if idx == k { return wrapping_add(fb, tgt) }
+        }
+      }
+      j = wrapping_add(j, 1)
+    }
+  }
+  return wrapping_sub(0, 1)
+}
+
+fn block_succ_has(bi: i64, target_global: i64) -> i64 {
+  let n = block_succ_n(bi)
+  var k = 0
+  while k < n {
+    if block_succ_at(bi, k) == target_global { return 1 }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+fn block_pred_n(bi: i64) -> i64 {
+  return blks[(wrapping_add(wrapping_mul((bi & BLKMASK), 16), 2)) & 524287]
+}
+
+fn block_pred_at(bi: i64, k: i64) -> i64 {
+  let bk = bi & BLKMASK
+  if k < 0 || k >= blks[(wrapping_add(wrapping_mul((bk), 16), 2)) & 524287] { return wrapping_sub(0, 1) }
+  let fb = wget(W_FB)
+  return wrapping_add(fb, predpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 1)) & 524287], k)) & PREDMASK])
+}
+
+fn entered_from(s: i64, b: i64) -> i64 {
+  if s == b { return 0 }
+  let n = block_pred_n(s)
+  var j = 0
+  while j < n {
+    let p = block_pred_at(s, j)
+    if p != b {
+      if p == s { return 0 }
+      if block_pred_n(p) != 1 { return 0 }
+      if block_pred_at(p, 0) != b { return 0 }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 1
+}
+
+fn ensure_rpo(fbi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fbi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fbi & FNMASK), 16), 6)) & 65535]
+  wset(W_FB, fb)
+  wset(W_NB, nb)
+  if nb <= 0 { return 0 }
+  var k = 0
+  while k < nb {
+    blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, k)) & BLKMASK), 16), 9)) & 524287] = 0
+    k = wrapping_add(k, 1)
+  }
+  var sp = 0
+  stack_b[0] = 0
+  stack_a[0] = 0
+  blks[(wrapping_add(wrapping_mul((fb & BLKMASK), 16), 9)) & 524287] = 1
+  var npost = 0
+  while sp >= 0 {
+    let x = stack_b[sp & BLKMASK]
+    let kk = stack_a[sp & NODEMASK]
+    let cnt = block_succ_n(wrapping_add(fb, x))
+    if kk < cnt {
+      let s = block_succ_at(wrapping_add(fb, x), kk)
+      stack_a[sp & NODEMASK] = wrapping_add(kk, 1)
+      if s < fb || s >= wrapping_add(fb, nb) { fail(3) }
+      let sl = wrapping_sub(s, fb)
+      if blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, sl)) & BLKMASK), 16), 9)) & 524287] == 0 {
+        blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, sl)) & BLKMASK), 16), 9)) & 524287] = 1
+        sp = wrapping_add(sp, 1)
+        stack_b[sp & BLKMASK] = sl
+        stack_a[sp & NODEMASK] = 0
+      }
+    } else {
+      rpo_a[npost & BLKMASK] = x
+      npost = wrapping_add(npost, 1)
+      sp = wrapping_sub(sp, 1)
+    }
+  }
+  if npost != nb { fail(3) }
+  var t = 0
+  while t < nb {
+    if rpo_a[(wrapping_sub(wrapping_sub(nb, 1), t)) & BLKMASK] != t { fail(3) }
+    t = wrapping_add(t, 1)
+  }
+  return 0
+}
+
+fn dom_intersect(fb: i64, a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  var steps = 0
+  while x != y && steps <= BLKMAX {
+    if x > y {
+      let d = blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 7)) & 524287]
+      if d == x || d < 0 { return x }
+      x = d
+    } else {
+      let d = blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, y)) & BLKMASK), 16), 7)) & 524287]
+      if d == y || d < 0 { return y }
+      y = d
+    }
+    steps = wrapping_add(steps, 1)
+  }
+  return x
+}
+
+fn compute_doms(fbi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fbi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fbi & FNMASK), 16), 6)) & 65535]
+  var k = 0
+  while k < nb {
+    blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, k)) & BLKMASK), 16), 7)) & 524287] = wrapping_sub(0, 1)
+    blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, k)) & BLKMASK), 16), 8)) & 524287] = k
+    k = wrapping_add(k, 1)
+  }
+  if nb <= 0 { return 0 }
+  blks[(wrapping_add(wrapping_mul((fb & BLKMASK), 16), 7)) & 524287] = 0
+  var changed = 1
+  var rounds = 0
+  while changed == 1 && rounds < wrapping_add(nb, 8) {
+    changed = 0
+    rounds = wrapping_add(rounds, 1)
+    var i = 1
+    while i < nb {
+      var nd = wrapping_sub(0, 1)
+      let np = block_pred_n(wrapping_add(fb, i))
+      var j = 0
+      while j < np {
+        let p = wrapping_sub(block_pred_at(wrapping_add(fb, i), j), fb)
+        if p < 0 || p >= nb { fail(3) }
+        if blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, p)) & BLKMASK), 16), 7)) & 524287] >= 0 {
+          if nd < 0 { nd = p } else { nd = dom_intersect(fb, p, nd) }
+        }
+        j = wrapping_add(j, 1)
+      }
+      if nd != blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, i)) & BLKMASK), 16), 7)) & 524287] {
+        blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, i)) & BLKMASK), 16), 7)) & 524287] = nd
+        changed = 1
+      }
+      i = wrapping_add(i, 1)
+    }
+  }
+  return 0
+}
+
+fn dominates(fb: i64, a: i64, b: i64) -> i64 {
+  if a == b { return 1 }
+  var x = b
+  var steps = 0
+  while steps <= BLKMAX {
+    if x == a { return 1 }
+    if x == 0 { return 0 }
+    let d = blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 7)) & 524287]
+    if d == x || d < 0 { return 0 }
+    x = d
+    steps = wrapping_add(steps, 1)
+  }
+  return 0
+}
+
+fn compute_loop_depth(fbi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fbi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fbi & FNMASK), 16), 6)) & 65535]
+  var k = 0
+  while k < nb {
+    blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, k)) & BLKMASK), 16), 6)) & 524287] = 0
+    blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, k)) & BLKMASK), 16), 9)) & 524287] = 0
+    k = wrapping_add(k, 1)
+  }
+  var h = 0
+  while h < nb {
+    var nlatch = 0
+    let np = block_pred_n(wrapping_add(fb, h))
+    var j = 0
+    while j < np {
+      let p = wrapping_sub(block_pred_at(wrapping_add(fb, h), j), fb)
+      if p < 0 || p >= nb { fail(3) }
+      if p >= h && dominates(fb, h, p) == 1 { nlatch = wrapping_add(nlatch, 1) }
+      j = wrapping_add(j, 1)
+    }
+    if nlatch > 0 {
+      var nbody = 1
+      stack_a[0] = h
+      blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, h)) & BLKMASK), 16), 9)) & 524287] = 1
+      var top = 0
+      j = 0
+      while j < np {
+        let p = wrapping_sub(block_pred_at(wrapping_add(fb, h), j), fb)
+        if p >= h && dominates(fb, h, p) == 1 {
+          stack_b[top & BLKMASK] = p
+          top = wrapping_add(top, 1)
+        }
+        j = wrapping_add(j, 1)
+      }
+      while top > 0 {
+        top = wrapping_sub(top, 1)
+        let x = stack_b[top & BLKMASK]
+        if blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 9)) & 524287] == 0 {
+          blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 9)) & 524287] = 1
+          stack_a[nbody & NODEMASK] = x
+          nbody = wrapping_add(nbody, 1)
+          let qn = block_pred_n(wrapping_add(fb, x))
+          var q = 0
+          while q < qn {
+            let pp = wrapping_sub(block_pred_at(wrapping_add(fb, x), q), fb)
+            if pp >= 0 && pp < nb {
+              if blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, pp)) & BLKMASK), 16), 9)) & 524287] == 0 {
+                stack_b[top & BLKMASK] = pp
+                top = wrapping_add(top, 1)
+              }
+            }
+            q = wrapping_add(q, 1)
+          }
+        }
+      }
+      var i2 = 0
+      while i2 < nbody {
+        let x = stack_a[i2 & NODEMASK]
+        blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 6)) & 524287] = wrapping_add(blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 6)) & 524287], 1)
+        blks[(wrapping_add(wrapping_mul(((wrapping_add(fb, x)) & BLKMASK), 16), 9)) & 524287] = 0
+        i2 = wrapping_add(i2, 1)
+      }
+    }
+    h = wrapping_add(h, 1)
+  }
+  return 0
+}
+
+# ---- eliminate_dead_code (used by fold_trunc_phis_and_unit_compares)
+
+fn has_side_effects_op(op: i64) -> i64 {
+  if op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM { return 1 }
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACHABLE { return 1 }
+  return 0
+}
+
+fn pure_call_node(i: i64) -> i64 {
+  let ik = i & NODEMASK
+  if nodes[(wrapping_add(wrapping_mul((ik), 32), 2)) & 8388607] != O_CALL { return 0 }
+  if nodes[(wrapping_add(wrapping_mul((ik), 32), 9)) & 8388607] <= 0 { return 0 }
+  var at = nodes[(wrapping_add(wrapping_mul((ik), 32), 13)) & 8388607]
+  if at < 0 { at = 0 }
+  if (at & 24) == 0 { return 0 }
+  if nodes[(wrapping_add(wrapping_mul((ik), 32), 1)) & 8388607] < 0 { return 0 }
+  if nodes[(wrapping_add(wrapping_mul((ik), 32), 14)) & 8388607] <= 0 { return 0 }
+  return 1
+}
+
+fn eliminate_dead_code(fi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  let ns = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 8)) & 65535]
+  let ne = wget(W_NODE_N)
+  var n = ns
+  while n < ne {
+    live_a[n & NODEMASK] = 0
+    n = wrapping_add(n, 1)
+  }
+  var top = 0
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    let len = blk_seq_len(b)
+    var pos = 0
+    while pos < len {
+      let i = blk_seq_get(b, pos)
+      let ik = i & NODEMASK
+      let op = nodes[(wrapping_add(wrapping_mul((ik), 32), 2)) & 8388607]
+      var root = 0
+      if op == O_ARG { root = 1 }
+      if has_side_effects_op(op) == 1 && pure_call_node(i) == 0 { root = 1 }
+      if root == 1 && live_a[ik] == 0 {
+        live_a[ik] = 1
+        let ob = nodes[(wrapping_add(wrapping_mul((ik), 32), 19)) & 8388607]
+        let onl = nodes[(wrapping_add(wrapping_mul((ik), 32), 20)) & 8388607]
+        var m = 0
+        while m < onl {
+          let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+          if o >= 0 && o < NODEMAX {
+            let ok2 = o & NODEMASK
+            if live_a[ok2] == 0 {
+              live_a[ok2] = 1
+              if nodes[(wrapping_add(wrapping_mul((ok2), 32), 20)) & 8388607] > 0 {
+                stack_a[top & NODEMASK] = o
+                top = wrapping_add(top, 1)
+              }
+            }
+          }
+          m = wrapping_add(m, 1)
+        }
+      }
+      pos = wrapping_add(pos, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  while top > 0 {
+    top = wrapping_sub(top, 1)
+    let i = stack_a[top & NODEMASK]
+    let ik = i & NODEMASK
+    let ob = nodes[(wrapping_add(wrapping_mul((ik), 32), 19)) & 8388607]
+    let onl = nodes[(wrapping_add(wrapping_mul((ik), 32), 20)) & 8388607]
+    var m = 0
+    while m < onl {
+      let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+      if o >= 0 && o < NODEMAX {
+        let ok2 = o & NODEMASK
+        if live_a[ok2] == 0 {
+          live_a[ok2] = 1
+          if nodes[(wrapping_add(wrapping_mul((ok2), 32), 20)) & 8388607] > 0 {
+            stack_a[top & NODEMASK] = o
+            top = wrapping_add(top, 1)
+          }
+        }
+      }
+      m = wrapping_add(m, 1)
+    }
+  }
+  # remove dead nodes from the block sequences
+  b = fb
+  while b < wrapping_add(fb, nb) {
+    let bk = b & BLKMASK
+    let len = blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287]
+    var w = 0
+    var pos = 0
+    while pos < len {
+      let n2 = blk_seq_get(b, pos)
+      if live_a[n2 & NODEMASK] == 1 {
+        blk_seq_set(b, w, n2)
+        w = wrapping_add(w, 1)
+      } else {
+        nodes[(wrapping_add(wrapping_mul((n2 & NODEMASK), 32), 21)) & 8388607] = wrapping_sub(0, 1)
+      }
+      pos = wrapping_add(pos, 1)
+    }
+    blks[(wrapping_add(wrapping_mul((bk), 16), 4)) & 524287] = w
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+# ---- fold_trunc_phis_and_unit_compares
+
+fn build_uses_fold(fi: i64) -> i64 {
+  let ns = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 8)) & 65535]
+  let ne = wget(W_NODE_N)
+  var i = ns
+  while i < ne {
+    uses_a[i & NODEMASK] = 0
+    i = wrapping_add(i, 1)
+  }
+  wset(W_FOLD_LIM, ne)
+  wset(W_FOLD_BUILT, 1)
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    let len = blk_seq_len(b)
+    var pos = 0
+    while pos < len {
+      let n = blk_seq_get(b, pos)
+      let ob = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 19)) & 8388607]
+      let onl = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 20)) & 8388607]
+      var m = 0
+      while m < onl {
+        let t = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+        if t >= 0 && t < NODEMAX {
+          uses_a[t & NODEMASK] = wrapping_add(uses_a[t & NODEMASK], 1)
+        }
+        m = wrapping_add(m, 1)
+      }
+      pos = wrapping_add(pos, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn narrow_phi(p: i64) -> i64 {
+  let pk = p & NODEMASK
+  if nodes[(wrapping_add(wrapping_mul((pk), 32), 1)) & 8388607] != TY_I32 { return 0 }
+  var any = 0
+  let ob = nodes[(wrapping_add(wrapping_mul((pk), 32), 19)) & 8388607]
+  let onl = nodes[(wrapping_add(wrapping_mul((pk), 32), 20)) & 8388607]
+  var m = 0
+  while m < onl {
+    let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+    if o < 0 || o >= NODEMAX { return 0 }
+    let ok = o & NODEMASK
+    if nodes[(wrapping_add(wrapping_mul((ok), 32), 2)) & 8388607] != O_CONST {
+      if nodes[(wrapping_add(wrapping_mul((ok), 32), 2)) & 8388607] != O_TRUNC { return 0 }
+      if nodes[(wrapping_add(wrapping_mul((ok), 32), 20)) & 8388607] < 1 { return 0 }
+      let src = ops[(wrapping_add(wrapping_mul((nodes[(wrapping_add(wrapping_mul((ok), 32), 19)) & 8388607] & OPMASK), 4), 1)) & 2097151]
+      if src < 0 || src >= NODEMAX { return 0 }
+      if nodes[(wrapping_add(wrapping_mul((src & NODEMASK), 32), 1)) & 8388607] != TY_I64 { return 0 }
+      any = 1
+    }
+    m = wrapping_add(m, 1)
+  }
+  return any
+}
+
+fn fold_trunc(fi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  wset(W_FI, fi)
+  wset(W_FB, fb)
+  wset(W_NB, nb)
+  wset(W_FOLD_BUILT, 0)
+  var any_narrow = 0
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    let lp = leading_phi(b)
+    var k = 0
+    while k < lp {
+      if narrow_phi(blk_seq_get(b, k)) == 1 { any_narrow = 1 }
+      k = wrapping_add(k, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  if any_narrow == 1 {
+    ensure_rpo(fi)
+    compute_doms(fi)
+    compute_loop_depth(fi)
+  }
+  var changed = 0
+  b = fb
+  while b < wrapping_add(fb, nb) {
+    let np = leading_phi(b)
+    var k = 0
+    while k < np {
+      if k < blk_seq_len(b) {
+        let p = blk_seq_get(b, k)
+        if narrow_phi(p) == 1 {
+          if wget(W_FOLD_BUILT) == 0 { build_uses_fold(fi) }
+          var ok = 1
+          let ob = nodes[(wrapping_add(wrapping_mul((p & NODEMASK), 32), 19)) & 8388607]
+          let onl = nodes[(wrapping_add(wrapping_mul((p & NODEMASK), 32), 20)) & 8388607]
+          var m = 0
+          while m < onl && ok == 1 {
+            let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+            if o < 0 || o >= NODEMAX {
+              ok = 0
+            } else if nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 2)) & 8388607] != O_CONST {
+              let fl = wget(W_FOLD_LIM)
+              if o >= fl || uses_a[o & NODEMASK] != 1 {
+                ok = 0
+              } else {
+                let obk = nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 21)) & 8388607]
+                if obk < 0 || blks[(wrapping_add(wrapping_mul((obk & BLKMASK), 16), 6)) & 524287] <= blks[(wrapping_add(wrapping_mul((b & BLKMASK), 16), 6)) & 524287] {
+                  ok = 0
+                }
+              }
+            }
+            m = wrapping_add(m, 1)
+          }
+          if ok == 1 {
+            let w = new_inst(fi, O_PHI, TY_I64)
+            let wtop = alloc_ops(w, onl)
+            var m2 = 0
+            while m2 < onl {
+              let recpred = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m2)) & OPMASK), 4), 2)) & 2097151]
+              let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m2)) & OPMASK), 4), 1)) & 2097151]
+              let dst = (wrapping_add(wtop, m2)) & OPMASK
+              if o >= 0 && o < NODEMAX && nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 2)) & 8388607] == O_CONST {
+                let cv = nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 6)) & 8388607]
+                let cn = new_const(fi, TY_I64, cv)
+                seq_insert(fb, 0, cn)
+                ops[(wrapping_add(wrapping_mul((dst), 4), 0)) & 2097151] = 1
+                ops[(wrapping_add(wrapping_mul((dst), 4), 1)) & 2097151] = cn
+                ops[(wrapping_add(wrapping_mul((dst), 4), 2)) & 2097151] = recpred
+              } else {
+                if o < 0 || o >= NODEMAX { fail(3) }
+                if nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 20)) & 8388607] < 1 { fail(3) }
+                let src = ops[(wrapping_add(wrapping_mul((nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 19)) & 8388607] & OPMASK), 4), 1)) & 2097151]
+                ops[(wrapping_add(wrapping_mul((dst), 4), 0)) & 2097151] = 0
+                ops[(wrapping_add(wrapping_mul((dst), 4), 1)) & 2097151] = src
+                ops[(wrapping_add(wrapping_mul((dst), 4), 2)) & 2097151] = recpred
+              }
+              m2 = wrapping_add(m2, 1)
+            }
+            blk_seq_set(b, k, w)
+            nodes[(wrapping_add(wrapping_mul((w & NODEMASK), 32), 21)) & 8388607] = b
+            seq_insert(b, np, p)
+            nodes[(wrapping_add(wrapping_mul((p & NODEMASK), 32), 2)) & 8388607] = O_TRUNC
+            let pt = set_op_count(p, 1)
+            ops[(wrapping_add(wrapping_mul((pt & OPMASK), 4), 0)) & 2097151] = 0
+            ops[(wrapping_add(wrapping_mul((pt & OPMASK), 4), 1)) & 2097151] = w
+            ops[(wrapping_add(wrapping_mul((pt & OPMASK), 4), 2)) & 2097151] = 0
+            changed = 1
+          }
+        }
+      }
+      k = wrapping_add(k, 1)
+    }
+    var ci = 0
+    while ci < blk_seq_len(b) {
+      let c = blk_seq_get(b, ci)
+      let cop = nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 2)) & 8388607]
+      if cop == O_SLT || cop == O_SLE || cop == O_SGT || cop == O_SGE {
+        var side = 0
+        var did = 0
+        while side < 2 && did == 0 {
+          if side < nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 20)) & 8388607] {
+            let a = ops[(wrapping_add(wrapping_mul(((wrapping_add(nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 19)) & 8388607], side)) & OPMASK), 4), 1)) & 2097151]
+            if a >= 0 && a < NODEMAX && nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 2)) & 8388607] == O_ADD && nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 20)) & 8388607] >= 2 {
+              let a1 = node_op_at(a, 1)
+              let a0 = node_op_at(a, 0)
+              if a1 >= 0 && a0 >= 0 && node_is_const(a1) == 1 && node_is_const(a0) == 0 {
+                let imm1 = nodes[(wrapping_add(wrapping_mul((a1 & NODEMASK), 32), 6)) & 8388607]
+                let aty = nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 1)) & 8388607]
+                if (imm1 == 1 || imm1 == wrapping_sub(0, 1)) && (aty == TY_I32 || aty == TY_I64) {
+                  var smax = 2147483647
+                  if aty == TY_I64 { smax = 9223372036854775807 }
+                  let um = known_umax(a0, 0)
+                  if uge64(um, smax) == 0 {
+                    if wget(W_FOLD_BUILT) == 0 { build_uses_fold(fi) }
+                    let fl = wget(W_FOLD_LIM)
+                    if a < fl && uses_a[a & NODEMASK] == 1 {
+                      var op = cop
+                      if side == 0 { op = mirrored_cmp(cop) }
+                      var up = 0
+                      if imm1 == 1 { up = 1 }
+                      var to = 0
+                      if op == O_SGT && up == 0 { to = O_SGE }
+                      else if op == O_SGE && up == 1 { to = O_SGT }
+                      else if op == O_SLT && up == 1 { to = O_SLE }
+                      else if op == O_SLE && up == 0 { to = O_SLT }
+                      if to != 0 {
+                        var nop = to
+                        if side == 0 { nop = mirrored_cmp(to) }
+                        nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 2)) & 8388607] = nop
+                        let coi = (wrapping_add(nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 19)) & 8388607], side)) & OPMASK
+                        ops[(wrapping_add(wrapping_mul((coi), 4), 0)) & 2097151] = 0
+                        ops[(wrapping_add(wrapping_mul((coi), 4), 1)) & 2097151] = a0
+                        uses_a[a & NODEMASK] = 0
+                        changed = 1
+                        did = 1
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+          side = wrapping_add(side, 1)
+        }
+      }
+      ci = wrapping_add(ci, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  if changed == 1 { eliminate_dead_code(fi) }
+  return 0
+}
+
+# ---- sink_increments and sink_to_successor
+
+fn build_uses_sink(fi: i64) -> i64 {
+  let ns = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 8)) & 65535]
+  let ne = wget(W_NODE_N)
+  var i = ns
+  while i < ne {
+    uses_a[i & NODEMASK] = 0
+    user_a[i & NODEMASK] = wrapping_sub(0, 1)
+    i = wrapping_add(i, 1)
+  }
+  wset(W_INC_LIM, ne)
+  wset(W_INC_BUILT, 1)
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    let len = blk_seq_len(b)
+    var pos = 0
+    while pos < len {
+      let n = blk_seq_get(b, pos)
+      let ob = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 19)) & 8388607]
+      let onl = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 20)) & 8388607]
+      var m = 0
+      while m < onl {
+        let t = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+        if t >= 0 && t < NODEMAX {
+          uses_a[t & NODEMASK] = wrapping_add(uses_a[t & NODEMASK], 1)
+          user_a[t & NODEMASK] = n
+        }
+        m = wrapping_add(m, 1)
+      }
+      pos = wrapping_add(pos, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn build_total(fi: i64) -> i64 {
+  let ns = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 8)) & 65535]
+  let ne = wget(W_NODE_N)
+  var i = ns
+  while i < ne {
+    total_a[i & NODEMASK] = 0
+    i = wrapping_add(i, 1)
+  }
+  wset(W_TOTAL_LIM, ne)
+  wset(W_TOTAL_BUILT, 1)
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    let len = blk_seq_len(b)
+    var pos = 0
+    while pos < len {
+      let n = blk_seq_get(b, pos)
+      let ob = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 19)) & 8388607]
+      let onl = nodes[(wrapping_add(wrapping_mul((n & NODEMASK), 32), 20)) & 8388607]
+      var m = 0
+      while m < onl {
+        let t = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, m)) & OPMASK), 4), 1)) & 2097151]
+        if t >= 0 && t < NODEMAX {
+          total_a[t & NODEMASK] = wrapping_add(total_a[t & NODEMASK], 1)
+        }
+        m = wrapping_add(m, 1)
+      }
+      pos = wrapping_add(pos, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn read_at_inc(u0: i64, j0: i64, b: i64) -> i64 {
+  var u = u0
+  let uop = nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 2)) & 8388607]
+  var proceed = 0
+  if uop == O_SHL && nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 20)) & 8388607] >= 2 {
+    if node_is_const(node_op_at(u, 1)) == 1 { proceed = 1 }
+  }
+  if uop == O_ADD && nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 20)) & 8388607] >= 2 {
+    if node_is_const(node_op_at(u, 1)) == 0 { proceed = 1 }
+  }
+  if proceed == 0 { return j0 }
+  if wget(W_INC_BUILT) == 0 { build_uses_sink(wget(W_FI)) }
+  let lim = wget(W_INC_LIM)
+  var depth = 0
+  while depth < 2 {
+    if u < 0 || u >= lim { return j0 }
+    if uses_a[u & NODEMASK] != 1 { return j0 }
+    let w = user_a[u & NODEMASK]
+    if w < 0 || w >= NODEMAX { return j0 }
+    if nodes[(wrapping_add(wrapping_mul((w & NODEMASK), 32), 21)) & 8388607] != nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 21)) & 8388607] { return j0 }
+    let wop = nodes[(wrapping_add(wrapping_mul((w & NODEMASK), 32), 2)) & 8388607]
+    if wop == O_LOAD || wop == O_STORE {
+      if nodes[(wrapping_add(wrapping_mul((w & NODEMASK), 32), 20)) & 8388607] >= 1 && node_op_at(w, 0) == u {
+        var q = wrapping_add(j0, 1)
+        let len = blk_seq_len(b)
+        while q < len {
+          if blk_seq_get(b, q) == w { return q }
+          q = wrapping_add(q, 1)
+        }
+        return j0
+      }
+    }
+    if wop != O_ADD { return j0 }
+    u = w
+    depth = wrapping_add(depth, 1)
+  }
+  return j0
+}
+
+fn sink_to_successor(fi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  let ns = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 8)) & 65535]
+  let ne = wget(W_NODE_N)
+  wset(W_FI, fi)
+  wset(W_FB, fb)
+  wset(W_NB, nb)
+  wset(W_NFOUND, 0)
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    let t = terminator(b)
+    if t >= 0 && nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 2)) & 8388607] == O_CONDBR {
+      let nsucc = block_succ_n(b)
+      var si = 0
+      while si < nsucc {
+        let s = block_succ_at(b, si)
+        if s >= fb && s < wrapping_add(fb, nb) && entered_from(s, b) == 1 && blk_seq_len(s) >= 2 {
+          let st = terminator(s)
+          if st >= 0 && nodes[(wrapping_add(wrapping_mul((st & NODEMASK), 32), 2)) & 8388607] == O_CONDBR && nodes[(wrapping_add(wrapping_mul((st & NODEMASK), 32), 20)) & 8388607] > 0 {
+            let c = node_op_at(st, 0)
+            if c >= 0 && c < NODEMAX && is_cmp_op(nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 2)) & 8388607]) == 1 && nodes[(wrapping_add(wrapping_mul((c & NODEMASK), 32), 20)) & 8388607] == 2 {
+              let o0 = node_op_at(c, 0)
+              var a = node_op_at(c, 1)
+              if o0 >= 0 && o0 < NODEMAX {
+                if nodes[(wrapping_add(wrapping_mul((o0 & NODEMASK), 32), 21)) & 8388607] == b { a = o0 }
+              }
+              if a >= 0 && a < NODEMAX && nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 21)) & 8388607] == b {
+                let aop = nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 2)) & 8388607]
+                let aty = nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 1)) & 8388607]
+                if (aop == O_ADD || aop == O_SUB) && nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 20)) & 8388607] >= 2 && (aty == TY_I64 || aty == TY_I32) {
+                  let a1 = node_op_at(a, 1)
+                  if a1 >= 0 && node_is_const(a1) == 1 {
+                    let at = seq_find(b, a)
+                    if at >= 0 {
+                      var here = 0
+                      var j = wrapping_add(at, 1)
+                      while j < blk_seq_len(b) && here == 0 {
+                        if ops_contains(blk_seq_get(b, j), a) == 1 { here = 1 }
+                        j = wrapping_add(j, 1)
+                      }
+                      var dup = 0
+                      let nf = wget(W_NFOUND)
+                      var f = 0
+                      while f < nf {
+                        if stack_a[f & NODEMASK] == a { dup = 1 }
+                        f = wrapping_add(f, 1)
+                      }
+                      if here == 0 && dup == 0 {
+                        stack_a[nf & NODEMASK] = a
+                        wset(W_NFOUND, wrapping_add(nf, 1))
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+        si = wrapping_add(si, 1)
+      }
+    }
+    b = wrapping_add(b, 1)
+  }
+  let nfound = wget(W_NFOUND)
+  if nfound == 0 { return 0 }
+  var n = ns
+  while n < ne {
+    cand_a[n & NODEMASK] = 0
+    only_a[n & NODEMASK] = wrapping_sub(0, 1)
+    n = wrapping_add(n, 1)
+  }
+  var f = 0
+  while f < nfound {
+    let a = stack_a[f & NODEMASK]
+    cand_a[a & NODEMASK] = 1
+    only_a[a & NODEMASK] = wrapping_sub(0, 1)
+    f = wrapping_add(f, 1)
+  }
+  wset(W_CAND_LIM, ne)
+  wset(W_MANY, fb)
+  let many = fb
+  b = fb
+  while b < wrapping_add(fb, nb) {
+    let len = blk_seq_len(b)
+    var pos = 0
+    while pos < len {
+      let n2 = blk_seq_get(b, pos)
+      let ob = nodes[(wrapping_add(wrapping_mul((n2 & NODEMASK), 32), 19)) & 8388607]
+      let onl = nodes[(wrapping_add(wrapping_mul((n2 & NODEMASK), 32), 20)) & 8388607]
+      var k = 0
+      while k < onl {
+        let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(ob, k)) & OPMASK), 4), 1)) & 2097151]
+        if o >= 0 && o < ne && cand_a[o & NODEMASK] == 1 {
+          var at = b
+          if nodes[(wrapping_add(wrapping_mul((n2 & NODEMASK), 32), 2)) & 8388607] == O_PHI {
+            let bk = b & BLKMASK
+            if k >= blks[(wrapping_add(wrapping_mul((bk), 16), 2)) & 524287] { fail(3) }
+            let pl = predpool[(wrapping_add(blks[(wrapping_add(wrapping_mul((bk), 16), 1)) & 524287], k)) & PREDMASK]
+            at = wrapping_add(fb, pl)
+          }
+          let cur = only_a[o & NODEMASK]
+          if cur < 0 || cur == at {
+            only_a[o & NODEMASK] = at
+          } else {
+            only_a[o & NODEMASK] = many
+          }
+        }
+        k = wrapping_add(k, 1)
+      }
+      pos = wrapping_add(pos, 1)
+    }
+    b = wrapping_add(b, 1)
+  }
+  b = fb
+  while b < wrapping_add(fb, nb) {
+    let t = terminator(b)
+    if t >= 0 && nodes[(wrapping_add(wrapping_mul((t & NODEMASK), 32), 2)) & 8388607] == O_CONDBR {
+      var k = wrapping_sub(blk_seq_len(b), 2)
+      while k >= 0 {
+        let a = blk_seq_get(b, k)
+        if a >= 0 && a < NODEMAX && cand_a[a & NODEMASK] == 1 {
+          let s = only_a[a & NODEMASK]
+          if s >= fb && s < wrapping_add(fb, nb) && s != many && entered_from(s, b) == 1 && block_succ_has(b, s) == 1 {
+            let at = leading_phi(s)
+            seq_erase(b, k)
+            seq_insert(s, at, a)
+          }
+        }
+        k = wrapping_sub(k, 1)
+      }
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn sink_increments_fn(fi: i64) -> i64 {
+  let fb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 5)) & 65535]
+  let nb = fns[(wrapping_add(wrapping_mul((fi & FNMASK), 16), 6)) & 65535]
+  wset(W_FI, fi)
+  wset(W_FB, fb)
+  wset(W_NB, nb)
+  fold_trunc(fi)
+  wset(W_INC_BUILT, 0)
+  wset(W_TOTAL_BUILT, 0)
+  var b = fb
+  while b < wrapping_add(fb, nb) {
+    var k = 0
+    while wrapping_add(k, 1) < blk_seq_len(b) {
+      let vsz = blk_seq_len(b)
+      let a = blk_seq_get(b, k)
+      var skip = 0
+      let ak = a & NODEMASK
+      let aop = nodes[(wrapping_add(wrapping_mul((ak), 32), 2)) & 8388607]
+      if aop != O_ADD && aop != O_SUB { skip = 1 }
+      if nodes[(wrapping_add(wrapping_mul((ak), 32), 20)) & 8388607] < 2 { skip = 1 }
+      var a0 = wrapping_sub(0, 1)
+      var a1 = wrapping_sub(0, 1)
+      if skip == 0 {
+        a1 = node_op_at(a, 1)
+        a0 = node_op_at(a, 0)
+        if a1 < 0 || a0 < 0 { skip = 1 }
+      }
+      if skip == 0 {
+        if node_is_const(a1) == 0 || node_is_const(a0) == 1 { skip = 1 }
+      }
+      if skip == 0 {
+        let aty = nodes[(wrapping_add(wrapping_mul((ak), 32), 1)) & 8388607]
+        if aty != TY_I64 && aty != TY_I32 { skip = 1 }
+      }
+      if skip == 0 && moved_a[ak] != 0 { skip = 1 }
+      if skip == 1 {
+        k = wrapping_add(k, 1)
+      } else {
+        let x = a0
+        var skip2 = 0
+        if vsz > 128 && nodes[(wrapping_add(wrapping_mul((x & NODEMASK), 32), 2)) & 8388607] != O_PHI {
+          if wget(W_TOTAL_BUILT) == 0 { build_total(fi) }
+          let tl = wget(W_TOTAL_LIM)
+          if x >= 0 && x < tl && total_a[x & NODEMASK] == 1 { skip2 = 1 }
+        }
+        if skip2 == 1 {
+          k = wrapping_add(k, 1)
+        } else {
+          var last = k
+          var folded = k
+          var j = wrapping_add(k, 1)
+          var addr = wrapping_sub(0, 1)
+          var brk = 0
+          while brk == 0 && wrapping_add(j, 1) < vsz {
+            let u = blk_seq_get(b, j)
+            if ops_contains(u, a) == 1 {
+              brk = 1
+            } else {
+              if ops_contains(u, x) == 1 {
+                last = j
+                if nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 2)) & 8388607] == O_ADD { addr = u }
+                if nodes[(wrapping_add(wrapping_mul((x & NODEMASK), 32), 2)) & 8388607] == O_PHI && ops_contains(x, a) == 1 {
+                  let r = read_at_inc(u, j, b)
+                  if r > folded { folded = r }
+                }
+              } else {
+                if addr >= 0 && (nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 2)) & 8388607] == O_LOAD || nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 2)) & 8388607] == O_STORE) && nodes[(wrapping_add(wrapping_mul((u & NODEMASK), 32), 20)) & 8388607] >= 1 && node_op_at(u, 0) == addr {
+                  last = j
+                }
+              }
+              j = wrapping_add(j, 1)
+            }
+          }
+          if folded < j && wrapping_add(folded, 1) < vsz {
+            if folded > last { last = folded }
+          }
+          if last == k && nodes[(wrapping_add(wrapping_mul((x & NODEMASK), 32), 2)) & 8388607] == O_PHI && nodes[(wrapping_add(wrapping_mul((x & NODEMASK), 32), 21)) & 8388607] == b && vsz >= 3 && wrapping_add(k, 2) < vsz {
+            let c2 = blk_seq_get(b, wrapping_sub(vsz, 2))
+            let c1 = blk_seq_get(b, wrapping_sub(vsz, 1))
+            if is_cmp_op(nodes[(wrapping_add(wrapping_mul((c2 & NODEMASK), 32), 2)) & 8388607]) == 1 && nodes[(wrapping_add(wrapping_mul((c1 & NODEMASK), 32), 2)) & 8388607] == O_CONDBR && nodes[(wrapping_add(wrapping_mul((c1 & NODEMASK), 32), 20)) & 8388607] >= 1 && node_op_at(c1, 0) == c2 && block_succ_has(b, b) == 1 {
+              var free = 1
+              var jj = wrapping_add(k, 1)
+              while free == 1 && wrapping_add(jj, 2) < vsz {
+                if ops_contains(blk_seq_get(b, jj), a) == 1 { free = 0 }
+                jj = wrapping_add(jj, 1)
+              }
+              var derived = 0
+              jj = wrapping_add(k, 1)
+              while free == 1 && derived == 0 && wrapping_add(jj, 1) < vsz {
+                let vj = blk_seq_get(b, jj)
+                let vob = nodes[(wrapping_add(wrapping_mul((vj & NODEMASK), 32), 19)) & 8388607]
+                let vnl = nodes[(wrapping_add(wrapping_mul((vj & NODEMASK), 32), 20)) & 8388607]
+                var mm = 0
+                while mm < vnl && derived == 0 {
+                  let o = ops[(wrapping_add(wrapping_mul(((wrapping_add(vob, mm)) & OPMASK), 4), 1)) & 2097151]
+                  if o >= 0 && o < NODEMAX && nodes[(wrapping_add(wrapping_mul((o & NODEMASK), 32), 21)) & 8388607] == b && ops_contains(o, x) == 1 {
+                    derived = 1
+                  }
+                  mm = wrapping_add(mm, 1)
+                }
+                jj = wrapping_add(jj, 1)
+              }
+              if free == 1 && derived == 1 { last = wrapping_sub(vsz, 3) }
+            }
+          }
+          if last == k {
+            k = wrapping_add(k, 1)
+          } else {
+            var cont = 0
+            if wrapping_add(last, 2) == vsz {
+              let ic = blk_seq_get(b, last)
+              let tail = blk_seq_get(b, wrapping_sub(vsz, 1))
+              if is_cmp_op(nodes[(wrapping_add(wrapping_mul((ic & NODEMASK), 32), 2)) & 8388607]) == 1 && nodes[(wrapping_add(wrapping_mul((tail & NODEMASK), 32), 20)) & 8388607] == 1 && node_op_at(tail, 0) == ic {
+                cont = 1
+                if nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 2)) & 8388607] == O_ADD && nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 20)) & 8388607] >= 2 {
+                  let aone = node_op_at(a, 1)
+                  if aone >= 0 && node_is_const(aone) == 1 && nodes[(wrapping_add(wrapping_mul((aone & NODEMASK), 32), 6)) & 8388607] == wrapping_sub(0, 1) {
+                    let cop = nodes[(wrapping_add(wrapping_mul((ic & NODEMASK), 32), 2)) & 8388607]
+                    if (cop == O_NE || cop == O_UGT || cop == O_EQ) && nodes[(wrapping_add(wrapping_mul((ic & NODEMASK), 32), 20)) & 8388607] >= 2 {
+                      if node_op_at(ic, 0) == x {
+                        let ic1 = node_op_at(ic, 1)
+                        if ic1 >= 0 && node_is_const(ic1) == 1 && nodes[(wrapping_add(wrapping_mul((ic1 & NODEMASK), 32), 6)) & 8388607] == 0 {
+                          if wget(W_INC_BUILT) == 0 { build_uses_sink(fi) }
+                          let il = wget(W_INC_LIM)
+                          if x >= 0 && x < il && uses_a[x & NODEMASK] == 2 {
+                            if cop == O_UGT { nodes[(wrapping_add(wrapping_mul((ic & NODEMASK), 32), 2)) & 8388607] = O_NE }
+                            let cn = new_const(fi, nodes[(wrapping_add(wrapping_mul((a & NODEMASK), 32), 1)) & 8388607], wrapping_sub(0, 1))
+                            seq_insert(b, last, cn)
+                            let top = set_op_count(ic, 2)
+                            ops[(wrapping_add(wrapping_mul((top & OPMASK), 4), 0)) & 2097151] = 0
+                            ops[(wrapping_add(wrapping_mul((top & OPMASK), 4), 1)) & 2097151] = a
+                            ops[(wrapping_add(wrapping_mul((top & OPMASK), 4), 2)) & 2097151] = 0
+                            ops[(wrapping_add(wrapping_mul(((wrapping_add(top, 1)) & OPMASK), 4), 0)) & 2097151] = 1
+                            ops[(wrapping_add(wrapping_mul(((wrapping_add(top, 1)) & OPMASK), 4), 1)) & 2097151] = cn
+                            ops[(wrapping_add(wrapping_mul(((wrapping_add(top, 1)) & OPMASK), 4), 2)) & 2097151] = 0
+                            if wget(W_TOTAL_BUILT) == 1 {
+                              total_a[a & NODEMASK] = wrapping_add(total_a[a & NODEMASK], 1)
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+            if cont == 1 {
+              k = wrapping_add(k, 1)
+            } else {
+              moved_a[a & NODEMASK] = 1
+              var jj2 = k
+              while jj2 < last {
+                blk_seq_set(b, jj2, blk_seq_get(b, wrapping_add(jj2, 1)))
+                jj2 = wrapping_add(jj2, 1)
+              }
+              blk_seq_set(b, last, a)
+            }
+          }
+        }
+      }
+    }
+    b = wrapping_add(b, 1)
+  }
+  sink_to_successor(fi)
+  return 0
+}
+
+fn fill_preds() -> i64 {
+  let nblk = wget(W_BLK_N)
+  var total = 0
+  var b = 0
+  while b < nblk {
+    let bk = b & BLKMASK
+    ir::blk_set(b, ir::BK_PRED_BEGIN, total)
+    ir::blk_set(b, ir::BK_NPREDS, 0)
+    total = wrapping_add(total, blks[(wrapping_add(wrapping_mul((bk), 16), 2)) & 524287])
+    if total > PREDMAX { fail(4) }
+    b = wrapping_add(b, 1)
+  }
+  var nf = wget(W_FN_N)
+  var fi = 0
+  while fi < nf {
+    let fk = fi & FNMASK
+    let fb = fns[(wrapping_add(wrapping_mul((fk), 16), 5)) & 65535]
+    let nb = fns[(wrapping_add(wrapping_mul((fk), 16), 6)) & 65535]
+    var k = 0
+    while k < nb {
+      let sbi = wrapping_add(fb, k)
+      let bk = sbi & BLKMASK
+      let np = blks[(wrapping_add(wrapping_mul((bk), 16), 2)) & 524287]
+      let pb = blks[(wrapping_add(wrapping_mul((bk), 16), 1)) & 524287]
+      var j = 0
+      while j < np {
+        let pl = predpool[(wrapping_add(pb, j)) & PREDMASK]
+        if pl < 0 || pl >= nb { fail(3) }
+        ir::cfg_add(wrapping_add(fb, pl), k, 1)
+        j = wrapping_add(j, 1)
+      }
+      k = wrapping_add(k, 1)
+    }
+    fi = wrapping_add(fi, 1)
+  }
+  ir::gl_set(ir::G_NPRED, total)
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var i = 0
+  while i < NIDMAX {
+    idmap[i & NIDMASK] = wrapping_sub(0, 1)
+    i = wrapping_add(i, 1)
+  }
+  let nf = ir::gl_get(ir::G_NFUNC)
+  var fi = 0
+  while fi < nf {
+    load_function(fi)
+    sink_increments_fn(fi)
+    fi = wrapping_add(fi, 1)
+  }
+  wset(W_FN_N, nf)
+  let final_text_n = ir::gl_get(ir::G_N)
+  ir::module_begin()
+  ir::gl_set(ir::G_NFUNC, 0)
+  ir::gl_set(ir::G_NBLK, 0)
+  ir::gl_set(ir::G_NINST, 0)
+  ir::gl_set(ir::G_NOPS, 0)
+  ir::gl_set(ir::G_NCASE, 0)
+  ir::gl_set(ir::G_NPARAM, 0)
+  ir::gl_set(ir::G_NPRED, 0)
+  ir::gl_set(ir::G_NKEY, 0)
+  ir::gl_set(ir::G_NGLOB, 0)
+  ir::gl_set(ir::G_NRELOC, 0)
+  ir::gl_set(ir::G_NSTR, 0)
+  ir::gl_set(ir::G_NCONST, 0)
+  ir::gl_set(ir::G_MOD0, 0)
+  ir::gl_set(ir::G_MODN, 0)
+  ir::gl_set(ir::G_N, final_text_n)
+  fi = 0
+  while fi < nf {
+    emit_function(fi)
+    fi = wrapping_add(fi, 1)
+  }
+  fill_preds()
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
