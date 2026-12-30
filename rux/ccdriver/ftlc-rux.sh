@@ -199,6 +199,7 @@ opt_passes() {
   cat <<'EOF_PASSES'
 ccir-constants
 ccir-mem2reg
+ccfn-merge_narrow_stores
 ccfn-lower_bit_builtins
 ccfn-lower_mem_builtins
 ccfn-simplify_cfg

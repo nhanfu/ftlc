@@ -65,7 +65,7 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 `rux/ccfn-*` or `rux/ccir-*` directory:
 
 ```
-ccir-constants ccir-mem2reg ccfn-lower_bit_builtins ccfn-lower_mem_builtins
+ccir-constants ccir-mem2reg ccfn-merge_narrow_stores ccfn-lower_bit_builtins ccfn-lower_mem_builtins
 ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
 ccfn-fold_known_compares ccfn-eliminate_dead_code ccfn-fold_ranged_checks
 ccir-tailrec ccfn-thread_constant_branches
