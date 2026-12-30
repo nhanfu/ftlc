@@ -1,0 +1,28 @@
+# Code generator faults found while testing larger C programs
+
+These failures are in `rux/ccemit` (not in `rux/ccast`, `rux/ccsema` or
+`rux/irlib`).  The lowering produces the expected IR, and FTLC's output is
+different.
+
+## Function pointer dispatch loses a function whose name is a prefix of an earlier one
+
+`find_fn_by_hex` in `rux/ccemit/parts/abi.rux` matches a metadata function name
+by comparing only its first `name_len` bytes with an IR function's name, without
+checking that the IR function name has the same length.  A function pointer
+call then drops the id of `add` when `add_pair` appears earlier in the IR: the
+metadata entry is matched against `add_pair`, whose parameter count differs, so
+the id is not emitted in the dispatcher and the call returns 0.
+
+```c
+static int add_pair(int a, int b, int c) { return a + b + c; }
+static int add(int a, int b) { return a + b; }
+int main(void) {
+  int (*f)(int, int) = add;
+  int x = add_pair(1, 2, 3);
+  return f(1, 2) + x * 0;
+}
+```
+
+Rux exits 0; FTLC exits 3.  Direct calls to `add` work; only the function
+pointer call is wrong.  A fix checks the IR function's name length before
+comparing the bytes.
