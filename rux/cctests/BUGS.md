@@ -111,3 +111,36 @@ Stage: meta. The driver's meta stage refuses the variable length array `int a[n]
 Opts: -O0 -O1
 Reduced: `reduced/vla.c`.
 Stage: meta, as in `vla`. The `const volatile` part of the program is correct (it prints 4).
+
+## 81_bool_conv
+
+Opts: -O0 -O1
+Reduced: `reduced/bool_from_float.c` and `reduced/bool_from_double.c`.
+Stage: lower, as in `bool_from_float` and `bool_from_double`. The program converts a double to `_Bool` in two ways.
+
+## bool_from_float
+
+Opts: -O0 -O1
+Reduced: the program itself (`reduced/bool_from_float.c`).
+Stage: lower. `_Bool c = 0.5` is folded to `Store.i8 %0, 0` by the Rux lowering. The IR of `lower-ref` has
+`%5:i32 = FNe 0.5, 0`, so the value is 1 and the program prints 1, where the Rux build prints 0.
+
+## bool_from_double
+
+Opts: -O0 -O1
+Reduced: the program itself (`reduced/bool_from_double.c`).
+Stage: lower. With `double x`, `_Bool c = x` lowers to an integer compare `%4:i32 = Ne %3, 0` on an `f64` value
+(`%3:f64 = Load.sf64`). The result is wrong (the Rux build exits 6, FTLC 7).
+
+## ldiv_struct
+
+Opts: -O0 -O1
+Reduced: the program itself (`reduced/ldiv_struct.c`).
+Stage: lower, as in `div_struct`. The lowered IR is `Call @ldiv %1, -100000000001, 7`: the 16-byte `ldiv_t` result
+gets a hidden struct-return pointer as its first argument, so the output is garbage where FTLC prints -14285714285 -6.
+
+## 90_ldiv_char_mix
+
+Opts: -O0 -O1
+Reduced: `reduced/ldiv_struct.c` (the same `ldiv` result, with `lldiv` too in the program).
+Stage: lower, as in `ldiv_struct`.
