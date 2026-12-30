@@ -211,6 +211,7 @@ ccfn-fold_ranged_checks
 ccir-tailrec
 ccfn-thread_constant_branches
 ccfn-widen_counted_extensions
+ccfn-propagate_loop_constants
 ccfn-propagate_equalities
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores

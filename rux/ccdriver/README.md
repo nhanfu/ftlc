@@ -69,7 +69,7 @@ ccir-constants ccir-mem2reg ccfn-merge_narrow_stores ccfn-lower_bit_builtins ccf
 ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
 ccfn-fold_known_compares ccfn-eliminate_dead_code ccfn-fold_ranged_checks
 ccir-tailrec ccfn-thread_constant_branches
-ccfn-widen_counted_extensions ccfn-propagate_equalities
+ccfn-widen_counted_extensions ccfn-propagate_loop_constants ccfn-propagate_equalities
 ccfn-combine_byte_loads ccfn-combine_byte_stores ccfn-combine_sincos ccfn-merge_loop_entries
 ccfn-retire_narrow_counters ccfn-phi_join_reloads ccfn-promote_loop_loads
 ccfn-forward_stores_through_joins ccfn-widen_sign_extensions
