@@ -1,10 +1,13 @@
 # ccemit: a small x86-64 code generator for FTLC's IR
 
 `ccemit` reads the IR text of `rux/irlib` (`ir::read_all`) on stdin and writes
-x86-64 AT&T assembly on stdout. It is a simple code generator of its own: every
-IR value lives in a stack slot, there is no register allocation, and calls use
-the System V ABI for integer and floating-point values. Floating constants are
-read with `ccast/fnum` (exact decimal/binary conversion).
+x86-64 AT&T assembly on stdout. By default (the `-O0` path) every IR value lives
+in a stack slot. With `--regalloc` (the `-O1` path in `rux/ccdriver`) integer
+values are assigned by a linear scan to callee-saved (`rbx`, `r12`-`r15`) and
+caller-saved (`r8`, `r9`, `r10`) registers, with block-level CFG liveness
+extending intervals over loops and backward edges. Calls use the System V ABI
+for integer and floating-point values. Floating constants are read with
+`ccast/fnum` (exact decimal/binary conversion).
 
 ## Build and run
 
@@ -15,6 +18,7 @@ RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast
 TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-cg1
 "$RUL_LANG/rux/build/ruxc" --lib="$PWD/rux" rux/ccemit/ccemit.rux /tmp/ccemit
 /tmp/ccemit < IR.txt > out.s
+/tmp/ccemit --regalloc < IR.txt > out.s
 ```
 
 Exit status: `0` assembly written; `3` unsupported or malformed IR (nothing is
@@ -26,10 +30,10 @@ The input may be the plain IR text or the full format (`IRREF_FULL=1`) with
 also read directly from the parsed input text, since globals and strings are
 addressable only through that metadata.
 
-`check.sh` builds the program, lowers every `tests/*.c` with `lower-ref`, emits,
-assembles with `as`, links with `ld`, `start.s` and the C library, runs the
-result, and compares its exit status and stdout with the program built by the
-FTLC reference binary:
+`check.sh` builds the program, lowers every `tests/*.c` with `lower-ref`, emits
+at `-O0` and with `--regalloc` (`-O1`), assembles with `as`, links with `ld`,
+`start.s` and the C library, runs the result, and compares its exit status and
+stdout with the program built by the FTLC reference binary:
 
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
@@ -89,8 +93,11 @@ function text is still the one from `lower-ref`.
   are dispatched by comparing the trailing function id against the
   `fnid=<id>:<hex name>:<hex key>` metadata tokens on the `; module` line and
   calling the matching defined function with the same signature.
-- Stack frames are 16-byte aligned at calls; `%rbp` is the only preserved
-  register used.
+- Stack frames are 16-byte aligned at calls; `--regalloc` saves and restores
+  the callee-saved registers it uses. At `-O1` single-use integer compares are
+  fused into `CondBr`, arithmetic and comparisons use immediate operands when
+  possible, and simple results are produced directly in their register.
+  `%rbp` is the only preserved register used at `-O0`.
 
 ## What does not work (exits 3)
 
@@ -107,5 +114,6 @@ function text is still the one from `lower-ref`.
 - `Null` operands.
 - Function names that are not plain C-like identifiers (`[A-Za-z_][A-Za-z0-9_]*`,
   and generated static-local names such as `x.0` are accepted).
-- This is not an optimizing compiler: it does not allocate registers, fold
-  constants, eliminate branches, or initialize `Alloca` memory.
+- Apart from the optional `--regalloc` allocation, compare+branch fusion and
+  immediates, this is not an optimizing compiler: it does not fold constants,
+  eliminate branches, or initialize `Alloca` memory.

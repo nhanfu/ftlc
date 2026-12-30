@@ -159,3 +159,27 @@ bit-fields, nested and designated initializers, arrays, pointers and pointer
 chains, function pointers, floating-point arrays and mixed arguments, globals
 and relocations, volatile locals, and large unsigned conversions; stdout and
 exit status are compared with FTLC.
+
+## Benchmarks
+
+`rux/ccdriver/bench` has four compute-heavy programs (`loops.c`, `sieve.c`,
+`matmul.c`, `fib.c`) and `run.sh`, which builds each program with the Rux driver
+at `-O0` and `-O1` and with the FTLC reference at `-O2`, then prints the average
+wall time in milliseconds of running each binary (`BENCH_ROUNDS` runs, default
+5):
+
+```sh
+RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
+TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
+sh rux/ccdriver/bench/run.sh
+```
+
+Measured numbers (GNU/Linux x86-64, `BENCH_ROUNDS=5`, ms per run):
+
+| program | Rux -O0 | Rux -O1 | FTLC -O2 |
+|---|---:|---:|---:|
+| fib     | 121.94 | 85.18 | 9.28 |
+| loops   | 29.69 | 13.96 | 9.89 |
+| matmul  | 67.17 | 23.75 | 4.36 |
+| sieve   | 35.07 | 15.16 | 9.72 |
+| total   | 253.87 | 138.05 | 33.25 |

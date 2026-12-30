@@ -31,91 +31,98 @@ fi
 
 for f in rux/ccemit/tests/*.c; do
   [ -e "$f" ] || continue
-  name=$(basename "$f" .c)
-  ok=1
-  why=""
+  base=$(basename "$f" .c)
+  for opt in -O0 -O1; do
+    name="$base"
+    flag=""
+    if [ "$opt" = "-O1" ]; then
+      name="$base-O1"
+      flag="--regalloc"
+    fi
+    ok=1
+    why=""
 
-  "$LOWER" "$f" > "$WORK/$name.ir" 2>"$WORK/$name.lower.err"
-  rc=$?
-  if [ "$rc" -ne 0 ]; then
-    ok=0
-    why="lower-ref exited $rc"
-  fi
-
-  if [ "$ok" -eq 1 ]; then
-    "$WORK/ccemit" < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
+    "$LOWER" "$f" > "$WORK/$name.ir" 2>"$WORK/$name.lower.err"
     rc=$?
     if [ "$rc" -ne 0 ]; then
-      # Retry with the full-format data model lines from the reference (globals, strings, relocs).
-      IRREF_FULL=1 "$FULL" lvn "$f" --before > "$WORK/$name.full" 2>"$WORK/$name.full.err"
-      frc=$?
-      if [ "$frc" -eq 0 ]; then
-        grep '^;' "$WORK/$name.full" > "$WORK/$name.meta" 2>/dev/null
-        cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
-        "$WORK/ccemit" < "$WORK/$name.comb.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
-        rc=$?
+      ok=0
+      why="lower-ref exited $rc"
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+      "$WORK/ccemit" $flag < "$WORK/$name.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
+      rc=$?
+      if [ "$rc" -ne 0 ]; then
+        IRREF_FULL=1 "$FULL" lvn "$f" --before > "$WORK/$name.full" 2>"$WORK/$name.full.err"
+        frc=$?
+        if [ "$frc" -eq 0 ]; then
+          grep '^;' "$WORK/$name.full" > "$WORK/$name.meta" 2>/dev/null
+          cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
+          "$WORK/ccemit" $flag < "$WORK/$name.comb.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
+          rc=$?
+        fi
+        if [ "$rc" -ne 0 ]; then
+          ok=0
+          why="ccemit exited $rc"
+        fi
       fi
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+      as -o "$WORK/$name.o" "$WORK/$name.s" 2>"$WORK/$name.as.err"
+      rc=$?
       if [ "$rc" -ne 0 ]; then
         ok=0
-        why="ccemit exited $rc"
+        why="as exited $rc"
       fi
     fi
-  fi
 
-  if [ "$ok" -eq 1 ]; then
-    as -o "$WORK/$name.o" "$WORK/$name.s" 2>"$WORK/$name.as.err"
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-      ok=0
-      why="as exited $rc"
+    if [ "$ok" -eq 1 ]; then
+      ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$WORK/$name" "$WORK/start.o" "$WORK/$name.o" -lc 2>"$WORK/$name.ld.err"
+      rc=$?
+      if [ "$rc" -ne 0 ]; then
+        ok=0
+        why="ld exited $rc"
+      fi
     fi
-  fi
 
-  if [ "$ok" -eq 1 ]; then
-    ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$WORK/$name" "$WORK/start.o" "$WORK/$name.o" -lc 2>"$WORK/$name.ld.err"
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
-      ok=0
-      why="ld exited $rc"
+    got=""
+    if [ "$ok" -eq 1 ]; then
+      "$WORK/$name" > "$WORK/$name.got" 2>"$WORK/$name.run.err"
+      got=$?
     fi
-  fi
 
-  got=""
-  if [ "$ok" -eq 1 ]; then
-    "$WORK/$name" > "$WORK/$name.got" 2>"$WORK/$name.run.err"
-    got=$?
-  fi
+    want=""
+    if [ "$ok" -eq 1 ]; then
+      FTLC_NOCACHE=1 "$FTLC" -o "$WORK/$name.exp" "$f" >/dev/null 2>"$WORK/$name.ftlc.err"
+      rc=$?
+      if [ "$rc" -ne 0 ]; then
+        ok=0
+        why="ftlc expected build exited $rc"
+      else
+        "$WORK/$name.exp" > "$WORK/$name.want" 2>"$WORK/$name.exp.err"
+        want=$?
+      fi
+    fi
 
-  want=""
-  if [ "$ok" -eq 1 ]; then
-    FTLC_NOCACHE=1 "$FTLC" -o "$WORK/$name.exp" "$f" >/dev/null 2>"$WORK/$name.ftlc.err"
-    rc=$?
-    if [ "$rc" -ne 0 ]; then
+    if [ "$ok" -eq 1 ] && [ "$got" -ne "$want" ]; then
       ok=0
-      why="ftlc expected build exited $rc"
+      why="exit $got, expected $want"
+    fi
+
+    if [ "$ok" -eq 1 ] && ! cmp -s "$WORK/$name.got" "$WORK/$name.want"; then
+      ok=0
+      why="stdout differs"
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+      passed=$((passed + 1))
+      echo "ok $name ($got)"
     else
-      "$WORK/$name.exp" > "$WORK/$name.want" 2>"$WORK/$name.exp.err"
-      want=$?
+      failed=$((failed + 1))
+      echo "FAIL $name: $why"
     fi
-  fi
-
-  if [ "$ok" -eq 1 ] && [ "$got" -ne "$want" ]; then
-    ok=0
-    why="exit $got, expected $want"
-  fi
-
-  if [ "$ok" -eq 1 ] && ! cmp -s "$WORK/$name.got" "$WORK/$name.want"; then
-    ok=0
-    why="stdout differs"
-  fi
-
-  if [ "$ok" -eq 1 ]; then
-    passed=$((passed + 1))
-    echo "ok $name ($got)"
-  else
-    failed=$((failed + 1))
-    echo "FAIL $name: $why"
-  fi
+  done
 done
 
 echo "ccemit: $passed passed, $failed failed"
