@@ -1,27 +1,299 @@
 # rux/ccsema/lower/stmt.rux: the module ccsema.lower_stmt. The one place that walks a statement: one branch per model
-# kind. A block lowers its items in order; a declaration stores its initializer (its Assign, through expr.rux); an
-# expression statement lowers the expression; a return lowers its value and emits Ret. Nothing follows a return.
-# To add a statement kind (control flow, for instance): a branch here, and its blocks in a module of its own.
+# kind, in FTLC's order (lower.cpp: stmt, loop, switch_stmt, cond). A block lowers its items in order; a declaration
+# stores its initializer; an expression statement lowers the expression; a return lowers its value and emits Ret. The
+# blocks and jumps are made in lower_flow.rux, where FTLC makes them, so the block numbers match.
 #
 #   use ccsema.lower_stmt
 #   lower_stmt::stmt(n)       lowers statement node n into the current block
+#
+# Control flow: if (and else), while, do, for (its four children: the initializer, the condition, the body, the step;
+# a missing part is an Empty node), break, continue, switch (its cases, found in the body; fallthrough as FTLC), case,
+# default, goto and labels. A statement that starts after a jump (a return, break, goto ...) goes in a new block, as in
+# FTLC (stmt's terminated check); a case or a label is the start of a block itself.
 
 use ccsema.model
 use irlib.ir
 use ccsema.lower_ctx
 use ccsema.lower_expr
+use ccsema.lower_flow
 
-fn stmt(n: i64) -> i64 {
-  if lower_ctx::wget(lower_ctx::W_RET) == 1 {
+# the condition of an if, a loop: the branch to t when it holds, else to f (FTLC's cond, the cases that lower now)
+fn cond(e: i64, t: i64, f: i64) -> i64 {
+  let k = model::nd_kind(e)
+  if k == model::NK_INT {
+    if model::nd_val(e) != 0 {
+      lower_flow::br(t)
+    } else {
+      lower_flow::br(f)
+    }
+    return 0
+  }
+  # && and || in a condition are jumps: the right side is tested in a block of its own (FTLC's cond; their value
+  # forms are lowered by lower_expr)
+  if k == model::NK_LOGAND {
+    let mid = lower_flow::new_block()
+    cond(model::nd_first(e), mid, f)
+    lower_flow::set_block(mid)
+    cond(model::nd_next(model::nd_first(e)), t, f)
+    return 0
+  }
+  if k == model::NK_LOGOR {
+    let mid = lower_flow::new_block()
+    cond(model::nd_first(e), t, mid)
+    lower_flow::set_block(mid)
+    cond(model::nd_next(model::nd_first(e)), t, f)
+    return 0
+  }
+  if k == model::NK_EQ {
+    # x == 0 with a condition for x is the same test with the branches swapped
+    let lhs = model::nd_first(e)
+    let rhs = model::nd_next(lhs)
+    if model::nd_kind(rhs) == model::NK_INT && model::nd_val(rhs) == 0 && is_cond_like(lhs) == 1 {
+      cond(lhs, f, t)
+      return 0
+    }
+  }
+  lower_ctx::h_reset()
+  var h = lower_expr::expr(e)
+  if lower_ctx::h_is_num(h) == 1 {
     lower_ctx::refuse()
   }
+  if is_compare_last(h) == 0 {
+    h = zero_test(h)
+  }
+  lower_flow::cond_br(h, t, f)
+  return 0
+}
+
+# 1 for a kind whose value is a condition (FTLC's is_condition_like: the logical operators and the comparisons)
+fn is_cond_like(e: i64) -> i64 {
+  let k = model::nd_kind(e)
+  if k == model::NK_LOGAND || k == model::NK_LOGOR {
+    return 1
+  }
+  if model::NK_EQ <= k && k <= model::NK_GE {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the value h is the result of the last instruction of the current block, and that is a comparison
+fn is_compare_last(h: i64) -> i64 {
+  let bi = lower_ctx::wget(lower_ctx::W_BI)
+  let nb = ir::blk_get(bi, ir::BK_NINSTS)
+  if nb <= 0 {
+    return 0
+  }
+  let ii = ir::blk_inst(bi, nb - 1)
+  if ir::inst_get(ii, ir::IN_ID) != lower_ctx::h_val(h) {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if lower_flow::OP_EQ <= op && op <= lower_flow::OP_UGE {
+    return 1
+  }
+  return 0
+}
+
+# the handle of v != 0 (FTLC's zero_test)
+fn zero_test(v: i64) -> i64 {
+  let ii = lower_ctx::emit(lower_flow::OP_NE, ir::TY_I32)
+  lower_ctx::add_h(ii, v)
+  lower_ctx::add_h(ii, lower_ctx::h_num(0))
+  return lower_ctx::result(ii)
+}
+
+# a while (c, body), a do (body, c) or a for (c, step, body): FTLC's loop. c is -1 for none; step is -1 for none.
+fn loop(c: i64, step: i64, body: i64, is_do: i64) -> i64 {
+  let body_b = lower_flow::new_block()
+  let latch = lower_flow::new_block()
+  let exit = lower_flow::new_block()
+  if c >= 0 && is_do == 0 {
+    cond(c, body_b, exit)
+  } else {
+    lower_flow::br(body_b)
+  }
+  lower_flow::js_push(exit, latch)
+  lower_flow::set_block(body_b)
+  stmt(body)
+  lower_flow::br(latch)
+  lower_flow::js_pop()
+  lower_flow::set_block(latch)
+  if step >= 0 {
+    lower_ctx::h_reset()
+    lower_expr::expr(step)
+  }
+  if c >= 0 {
+    cond(c, body_b, exit)
+  } else {
+    lower_flow::br(body_b)
+  }
+  lower_flow::set_block(exit)
+  return 0
+}
+
+# an if with an optional else: the then block, the else block (when there is one) and the join block are made in
+# that order, the condition is in the current block
+fn if_stmt(n: i64) -> i64 {
+  let c = model::nd_first(n)
+  let t = model::nd_next(c)
+  let e = model::nd_next(t)
+  let tb = lower_flow::new_block()
+  var eb = -1
+  if e >= 0 {
+    eb = lower_flow::new_block()
+  }
+  let join = lower_flow::new_block()
+  if eb >= 0 {
+    cond(c, tb, eb)
+  } else {
+    cond(c, tb, join)
+  }
+  lower_flow::set_block(tb)
+  stmt(t)
+  lower_flow::br(join)
+  if eb >= 0 {
+    lower_flow::set_block(eb)
+    stmt(e)
+    lower_flow::br(join)
+  }
+  lower_flow::set_block(join)
+  return 0
+}
+
+# a for: the initializer, then the loop; a part that is an Empty node is missing
+fn for_stmt(n: i64) -> i64 {
+  let i = model::nd_first(n)
+  let c = model::nd_next(i)
+  let b = model::nd_next(c)
+  let s = model::nd_next(b)
+  var cond_n = c
+  if model::nd_kind(c) == model::NK_EMPTY {
+    cond_n = -1
+  }
+  if model::nd_kind(i) != model::NK_EMPTY {
+    stmt(i)
+  }
+  var step_n = s
+  if model::nd_kind(s) == model::NK_EMPTY {
+    step_n = -1
+  }
+  loop(cond_n, step_n, b, 0)
+  return 0
+}
+
+# the case labels under n, in the order of the source, each with its own block (made now, as FTLC's switch_stmt does);
+# the labels of a nested switch belong to it and are not taken
+fn collect_cases(n: i64) -> i64 {
+  if model::nd_kind(n) == model::NK_CASE {
+    var dflt = 0
+    if model::nd_first(n) < 0 {
+      dflt = 1
+    }
+    lower_flow::case_add(n, lower_flow::new_block(), dflt)
+  }
+  if model::nd_kind(n) != model::NK_SWITCH {
+    var c = model::nd_first(n)
+    while c >= 0 {
+      collect_cases(c)
+      c = model::nd_next(c)
+    }
+  }
+  return 0
+}
+
+# FTLC's case_reps: the labels that stand one after the other (with nothing between) share the block of the first
+fn case_reps(n: i64) -> i64 {
   let k = model::nd_kind(n)
+  if k == model::NK_CASE {
+    if lower_ctx::wget(lower_flow::FW_PEND) < 0 {
+      lower_ctx::wset(lower_flow::FW_PEND, lower_flow::case_own(n))
+    }
+    lower_flow::case_set_rep(n, lower_ctx::wget(lower_flow::FW_PEND))
+  } else if k == model::NK_BLOCK {
+    var c = model::nd_first(n)
+    while c >= 0 {
+      case_reps(c)
+      c = model::nd_next(c)
+    }
+  } else if k != model::NK_EMPTY {
+    lower_ctx::wset(lower_flow::FW_PEND, -1)
+  }
+  return 0
+}
+
+# the value of a case label: an int constant (or its negation); the label is a constant, nothing is emitted for it
+fn case_value(c: i64) -> i64 {
+  let e = model::nd_first(c)
+  if model::nd_kind(e) == model::NK_INT {
+    return model::nd_val(e) & 4294967295
+  }
+  if model::nd_kind(e) == model::NK_NEG && model::nd_kind(model::nd_first(e)) == model::NK_INT {
+    return (0 - model::nd_val(model::nd_first(e))) & 4294967295
+  }
+  lower_ctx::refuse()
+  return 0
+}
+
+# a switch (the operand, the body): FTLC's switch_stmt. The cases are made first, in the order of the body; the dispatch
+# is in the current block; the body starts in a new block; break goes to the exit.
+fn switch_stmt(n: i64) -> i64 {
+  let e = model::nd_first(n)
+  let body = model::nd_next(e)
+  lower_ctx::h_reset()
+  let v = lower_expr::expr(e)
+  if lower_ctx::h_is_num(v) == 1 {
+    lower_ctx::refuse()
+  }
+  let exit = lower_flow::new_block()
+  var dflt = exit
+  let first = lower_flow::case_count()
+  collect_cases(body)
+  let nc = lower_flow::case_count()
+  var k = first
+  while k < nc {
+    let c = lower_flow::case_node(k)
+    if lower_flow::case_is_default(c) == 1 {
+      dflt = lower_flow::case_own(c)
+    }
+    k = k + 1
+  }
+  lower_ctx::wset(lower_flow::FW_PEND, -1)
+  case_reps(body)
+  lower_flow::sort_clear()
+  k = first
+  while k < nc {
+    let c = lower_flow::case_node(k)
+    if lower_flow::case_is_default(c) == 0 {
+      lower_flow::sort_push(case_value(c), lower_flow::case_target(c))
+    }
+    k = k + 1
+  }
+  lower_flow::switch_term(v, dflt)
+  lower_flow::set_block(lower_flow::new_block())
+  lower_flow::js_push(exit, -1)
+  stmt(body)
+  lower_flow::js_pop()
+  lower_flow::br(exit)
+  lower_flow::set_block(exit)
+  return 0
+}
+
+fn stmt(n: i64) -> i64 {
+  let k = model::nd_kind(n)
+  # FTLC: a statement that starts in a block that has ended gets a new block (a case or a label starts its own)
+  if k != model::NK_CASE && k != model::NK_LABEL && lower_flow::terminated() == 1 {
+    lower_flow::set_block(lower_flow::new_block())
+  }
   if k == model::NK_BLOCK {
     var c = model::nd_first(n)
     while c >= 0 {
       stmt(c)
       c = model::nd_next(c)
     }
+    return 0
+  }
+  if k == model::NK_EMPTY {
     return 0
   }
   if k == model::NK_DECL {
@@ -49,7 +321,52 @@ fn stmt(n: i64) -> i64 {
     let h = lower_expr::expr(e)
     let ii = lower_ctx::emit(ir::O_RET, -1)
     lower_ctx::add_h(ii, h)
-    lower_ctx::wset(lower_ctx::W_RET, 1)
+    return 0
+  }
+  if k == model::NK_IF {
+    if_stmt(n)
+    return 0
+  }
+  if k == model::NK_WHILE {
+    let c = model::nd_first(n)
+    loop(c, -1, model::nd_next(c), 0)
+    return 0
+  }
+  if k == model::NK_DOWHILE {
+    let c = model::nd_first(n)
+    loop(c, -1, model::nd_next(c), 1)
+    return 0
+  }
+  if k == model::NK_FOR {
+    for_stmt(n)
+    return 0
+  }
+  if k == model::NK_BREAK {
+    lower_flow::br(lower_flow::js_brk())
+    return 0
+  }
+  if k == model::NK_CONTINUE {
+    lower_flow::br(lower_flow::js_cont())
+    return 0
+  }
+  if k == model::NK_SWITCH {
+    switch_stmt(n)
+    return 0
+  }
+  if k == model::NK_CASE {
+    let own = lower_flow::case_own(n)
+    lower_flow::br(own)
+    lower_flow::set_block(own)
+    return 0
+  }
+  if k == model::NK_GOTO {
+    lower_flow::br(lower_flow::label_block(model::nd_txt_off(n), model::nd_txt_len(n)))
+    return 0
+  }
+  if k == model::NK_LABEL {
+    let b = lower_flow::label_block(model::nd_txt_off(n), model::nd_txt_len(n))
+    lower_flow::br(b)
+    lower_flow::set_block(b)
     return 0
   }
   lower_ctx::refuse()
