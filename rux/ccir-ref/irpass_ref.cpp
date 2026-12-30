@@ -520,10 +520,10 @@ static void irref_func_full(const Function& f, FILE* out) {
 static void irref_module_full(const Module& m, FILE* out) {
     std::fprintf(out, "; irref-full 1\n");
     std::fprintf(out,
-                 "; module main=%s optimize_size=%d null_checks=%d lazy_guards=%d coroutines=%d gnu_vectors=%d "
+                 "; module optimize_size=%d null_checks=%d lazy_guards=%d coroutines=%d gnu_vectors=%d "
                  "reactor=%d global_uses_ready=%d exc_flag=%lld isa=0x%llx avx2=%d zmm=%d popcnt=%d fma=%d "
                  "avx512=%d max_memory=%llu\n",
-                 m.main ? m.main->name.c_str() : "none", m.optimize_size, m.null_checks, m.lazy_guards,
+                 m.optimize_size, m.null_checks, m.lazy_guards,
                  m.coroutines, m.gnu_vectors, m.reactor, m.global_uses_ready, static_cast<long long>(m.exc_flag),
                  static_cast<unsigned long long>(m.isa), m.avx2, m.zmm, m.popcnt, m.fma, m.avx512,
                  static_cast<unsigned long long>(m.max_memory));
