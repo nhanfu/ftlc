@@ -122,6 +122,30 @@ The bare pass names run these FTLC functions:
 | `extend` | `fold_extensions(f)` |
 | `constants` | `fold_unwritten_globals(m)` (module pass) |
 | `memory` | `sroa(f, Sroa{.small=true, .fields=true, .promote=true})` |
+| `inline` | `inline_calls(m, false, nullptr)` (module pass) |
+| `unroll` | `unroll_loops(f, simplify + fold_constant_branches)` |
+| `unroll_jam` | `unroll_and_jam(m, f)` |
+| `vectorize` | `vectorize_loops(f, isa & Avx2, m.zmm, fma_of(m.isa, f), m.optimize_size)` |
+| `slp` | `slp_vectorize(m, f)` |
+| `dse` | `eliminate_dead_stores(m, f)` |
+| `storemerge` | `merge_constant_stores(f, nullptr)` |
+| `licm` | `hoist_loop_invariants(m, f, false, nullptr)` |
+| `unswitch` | `unswitch_loops(f)` |
+| `mem2reg` | `promote_allocas(f)` |
+| `promote` | `promote_loop_memory(m, f, false)` |
+| `loadpromote` | `promote_loop_loads(f, false)` |
+| `register_args` | `pass_in_registers(m)` (module pass) |
+| `ranges` | `fold_ranged_checks(f)` |
+| `narrow` | `narrow_floats(f)` |
+| `reassoc` | `reassociate_loop_chains(f, false)` |
+| `condchain` | `fold_branch_conditions(f, false)` |
+| `bitloop` | `recognize_bit_loops(f)` |
+| `tailrec` | `eliminate_tail_recursion(f)` |
+| `exception_flag` | `fold_exception_flag(m, f)` |
+| `vector_buffers` | `promote_vector_buffers(f)` |
+| `widen` | `widen_sign_extensions(f)` |
+| `builtins` | `lower_builtin_calls(m, f)` |
+| `coroutines` | `split_coroutines(m, level)` (module pass; uses the driver's -O level) |
 
 ## Additional function-level entry points
 
@@ -144,15 +168,39 @@ noted; all use base preparation first.
 | `src/ir/mem2reg.cpp` (13,950 / 323) | `promote_allocas` (no prerequisite) |
 | `src/ir/dse.cpp` (24,937 / 622) | `eliminate_dead_stores`, `fold_fresh_local_loads`, `drop_stores_of_loaded_values` |
 | `src/ir/condchain.cpp` (11,601 / 248) | `fold_branch_conditions`, `fold_branch_conditions_one_bit`, `merge_equality_chains` |
+| `src/ir/inline.cpp` | `inline_calls` (module pass) |
+| `src/ir/unroll.cpp` | `unroll_loops`, `unroll_local_loops`, `unroll_nested_constant_loops`, `merge_loop_entries`, `reduce_counter_products`, `rebase_latch_counters`, `fill_loops_as_memset` |
+| `src/ir/unroll_jam.cpp` | `unroll_and_jam` |
+| `src/ir/vectorize.cpp` | `vectorize_loops`, `collapse_nests`, `align_fill_loops` |
+| `src/ir/slp.cpp` | `slp_vectorize`, `slp_vectorize_f32x4`, `slp_vectorize_int` |
+| `src/ir/storemerge.cpp` | `merge_constant_stores`, `merge_zero_stores`, `merge_narrow_stores`, `split_combined_stores`, `split_reloaded_copies`, `combine_byte_loads`, `combine_byte_stores` |
+| `src/ir/licm.cpp` | `hoist_loop_invariants` |
+| `src/ir/unswitch.cpp` | `unswitch_loops` |
+| `src/ir/promote.cpp` | `promote_loop_memory` |
+| `src/ir/loadpromote.cpp` | `promote_loop_loads` |
+| `src/ir/register_args.cpp` | `pass_in_registers`, `return_in_registers` (module passes) |
+| `src/ir/ranges.cpp` | `fold_ranged_checks`, `fold_loop_bound_compares`, `expand_ovf` |
+| `src/ir/narrow.cpp` | `narrow_floats`, `float_phi_webs` |
+| `src/ir/reassoc.cpp` | `reassociate_loop_chains`, `reassociate_by_height` |
+| `src/ir/bitloop.cpp` | `recognize_bit_loops` |
+| `src/ir/tailrec.cpp` | `eliminate_tail_recursion`, `return_boolean_calls` |
+| `src/ir/exception_flag.cpp` | `fold_exception_flag` |
+| `src/ir/vector_buffers.cpp` | `promote_vector_buffers` |
+| `src/ir/widen.cpp` | `widen_sign_extensions`, `widen_counted_extensions`, `retire_narrow_counters` |
+| `src/ir/builtins.cpp` | `lower_builtin_calls`, `lower_bit_builtins`, `lower_mem_builtins`, `combine_sincos` |
+| `src/ir/coroutines.cpp` | `split_coroutines` (module pass, uses the driver's -O level), `forward_invariant_locals` |
 
 Prerequisites among these: `search_sorted_tables`, `scan_sorted_tables`,
 `form_value_tables`, and `reload_constant_loads` run `fold_unwritten_globals`
 before the snapshot; all other entries generally use `promote_allocas`
 (except `sroa`, `sroa_fields`, `sroa_small_fields`,
 `expand_small_mem_copies`, `split_copy_words`, `fold_unwritten_globals`,
-`infer_noreturn`, and `promote_allocas`, which use no SSA prerequisite).
+`infer_noreturn`, `promote_allocas`, the coroutine entries, which use no SSA
+prerequisite, and `inline_calls`, which is a module pass on SSA).
 The nine primary tests are the maintained change set; individual entries are
-provided for focused tests of one function.
+provided for focused tests of one function.  The other pass-file entries use
+the file name and a `promote_allocas` prerequisite unless noted above; they
+are exposed for reference testing and do not have stored snapshots yet.
 
 ## Check
 

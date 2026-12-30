@@ -199,6 +199,39 @@ static void irref_prep_globals(Module& m) {
     }
 }
 
+// The optimization level FTLC's driver passed to optimize().
+static int irref_level = 3;
+
+// Mirrors the fold_copies callback pipeline.cpp passes to unroll_loops.
+static void irref_fold_copies(Function& g) {
+    simplify(g);
+    fold_constant_branches(g);
+}
+
+static void irref_vectorize(Function& f, const Module& m) {
+    u64 isa = isa_of(m.isa, f);
+    vectorize_loops(f, (isa & Avx2) != 0, m.zmm, fma_of(m.isa, f), m.optimize_size);
+}
+
+static void irref_fill_memset(Module& m, Function& f) {
+    Function* memset_fn = nullptr;
+    Function* memmove_fn = nullptr;
+    for (Function* g : m.funcs)
+        if (g->is_runtime && !g->user_body && g->params.size() == 3) {
+            if (g->name == "memset") memset_fn = g;
+            if (g->name == "memmove") memmove_fn = g;
+        }
+    fill_loops_as_memset(f, memset_fn, memmove_fn);
+}
+
+static void irref_combine_sincos(Function& f, const Module& m) {
+    Function* both[2] = {};
+    for (Function* g : m.funcs)
+        if (g->is_runtime && g->name == "__ftl_sincosf2") both[0] = g;
+        else if (g->is_runtime && g->name == "__ftl_sincos2") both[1] = g;
+    combine_sincos(f, both);
+}
+
 }  // namespace
 
 struct PassEntry {
@@ -444,6 +477,179 @@ static const PassEntry passes[] = {
      [](Module& m) { irref_each(m, [&](Function& f) { fold_branch_conditions(f, true); }); }},
     {"merge_equality_chains", "src/ir/condchain.cpp", "promote_allocas", irref_prep_ssa,
      [](Module& m) { irref_each(m, [&](Function& f) { merge_equality_chains(f); }); }},
+
+    // Remaining src/ir pass files.
+    {"inline", "src/ir/inline.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { inline_calls(m, false, nullptr); }},
+    {"inline_calls", "src/ir/inline.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { inline_calls(m, false, nullptr); }},
+
+    {"unroll", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unroll_loops(f, irref_fold_copies); }); }},
+    {"unroll_loops", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unroll_loops(f, irref_fold_copies); }); }},
+    {"unroll_local_loops", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unroll_local_loops(f, 4); }); }},
+    {"unroll_nested_constant_loops", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unroll_nested_constant_loops(f); }); }},
+    {"merge_loop_entries", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_loop_entries(f, 40); }); }},
+    {"reduce_counter_products", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { reduce_counter_products(f); }); }},
+    {"rebase_latch_counters", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { rebase_latch_counters(f); }); }},
+    {"fill_loops_as_memset", "src/ir/unroll.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { irref_fill_memset(m, f); }); }},
+
+    {"unroll_jam", "src/ir/unroll_jam.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unroll_and_jam(m, f); }); }},
+    {"unroll_and_jam", "src/ir/unroll_jam.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unroll_and_jam(m, f); }); }},
+
+    {"vectorize", "src/ir/vectorize.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { irref_vectorize(f, m); }); }},
+    {"vectorize_loops", "src/ir/vectorize.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { irref_vectorize(f, m); }); }},
+    {"collapse_nests", "src/ir/vectorize.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { collapse_nests(f); }); }},
+    {"align_fill_loops", "src/ir/vectorize.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { align_fill_loops(f); }); }},
+
+    {"slp", "src/ir/slp.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { slp_vectorize(m, f); }); }},
+    {"slp_vectorize", "src/ir/slp.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { slp_vectorize(m, f); }); }},
+    {"slp_vectorize_f32x4", "src/ir/slp.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { slp_vectorize_f32x4(m, f); }); }},
+    {"slp_vectorize_int", "src/ir/slp.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { slp_vectorize_int(m, f); }); }},
+
+    {"dse", "src/ir/dse.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { eliminate_dead_stores(m, f); }); }},
+
+    {"storemerge", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_constant_stores(f, nullptr); }); }},
+    {"merge_constant_stores", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_constant_stores(f, nullptr); }); }},
+    {"merge_zero_stores", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) { merge_zero_stores(f, (isa_of(m.isa, f) & Avx2) != 0); });
+     }},
+    {"merge_narrow_stores", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_narrow_stores(f); }); }},
+    {"split_combined_stores", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { split_combined_stores(f); }); }},
+    {"split_reloaded_copies", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { split_reloaded_copies(f); }); }},
+    {"combine_byte_loads", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { combine_byte_loads(f); }); }},
+    {"combine_byte_stores", "src/ir/storemerge.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { combine_byte_stores(f); }); }},
+
+    {"licm", "src/ir/licm.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { hoist_loop_invariants(m, f, false, nullptr); }); }},
+    {"hoist_loop_invariants", "src/ir/licm.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { hoist_loop_invariants(m, f, false, nullptr); }); }},
+
+    {"unswitch", "src/ir/unswitch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unswitch_loops(f); }); }},
+    {"unswitch_loops", "src/ir/unswitch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { unswitch_loops(f); }); }},
+
+    {"mem2reg", "src/ir/mem2reg.cpp", "none", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_allocas(f); }); }},
+
+    {"promote", "src/ir/promote.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_loop_memory(m, f, false); }); }},
+    {"promote_loop_memory", "src/ir/promote.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_loop_memory(m, f, false); }); }},
+
+    {"loadpromote", "src/ir/loadpromote.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_loop_loads(f, false); }); }},
+    {"promote_loop_loads", "src/ir/loadpromote.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_loop_loads(f, false); }); }},
+
+    {"register_args", "src/ir/register_args.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { pass_in_registers(m); }},
+    {"pass_in_registers", "src/ir/register_args.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { pass_in_registers(m); }},
+    {"return_in_registers", "src/ir/register_args.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { return_in_registers(m); }},
+
+    {"ranges", "src/ir/ranges.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_ranged_checks(f); }); }},
+    {"fold_ranged_checks", "src/ir/ranges.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_ranged_checks(f); }); }},
+    {"fold_loop_bound_compares", "src/ir/ranges.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_loop_bound_compares(f); }); }},
+    {"expand_ovf", "src/ir/ranges.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { expand_ovf(f); }); }},
+
+    {"narrow", "src/ir/narrow.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { narrow_floats(f); }); }},
+    {"narrow_floats", "src/ir/narrow.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { narrow_floats(f); }); }},
+    {"float_phi_webs", "src/ir/narrow.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { float_phi_webs(f); }); }},
+
+    {"reassoc", "src/ir/reassoc.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { reassociate_loop_chains(f, false); }); }},
+    {"reassociate_loop_chains", "src/ir/reassoc.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { reassociate_loop_chains(f, false); }); }},
+    {"reassociate_by_height", "src/ir/reassoc.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { reassociate_by_height(f); }); }},
+
+    {"condchain", "src/ir/condchain.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_branch_conditions(f, false); }); }},
+
+    {"bitloop", "src/ir/bitloop.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { recognize_bit_loops(f); }); }},
+    {"recognize_bit_loops", "src/ir/bitloop.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { recognize_bit_loops(f); }); }},
+
+    {"tailrec", "src/ir/tailrec.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { eliminate_tail_recursion(f); }); }},
+    {"eliminate_tail_recursion", "src/ir/tailrec.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { eliminate_tail_recursion(f); }); }},
+    {"return_boolean_calls", "src/ir/tailrec.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { return_boolean_calls(f); }); }},
+
+    {"exception_flag", "src/ir/exception_flag.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_exception_flag(m, f); }); }},
+    {"fold_exception_flag", "src/ir/exception_flag.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_exception_flag(m, f); }); }},
+
+    {"vector_buffers", "src/ir/vector_buffers.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_vector_buffers(f); }); }},
+    {"promote_vector_buffers", "src/ir/vector_buffers.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_vector_buffers(f); }); }},
+
+    {"widen", "src/ir/widen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { widen_sign_extensions(f); }); }},
+    {"widen_sign_extensions", "src/ir/widen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { widen_sign_extensions(f); }); }},
+    {"widen_counted_extensions", "src/ir/widen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { widen_counted_extensions(f); }); }},
+    {"retire_narrow_counters", "src/ir/widen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { retire_narrow_counters(f); }); }},
+
+    {"builtins", "src/ir/builtins.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { lower_builtin_calls(m, f); }); }},
+    {"lower_builtin_calls", "src/ir/builtins.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { lower_builtin_calls(m, f); }); }},
+    {"lower_bit_builtins", "src/ir/builtins.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { lower_bit_builtins(m, f); }); }},
+    {"lower_mem_builtins", "src/ir/builtins.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { lower_mem_builtins(f); }); }},
+    {"combine_sincos", "src/ir/builtins.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { irref_combine_sincos(f, m); }); }},
+
+    {"coroutines", "src/ir/coroutines.cpp", "none", nullptr,
+     [](Module& m) { split_coroutines(m, irref_level); }},
+    {"split_coroutines", "src/ir/coroutines.cpp", "none", nullptr,
+     [](Module& m) { split_coroutines(m, irref_level); }},
+    {"forward_invariant_locals", "src/ir/coroutines.cpp", "none", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { forward_invariant_locals(f); }); }},
 };
 
 static const PassEntry* find_pass(const char* name) {
@@ -460,6 +666,7 @@ static const char* g_bad_extra_arg = nullptr;
 static const PassEntry* g_entry = nullptr;
 
 void optimize(Module& m, int level, FunctionSink*) {
+    irref_level = level;
     m.optimize_size = level == 2;
     // Our lowering was just built; the per-function global-use cache from
     // lower() is not used, so invalidate it before any structural prep.
