@@ -1,0 +1,940 @@
+# rux/ccfn-split_reloaded_copies/split_reloaded_copies.rux: FTLC's pass split_reloaded_copies(Function&)
+# (src/ir/storemerge.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   split_reloaded_copies < IR.txt > IR.txt
+#
+# What the pass does (FTLC): a block with a narrow store followed by a load of the 8-byte local alloca, followed by
+# a 64-bit store of that loaded value elsewhere, is rewritten so that the value is copied part by part: each part is
+# either the value of an earlier overlapping narrow store of the same local or a fresh narrow load (aligned to the
+# part); the cloned stores replace the single 64-bit store. Parts of 2 bytes or fewer, or with a different number of
+# parts than source stores, are left as clones only. The last shape also removes the source narrow stores and the
+# load when the local and its constant-offset Add have no other uses.
+#
+# Port notes:
+#   - Constants are number operands. Offsets inserted by IRBuilder::offset are represented by the same numeric
+#     operand plus, to keep the instruction positions and the 16-instruction windows faithful to FTLC, a hidden
+#     Const instruction record (the printer skips it).
+#   - The library is only irlib.ir; the pass is the whole program.
+#
+# Exit status: 0 parsed and printed; 3 input not IR / an unsupported shape; 4 an arena is too small; 1 I/O error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays (all indices masked to their arena size)
+arena vmap: i64 slot 0 len 262144     # value id -> instruction index
+arena nuses: i64 slot 1 len 262144    # value id -> operand use count at the first count
+arena srcx: i64 slot 2 len 8          # byte offset -> source store instruction index (-1 none)
+arena pat: i64 slot 3 len 8           # part: byte offset
+arena pw: i64 slot 4 len 8            # part: width
+arena phas: i64 slot 5 len 8          # part: has a value (source or created load)
+arena pvk: i64 slot 6 len 8           # part value operand kind
+arena pvv: i64 slot 7 len 8           # part value operand value/id
+arena pvo: i64 slot 8 len 8           # part value operand text offset
+arena pvl: i64 slot 9 len 8           # part value operand text length
+arena pmem: i64 slot 10 len 8         # part memory type
+arena gs: i64 slot 11 len 64          # current function/iteration scratch
+
+const GS_TOP = 0
+const GS_TBASE = 1
+const GS_TOFF = 2
+const GS_NEWK = 3
+const GS_CHANGED = 4
+const GS_IOFF = 5
+
+const NVAL = 262144
+const MASKVAL = 262143
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F32 = 7
+
+const O_CONST = 0
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+const MAXI = 9223372036854775807
+const MINI = 0 - 9223372036854775807 - 1
+
+# ---- small helpers on the instruction fields and operands
+
+fn ty_size(t: i64) -> i64 {
+  if t == 1 { return 1 }
+  if t == 2 { return 2 }
+  if t == 3 { return 4 }
+  if t == 4 { return 8 }
+  if t == 5 { return 8 }
+  if t == 6 { return 16 }
+  if t == 7 { return 4 }
+  if t == 8 { return 16 }
+  if t == 9 { return 32 }
+  if t == 10 { return 64 }
+  return 0
+}
+
+fn int_ty_of_width(w: i64) -> i64 {
+  if w == 8 { return TY_I64 }
+  if w == 4 { return TY_I32 }
+  if w == 2 { return TY_I16 }
+  return TY_I8
+}
+
+fn has_side(op: i64) -> i64 {
+  if op == O_STORE { return 1 }
+  if op == O_CALL { return 1 }
+  if op == O_SYSCALL { return 1 }
+  if op == O_MEMCOPY { return 1 }
+  if op == O_VMEM { return 1 }
+  if op == O_BR { return 1 }
+  if op == O_CONDBR { return 1 }
+  if op == O_SWITCH { return 1 }
+  if op == O_RET { return 1 }
+  if op == O_UNREACHABLE { return 1 }
+  return 0
+}
+
+fn iref(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return vmap[id & MASKVAL]
+  }
+  return 0 - 1
+}
+
+fn op_is_ref_to(oi: i64, id: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF {
+    if ir::op_get(oi, ir::OP_VAL) == id {
+      return 1
+    }
+  }
+  return 0
+}
+
+# 1 when operand oi is an integer constant (FTLC's is_const on the operand's Inst)
+fn is_const_oi(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_NUM {
+    return 0
+  }
+  if ir::op_get(oi, ir::OP_CST) == 1 {
+    let cid = ir::op_get(oi, ir::OP_VAL)
+    let ci = iref(cid)
+    if ci >= 0 {
+      if ir::inst_get(ci, ir::IN_OP) == O_CONST {
+        return 1
+      }
+      return 0
+    }
+  }
+  return 1
+}
+
+# the value of the constant operand oi: optional '-', decimal digits or 0x hex digits; outside i64 exits 3
+fn cnum(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_NUM {
+    return 0
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  var neg = 0
+  if 0 < n && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var base = 10
+  if i + 1 < n && ir::inb(off + i) == 48 && ir::inb(off + i + 1) == 120 {
+    base = 16
+    i = i + 2
+  }
+  if i >= n {
+    ir::fail(3)
+  }
+  var v = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    var d = 0 - 1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    }
+    if base == 16 {
+      if 97 <= c && c <= 102 {
+        d = c - 87
+      }
+      if 65 <= c && c <= 70 {
+        d = c - 55
+      }
+    }
+    if d < 0 {
+      ir::fail(3)
+    }
+    if base == 10 {
+      if neg == 1 {
+        if v < (MINI + d) / 10 {
+          ir::fail(3)
+        }
+        v = v * 10 - d
+      } else {
+        if v > (MAXI - d) / 10 {
+          ir::fail(3)
+        }
+        v = v * 10 + d
+      }
+    } else {
+      if neg == 1 {
+        if v < (MINI + d) / 16 {
+          ir::fail(3)
+        }
+        v = v * 16 - d
+      } else {
+        if v > (MAXI - d) / 16 {
+          ir::fail(3)
+        }
+        v = v * 16 + d
+      }
+    }
+    i = i + 1
+  }
+  return v
+}
+
+# writes decimal text of v at the end of the text area; returns its offset (length is text_len)
+fn put_num(v: i64) -> i64 {
+  if v == MINI {
+    ir::fail(3)
+  }
+  var a = v
+  if a < 0 {
+    a = 0 - a
+  }
+  var p = 1
+  while p <= a / 10 {
+    p = p * 10
+  }
+  let off = ir::text_begin()
+  if v < 0 {
+    ir::text_put(45)
+  }
+  while p > 0 {
+    let d = (a / p) % 10
+    ir::text_put(48 + d)
+    p = p / 10
+  }
+  return off
+}
+
+fn add_num_v(ii: i64, v: i64) -> i64 {
+  let off = put_num(v)
+  return ir::op_add_num(ii, off, ir::text_len(off))
+}
+
+# copy operand slot src into a new operand of the instruction just inserted
+fn add_copy(ii: i64, src: i64) -> i64 {
+  let kd = ir::op_get(src, ir::OP_KIND)
+  if kd == K_REF {
+    return ir::op_add_ref(ii, ir::op_get(src, ir::OP_VAL))
+  }
+  if kd == K_NUM {
+    return ir::op_add_num(ii, ir::op_get(src, ir::OP_OFF), ir::op_get(src, ir::OP_LEN))
+  }
+  ir::fail(3)
+  return 0
+}
+
+fn add_part_val(ii: i64, p: i64) -> i64 {
+  let kd = pvk[p & 7]
+  if kd == K_REF {
+    return ir::op_add_ref(ii, pvv[p & 7])
+  }
+  if kd == K_NUM {
+    return ir::op_add_num(ii, pvo[p & 7], pvl[p & 7])
+  }
+  ir::fail(3)
+  return 0
+}
+
+# base_offset(addr_oi, false, 1): sets gs[GS_TBASE] to the base value id (-2 when not an instruction) and
+# gs[GS_TOFF] to the constant offset
+fn base_off(oi: i64) -> i64 {
+  let kd = ir::op_get(oi, ir::OP_KIND)
+  var id = 0 - 1
+  if kd == K_REF {
+    id = ir::op_get(oi, ir::OP_VAL)
+  } else if kd == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 1 {
+      id = ir::op_get(oi, ir::OP_VAL)
+    }
+  }
+  if id < 0 {
+    gs[GS_TBASE] = 0 - 2
+    gs[GS_TOFF] = 0
+    return 0
+  }
+  let ii = iref(id)
+  if ii >= 0 {
+    if ir::inst_get(ii, ir::IN_OP) == O_ADD {
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      if nops >= 2 {
+        let o1 = ob + 1
+        if is_const_oi(o1) == 1 {
+          let val = cnum(o1)
+          let o0 = ob
+          let k0 = ir::op_get(o0, ir::OP_KIND)
+          var bid = 0 - 2
+          if k0 == K_REF {
+            bid = ir::op_get(o0, ir::OP_VAL)
+          } else if k0 == K_NUM {
+            if ir::op_get(o0, ir::OP_CST) == 1 {
+              bid = ir::op_get(o0, ir::OP_VAL)
+            }
+          }
+          gs[GS_TBASE] = bid
+          gs[GS_TOFF] = val
+          return 0
+        }
+      }
+    }
+  }
+  gs[GS_TBASE] = id
+  gs[GS_TOFF] = 0
+  return 0
+}
+
+fn within(offx: i64, w: i64, lo: i64, n: i64) -> i64 {
+  if offx < lo {
+    return 0
+  }
+  if w < 0 {
+    return 0
+  }
+  if w > n {
+    return 0
+  }
+  if offx - lo <= n - w {
+    return 1
+  }
+  return 0
+}
+
+fn clear_part(c: i64, w: i64, loff: i64) -> i64 {
+  if w <= 0 {
+    return 0
+  }
+  if (loff + c) % w != 0 {
+    return 0
+  }
+  if c + w > 8 {
+    return 0
+  }
+  var d = c
+  while d < c + w {
+    if srcx[d & 7] >= 0 {
+      return 0
+    }
+    d = d + 1
+  }
+  return 1
+}
+
+# a store with a key (the lifetime flag in the full format) in the scan stops the run; the module has no key names
+fn store_is_lifetime(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_NKEYS) > 0 {
+    return 1
+  }
+  return 0
+}
+
+# ---- value maps and use counts for one function (FTLC's count_operand_uses)
+
+fn prep_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var top = 0
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id && id < NVAL {
+          if top <= id {
+            top = id + 1
+          }
+        } else {
+          ir::fail(4)
+        }
+      }
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var m = 0
+      while m < nops {
+        let oi = ob + m
+        let kd = ir::op_get(oi, ir::OP_KIND)
+        var v = 0 - 1
+        if kd == K_REF {
+          v = ir::op_get(oi, ir::OP_VAL)
+        } else if kd == K_NUM {
+          if ir::op_get(oi, ir::OP_CST) == 1 {
+            v = ir::op_get(oi, ir::OP_VAL)
+          }
+        }
+        if v >= 0 {
+          if v < NVAL {
+            if top <= v {
+              top = v + 1
+            }
+          } else {
+            ir::fail(3)
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  if top > NVAL {
+    ir::fail(4)
+  }
+  gs[GS_TOP] = top
+  var id = 0
+  while id < top {
+    vmap[id & MASKVAL] = 0 - 1
+    nuses[id & MASKVAL] = 0
+    id = id + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 {
+        let id2 = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id2 && id2 < NVAL {
+          vmap[id2 & MASKVAL] = ii
+        } else {
+          ir::fail(4)
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var m = 0
+      while m < nops {
+        let oi = ob + m
+        let kd = ir::op_get(oi, ir::OP_KIND)
+        var v = 0 - 1
+        if kd == K_REF {
+          v = ir::op_get(oi, ir::OP_VAL)
+        } else if kd == K_NUM {
+          if ir::op_get(oi, ir::OP_CST) == 1 {
+            v = ir::op_get(oi, ir::OP_VAL)
+          }
+        }
+        if v >= 0 {
+          if v < NVAL {
+            nuses[v & MASKVAL] = nuses[v & MASKVAL] + 1
+          } else {
+            ir::fail(3)
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# after insert_inst moved this block to the end of the arena, map its values to their new instruction indices
+fn refresh_block(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  var j = 0
+  while j < n {
+    let ii = b0 + j
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= id && id < NVAL {
+        vmap[id & MASKVAL] = ii
+      } else {
+        ir::fail(4)
+      }
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# FTLC's once(a): a is base, or Add(base, const) used once
+fn once_oi(oi: i64, lbase: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_REF {
+    return 0
+  }
+  let aid = ir::op_get(oi, ir::OP_VAL)
+  if aid == lbase {
+    return 1
+  }
+  let ai = iref(aid)
+  if ai < 0 {
+    return 0
+  }
+  if ir::inst_get(ai, ir::IN_OP) != O_ADD {
+    return 0
+  }
+  let aob = ir::inst_get(ai, ir::IN_OP_BEGIN)
+  if ir::inst_get(ai, ir::IN_NOPS) < 1 {
+    return 0
+  }
+  if op_is_ref_to(aob, lbase) == 0 {
+    return 0
+  }
+  if aid < 0 {
+    return 0
+  }
+  if aid >= gs[GS_TOP] {
+    return 0
+  }
+  if nuses[aid & MASKVAL] == 1 {
+    return 1
+  }
+  return 0
+}
+
+# insert an offset Add and its hidden Const at cursor pos, returning 0 and storing the Add id in gs[GS_TBASE]
+fn insert_offset(fi: i64, bi: i64, pos: i64, base_oi: i64) -> i64 {
+  let off = gs[GS_IOFF]
+  let ci = ir::insert_inst(fi, bi, pos, O_CONST)
+  ir::inst_set(ci, ir::IN_TY, TY_I64)
+  ir::inst_set(ci, ir::IN_IMM, off)
+  ir::inst_set(ci, ir::IN_HAS_IMM, 1)
+  let ad = ir::insert_inst(fi, bi, pos + 1, O_ADD)
+  ir::inst_set(ad, ir::IN_TY, TY_I64)
+  add_copy(ad, base_oi)
+  add_num_v(ad, off)
+  gs[GS_TBASE] = ir::inst_get(ad, ir::IN_ID)
+  return 0
+}
+
+# split one candidate load at position k of block bi; returns 1 when it changed the block and sets gs[GS_NEWK] to
+# the position of the killed store (FTLC's `k = s`)
+fn split_candidate(fi: i64, bi: i64, k: i64) -> i64 {
+  let l = ir::blk_inst(bi, k)
+  let l_ob = ir::inst_get(l, ir::IN_OP_BEGIN)
+  let l_addr_oi = l_ob
+  let l_id = ir::inst_get(l, ir::IN_ID)
+  base_off(l_addr_oi)
+  let lbase = gs[GS_TBASE]
+  let loff = gs[GS_TOFF]
+  if lbase < 0 {
+    return 0
+  }
+  let lb_idx = iref(lbase)
+  if lb_idx < 0 {
+    return 0
+  }
+  if ir::inst_get(lb_idx, ir::IN_OP) != O_ALLOCA {
+    return 0
+  }
+  if ir::inst_get(lb_idx, ir::IN_BLK) != ir::fn_block(fi, 0) {
+    return 0
+  }
+  # find the store of this loaded value: s = k+1 .. k+15
+  let ncur0 = ir::blk_get(bi, ir::BK_NINSTS)
+  var s = k + 1
+  var found = 0
+  while s < ncur0 && s < k + 16 {
+    let si = ir::blk_inst(bi, s)
+    if ir::inst_get(si, ir::IN_OP) == O_STORE {
+      if ir::inst_get(si, ir::IN_NOPS) >= 2 {
+        let sob = ir::inst_get(si, ir::IN_OP_BEGIN)
+        if op_is_ref_to(sob + 1, l_id) == 1 {
+          found = 1
+          break
+        }
+      }
+    }
+    s = s + 1
+  }
+  if found == 0 {
+    return 0
+  }
+  if s == ncur0 || s == k + 16 {
+    return 0
+  }
+  let st = ir::blk_inst(bi, s)
+  if ir::inst_get(st, ir::IN_MEM_TY) != TY_I64 {
+    return 0
+  }
+  let st_ob = ir::inst_get(st, ir::IN_OP_BEGIN)
+  let st_addr_oi = st_ob
+  if op_is_ref_to(st_addr_oi, l_id) == 1 {
+    return 0
+  }
+  # backward scan for earlier narrow stores of the same local overlapping [off, off+8)
+  var c = 0
+  while c < 8 {
+    srcx[c & 7] = 0 - 1
+    c = c + 1
+  }
+  var nst = 0
+  var j = k
+  var steps = 0
+  while steps < 16 && j > 0 {
+    j = j - 1
+    let x = ir::blk_inst(bi, j)
+    let xop = ir::inst_get(x, ir::IN_OP)
+    var skip = 0
+    if xop == O_LOAD {
+      skip = 1
+    }
+    if has_side(xop) == 0 {
+      skip = 1
+    }
+    if skip == 0 {
+      if xop != O_STORE {
+        break
+      }
+      if store_is_lifetime(x) == 1 {
+        break
+      }
+      let x_ob = ir::inst_get(x, ir::IN_OP_BEGIN)
+      base_off(x_ob)
+      let xb = gs[GS_TBASE]
+      let xo = gs[GS_TOFF]
+      if xb != lbase {
+        let xbi = iref(xb)
+        if xbi < 0 {
+          break
+        }
+        if ir::inst_get(xbi, ir::IN_OP) != O_ALLOCA {
+          break
+        }
+        skip = 2
+      }
+      if skip == 0 {
+        let w = ty_size(ir::inst_get(x, ir::IN_MEM_TY))
+        var cont = 0
+        if xo + w <= loff {
+          cont = 1
+        }
+        if loff + 8 <= xo {
+          cont = 1
+        }
+        if cont == 0 {
+          if w >= 8 {
+            break
+          }
+          if within(xo, w, loff, 8) == 0 {
+            break
+          }
+          var fresh = 1
+          let d = xo - loff
+          var cc = d
+          while cc < d + w {
+            if srcx[cc & 7] >= 0 {
+              fresh = 0
+            }
+            cc = cc + 1
+          }
+          if fresh == 0 {
+            break
+          }
+          cc = d
+          while cc < d + w {
+            srcx[cc & 7] = x
+            cc = cc + 1
+          }
+          nst = nst + 1
+        }
+      }
+    }
+    steps = steps + 1
+  }
+  if nst == 0 {
+    return 0
+  }
+  # nuses[l->id] must be exactly one
+  if l_id < 0 {
+    return 0
+  }
+  if l_id >= gs[GS_TOP] {
+    return 0
+  }
+  if nuses[l_id & MASKVAL] != 1 {
+    return 0
+  }
+  # divide the 8 bytes into parts
+  var n = 0
+  c = 0
+  while c < 8 && n < 7 {
+    var w = 4
+    var trying = 1
+    while trying == 1 {
+      if srcx[c & 7] >= 0 {
+        trying = 0
+      } else if w <= 1 {
+        trying = 0
+      } else if clear_part(c, w, loff) == 1 {
+        trying = 0
+      } else {
+        w = w / 2
+      }
+    }
+    let sx = srcx[c & 7]
+    if sx >= 0 {
+      let smem = ir::inst_get(sx, ir::IN_MEM_TY)
+      pat[n & 7] = c
+      pw[n & 7] = ty_size(smem)
+      phas[n & 7] = 1
+      pmem[n & 7] = smem
+      let vob = ir::inst_get(sx, ir::IN_OP_BEGIN) + 1
+      pvk[n & 7] = ir::op_get(vob, ir::OP_KIND)
+      pvv[n & 7] = ir::op_get(vob, ir::OP_VAL)
+      pvo[n & 7] = ir::op_get(vob, ir::OP_OFF)
+      pvl[n & 7] = ir::op_get(vob, ir::OP_LEN)
+    } else {
+      pat[n & 7] = c
+      pw[n & 7] = w
+      phas[n & 7] = 0
+      pmem[n & 7] = int_ty_of_width(w)
+      pvk[n & 7] = K_REF
+      pvv[n & 7] = 0
+      pvo[n & 7] = 0
+      pvl[n & 7] = 0
+    }
+    c = c + pw[n & 7]
+    n = n + 1
+  }
+  if n > 6 {
+    return 0
+  }
+  # create the missing loads before l, at cursor k
+  var at = k
+  var p = 0
+  while p < n {
+    if phas[p & 7] == 0 {
+      let offp = pat[p & 7]
+      var have_add = 0
+      var add_id = 0
+      if offp != 0 {
+        let before = at
+        gs[GS_IOFF] = offp
+        insert_offset(fi, bi, at, l_addr_oi)
+        add_id = gs[GS_TBASE]
+        have_add = 1
+        at = at + 2
+        if at <= before {
+          ir::fail(4)
+        }
+      }
+      let ld = ir::insert_inst(fi, bi, at, O_LOAD)
+      ir::inst_set(ld, ir::IN_TY, TY_I32)
+      ir::inst_set(ld, ir::IN_MEM_TY, pmem[p & 7])
+      if have_add == 1 {
+        ir::op_add_ref(ld, add_id)
+      } else {
+        add_copy(ld, l_addr_oi)
+      }
+      let ldid = ir::inst_get(ld, ir::IN_ID)
+      at = at + 1
+      phas[p & 7] = 1
+      pvk[p & 7] = K_REF
+      pvv[p & 7] = ldid
+      pvo[p & 7] = 0
+      pvl[p & 7] = 0
+    }
+    p = p + 1
+  }
+  var spos = s + (at - k)
+  # create the stores before the old store, at cursor spos
+  var cur = spos
+  p = 0
+  while p < n {
+    let offp = pat[p & 7]
+    var have_add = 0
+    var add_id = 0
+    if offp != 0 {
+      gs[GS_IOFF] = offp
+      insert_offset(fi, bi, cur, st_addr_oi)
+      add_id = gs[GS_TBASE]
+      have_add = 1
+      cur = cur + 2
+    }
+    let sn = ir::insert_inst(fi, bi, cur, O_STORE)
+    ir::inst_set(sn, ir::IN_MEM_TY, pmem[p & 7])
+    if have_add == 1 {
+      ir::op_add_ref(sn, add_id)
+    } else {
+      add_copy(sn, st_addr_oi)
+    }
+    add_part_val(sn, p)
+    cur = cur + 1
+    p = p + 1
+  }
+  let dead_st = ir::blk_inst(bi, cur)
+  ir::kill_inst(dead_st)
+  refresh_block(bi)
+  gs[GS_NEWK] = cur
+  if n <= 2 {
+    return 1
+  }
+  if n != nst {
+    return 1
+  }
+  if once_oi(l_addr_oi, lbase) == 0 {
+    return 1
+  }
+  var seen = 1
+  let ni = ir::blk_get(bi, ir::BK_NINSTS)
+  var q = 0
+  while q < ni {
+    let xi = ir::blk_inst(bi, q)
+    if ir::inst_get(xi, ir::IN_OP) == O_STORE {
+      if ir::inst_get(xi, ir::IN_DEAD) == 0 {
+        let xob = ir::inst_get(xi, ir::IN_OP_BEGIN)
+        if ir::inst_get(xi, ir::IN_NOPS) >= 1 {
+          if once_oi(xob, lbase) == 1 {
+            seen = seen + 1
+          }
+        }
+      }
+    }
+    q = q + 1
+  }
+  if lbase < 0 {
+    return 1
+  }
+  if lbase >= gs[GS_TOP] {
+    return 1
+  }
+  if seen != nuses[lbase & MASKVAL] {
+    return 1
+  }
+  q = 0
+  while q < ni {
+    let xi = ir::blk_inst(bi, q)
+    if ir::inst_get(xi, ir::IN_OP) == O_STORE {
+      if ir::inst_get(xi, ir::IN_DEAD) == 0 {
+        let xob = ir::inst_get(xi, ir::IN_OP_BEGIN)
+        if ir::inst_get(xi, ir::IN_NOPS) >= 1 {
+          if once_oi(xob, lbase) == 1 {
+            ir::kill_inst(xi)
+          }
+        }
+      }
+    }
+    q = q + 1
+  }
+  return 1
+}
+
+fn split_block(fi: i64, bi: i64) -> i64 {
+  var k = 0
+  var narrow = 0 - 1
+  while k < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, k)
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if op == O_STORE {
+      if ty_size(ir::inst_get(ii, ir::IN_MEM_TY)) < 8 {
+        narrow = k
+      }
+    }
+    var ok = 1
+    if op != O_LOAD {
+      ok = 0
+    }
+    if ir::inst_get(ii, ir::IN_MEM_TY) != TY_I64 {
+      ok = 0
+    }
+    if ir::inst_get(ii, ir::IN_TY) != TY_I64 {
+      ok = 0
+    }
+    if narrow < 0 {
+      ok = 0
+    }
+    if narrow >= 0 {
+      if k - narrow > 16 {
+        ok = 0
+      }
+    }
+    if ok == 1 {
+      let changed = split_candidate(fi, bi, k)
+      if changed == 1 {
+        k = gs[GS_NEWK]
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn split_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  let b0 = ir::fn_block(fi, 0)
+  var has_alloca = 0
+  var j = 0
+  while j < ir::blk_get(b0, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(b0, j)
+    if ir::inst_get(ii, ir::IN_OP) == O_ALLOCA {
+      has_alloca = 1
+    }
+    j = j + 1
+  }
+  if has_alloca == 0 {
+    return 0
+  }
+  prep_fn(fi)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    split_block(fi, bi)
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    split_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
