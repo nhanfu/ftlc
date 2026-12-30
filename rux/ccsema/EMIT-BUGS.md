@@ -38,3 +38,23 @@ int main(void) { const int x = 10; int a[x]; return (int)sizeof(a); }
 ```
 
 Rux's `lower` exits 0 with an `Alloca #40` and `Ret 40`; `meta` exits 3.
+
+## main's argc is not initialized by the driver startup
+
+A program whose `main` takes `argc` and `argv` sees garbage in `argc`:
+the startup code calls `main` without passing the kernel's argument count
+and vector in the System V registers.  FTLC returns 1 for
+
+```c
+int main(int argc, char **argv) { return argc; }
+```
+
+while Rux exits with a garbage status (224 in one run); `lower` emits the
+same IR as `lower-ref`.
+
+```c
+#include <stdio.h>
+int main(int argc, char **argv) { printf("%d\n", argc); return 0; }
+```
+
+FTLC prints 1; Rux prints an arbitrary large number.
