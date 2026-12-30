@@ -1,60 +1,31 @@
-# rux/ccfull/ccfull.rux: reads FTLC's IR text in the full format (IRREF_FULL=1, see rux/ccir-ref/README.md) and keeps
-# every fact of it in arrays; it prints the PLAIN format (FTLC's IR::print, as rux/ccir prints it) byte for byte.
+# rux/ccfn-eliminate_dead_stores/eliminate_dead_stores.rux: FTLC's eliminate_dead_stores (src/ir/dse.cpp, the pass
+# entry and the helpers it needs) on the full IR text (IRREF_FULL=1, rux/ccir-ref/README.md), the reader of
+# rux/ccfull/ccfull.rux with the pass between the parse and the print.
 #
-#   IRREF_FULL=1 irpass-ref <pass> FILE.c --before | ccfull > plain.ir    (equals: irpass-ref <pass> FILE.c --before)
+#   IRREF_FULL=1 irpass-ref eliminate_dead_stores FILE.c --before | eliminate_dead_stores > IR.txt
 #
-# Copy this file to start a port.  It also reads the plain format (no facts then).  check.sh is the test.
+# The output is the plain format, without the removed instructions.  Reference: FTLC 0.4.28.  The comparison is
+# byte for byte with FTLC's `--after` output up to the numbering of %N (cmp.sh, with FULL=1).
 #
-# ---- How to read each fact after the parse
+# Ported (the three phases of FTLC's pass, in the same order):
+#   1. per block: a store (or memcpy) to a local alloca that no load, memcpy source or call reads is removed; a
+#      store overwritten by a later store of the same address value that is not smaller is removed; pending stores
+#      are dropped by loads that may read them; a return removes the pending stores to allocas;
+#   2. eliminate_dead_local_stores: backward liveness over the allocas of block 0 with 0 < size <= 64, with the
+#      candidate search over the successors (24 steps, the same budget as FTLC), only for functions of two or more
+#      blocks; a lifetime store is no access;
+#   3. the address classes of FTLC's AliasInfo for Alloca, GlobalAddr and StrAddr and their constant offsets; a
+#      constant operand (value@%id) is a number.
 #
-# Records are flat: record r of an arena is a run of i64 (stride W), and a field is the constant of its prefix:
-#   index = r * W + PREFIX_FIELD.  Each access must be proved in bounds; guard r with `0 <= r && r < N`, or mask it.
-#   fns  FN_  (W 16):  NAME_OFF NAME_LEN PARAM_BEGIN NPARAMS RET_TY BLOCK_BEGIN NBLOCKS NEXT_ID ATTRS KEY_BEGIN NKEYS
-#                      INST_BEGIN NINSTS OP_BEGIN NOPS           (fns[fi*16 + FN_NEXT_ID] is the function's next_id)
-#   blks BK_  (W 8):   ID PRED_BEGIN NPREDS INST_BEGIN NINSTS KEY_BEGIN NKEYS      (ID is the b<n> of the block)
-#   insts IN_ (W 32):  ID TY OP MEM_TY MEM_SIGNED TBAA IMM HAS_IMM HEXIMM HAS_HEX CALLEE_OFF CALLEE_LEN OP_BEGIN NOPS
-#                      TARGET0 TARGET1 SW_DEFAULT SW_BEGIN NCASE KEY_BEGIN NKEYS BLK POS CALLEE_ATTRS CALLEE_RET TABLE
-#                      CVAL_OFF CVAL_LEN
-#   ops  OP_  (W 8):   KIND VAL OFF LEN PRED CST DEF
-#   cases CS_ (W 4):   LO HI SUCC
-#   keys KY_  (W 8):   OWNER IDX KOFF KLEN VOFF VLEN
-#   globs GB_ (W 24):  IDX NAME_OFF NAME_LEN SIZE ALIGN ZERO TLS LAZY_GUARD READONLY WRITTEN TAKEN KEY_BEGIN NKEYS
-#                      HAS_DATA DATA_BEGIN DATA_NKEYS DATA_SIZE DATA_HEX_OFF DATA_HEX_LEN
-#   relocs RL_ (W 8):  KEY_BEGIN NKEYS GIDX OFFSET TO_KIND TO_IDX ADDEND
-#   strs ST_  (W 8):   IDX KEY_BEGIN NKEYS USED LEN HEX_OFF HEX_LEN
-#   (the field constants are declared after `const NID`; the names are the field names in upper case)
+# Facts used from the full format: the constant operands (value@%id, OP_CST/OP_DEF), the lifetime key.
 #
-# Module (`; ...` lines before the first `func`):
-#   gl[G_NGLOB] globals; globs[gi*24 + GB_WRITTEN] and GB_TAKEN are 1, 0, or -1 for `?` (the written_globals and
-#   address_taken_globals flags).  GB_NAME_OFF/GB_NAME_LEN is the name span in the input.  Data bytes of global gi:
-#   GB_HAS_DATA, GB_DATA_SIZE, GB_DATA_HEX_OFF/GB_DATA_HEX_LEN (hex span).  Strings: gl[G_NSTR]; ST_USED is 1, 0, or -1.
-#   Relocations: gl[G_NRELOC]; RL_GIDX, RL_TO_KIND (0 global, 1 string), RL_TO_IDX, RL_OFFSET, RL_ADDEND.
-#   mod_key(lo, ll): a key of the `module` line.  glob_key(gi, lo, ll), reloc keys and string keys: key_find on
-#   KEY_BEGIN/NKEYS.  The data line's keys: key_find(GB_DATA_BEGIN, GB_DATA_NKEYS, ...).
+# Not ported: exits with 3 (no output is written) for: a call to memset; a Phi, Select, Arg, Call or other value used
+# as a load or store address that FTLC may classify; an alloca address that escapes (any use other than a load/store
+# address, a memcpy operand, or an offset); a vector access; a dynamic offset; a load compared with a pending store
+# whose class is unknown or whose offset is not constant; a shared index form.  Exit 4: an arena is too small.
+# Exit 1: an I/O error.
 #
-# Function: fn_key(fi, lo, ll) gives any other key of the func line (global_escaped, dispatch_arg, may_div, ...).
-# Block: blk_key(bi, lo, ll) gives rpo, idom, loop_depth, freq, dom, cold, ...
-# Instruction: inst_key(ii, lo, ll) gives any other key of the instruction (mem, weights, nsw, int_addr, ...).
-#   IN_CALLEE_ATTRS (-1 when absent) and IN_CALLEE_RET (type id, -1 when absent) and IN_TABLE (Switch) are kept.
-#   An Ovf's flag word is IN_IMM: bits 0-1 the operation (0 add, 1 sub, 2 mul), bit 2 unsigned.
-#   IN_CVAL_OFF/IN_CVAL_LEN is the value span of Const and FConst; cis[k] (k < gl[G_NCONST]) lists them in order.
-#   IN_BLK is the absolute block index (blks[]) and IN_POS the position in that block.
-#
-# Operand (ops[k*8 + OP_*]): KIND 0 a %id (VAL is the id), 1 a number (OFF/LEN its span), 2 <null>.  PRED is the Phi
-#   predecessor id.  CST is 1 for value@%id: then VAL is the id of the constant and DEF the Const instruction (an
-#   index into insts).  For a %id, DEF is the defining instruction index, or -1 when this function defines no such id.
-#   op_def(k) returns DEF.  A plain number operand has DEF -1.
-#
-# Keys: key_find(begin, cnt, lo, ll) returns the key index (keys[ki*8 + KY_*]) or -1; kv_int(ki, dflt) reads a decimal
-#   or 0x hex value; kv_is(ki, lo, ll) compares the value with a literal; kv_off / kv_len give the value span.  A key
-#   name literal is one of the KN_* names of data group d0, passed as "KN_X.off", "KN_X.len".
-#
-# Exit status: 0 parsed and printed; 3 input not in the supported format (no output); 4 an arena is too small;
-# 1 a read or write error.
-#
-# Printed exactly as ccir prints: Const and FConst instructions are not printed (their ids stay as operand numbers),
-# keys and module lines are not printed, `@%id` is dropped from constant operands, and `#imm` is printed only for the
-# ops the plain format prints it for.
+# Exit status: 0 the module was processed and printed; 3 unsupported (no output); 4 an arena is too small; 1 an I/O error.
 
 cap STDIO|DIVERGE
 
@@ -313,6 +284,7 @@ data d0 {
   KN_OFFSET = "offset"
   KN_TO = "to"
   KN_ADDEND = "addend"
+  KN_LIFETIME = "lifetime"
 }
 
 fn fail(code: i64) -> i64 {
@@ -2561,6 +2533,14 @@ fn is_memset(g: i64) -> i64 {
   return 1
 }
 
+# 1 when the instruction carries the lifetime flag (a `lifetime` key)
+fn is_lifetime(g: i64) -> i64 {
+  if inst_key(g, "KN_LIFETIME.off", "KN_LIFETIME.len") >= 0 {
+    return 1
+  }
+  return 0
+}
+
 fn kill(g: i64) -> i64 {
   idead[g & 131071] = 1
   gl[G_CHG] = 1
@@ -2789,7 +2769,16 @@ fn dse_check() -> i64 {
       }
     }
     if op == O_MEMCOPY {
-      fail(3)
+      var q = 0
+      while q < 2 {
+        if op_k(g, q) == K_REF_ {
+          let h = val_inst(op_v(g, q))
+          if h >= 0 && icls[h & 131071] < 0 && addr_is_loaded(h) == 0 {
+            fail(3)
+          }
+        }
+        q = q + 1
+      }
     }
     if op == O_CALL && is_memset(g) == 1 {
       fail(3)
@@ -2827,6 +2816,9 @@ fn read_cls(c: i64) -> i64 {
   while g < gl[G_F1] {
     let gi = g & 131071
     if insts[(gi) * 32 + IN_OP] == O_LOAD && cls_at(addr_inst(g)) == c {
+      return 1
+    }
+    if insts[(gi) * 32 + IN_OP] == O_MEMCOPY && op_cls(g, 1) == c {
       return 1
     }
     if insts[(gi) * 32 + IN_OP] == O_CALL {
@@ -2963,6 +2955,13 @@ fn dse_phase12() -> i64 {
       if idead[g] == 0 {
         if op == O_STORE {
           p12_store(g)
+        } else if op == O_MEMCOPY {
+          let c = cls_at(addr_inst(g))
+          if c >= 0 && c < CLS_G && read_cls(c) == 0 {
+            kill(g)
+          } else {
+            clear_pend()
+          }
         } else if op == O_LOAD {
           p12_load(g)
         } else if op == O_VOP {
@@ -3029,7 +3028,20 @@ fn dse_phase3() -> i64 {
     while k < ni {
       let g = (ib + k) & 131071
       let op = insts[(g) * 32 + IN_OP]
-      if idead[g] == 0 && (op == O_LOAD || op == O_STORE) {
+      if idead[g] == 0 && op == O_MEMCOPY {
+        let sc = op_cls(g, 1)
+        if 0 <= sc && sc < CLS_G && iloc[sc & 131071] >= 0 {
+          if na >= 131072 {
+            fail(3)
+          }
+          ak[na & 131071] = 0
+          al[na & 131071] = iloc[sc & 131071]
+          ab[na & 131071] = 0 - 1
+          acst[na & 131071] = g
+          na = na + 1
+        }
+      }
+      if idead[g] == 0 && (op == O_LOAD || op == O_STORE) && is_lifetime(g) == 0 {
         let a = addr_inst(g)
         let cc = cls_at(a)
         if 0 <= cc && cc < CLS_G && iloc[cc & 131071] >= 0 {
@@ -3246,11 +3258,8 @@ fn dse_func(fi: i64) -> i64 {
   let gend = blks[((bb + nb - 1) & 32767) * 8 + BK_INST_BEGIN] + blks[((bb + nb - 1) & 32767) * 8 + BK_NINSTS]
   while g < gend {
     let op = insts[(g & 131071) * 32 + IN_OP]
-    if op == O_STORE {
+    if op == O_STORE || op == O_MEMCOPY {
       has = 1
-    }
-    if op == O_MEMCOPY {
-      fail(3)
     }
     if op == O_CALL && is_memset(g) == 1 {
       fail(3)
