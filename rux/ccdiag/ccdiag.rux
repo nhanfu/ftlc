@@ -1,0 +1,1579 @@
+# rux/ccdiag/ccdiag.rux: the text diagnostic renderer of FTLC (src/support/diag_render.cpp) as a program.
+#
+#   ccdiag < SCENARIO > RENDERED
+#
+# SCENARIO describes a source text and a list of diagnostics; RENDERED is what FTLC's render_text writes, byte for
+# byte. The reference is ref/harness.cpp, which includes FTLC's own support sources unmodified and calls render_text.
+#
+# The scenario is lines of text:
+#
+#   file PATH                 the name in the header (default <input>)
+#   color never|always        colour mode (default never; "auto" is status 3)
+#   source
+#   ...source bytes...
+#   .source                   the terminator line; source text ends before that line, newline included
+#   source-noeol               like source, without the final newline before .source
+#   diag error|warning        start a diagnostic
+#     loc LINE COL
+#     message TEXT
+#     flag TEXT
+#     snippet yes|no
+#     label TEXT
+#     help TEXT
+#     help-after N            show help after note N (0 is before all notes)
+#     span LINE COL LEN
+#     insert-after LINE COL
+#     secondary LINE COL LEN TEXT
+#     note TEXT
+#     note-at LINE COL TEXT
+#     listing LINE TEXT
+#     labeled LINE COL LEN TEXT
+#     labeled-msg LINE COL TEXT
+#     type-diff "FROM" "TO"
+#     instantiation LINE COL LEN TEXT
+#     note-kind KIND LINE COL LEN "TEXT" "TEXT2"
+#   end                       render this diagnostic
+#
+# TEXT is the rest of the line with escapes \n \t \r \0 \\ \" \' \xHH. Strings in quotes for the two-text notes use
+# the same escapes. Blank lines and lines whose first non-blank byte is '#' outside a source block are ignored.
+#
+# Exit status: 0 rendered; 1 write error; 2 malformed scenario (line named on stderr); 3 a known feature this stage
+# does not support; 4 an arena is too small.
+
+cap STDIO|DIVERGE
+
+arena inp: u8 slot 0 len 8388608
+arena src: u8 slot 1 len 8388608
+arena outb: u8 slot 2 len 16777216
+arena spool: u8 slot 3 len 2097152
+arena gl: i64 slot 4 len 128
+arena lst: i64 slot 5 len 131072
+arena meta: i64 slot 6 len 16384
+arena errb: u8 slot 7 len 1
+
+const INMAX = 8388608
+const SRCMAX = 8388608
+const OUTMAX = 16777216
+const SPMAX = 2097152
+const LSTMAX = 131072
+const NMAX = 256
+const MMAX = 512
+const NFIX = 64
+
+const B_STY_AT = 0
+const B_STY_L = 16
+const B_OP_AT = 32
+const B_OP_L = 64
+const B_TY_AT = 96
+const B_TY_L = 224
+const B_CTL_AT = 352
+const B_CTL_L = 416
+const B_FIX_AT = 480
+const B_FIX_L = 608
+const B_CMD_AT = 736
+const B_CMD_L = 800
+const B_NKIND = 864
+const B_NLINE = 1120
+const B_NCOL = 1376
+const B_NLEN = 1632
+const B_NTS = 1888
+const B_NTL = 2144
+const B_NT2S = 2400
+const B_NT2L = 2656
+const B_SLINE = 2912
+const B_SCOL = 3168
+const B_SLEN = 3424
+const B_STS = 3680
+const B_STL = 3936
+const B_MKLINE = 4192
+const B_MKCOL = 4704
+const B_MKLEN = 5216
+const B_MKINS = 5728
+const B_MKCH = 6240
+const B_MKCOLOR = 6752
+const B_MKLS = 7264
+const B_MKLL = 7776
+const B_EXDC = 8288
+const B_EXK = 8800
+
+const S_RESET = 0
+const S_BOLD = 1
+const S_DIM = 2
+const S_RED = 3
+const S_YELLOW = 4
+const S_CYAN = 5
+const S_BLUE = 6
+const S_GREEN = 7
+const S_KW = 8
+const S_TY = 9
+const S_NUM = 10
+const S_STR = 11
+const S_COM = 12
+
+# entries of the fixed string table (data fixed)
+const F_BAR = 0
+const F_DOTS = 1
+const F_NOTE = 2
+const F_HELP = 3
+const F_NOTE_COLON = 4
+const F_DIFF_REST = 5
+const F_FROM = 6
+const F_TO = 7
+const F_ERROR = 8
+const F_WARNING = 9
+const F_FTLC = 10
+const F_WERROR = 11
+const F_W = 12
+const F_RBRACK = 13
+const F_DEF_FILE = 14
+const F_GAP = 15
+
+# notes kinds, as DiagNote::Kind
+const N_PLAIN = 0
+const N_TYPEDIFF = 1
+const N_INSTANTIATION = 2
+const N_LOADED = 3
+const N_PLUGIN = 4
+const N_LIBRARY = 5
+const N_LISTING = 6
+const N_LABELED = 7
+
+# commands (data cmds)
+const C_FILE = 0
+const C_COLOR = 1
+const C_SOURCE = 2
+const C_SOURCE_NOEOL = 3
+const C_DIAG = 4
+const C_LOC = 5
+const C_MESSAGE = 6
+const C_FLAG = 7
+const C_SNIPPET = 8
+const C_LABEL = 9
+const C_HELP = 10
+const C_HELP_AFTER = 11
+const C_SPAN = 12
+const C_INSERT_AFTER = 13
+const C_SECONDARY = 14
+const C_NOTE = 15
+const C_NOTE_AT = 16
+const C_LISTING = 17
+const C_LABELED = 18
+const C_LABELED_MSG = 19
+const C_TYPE_DIFF = 20
+const C_INSTANTIATION = 21
+const C_NOTE_KIND = 22
+const C_END = 23
+const C_FORMAT = 24
+const C_MACRO_ORIGIN = 25
+const C_FIX = 26
+
+# errors (segments of data errm after the first two: prefix, ": ")
+const E_BAD = 0
+const E_CMD = 1
+const E_NUM = 2
+const E_QUOTE = 3
+const E_UNSUP = 4
+const E_IN = 5
+const E_OUT = 6
+const E_CAP = 7
+const E_SOURCE = 8
+const E_CTX = 9
+const E_END = 10
+
+# globals
+const G_N = 0
+const G_POS = 1
+const G_LINE = 2
+const G_SRC_LEN = 3
+const G_HAS_SRC = 4
+const G_LSTN = 5
+const G_OUT = 6
+const G_FILE_S = 7
+const G_FILE_L = 8
+const G_COLOR = 9
+const G_PRINTED = 10
+const G_WIDTH = 11
+const G_NSTY = 12
+const G_NOPS = 13
+const G_NTY = 14
+const G_NCTL = 15
+const G_NFIX = 16
+const G_NCMD = 17
+const G_TMPP = 18
+const G_TMPV = 19
+const G_RET_S = 20
+const G_RET_L = 21
+const G_SL_OK = 22
+const G_SL_S = 23
+const G_SL_L = 24
+const G_INDIAG = 25
+const G_SEV = 26
+const G_LOC_L = 27
+const G_LOC_C = 28
+const G_MSG_S = 29
+const G_MSG_L = 30
+const G_FLAG_S = 31
+const G_FLAG_L = 32
+const G_HAS_FLAG = 33
+const G_LABEL_S = 34
+const G_LABEL_L = 35
+const G_HELP_S = 36
+const G_HELP_L = 37
+const G_HELP_AT = 38
+const G_SNIPPET = 39
+const G_HAS_SPAN = 40
+const G_SPAN_INS = 41
+const G_SPAN_L = 42
+const G_SPAN_C = 43
+const G_SPAN_LEN = 44
+const G_NNOTES = 45
+const G_NSEC = 46
+const G_NMARK = 47
+const G_NEXTRA = 48
+const G_HEAD_L = 49
+const G_HEAD_C = 50
+const G_HEADS = 51
+const G_HEADN = 52
+const G_HEADC = 53
+const G_SPN = 54
+const G_AS_LINE = 55
+const G_AS_COL = 56
+const G_AS_LEN = 57
+const G_AS_INS = 58
+const G_AS_COLOR = 59
+const G_AS_MARK = 60
+const G_AS_LS = 61
+const G_AS_LL = 62
+const G_AS_WIDTH = 63
+
+data styles {
+  STY = "\x1b[0m@\x1b[1m@\x1b[2m@\x1b[1;31m@\x1b[1;33m@\x1b[1;36m@\x1b[1;34m@\x1b[1;32m@\x1b[35m@\x1b[34m@\x1b[36m@\x1b[32m@\x1b[2;3m"
+}
+
+data ops {
+  OPS = "<<=@>>=@...@<=>@->*@::@->@++@--@<<@>>@<=@>=@==@!=@&&@||@+=@-=@*=@/=@%=@&=@|=@^=@.*"
+}
+
+data kwtypes {
+  TYPES = "int@char@void@bool@_Bool@short@long@float@double@signed@unsigned@auto@const@constexpr@static@struct@class@union@enum@typename@template@namespace@using@typedef@inline@virtual@volatile@extern@size_t@nullptr@true@false@this@public@private@protected@friend@operator@mutable@explicit@override@final@noexcept@consteval@constinit@register@static_cast@const_cast@reinterpret_cast@dynamic_cast@decltype@sizeof@alignof@concept@requires@NULL"
+}
+
+data kwctl {
+  CTL = "if@else@for@while@do@switch@case@default@break@continue@return@goto@try@catch@throw@new@delete@co_return@co_yield@co_await"
+}
+
+data fixed {
+  ALL = "\xe2\x94\x82@...@note@help@note:@ the types differ here:\n@from: @  to: @error:@warning:@ftlc:@[-Werror=@[-W@]@<input>@\xe2\x8b\xae"
+}
+
+data cmds {
+  CMDS = "file@color@source@source-noeol@diag@loc@message@flag@snippet@label@help@help-after@span@insert-after@secondary@note@note-at@listing@labeled@labeled-msg@type-diff@instantiation@note-kind@end@format@macro-origin@fix"
+}
+
+data errm {
+  ERRS = "ccdiag: line @: @bad input@unknown directive@bad number@bad quoted string@unsupported feature@input too large@output too large@arena too small@missing source block@directive outside a diagnostic@unterminated diagnostic"
+}
+
+fn fail(code: i64, k: i64) -> i64 {
+  var seg = 0
+  var segstart = 0
+  var i = 0
+  let n = "ERRS.len"
+  # prefix (segment 0)
+  while i < n && i64(errm[i]) != 64 {
+    errc(i64(errm[i]))
+    i += 1
+  }
+  i += 1
+  num_err(gl[G_LINE])
+  # ": " (segment 1)
+  while i < n && i64(errm[i]) != 64 {
+    errc(i64(errm[i]))
+    i += 1
+  }
+  i += 1
+  seg = 2
+  while seg < 2 + k && i < n {
+    while i < n && i64(errm[i]) != 64 {
+      i += 1
+    }
+    i += 1
+    seg += 1
+  }
+  while i < n && i64(errm[i]) != 64 {
+    errc(i64(errm[i]))
+    i += 1
+  }
+  errc(10)
+  sys_exit(code)
+  return 0
+}
+
+fn errc(c: i64) -> i64 {
+  errb[0] = u8(c & 255)
+  let w = sys_write(2, errb, 0, 1)
+  return 0
+}
+
+fn num_err(v0: i64) -> i64 {
+  var v = v0
+  if v < 0 {
+    errc(45)
+    v = 0 - v
+  }
+  if v == 0 {
+    errc(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 {
+      errc(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn meta_get(i: i64) -> i64 {
+  if 0 <= i && i < 16384 {
+    return meta[i]
+  }
+  fail(4, E_CAP)
+  return 0
+}
+
+fn meta_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 16384 {
+    meta[i] = v
+    return 0
+  }
+  fail(4, E_CAP)
+  return 0
+}
+
+fn lst_get(i: i64) -> i64 {
+  if 0 <= i && i < 131072 {
+    return lst[i]
+  }
+  fail(4, E_CAP)
+  return 0
+}
+
+fn lst_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 131072 {
+    lst[i] = v
+    return 0
+  }
+  fail(4, E_CAP)
+  return 0
+}
+
+fn in_at(i: i64) -> i64 {
+  if 0 <= i && i < 8388608 {
+    if i < gl[G_N] {
+      return i64(inp[i])
+    }
+  }
+  return 0
+}
+
+fn src_at(s: i64, i: i64) -> i64 {
+  let j = s + i
+  if 0 <= j && j < 8388608 {
+    if j < gl[G_SRC_LEN] {
+      return i64(src[j])
+    }
+  }
+  return 0
+}
+
+fn out_ch(c: i64) -> i64 {
+  let n = gl[G_OUT]
+  if 0 <= n && n < OUTMAX {
+    outb[n] = u8(c & 255)
+    gl[G_OUT] = n + 1
+    return 0
+  }
+  fail(4, E_CAP)
+  return 0
+}
+
+fn out_num(v0: i64) -> i64 {
+  var v = v0
+  if v < 0 {
+    out_ch(45)
+    v = 0 - v
+  }
+  if v == 0 {
+    out_ch(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 {
+      out_ch(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn out_sp(s: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    let j = s + i
+    if 0 <= j && j < 2097152 {
+      out_ch(i64(spool[j]))
+    } else {
+      fail(4, E_CAP)
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn out_src(s: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    out_ch(src_at(s, i))
+    i += 1
+  }
+  return 0
+}
+
+fn out_fixidx(k: i64) -> i64 {
+  let o = meta_get(B_FIX_AT + k)
+  let n = meta_get(B_FIX_L + k)
+  var i = 0
+  while i < n {
+    let j = o + i
+    if 0 <= j && j < "ALL.len" {
+      out_ch(i64(fixed[j]))
+    } else {
+      fail(4, E_CAP)
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn out_style(k: i64) -> i64 {
+  if gl[G_COLOR] == 1 {
+    out_sp(meta_get(B_STY_AT + k), meta_get(B_STY_L + k))
+  }
+  return 0
+}
+
+fn out_spaces(n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    out_ch(32)
+    i += 1
+  }
+  return 0
+}
+
+fn out_rep(c: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    out_ch(c)
+    i += 1
+  }
+  return 0
+}
+
+fn sp_put(c: i64) -> i64 {
+  let n = gl[G_SPN]
+  if 0 <= n && n < 2097152 {
+    spool[n] = u8(c & 255)
+    gl[G_SPN] = n + 1
+    return 0
+  }
+  fail(4, E_CAP)
+  return 0
+}
+
+fn hexval(c: i64) -> i64 {
+  if 48 <= c && c <= 57 { return c - 48 }
+  if 65 <= c && c <= 70 { return c - 55 }
+  if 97 <= c && c <= 102 { return c - 87 }
+  return 0 - 1
+}
+
+fn is_blank(c: i64) -> i64 {
+  if c == 32 || c == 9 { return 1 }
+  return 0
+}
+
+fn is_ident_char(c: i64) -> i64 {
+  if 97 <= c && c <= 122 { return 1 }
+  if 65 <= c && c <= 90 { return 1 }
+  if 48 <= c && c <= 57 { return 1 }
+  if c == 95 { return 1 }
+  return 0
+}
+
+fn is_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 { return 1 }
+  return 0
+}
+
+# split a data string with @ separators into offset/length arrays; returns the count
+fn split_styles() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = "STY.len"
+  while i < n {
+    if i64(styles[i]) == 64 {
+      meta_set(B_STY_AT + k, at)
+      meta_set(B_STY_L + k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  meta_set(B_STY_AT + k, at)
+  meta_set(B_STY_L + k, i - at)
+  return k + 1
+}
+
+fn split_ops() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = "OPS.len"
+  while i < n {
+    if i64(ops[i]) == 64 {
+      meta_set(B_OP_AT + k, at)
+      meta_set(B_OP_L + k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  meta_set(B_OP_AT + k, at)
+  meta_set(B_OP_L + k, i - at)
+  return k + 1
+}
+
+fn split_types() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = "TYPES.len"
+  while i < n {
+    if i64(kwtypes[i]) == 64 {
+      meta_set(B_TY_AT + k, at)
+      meta_set(B_TY_L + k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  meta_set(B_TY_AT + k, at)
+  meta_set(B_TY_L + k, i - at)
+  return k + 1
+}
+
+fn split_ctls() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = "CTL.len"
+  while i < n {
+    if i64(kwctl[i]) == 64 {
+      meta_set(B_CTL_AT + k, at)
+      meta_set(B_CTL_L + k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  meta_set(B_CTL_AT + k, at)
+  meta_set(B_CTL_L + k, i - at)
+  return k + 1
+}
+
+fn split_fixed() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = "ALL.len"
+  while i < n {
+    if i64(fixed[i]) == 64 {
+      meta_set(B_FIX_AT + k, at)
+      meta_set(B_FIX_L + k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  meta_set(B_FIX_AT + k, at)
+  meta_set(B_FIX_L + k, i - at)
+  return k + 1
+}
+
+fn split_cmds() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  let n = "CMDS.len"
+  while i < n {
+    if i64(cmds[i]) == 64 {
+      meta_set(B_CMD_AT + k, at)
+      meta_set(B_CMD_L + k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  meta_set(B_CMD_AT + k, at)
+  meta_set(B_CMD_L + k, i - at)
+  return k + 1
+}
+
+fn tables_init() -> i64 {
+  gl[G_NSTY] = split_styles()
+  gl[G_NOPS] = split_ops()
+  gl[G_NTY] = split_types()
+  gl[G_NCTL] = split_ctls()
+  gl[G_NFIX] = split_fixed()
+  gl[G_NCMD] = split_cmds()
+  return 0
+}
+
+# the length of FTLC's token_len at relative index i of line (s, l)
+fn token_len(s: i64, l: i64, i: i64) -> i64 {
+  if i >= l || i < 0 {
+    return 1
+  }
+  let c = src_at(s, i)
+  var j = i
+  if is_ident_char(c) == 1 {
+    var more = 1
+    while j < l && more == 1 {
+      let ch = src_at(s, j)
+      var ok = 0
+      if is_ident_char(ch) == 1 || ch >= 128 {
+        ok = 1
+      }
+      if 48 <= c && c <= 57 && (ch == 46 || ch == 39) {
+        ok = 1
+      }
+      if ok == 1 {
+        j += 1
+      } else {
+        more = 0
+      }
+    }
+    return j - i
+  }
+  if c == 34 || c == 39 {
+    j += 1
+    while j < l && src_at(s, j) != c {
+      if src_at(s, j) == 92 {
+        j += 2
+      } else {
+        j += 1
+      }
+    }
+    if j < l {
+      return j + 1 - i
+    }
+    return l - i
+  }
+  var k = 0
+  while k < gl[G_NOPS] {
+    let n = meta_get(B_OP_L + k)
+    if n <= l - i {
+      var same = 1
+      var q = 0
+      while q < n && same == 1 {
+        if src_at(s, i + q) != i64(ops[meta_get(B_OP_AT + k) + q]) {
+          same = 0
+        }
+        q += 1
+      }
+      if same == 1 {
+        return n
+      }
+    }
+    k += 1
+  }
+  return 1
+}
+
+fn display_col(s: i64, l: i64, i: i64) -> i64 {
+  var c = 0
+  var k = 0
+  while k < i && k < l {
+    let ch = src_at(s, k)
+    if ch == 9 {
+      c = (c / 4 + 1) * 4
+    } else if (ch & 192) != 128 {
+      c += 1
+    }
+    k += 1
+  }
+  if i > l {
+    c += i - l
+  }
+  return c
+}
+
+fn trim_right(s: i64, l: i64) -> i64 {
+  var n = l
+  while n > 0 && (src_at(s, n - 1) == 32 || src_at(s, n - 1) == 9) {
+    n -= 1
+  }
+  return n
+}
+
+fn digits(n0: i64) -> i64 {
+  var n = n0
+  var d = 1
+  while n >= 10 {
+    n = n / 10
+    d += 1
+  }
+  return d
+}
+
+# set G_SL_OK and the source line slice [G_SL_S, G_SL_L); as diag_render.cpp's source_line
+fn source_line(line: i64) -> i64 {
+  gl[G_SL_OK] = 0
+  if gl[G_HAS_SRC] != 1 || line == 0 || line < 0 {
+    return 0
+  }
+  if gl[G_LSTN] == 0 {
+    lst_set(0, 0)
+    gl[G_LSTN] = 1
+  }
+  var p = lst_get(gl[G_LSTN] - 1)
+  var more = 1
+  while line > gl[G_LSTN] && more == 1 {
+    var q = p
+    var found = 0 - 1
+    while q < gl[G_SRC_LEN] && found < 0 {
+      if src_at(0, q) == 10 {
+        found = q
+      } else {
+        q += 1
+      }
+    }
+    if found < 0 {
+      more = 0
+    } else {
+      p = found + 1
+      if gl[G_LSTN] >= LSTMAX {
+        fail(4, E_CAP)
+      }
+      lst_set(gl[G_LSTN], p)
+      gl[G_LSTN] = gl[G_LSTN] + 1
+    }
+  }
+  if line > gl[G_LSTN] {
+    return 0
+  }
+  let b = lst_get(line - 1)
+  if b >= gl[G_SRC_LEN] && line > 1 {
+    return 0
+  }
+  var l = gl[G_SRC_LEN] - b
+  var k = 0
+  while k < l && src_at(0, b + k) != 10 {
+    k += 1
+  }
+  l = k
+  k = 0
+  while k < l && src_at(0, b + k) != 13 {
+    k += 1
+  }
+  l = k
+  gl[G_SL_OK] = 1
+  gl[G_SL_S] = b
+  gl[G_SL_L] = l
+  return 1
+}
+
+# emit_raw of diag_render.cpp: tabs expand to the next multiple of 4, UTF-8 continuation bytes take no column
+fn emit_raw_out(s: i64, l: i64, col0: i64) -> i64 {
+  var col = col0
+  var i = 0
+  while i < l {
+    let ch = src_at(s, i)
+    if ch == 9 {
+      let n = (col / 4 + 1) * 4 - col
+      out_spaces(n)
+      col += n
+    } else {
+      out_ch(ch)
+      if (ch & 192) != 128 {
+        col += 1
+      }
+    }
+    i += 1
+  }
+  return col
+}
+
+fn append_code(s: i64, l: i64) -> i64 {
+  let col = emit_raw_out(s, l, 0)
+  return 0
+}
+
+fn gutter_num(width: i64, v: i64) -> i64 {
+  out_style(S_DIM)
+  let d = digits(v)
+  var sm = d
+  if width + 1 < sm {
+    sm = width + 1
+  }
+  let pad = width + 1 - sm
+  out_spaces(pad)
+  out_num(v)
+  out_ch(32)
+  out_fixidx(F_BAR)
+  out_ch(32)
+  out_style(S_RESET)
+  return 0
+}
+
+fn gutter_empty(width: i64) -> i64 {
+  out_style(S_DIM)
+  out_spaces(width + 1)
+  out_ch(32)
+  out_fixidx(F_BAR)
+  out_ch(32)
+  out_style(S_RESET)
+  return 0
+}
+
+fn append_snippet() -> i64 {
+  let line = gl[G_AS_LINE]
+  let col = gl[G_AS_COL]
+  let len0 = gl[G_AS_LEN]
+  let insert_after = gl[G_AS_INS]
+  let color = gl[G_AS_COLOR]
+  let mark = gl[G_AS_MARK]
+  let label_s = gl[G_AS_LS]
+  let label_l = gl[G_AS_LL]
+  let width = gl[G_AS_WIDTH]
+  if source_line(line) == 0 {
+    return 0
+  }
+  var s = gl[G_SL_S]
+  var l = gl[G_SL_L]
+  var at = 0
+  if col != 0 {
+    at = col - 1
+  }
+  var len = len0
+  if len == 0 {
+    len = token_len(s, l, at)
+  }
+  if insert_after == 1 {
+    at += len
+    len = 1
+  }
+  l = trim_right(s, l)
+  let window = 160
+  var cut_front = 0
+  var cut_back = 0
+  if l > window + window / 2 {
+    var from = 0
+    if at > window / 2 {
+      from = at - window / 2
+    }
+    if from + window > l {
+      from = 0
+      if l > window {
+        from = l - window
+      }
+    }
+    while from > 0 && (src_at(s, from) & 192) == 128 {
+      from -= 1
+    }
+    var to = from + window
+    if at + len > to {
+      to = at + len
+    }
+    if to > l {
+      to = l
+    }
+    while to < l && (src_at(s, to) & 192) == 128 {
+      to += 1
+    }
+    cut_front = 0
+    if from > 0 {
+      cut_front = 1
+    }
+    cut_back = 0
+    if to < l {
+      cut_back = 1
+    }
+    s = s + from
+    l = to - from
+    if at >= from {
+      at -= from
+    } else {
+      at = 0
+    }
+    if at + len > l {
+      if l > at {
+        len = l - at
+      } else {
+        len = 1
+      }
+    }
+  }
+  gutter_num(width, line)
+  if cut_front == 1 {
+    out_fixidx(F_DOTS)
+  }
+  append_code(s, l)
+  if cut_back == 1 {
+    out_fixidx(F_DOTS)
+  }
+  out_ch(10)
+  let dc0 = display_col(s, l, at)
+  var dc = dc0
+  var dl = display_col(s, l, at + len) - dc0
+  if cut_front == 1 {
+    dc += 3
+  }
+  if dl == 0 {
+    dl = 1
+  }
+  gutter_empty(width)
+  out_spaces(dc)
+  out_style(color)
+  out_rep(mark, dl)
+  if label_l > 0 {
+    out_ch(32)
+    out_sp(label_s, label_l)
+  }
+  out_style(S_RESET)
+  out_ch(10)
+  return 0
+}
+
+fn render_diag() -> i64 {
+  var head_l = gl[G_LOC_L]
+  var head_c = gl[G_LOC_C]
+  let snippet = gl[G_SNIPPET]
+  let has_span = gl[G_HAS_SPAN]
+  if snippet == 1 && has_span == 1 && gl[G_SPAN_INS] == 1 {
+    let atl = gl[G_SPAN_L]
+    let atc = gl[G_SPAN_C]
+    if source_line(atl) == 1 {
+      head_l = atl
+      var base = 0
+      if atc != 0 {
+        base = atc - 1
+      }
+      head_c = atc + token_len(gl[G_SL_S], gl[G_SL_L], base)
+    } else {
+      head_l = gl[G_LOC_L]
+      head_c = gl[G_LOC_C]
+    }
+  } else if has_span == 1 {
+    head_l = gl[G_SPAN_L]
+    head_c = gl[G_SPAN_C]
+  }
+  gl[G_HEAD_L] = head_l
+  gl[G_HEAD_C] = head_c
+  if gl[G_PRINTED] != 0 {
+    out_ch(10)
+  }
+  gl[G_PRINTED] = gl[G_PRINTED] + 1
+  gl[G_WIDTH] = 1
+  var is_error = 0
+  if gl[G_SEV] == 0 {
+    is_error = 1
+  }
+  out_style(S_BOLD)
+  if head_l != 0 {
+    out_sp(gl[G_FILE_S], gl[G_FILE_L])
+    out_ch(58)
+    out_num(head_l)
+    out_ch(58)
+    out_num(head_c)
+    out_ch(58)
+  } else {
+    out_fixidx(F_FTLC)
+  }
+  out_style(S_RESET)
+  out_ch(32)
+  if is_error == 1 {
+    out_style(S_RED)
+    out_fixidx(F_ERROR)
+  } else {
+    out_style(S_YELLOW)
+    out_fixidx(F_WARNING)
+  }
+  out_style(S_RESET)
+  out_ch(32)
+  out_style(S_BOLD)
+  out_sp(gl[G_MSG_S], gl[G_MSG_L])
+  out_style(S_RESET)
+  if gl[G_HAS_FLAG] == 1 {
+    out_ch(32)
+    out_style(S_DIM)
+    if is_error == 1 {
+      out_fixidx(F_WERROR)
+    } else {
+      out_fixidx(F_W)
+    }
+    out_sp(gl[G_FLAG_S], gl[G_FLAG_L])
+    out_fixidx(F_RBRACK)
+    out_style(S_RESET)
+  }
+  out_ch(10)
+  var width = 1
+  if snippet == 1 {
+    width = digits(head_l)
+    if width < 2 {
+      width = 2
+    }
+    gl[G_WIDTH] = width
+    gl[G_HEADS] = 0
+    gl[G_HEADN] = 0
+    gl[G_HEADC] = 0
+    var at_l = gl[G_LOC_L]
+    var at_c = gl[G_LOC_C]
+    if has_span == 1 {
+      at_l = gl[G_SPAN_L]
+      at_c = gl[G_SPAN_C]
+    }
+    var plen = 0
+    if has_span == 1 && gl[G_SPAN_INS] == 0 {
+      plen = gl[G_SPAN_LEN]
+    }
+    var color = S_YELLOW
+    if is_error == 1 {
+      color = S_RED
+    }
+    gl[G_AS_LINE] = at_l
+    gl[G_AS_COL] = at_c
+    gl[G_AS_LEN] = plen
+    gl[G_AS_INS] = gl[G_SPAN_INS]
+    gl[G_AS_COLOR] = color
+    gl[G_AS_MARK] = 94
+    gl[G_AS_LS] = gl[G_LABEL_S]
+    gl[G_AS_LL] = gl[G_LABEL_L]
+    gl[G_AS_WIDTH] = width
+    append_snippet()
+  }
+  return 0
+}
+
+fn sp_clear() -> i64 {
+  gl[G_SPN] = 0
+  return 0
+}
+
+# append a TEXT argument with escapes to the string pool
+fn parse_text(base: i64, end: i64) -> i64 {
+  let start = gl[G_SPN]
+  var i = base
+  while i < end {
+    let c = in_at(i)
+    if c == 92 && i + 1 < end {
+      let d = in_at(i + 1)
+      if d == 110 {
+        sp_put(10)
+        i += 2
+      } else if d == 116 {
+        sp_put(9)
+        i += 2
+      } else if d == 114 {
+        sp_put(13)
+        i += 2
+      } else if d == 92 {
+        sp_put(92)
+        i += 2
+      } else if d == 34 {
+        sp_put(34)
+        i += 2
+      } else if d == 39 {
+        sp_put(39)
+        i += 2
+      } else if d == 48 {
+        sp_put(0)
+        i += 2
+      } else if d == 120 && i + 3 < end {
+        let h1 = hexval(in_at(i + 2))
+        let h2 = hexval(in_at(i + 3))
+        if h1 >= 0 && h2 >= 0 {
+          sp_put(h1 * 16 + h2)
+          i += 4
+        } else {
+          sp_put(92)
+          i += 1
+        }
+      } else {
+        sp_put(92)
+        i += 1
+      }
+    } else {
+      sp_put(c)
+      i += 1
+    }
+  }
+  gl[G_RET_S] = start
+  gl[G_RET_L] = gl[G_SPN] - start
+  return 0
+}
+
+# append raw bytes (no escapes) to the string pool
+fn parse_raw(base: i64, end: i64) -> i64 {
+  let start = gl[G_SPN]
+  var i = base
+  while i < end {
+    sp_put(in_at(i))
+    i += 1
+  }
+  gl[G_RET_S] = start
+  gl[G_RET_L] = gl[G_SPN] - start
+  return 0
+}
+
+# read a quoted string at p, appending to the string pool; returns the position after the closing quote
+fn parse_quoted(p0: i64, end: i64) -> i64 {
+  var p = p0
+  while p < end && is_blank(in_at(p)) == 1 {
+    p += 1
+  }
+  if p >= end || in_at(p) != 34 {
+    fail(2, E_QUOTE)
+    return p
+  }
+  p += 1
+  let start = gl[G_SPN]
+  var done = 0
+  while p < end && done == 0 {
+    let c = in_at(p)
+    if c == 34 {
+      done = 1
+      p += 1
+    } else if c == 92 && p + 1 < end {
+      let d = in_at(p + 1)
+      if d == 110 {
+        sp_put(10)
+        p += 2
+      } else if d == 116 {
+        sp_put(9)
+        p += 2
+      } else if d == 114 {
+        sp_put(13)
+        p += 2
+      } else if d == 92 {
+        sp_put(92)
+        p += 2
+      } else if d == 34 {
+        sp_put(34)
+        p += 2
+      } else if d == 39 {
+        sp_put(39)
+        p += 2
+      } else if d == 48 {
+        sp_put(0)
+        p += 2
+      } else if d == 120 && p + 3 < end {
+        let h1 = hexval(in_at(p + 2))
+        let h2 = hexval(in_at(p + 3))
+        if h1 >= 0 && h2 >= 0 {
+          sp_put(h1 * 16 + h2)
+          p += 4
+        } else {
+          sp_put(92)
+          p += 1
+        }
+      } else {
+        sp_put(92)
+        p += 1
+      }
+    } else {
+      sp_put(c)
+      p += 1
+    }
+  }
+  if done == 0 {
+    fail(2, E_QUOTE)
+  }
+  gl[G_RET_S] = start
+  gl[G_RET_L] = gl[G_SPN] - start
+  return p
+}
+
+fn scan_u32(p0: i64, end: i64) -> i64 {
+  var p = p0
+  while p < end && (in_at(p) == 32 || in_at(p) == 9) {
+    p += 1
+  }
+  if p >= end || is_digit(in_at(p)) == 0 {
+    fail(2, E_NUM)
+  }
+  var v = 0
+  var n = 0
+  while p < end && is_digit(in_at(p)) == 1 {
+    v = v * 10 + (in_at(p) - 48)
+    p += 1
+    n += 1
+    if n > 10 || v > 2147483647 {
+      fail(2, E_NUM)
+    }
+  }
+  gl[G_TMPV] = v
+  gl[G_TMPP] = p
+  return 0
+}
+
+fn cmd_lookup(s: i64, n: i64) -> i64 {
+  var k = 0
+  while k < gl[G_NCMD] {
+    let m = meta_get(B_CMD_L + k)
+    if m == n {
+      var same = 1
+      var i = 0
+      while i < n && same == 1 {
+        if in_at(s + i) != i64(cmds[meta_get(B_CMD_AT + k) + i]) {
+          same = 0
+        }
+        i += 1
+      }
+      if same == 1 {
+        return k
+      }
+    }
+    k += 1
+  }
+  return 0 - 1
+}
+
+# the rest of a line after a command word (one separator blank is dropped)
+fn arg_start(cmd_end: i64, end: i64) -> i64 {
+  if cmd_end < end && is_blank(in_at(cmd_end)) == 1 {
+    return cmd_end + 1
+  }
+  return cmd_end
+}
+
+fn read_source_block(noeol: i64) -> i64 {
+  let b = gl[G_POS]
+  var p = b
+  var term = 0 - 1
+  var found = 0
+  while p < gl[G_N] && found == 0 {
+    let ls = p
+    var le = ls
+    while le < gl[G_N] && in_at(le) != 10 {
+      le += 1
+    }
+    if le - ls == 7 && in_at(ls) == 46 && in_at(ls + 1) == 115 && in_at(ls + 2) == 111 && in_at(ls + 3) == 117
+      && in_at(ls + 4) == 114 && in_at(ls + 5) == 99 && in_at(ls + 6) == 101 {
+      term = ls
+      found = 1
+      if le < gl[G_N] {
+        gl[G_POS] = le + 1
+      } else {
+        gl[G_POS] = le
+      }
+    } else {
+      if le < gl[G_N] {
+        p = le + 1
+      } else {
+        p = le
+      }
+    }
+  }
+  if found == 0 {
+    fail(2, E_SOURCE)
+  }
+  var len = term - b
+  if noeol == 1 && len > 0 && in_at(b + len - 1) == 10 {
+    len -= 1
+  }
+  if len > SRCMAX {
+    fail(4, E_CAP)
+  }
+  var i = 0
+  while i < len {
+    if 0 <= i && i < 8388608 {
+      src[i] = u8(in_at(b + i) & 255)
+    } else {
+      fail(4, E_CAP)
+    }
+    i += 1
+  }
+  gl[G_SRC_LEN] = len
+  gl[G_HAS_SRC] = 1
+  gl[G_LSTN] = 0
+  return 0
+}
+
+fn init_diag() -> i64 {
+  gl[G_SEV] = 0
+  gl[G_LOC_L] = 0
+  gl[G_LOC_C] = 0
+  gl[G_MSG_S] = 0
+  gl[G_MSG_L] = 0
+  gl[G_FLAG_S] = 0
+  gl[G_FLAG_L] = 0
+  gl[G_HAS_FLAG] = 0
+  gl[G_LABEL_S] = 0
+  gl[G_LABEL_L] = 0
+  gl[G_HELP_S] = 0
+  gl[G_HELP_L] = 0
+  gl[G_HELP_AT] = 0
+  gl[G_SNIPPET] = 0
+  gl[G_HAS_SPAN] = 0
+  gl[G_SPAN_INS] = 0
+  gl[G_SPAN_L] = 0
+  gl[G_SPAN_C] = 0
+  gl[G_SPAN_LEN] = 0
+  gl[G_NNOTES] = 0
+  gl[G_NSEC] = 0
+  gl[G_NMARK] = 0
+  return 0
+}
+
+fn diag_word(p0: i64, end: i64) -> i64 {
+  var p = p0
+  while p < end && is_blank(in_at(p)) == 1 {
+    p += 1
+  }
+  var q = p
+  while q < end && is_blank(in_at(q)) == 0 {
+    q += 1
+  }
+  gl[G_TMPP] = q
+  gl[G_TMPV] = q - p
+  gl[G_HEADS] = p
+  return 0
+}
+
+fn process_line(ls: i64, le: i64) -> i64 {
+  var p = ls
+  while p < le && is_blank(in_at(p)) == 1 {
+    p += 1
+  }
+  if p >= le {
+    return 0
+  }
+  if in_at(p) == 35 {
+    return 0
+  }
+  var ce = p
+  while ce < le && is_blank(in_at(ce)) == 0 {
+    ce += 1
+  }
+  let c = cmd_lookup(p, ce - p)
+  if c < 0 {
+    fail(2, E_CMD)
+    return 0
+  }
+  let as = arg_start(ce, le)
+  if c == C_FILE {
+    parse_raw(as, le)
+    gl[G_FILE_S] = gl[G_RET_S]
+    gl[G_FILE_L] = gl[G_RET_L]
+    return 0
+  }
+  if c == C_SOURCE {
+    if gl[G_INDIAG] == 1 {
+      fail(2, E_CTX)
+    }
+    read_source_block(0)
+    return 0
+  }
+  if c == C_SOURCE_NOEOL {
+    if gl[G_INDIAG] == 1 {
+      fail(2, E_CTX)
+    }
+    read_source_block(1)
+    return 0
+  }
+  if c == C_COLOR {
+    fail(3, E_UNSUP)
+    return 0
+  }
+  if c == C_FORMAT || c == C_MACRO_ORIGIN || c == C_FIX {
+    fail(3, E_UNSUP)
+    return 0
+  }
+  if c == C_DIAG {
+    if gl[G_INDIAG] == 1 {
+      fail(2, E_END)
+    }
+    init_diag()
+    diag_word(as, le)
+    let ws = gl[G_HEADS]
+    let wn = gl[G_TMPV]
+    if wn == 5 && in_at(ws) == 101 && in_at(ws + 1) == 114 && in_at(ws + 2) == 114 && in_at(ws + 3) == 111 && in_at(ws + 4) == 114 {
+      gl[G_SEV] = 0
+    } else if wn == 7 && in_at(ws) == 119 && in_at(ws + 1) == 97 && in_at(ws + 2) == 114 && in_at(ws + 3) == 110 && in_at(ws + 4) == 105 && in_at(ws + 5) == 110 && in_at(ws + 6) == 103 {
+      gl[G_SEV] = 1
+    } else {
+      fail(2, E_BAD)
+      return 0
+    }
+    gl[G_INDIAG] = 1
+    return 0
+  }
+  if gl[G_INDIAG] == 0 {
+    fail(2, E_CTX)
+    return 0
+  }
+  if c == C_END {
+    render_diag()
+    gl[G_INDIAG] = 0
+    return 0
+  }
+  if c == C_LOC {
+    scan_u32(as, le)
+    let l = gl[G_TMPV]
+    scan_u32(gl[G_TMPP], le)
+    gl[G_LOC_L] = l
+    gl[G_LOC_C] = gl[G_TMPV]
+    return 0
+  }
+  if c == C_MESSAGE {
+    parse_text(as, le)
+    gl[G_MSG_S] = gl[G_RET_S]
+    gl[G_MSG_L] = gl[G_RET_L]
+    return 0
+  }
+  if c == C_FLAG {
+    parse_text(as, le)
+    gl[G_FLAG_S] = gl[G_RET_S]
+    gl[G_FLAG_L] = gl[G_RET_L]
+    gl[G_HAS_FLAG] = 1
+    return 0
+  }
+  if c == C_SNIPPET {
+    diag_word(as, le)
+    let ws = gl[G_HEADS]
+    let wn = gl[G_TMPV]
+    if wn == 3 && in_at(ws) == 121 && in_at(ws + 1) == 101 && in_at(ws + 2) == 115 {
+      gl[G_SNIPPET] = 1
+    } else if wn == 2 && in_at(ws) == 110 && in_at(ws + 1) == 111 {
+      gl[G_SNIPPET] = 0
+    } else {
+      fail(2, E_BAD)
+    }
+    return 0
+  }
+  if c == C_LABEL {
+    parse_text(as, le)
+    gl[G_LABEL_S] = gl[G_RET_S]
+    gl[G_LABEL_L] = gl[G_RET_L]
+    return 0
+  }
+  if c == C_HELP {
+    parse_text(as, le)
+    gl[G_HELP_S] = gl[G_RET_S]
+    gl[G_HELP_L] = gl[G_RET_L]
+    return 0
+  }
+  if c == C_HELP_AFTER {
+    scan_u32(as, le)
+    gl[G_HELP_AT] = gl[G_TMPV]
+    return 0
+  }
+  fail(3, E_UNSUP)
+  return 0
+}
+
+fn scenario_run() -> i64 {
+  gl[G_POS] = 0
+  gl[G_LINE] = 1
+  while gl[G_POS] < gl[G_N] {
+    let ls = gl[G_POS]
+    var le = ls
+    while le < gl[G_N] && in_at(le) != 10 {
+      le += 1
+    }
+    var nextp = le
+    if le < gl[G_N] && in_at(le) == 10 {
+      nextp = le + 1
+    }
+    var le2 = le
+    if le2 > ls && in_at(le2 - 1) == 13 {
+      le2 -= 1
+    }
+    gl[G_POS] = nextp
+    process_line(ls, le2)
+    gl[G_LINE] = gl[G_LINE] + 1
+  }
+  if gl[G_INDIAG] == 1 {
+    fail(2, E_END)
+  }
+  return 0
+}
+
+fn flush_out() -> i64 {
+  let n = gl[G_OUT]
+  var off = 0
+  while 0 <= off && off < n && n <= OUTMAX {
+    let w = sys_write(1, outb, off, n - off)
+    if w <= 0 || n - off < w {
+      sys_exit(1)
+    }
+    off += w
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  gl[G_N] = 0
+  gl[G_OUT] = 0
+  gl[G_SPN] = 0
+  gl[G_COLOR] = 0
+  gl[G_PRINTED] = 0
+  gl[G_HAS_SRC] = 0
+  gl[G_SRC_LEN] = 0
+  gl[G_LSTN] = 0
+  gl[G_LINE] = 1
+  gl[G_INDIAG] = 0
+  var more = 1
+  while more == 1 {
+    let n = gl[G_N]
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got < 0 {
+        sys_exit(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_N] = n + got
+      }
+    } else {
+      fail(4, E_IN)
+    }
+  }
+  tables_init()
+  sp_put(60)
+  sp_put(105)
+  sp_put(110)
+  sp_put(112)
+  sp_put(117)
+  sp_put(116)
+  sp_put(62)
+  gl[G_FILE_S] = 0
+  gl[G_FILE_L] = 7
+  scenario_run()
+  flush_out()
+  sys_exit(0)
+  return 0
+}
