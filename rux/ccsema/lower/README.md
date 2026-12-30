@@ -63,10 +63,15 @@ The blocks are numbered in the order FTLC creates them, and the printed numbers 
 - The predecessor lists are in the order the jumps were made, which `finish_cfg` reads from the instructions in order.
 
 The model's children of the control statements (adapter.rux, `stmt_to_model` and `for_to_model`): an `if` has its
-condition, then, and else; a `while` or `do` its condition and body; a `for` always four: the initializer, the
-condition, the body, the step, with an Empty node for a missing part (the initializer comes first, since it declares
-the names the condition uses); a `switch` its operand and body (its cases are found in the body); a `case` its value (its
-only child; a `default` has none); a `goto` and a `label` their name.
+condition, then, and else; a `while` or `do` its condition and body; a `for` always four: the condition, the
+initializer, the body, the step, with an Empty node for a missing part (a declared initializer is declared before the
+condition is converted, since the condition uses its name, and its Decl node is made after it); a `switch` its operand
+and body, then one Case per label (as ccparse prints them; the lowering reads the cases in the body); a `case` its value
+(its only child, hidden; a `default` has none); a `goto` and a `label` their name.
+
+Some children are hidden: the model's `ND_HIDE` (made while `G_HIDE` is 1) is set on the else of an if, the step of a for,
+a missing part of a for, and a case's value. The lowering reads them; `dump_tree` does not print them, so the tree that
+`check.sh` compares with ccparse's expected trees is the one ccparse prints.
 
 Two changes in rux/ccast make these possible (`stmt.rux`; the printer does not print them): a case's value is in its
 sx; a goto's and a label's name is the identifier token at their sx (its text is tv and tl of the token).
