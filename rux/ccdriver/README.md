@@ -68,7 +68,7 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 ccir-constants ccir-mem2reg ccfn-lower_bit_builtins ccfn-lower_mem_builtins
 ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
 ccfn-fold_known_compares ccfn-eliminate_dead_code ccfn-fold_ranged_checks
-ccir-tailrec ccfn-hoist_loop_invariants ccfn-thread_constant_branches
+ccir-tailrec ccfn-thread_constant_branches
 ccfn-widen_counted_extensions ccfn-propagate_equalities
 ccfn-combine_byte_loads ccfn-combine_byte_stores ccfn-merge_loop_entries
 ccfn-retire_narrow_counters ccfn-phi_join_reloads ccfn-promote_loop_loads
@@ -95,6 +95,10 @@ format, so the metadata is re-prepended for each such pass). A pass that exits
 non-zero (its documented unsupported input shape) is skipped and the IR is
 left as it was; if `ccemit` rejects the final optimised IR, the driver retries
 without the passes so compilation still succeeds with the `-O0` IR.
+`ccfn-hoist_loop_invariants` is omitted from the list: it expects the
+full-format memory, alias and callee-attribute facts, and given the plain
+lowering plus `meta.rux` it treats calls and loads as invariant and hoists
+them out of loops (`PASS-BUGS.md`).
 
 ### Backend note
 
@@ -210,7 +214,7 @@ in `LOWER-BUGS.md`.
 
 ## Tests
 
-`check.sh` compiles every `tests/*.c` at both `-O0` and `-O1` with
+`check.sh` compiles every `tests/*.c` at `-O0`, `-O1` and `-O2` with
 `ftlc-rux.sh` and with the FTLC reference binary (`FTLC_NOCACHE=1
 /tmp/claude-1000/s/215139395683/scratchpad/ftlc-base/build/stage2`), compares
 exit status and stdout, and then does the same for each project directory under
@@ -225,8 +229,8 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 75 single-file programs plus the `project_multi` project (three `.c` files
-and a shared header, 76 x 2 optimisation levels = 152 checks) cover return values,
+The 75 single-file programs plus the five multi-file projects under `tests/`
+(80 programs x 3 optimisation levels = 240 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -247,11 +251,20 @@ variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
 `sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
 `char *` and more than six arguments; the last three exercise a `const int`
 array bound, `argc`/`argv` startup values, and function-pointer dispatch with
-a prefix-named function; `project_multi` exercises several translation units,
-a shared local header, `extern` globals/arrays/strings and function
-declarations across files, a by-value struct parameter crossed with pointers,
-and colliding `static` global/function names in different files, including
-separate `-c` and `-S` builds; stdout and exit status are compared with FTLC.
+a prefix-named function. Five multi-file projects exercise several translation
+units, shared local headers, `extern` globals/arrays/strings and function
+declarations across files, by-value struct parameters and returns, and colliding
+`static` global/function names in different files, including separate `-c`,
+`-S` and `-E` checks at every optimisation level: `project_multi` is the small
+smoke project; `interp` (1500 lines) is a script interpreter with a test script
+covering functions, recursion, loops, operator precedence and global/local
+scopes; `ray` (1366 lines) is a ray tracer producing a deterministic PPM P3
+text image plus probe, bounce and image-statistic reports; `lz` (1119 lines) is
+a bit-packed LZSS compressor/decompressor with pattern generators, boundary
+cases, self checks and corruption checks; `chess` (1527 lines) is a legal chess
+move generator with castling, en passant and promotion plus perft counts for six
+positions and validation suites. Stdout and exit status are compared with FTLC
+at `-O0`, `-O1` and `-O2`.
 
 ## Benchmarks
 
@@ -276,3 +289,23 @@ Measured numbers (GNU/Linux x86-64, `BENCH_ROUNDS=5`, ms per run):
 | matmul  | 67.25 | 10.49 | 4.26 |
 | sieve   | 33.74 | 9.59 | 8.44 |
 | total   | 253.39 | 51.05 | 30.75 |
+
+### Compile time
+
+`rux/ccdriver/bench/compile_time.sh` builds each large multi-file test project
+(`interp`, `ray`, `lz`, `chess`) at `-O0`, `-O1` and `-O2` with the Rux driver
+and with the FTLC reference (`FTLC_NOCACHE=1`), averaging `COMPILE_ROUNDS`
+builds (3 below). The Rux driver's stage binaries were already built by an
+earlier invocation, so these numbers exclude the one-time compiler build; FTLC
+caching is disabled on every run. Milliseconds per full project build:
+
+| project | -O0 Rux | -O0 FTLC | -O1 Rux | -O1 FTLC | -O2 Rux | -O2 FTLC |
+|---|---:|---:|---:|---:|---:|---:|
+| interp | 297.7 | 11.1 | 2223.3 | 14.2 | 2207.1 | 15.3 |
+| ray    | 396.0 | 13.8 | 2407.1 | 21.2 | 2435.3 | 19.6 |
+| lz     | 332.8 | 10.8 | 2310.3 | 18.5 | 2326.5 | 17.0 |
+| chess  | 317.9 | 10.6 | 2351.2 | 15.9 | 2339.7 | 15.0 |
+
+The Rux pipeline is about 25-30x slower than FTLC at `-O0` and about 110-160x
+slower at `-O1`/`-O2`, where it runs the ported Rux IR passes as separate
+processes on every translation unit.
