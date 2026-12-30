@@ -18,6 +18,9 @@
 
 cap STDIO|DIVERGE
 
+use zig.big_int as bigint { BigInt }
+use zig.bytes as bytes { Bytes }
+
 # the text read from stdin
 arena inp: u8 slot 0 len 16777216
 # the output, flushed to stdout when nearly full
@@ -26,7 +29,7 @@ arena outb: u8 slot 1 len 1048576
 arena nmat: i64 slot 2 len 128
 arena nmlen: i64 slot 3 len 128
 # global state, see the G_ constants
-arena gl: i64 slot 4 len 32
+arena gl: i64 slot 4 len 64
 
 const INMAX = 16777216
 const OUTMAX = 1048576
@@ -859,6 +862,550 @@ fn count_lines(from: i64, to: i64) -> i64 {
   return 0
 }
 
+# ---- floating literals. FTLC reads a decimal literal with strtod (strtof for an f suffix) and writes it with the
+# shortest %.Nf (N = 1 to 17) that reads back as the same double, and its value with %a. The rounding below is exact:
+# numerator and denominator are big integers (stdlib zig.big_int, 32 bit limbs, 4096 bits at most).
+
+const G_E2 = 18
+const G_EMAXP = 19
+const G_RQ = 20
+const G_RL = 21
+const G_RINF = 22
+const G_CQ = 23
+const G_CL = 24
+const G_FQ = 25
+const G_FL = 26
+const G_FINF = 27
+const G_FSRC = 28
+const G_SFX = 29
+const G_FSTART = 30
+const G_FLT = 31
+const G_KQ = 32
+const G_KL = 33
+const G_DQ = 34
+const G_DL = 35
+const G_DINF = 36
+
+arena bnum: BigInt<i64>
+arena bden: BigInt<i64>
+arena bA: BigInt<i64>
+arena bB: BigInt<i64>
+arena bQ: BigInt<i64>
+arena bR: BigInt<i64>
+arena bT: BigInt<i64>
+arena bM: BigInt<i64>
+arena bX: BigInt<i64>
+arena bY: BigInt<i64>
+arena bP: BigInt<i64>
+arena bStr: Bytes<u8>
+
+# p = base ^ e
+# (bT is the base: every caller computes bT again after it)
+fn pow_of(p: BigInt<i64>, base: i64, e: i64) -> i64 {
+  bigint::set(bT, base)
+  return bigint::pow(p, bT, e)
+}
+
+# q = floor(bnum * 2^t / bden) (t may be negative); the remainder is in bR, the divisor in bB
+fn compute_q(t: i64) -> i64 {
+  var nb = bigint::bit_count_abs(bnum)
+  var db = bigint::bit_count_abs(bden)
+  if 0 <= t {
+    nb = nb + t
+  } else {
+    db = db - t
+  }
+  if 4000 < nb || 4000 < db {
+    fail(3)
+  }
+  if 0 <= t {
+    bigint::shift_left(bA, bnum, t)
+    bigint::copy(bB, bden)
+  } else {
+    bigint::copy(bA, bnum)
+    bigint::shift_left(bB, bden, 0 - t)
+  }
+  bigint::div_trunc(bQ, bR, bA, bB)
+  bigint::mul(bT, bQ, bB)
+  bigint::sub(bR, bA, bT)
+  if 62 < bigint::bit_count_abs(bQ) {
+    fail(3)
+  }
+  if bigint::to_int(bQ) == 0 {
+    fail(3)
+  }
+  return bQ.value
+}
+
+# the value bnum / bden * 2^G_E2 rounded to prec bits, with the lowest bit at least 2^emin, half to even:
+# G_RQ * 2^G_RL, or infinity in G_RINF when the rounded value is at least 2^G_EMAXP
+fn round_rat(prec: i64, emin: i64) -> i64 {
+  let lo = 1 << (prec - 1)
+  let hi = 1 << prec
+  var t = prec - (bigint::bit_count_abs(bnum) - bigint::bit_count_abs(bden))
+  var stable = 0
+  var k = 0
+  while stable == 0 && k < 6 {
+    let q = compute_q(t)
+    if hi <= q {
+      t = t - 1
+    } else if q < lo {
+      t = t + 1
+    } else {
+      stable = 1
+    }
+    k += 1
+  }
+  var L = gl[G_E2] - t
+  if L < emin {
+    t = gl[G_E2] - emin
+    L = emin
+  }
+  var q = compute_q(t)
+  bigint::add(bR, bR, bR)
+  let c = bigint::order(bR, bB)
+  if 0 < c || (c == 0 && (q & 1) == 1) {
+    q = q + 1
+  }
+  if q == hi {
+    q = lo
+    L = L + 1
+  }
+  gl[G_RINF] = 0
+  if 0 < q && gl[G_EMAXP] < L + prec {
+    gl[G_RINF] = 1
+  }
+  gl[G_RQ] = q
+  gl[G_RL] = L
+  return 0
+}
+
+# the canonical form of q * 2^l (q with 53 bits unless subnormal): G_CQ, G_CL
+fn canon(q: i64, l: i64) -> i64 {
+  var c = q
+  var e = l
+  if c == 0 {
+    e = 0
+  }
+  while 0 < c && c < 4503599627370496 && -1074 < e {
+    c = c * 2
+    e = e - 1
+  }
+  gl[G_CQ] = c
+  gl[G_CL] = e
+  return 0
+}
+
+# bY = round(q * 2^l * 10^n), half to even: the digits of the value with n decimals, as %.nf writes them
+fn fixed_y(q: i64, l: i64, n: i64) -> i64 {
+  bigint::set(bX, q)
+  if 4000 < bigint::bit_count_abs(bX) + l + 3 * n + 4 * (0 - l) + 64 {
+    fail(3)
+  }
+  if 0 <= l {
+    bigint::shift_left(bT, bX, l)
+    bigint::copy(bX, bT)
+    pow_of(bP, 10, n)
+    bigint::mul(bY, bX, bP)
+    return 0
+  }
+  let f = 0 - l
+  pow_of(bP, 5, f)
+  bigint::mul(bT, bX, bP)
+  bigint::copy(bX, bT)
+  if f <= n {
+    pow_of(bP, 10, n - f)
+    bigint::mul(bY, bX, bP)
+    return 0
+  }
+  pow_of(bP, 10, f - n)
+  bigint::copy(bB, bP)
+  bigint::div_trunc(bQ, bR, bX, bB)
+  bigint::mul(bT, bQ, bB)
+  bigint::sub(bR, bX, bT)
+  bigint::add(bR, bR, bR)
+  let c = bigint::order(bR, bB)
+  bigint::copy(bY, bQ)
+  if 0 < c || (c == 0 && bigint::is_odd(bQ) == 1) {
+    bigint::add_scalar(bY, bQ, 1)
+  }
+  return 0
+}
+
+# 1 when the value printed with n decimals reads back as the double G_KQ * 2^G_KL
+fn fits(n: i64) -> i64 {
+  fixed_y(gl[G_FQ], gl[G_FL], n)
+  pow_of(bP, 10, n)
+  bigint::copy(bnum, bY)
+  bigint::copy(bden, bP)
+  gl[G_E2] = 0
+  round_rat(53, 0 - 1074)
+  canon(gl[G_RQ], gl[G_RL])
+  if gl[G_CQ] == gl[G_KQ] && gl[G_CL] == gl[G_KL] {
+    return 1
+  }
+  return 0
+}
+
+fn digit_at(i: i64) -> i64 {
+  return i64(bytes::at(bStr, i))
+}
+
+# the value fixed to n decimals, from bY
+fn put_fixed(n: i64) -> i64 {
+  fixed_y(gl[G_FQ], gl[G_FL], n)
+  bigint::to_string(bY, bStr, 10, 0)
+  let nd = bStr.len
+  var i = 0
+  if nd <= n {
+    put(48)
+    put(46)
+    while i < n - nd {
+      put(48)
+      i += 1
+    }
+    i = 0
+    while i < nd {
+      put(digit_at(i))
+      i += 1
+    }
+  } else {
+    while i < nd {
+      if i == nd - n {
+        put(46)
+      }
+      put(digit_at(i))
+      i += 1
+    }
+  }
+  return 0
+}
+
+fn put_hex(v: i64) -> i64 {
+  if v < 10 {
+    put(48 + v)
+  } else {
+    put(87 + v)
+  }
+  return 0
+}
+
+# the value of the canonical double q * 2^l in %a form, as glibc writes it
+fn put_a(q: i64, l: i64) -> i64 {
+  if q == 0 {
+    put(48)
+    put(120)
+    put(48)
+    put(112)
+    put(43)
+    put(48)
+    return 0
+  }
+  var frac = q
+  var e = l + 52
+  if 4503599627370496 <= q {
+    frac = q - 4503599627370496
+    put(48)
+    put(120)
+    put(49)
+  } else {
+    e = 0 - 1022
+    put(48)
+    put(120)
+    put(48)
+  }
+  var last = 0
+  var i = 0
+  while i < 13 {
+    if ((frac >> (4 * (12 - i))) & 15) != 0 {
+      last = i + 1
+    }
+    i += 1
+  }
+  if 0 < last {
+    put(46)
+    i = 0
+    while i < last {
+      put_hex((frac >> (4 * (12 - i))) & 15)
+      i += 1
+    }
+  }
+  put(112)
+  if 0 <= e {
+    put(43)
+  } else {
+    put(45)
+    e = 0 - e
+  }
+  put_num(e)
+  return 0
+}
+
+# the rounding of a float literal's digits: G_FQ, G_FL (the value), G_FINF, G_FLT (rounded to float)
+fn finish_value(sfx: i64) -> i64 {
+  gl[G_EMAXP] = 1024
+  round_rat(53, 0 - 1074)
+  gl[G_DQ] = gl[G_RQ]
+  gl[G_DL] = gl[G_RL]
+  gl[G_DINF] = gl[G_RINF]
+  gl[G_FLT] = 0
+  gl[G_FQ] = gl[G_DQ]
+  gl[G_FL] = gl[G_DL]
+  gl[G_FINF] = gl[G_DINF]
+  if sfx == 1 {
+    gl[G_EMAXP] = 128
+    round_rat(24, 0 - 149)
+    canon(gl[G_RQ], gl[G_RL])
+    let fq = gl[G_CQ]
+    let fl = gl[G_CL]
+    canon(gl[G_DQ], gl[G_DL])
+    if fq != gl[G_CQ] || fl != gl[G_CL] || gl[G_RINF] != gl[G_DINF] {
+      gl[G_FLT] = 1
+    }
+    gl[G_FQ] = gl[G_RQ]
+    gl[G_FL] = gl[G_RL]
+    gl[G_FINF] = gl[G_RINF]
+  }
+  canon(gl[G_FQ], gl[G_FL])
+  gl[G_KQ] = gl[G_CQ]
+  gl[G_KL] = gl[G_CL]
+  return 0
+}
+
+# does a floating literal start at p: a digit or a point (decimal, or hex with a point or p)?
+fn float_start(p: i64) -> i64 {
+  if byte_at(p) == 46 {
+    return 1
+  }
+  var i = p
+  var radix = 10
+  if byte_at(p) == 48 && (byte_at(p + 1) == 120 || byte_at(p + 1) == 88) {
+    radix = 16
+    i = p + 2
+  }
+  while 0 <= digit_of(byte_at(i), radix) || (byte_at(i) == 39 && 0 <= digit_of(byte_at(i + 1), radix)) {
+    i += 1
+  }
+  let c = byte_at(i)
+  if c == 46 {
+    return 1
+  }
+  if radix == 10 && (c == 101 || c == 69) {
+    return 1
+  }
+  if radix == 16 && (c == 112 || c == 80) {
+    return 1
+  }
+  return 0
+}
+
+# scan the floating literal at p: sets G_LEN, G_SFX (0 none, 1 f, 2 L, 3 l), G_FSTART and the value. Returns 0 for
+# what this stage does not cover (too many digits, a suffix other than f, F, l, L, a hex float without p)
+fn scan_float(p: i64) -> i64 {
+  var i = p
+  var hex = 0
+  if byte_at(p) == 48 && (byte_at(p + 1) == 120 || byte_at(p + 1) == 88) {
+    hex = 1
+    i = p + 2
+  }
+  let radix = 10 + 6 * hex
+  bigint::set(bM, 0)
+  var nd = 0
+  var started = 0
+  var fc = 0
+  var dot = 0
+  var more = 1
+  while more == 1 {
+    let c = byte_at(i)
+    if c == 39 && 0 <= digit_of(byte_at(i + 1), radix) {
+      i += 1
+    } else if 0 <= digit_of(c, radix) {
+      let d = digit_of(c, radix)
+      if d != 0 || started == 1 || hex == 1 {
+        started = 1
+        nd += 1
+      }
+      if (hex == 0 && 800 < nd) || (hex == 1 && 30 < nd) {
+        return 0
+      }
+      bigint::mul_scalar(bM, bM, radix)
+      bigint::add_scalar(bM, bM, d)
+      if dot == 1 {
+        fc += 1
+      }
+      i += 1
+    } else if c == 46 && dot == 0 {
+      dot = 1
+      i += 1
+    } else {
+      more = 0
+    }
+  }
+  var ex = 0
+  var neg = 0
+  var has_exp = 0
+  let c = byte_at(i)
+  if (hex == 0 && (c == 101 || c == 69)) || (hex == 1 && (c == 112 || c == 80)) {
+    has_exp = 1
+    i += 1
+    if byte_at(i) == 43 {
+      i += 1
+    } else if byte_at(i) == 45 {
+      neg = 1
+      i += 1
+    }
+    var nx = 0
+    while is_digit(byte_at(i)) == 1 {
+      if 6 <= nx {
+        return 0
+      }
+      ex = ex * 10 + (byte_at(i) - 48)
+      nx += 1
+      i += 1
+    }
+    if neg == 1 {
+      ex = 0 - ex
+    }
+  }
+  if hex == 1 && has_exp == 0 {
+    return 0
+  }
+  if hex == 0 && dot == 0 && has_exp == 0 {
+    return 0
+  }
+  var sfx = 0
+  let s = byte_at(i)
+  if s == 102 || s == 70 {
+    sfx = 1
+    i += 1
+  } else if s == 76 {
+    sfx = 2
+    i += 1
+  } else if s == 108 {
+    sfx = 3
+    i += 1
+  }
+  if is_letter(byte_at(i)) == 1 || is_digit(byte_at(i)) == 1 {
+    return 0
+  }
+  gl[G_LEN] = i - p
+  gl[G_SFX] = sfx
+  gl[G_FSTART] = p
+  gl[G_FSRC] = 0
+  if sfx == 2 {
+    gl[G_FSRC] = 1
+  }
+  if bigint::eql_zero(bM) == 1 {
+    gl[G_FQ] = 0
+    gl[G_FL] = 0
+    gl[G_FINF] = 0
+    gl[G_FLT] = 0
+    gl[G_KQ] = 0
+    gl[G_KL] = 0
+    return 1
+  }
+  if hex == 1 {
+    let e2 = ex - 4 * fc
+    let bl = bigint::bit_count_abs(bM) + e2
+    if 1100 < bl {
+      gl[G_FINF] = 1
+      gl[G_FQ] = 0
+      gl[G_FL] = 0
+      gl[G_FLT] = 0
+      gl[G_KQ] = 0
+      gl[G_KL] = 0
+      return 1
+    }
+    if bl < -1200 {
+      gl[G_FQ] = 0
+      gl[G_FL] = 0
+      gl[G_FINF] = 0
+      gl[G_FLT] = 0
+      gl[G_KQ] = 0
+      gl[G_KL] = 0
+      return 1
+    }
+    bigint::copy(bnum, bM)
+    bigint::set(bden, 1)
+    gl[G_E2] = e2
+  } else {
+    let e10 = ex - fc
+    let m10 = e10 + nd
+    if 330 < m10 {
+      gl[G_FQ] = 0
+      gl[G_FL] = 0
+      gl[G_FINF] = 1
+      gl[G_FLT] = 0
+      gl[G_KQ] = 0
+      gl[G_KL] = 0
+      return 1
+    }
+    if m10 < -345 {
+      gl[G_FQ] = 0
+      gl[G_FL] = 0
+      gl[G_FINF] = 0
+      gl[G_FLT] = 0
+      gl[G_KQ] = 0
+      gl[G_KL] = 0
+      return 1
+    }
+    if 0 <= e10 {
+      pow_of(bP, 10, e10)
+      bigint::mul(bnum, bM, bP)
+      bigint::set(bden, 1)
+    } else {
+      pow_of(bP, 10, 0 - e10)
+      bigint::copy(bnum, bM)
+      bigint::copy(bden, bP)
+    }
+    gl[G_E2] = 0
+  }
+  finish_value(sfx)
+  return 1
+}
+
+# the floating literal of scan_float at p, written as FTLC writes it (kind, spelling, line, column, value)
+fn emit_float(line: i64, col: i64) -> i64 {
+  put_name(T_FLOAT)
+  put(9)
+  if gl[G_FSRC] == 1 || (gl[G_SFX] == 1 && gl[G_FLT] == 1) {
+    put_input(gl[G_FSTART], gl[G_LEN])
+  } else if gl[G_FINF] == 1 {
+    put(105)
+    put(110)
+    put(102)
+    if gl[G_SFX] == 1 {
+      put(102)
+    }
+  } else {
+    var n = 1
+    while n < 17 && fits(n) == 0 {
+      n += 1
+    }
+    put_fixed(n)
+    if gl[G_SFX] == 1 {
+      put(102)
+    }
+    if gl[G_SFX] == 3 {
+      put(76)
+    }
+  }
+  put(9)
+  put_num(line)
+  put(9)
+  put_num(col)
+  put(9)
+  if gl[G_FINF] == 1 {
+    put(105)
+    put(110)
+    put(102)
+  } else {
+    put_a(gl[G_KQ], gl[G_KL])
+  }
+  put(10)
+  return 0
+}
+
 # skip white space and comments, counting the lines; returns the offset of the next token
 fn skip(p: i64) -> i64 {
   let e = scan_space(p)
@@ -1325,14 +1872,19 @@ fn run() -> i64 {
           }
           p = e
         }
-      } else if is_digit(c) == 1 {
-        if scan_int(p) == 0 {
-          return 0
+      } else if is_digit(c) == 1 || (c == 46 && is_digit(byte_at(p + 1)) == 1) {
+        if float_start(p) == 1 {
+          if scan_float(p) == 0 {
+            return 0
+          }
+          emit_float(gl[G_TLINE], gl[G_TCOL])
+        } else {
+          if scan_int(p) == 0 {
+            return 0
+          }
+          emit_literal(T_INT, gl[G_TLINE], gl[G_TCOL])
         }
-        emit_literal(T_INT, gl[G_TLINE], gl[G_TCOL])
         p = p + gl[G_LEN]
-      } else if c == 46 && is_digit(byte_at(p + 1)) == 1 {
-        return 0
       } else if c == 39 {
         if scan_char(p, 0) == 0 {
           return 0
