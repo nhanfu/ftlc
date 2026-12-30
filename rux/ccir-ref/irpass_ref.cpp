@@ -232,6 +232,344 @@ static void irref_combine_sincos(Function& f, const Module& m) {
     combine_sincos(f, both);
 }
 
+// ---------------------------------------------------------------------------
+// Module text.  Without IRREF_FULL=1 this is FTLC's own print() unchanged.
+// With IRREF_FULL=1 it is a superset in the same line style; the format is
+// documented in README.md ("Full format").  Constants are ordinary lines, and
+// operands that use a constant name its instruction (5@%7).  Facts that print()
+// hides go in module lines before the first func, or in a trailing
+// "  ; key=value" group on the func, block or instruction line.  A key is
+// printed only when it differs from its default, except the "always" keys.
+// ---------------------------------------------------------------------------
+
+static bool irref_full() {
+    static const bool on = [] {
+        const char* e = std::getenv("IRREF_FULL");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+}
+
+// One trailing comment group.  The first key opens it with "  ; ", later keys
+// follow after a single space.  A new IrrefKeys starts a new group.
+struct IrrefKeys {
+    FILE* out;
+    bool open = false;
+    void key(const char* k) {
+        std::fprintf(out, open ? " %s=" : "  ; %s=", k);
+        open = true;
+    }
+    void num(const char* k, long long v) {
+        key(k);
+        std::fprintf(out, "%lld", v);
+    }
+    void unum(const char* k, unsigned long long v) {
+        key(k);
+        std::fprintf(out, "%llu", v);
+    }
+    void hex(const char* k, unsigned long long v) {
+        key(k);
+        std::fprintf(out, "0x%llx", v);
+    }
+    void real(const char* k, double v) {
+        key(k);
+        std::fprintf(out, "%.9g", v);
+    }
+    void bits(const char* k, bool v) {
+        if (v) num(k, 1);
+    }
+};
+
+// Prints a list as [a,b,c] for key k.  The caller checks that v is not empty
+// when the key is only printed for non-empty lists.
+template <class T, class F>
+static void irref_list(IrrefKeys& k, const char* key, const Vec<T>& v, F item) {
+    k.key(key);
+    std::fputc('[', k.out);
+    for (usize n = 0; n < v.size(); ++n) {
+        if (n) std::fputc(',', k.out);
+        item(k.out, v[n]);
+    }
+    std::fputc(']', k.out);
+}
+
+// "1" or "0" for element i of a flag vector, "?" when the vector is shorter.
+template <class V> static const char* irref_flag(const V& v, usize i) {
+    return i < v.size() ? (v[i] ? "1" : "0") : "?";
+}
+
+// Operand: a constant is written value@%id so the reader knows which
+// instruction it is.  Other operands are %id, as in print().
+static void irref_operand(const Inst* o, FILE* out) {
+    if (!o) std::fprintf(out, "<null>");
+    else if (o->op == Op::Const) std::fprintf(out, "%lld@%%%d", static_cast<long long>(o->imm), o->id);
+    else if (o->op == Op::FConst) std::fprintf(out, "%.17g@%%%d", o->fimm, o->id);
+    else std::fprintf(out, "%%%d", o->id);
+}
+
+// Facts about the callee of a Call, on the Call line.  The callee's own
+// func line has the full set.
+static void irref_callee(IrrefKeys& k, const Function* g) {
+    k.hex("callee_attrs", g->attrs);
+    if (!g->writes_other) k.num("callee_writes_other", 0);
+    if (g->written_params != ~u64{0}) k.hex("callee_written_params", g->written_params);
+    k.key("callee_ret");
+    std::fputs(ty_name(g->ret_ty), k.out);
+    k.bits("callee_reg_ret", g->reg_ret);
+    k.bits("callee_grows", g->grows);
+    k.bits("callee_is_runtime", g->is_runtime);
+    k.bits("callee_undefined", g->undefined);
+    k.bits("callee_reachable", g->reachable);
+}
+
+static void irref_inst_full(const Function& f, const Block* b, const Inst* i, FILE* out) {
+    std::fprintf(out, "  ");
+    if (i->ty != Ty::None) std::fprintf(out, "%%%d:%s = ", i->id, ty_name(i->ty));
+    if (i->op == Op::Const) {
+        std::fprintf(out, "Const #%lld", static_cast<long long>(i->imm));
+    } else if (i->op == Op::FConst) {
+        std::fprintf(out, "FConst #%.17g", i->fimm);
+    } else {
+        std::fprintf(out, "%s", op_name(i->op));
+        if (i->op == Op::Load || i->op == Op::Store)
+            std::fprintf(out, ".%s%s", i->mem_signed && i->op == Op::Load ? "s" : "", ty_name(i->mem));
+        if (i->tbaa) std::fprintf(out, "!t%d", i->tbaa);
+        if (i->op == Op::Call) std::fprintf(out, " @%s", i->callee->name.c_str());
+        if (i->op == Op::Arg || i->op == Op::Alloca || i->op == Op::GlobalAddr || i->op == Op::StrAddr
+            || i->op == Op::MemCopy || i->op == Op::VConst || i->op == Op::FRound || i->op == Op::Ovf)
+            std::fprintf(out, " #%lld", static_cast<long long>(i->imm));
+        else if (i->imm != 0 && i->op != Op::Call && i->op != Op::Switch && i->op != Op::VOp && i->op != Op::VMem)
+            std::fprintf(out, " #%lld", static_cast<long long>(i->imm));
+        for (usize k = 0; k < i->ops.size(); ++k) {
+            std::fprintf(out, k ? ", " : " ");
+            if (i->op == Op::Phi) std::fprintf(out, "[b%d: ", k < b->preds.size() ? b->preds[k]->id : -1);
+            irref_operand(i->ops[k], out);
+            if (i->op == Op::Phi) std::fprintf(out, "]");
+        }
+        if (i->op == Op::VOp || i->op == Op::VMem)
+            std::fprintf(out, " [%llx]", static_cast<unsigned long long>(i->imm));
+        auto succ = [b](usize k) { return k < b->succs.size() ? b->succs[k]->id : -1; };
+        if (i->op == Op::Br) std::fprintf(out, " b%d", succ(0));
+        if (i->op == Op::CondBr) std::fprintf(out, ", b%d, b%d", succ(0), succ(1));
+        if (i->op == Op::Switch) {
+            std::fprintf(out, ", default b%d", succ(0));
+            for (auto [c, end] = switch_cases(f, i); c != end; ++c) {
+                std::fprintf(out, ", %llu", static_cast<unsigned long long>(c->lo));
+                if (c->hi != c->lo) std::fprintf(out, "...%llu", static_cast<unsigned long long>(c->hi));
+                std::fprintf(out, ": b%d", succ(c->succ));
+            }
+        }
+    }
+    IrrefKeys k{out};
+    if (i->op == Op::Call && i->callee) irref_callee(k, i->callee);
+    if (i->op == Op::Switch && i->imm >= 0 && usize(i->imm) < f.switches.size()) {
+        const SwitchTable& t = f.switches[usize(i->imm)];
+        k.num("table", static_cast<long long>(i->imm));
+        k.bits("in_range", t.in_range);
+        usize n = b->succs.size();
+        if (t.weights != ~0u && usize(t.weights) + n <= f.switch_weights.size()) {
+            k.key("weights");
+            std::fputc('[', out);
+            for (usize j = 0; j < n; ++j) std::fprintf(out, j ? ",%.9g" : "%.9g", double(f.switch_weights[t.weights + j]));
+            std::fputc(']', out);
+        }
+    }
+    if (i->mem != Ty::None && i->op != Op::Load && i->op != Op::Store) {
+        k.key("mem");
+        std::fputs(ty_name(i->mem), out);
+    }
+    k.bits("mem_signed", i->mem_signed && i->op != Op::Load);
+    k.bits("dead", i->dead);
+    k.bits("nsw", i->nsw);
+    k.bits("inbounds", i->inbounds);
+    k.bits("unpredictable", i->unpredictable);
+    k.bits("extent", i->extent);
+    k.bits("crossing", i->crossing);
+    k.bits("int_addr", i->int_addr);
+    k.bits("call_copy", i->call_copy);
+    k.bits("spare", i->spare);
+    k.bits("fresh", i->fresh);
+    k.bits("lifetime", i->lifetime);
+    k.bits("boolean", i->boolean);
+    if (i->align_log) k.unum("align", i->align());
+    std::fprintf(out, "\n");
+}
+
+static void irref_block_full(const Function& f, const Block* b, FILE* out) {
+    std::fprintf(out, "b%d:", b->id);
+    if (!b->preds.empty()) {
+        std::fprintf(out, "  ; preds");
+        for (const Block* p : b->preds) std::fprintf(out, " b%d", p->id);
+    }
+    IrrefKeys k{out};
+    k.bits("cold", b->cold);
+    k.bits("hint_cold", b->hint_cold);
+    k.bits("dispatch", b->dispatch);
+    k.bits("vector_loop", b->vector_loop);
+    k.bits("in_handler", b->in_handler);
+    if (b->count) k.unum("count", b->count);
+    if (b->rpo != -1) k.num("rpo", b->rpo);
+    if (b->loop_depth) k.num("loop_depth", b->loop_depth);
+    if (b->freq != 0) k.real("freq", b->freq);
+    if (b->loop_freq != 0) k.real("loop_freq", b->loop_freq);
+    if (b->branch_w != 0) k.real("branch_w", b->branch_w);
+    if (b->idom) k.num("idom", b->idom->id);
+    if (b->dom_pre >= 0) {
+        k.key("dom");
+        std::fprintf(out, "%d-%d", b->dom_pre, b->dom_post);
+    }
+    std::fprintf(out, "\n");
+    for (const Inst* i : b->insts) irref_inst_full(f, b, i, out);
+}
+
+static void irref_func_full(const Function& f, FILE* out) {
+    std::fprintf(out, "func %s(", f.name.c_str());
+    for (usize i = 0; i < f.params.size(); ++i) std::fprintf(out, "%s%s", i ? ", " : "", ty_name(f.params[i]));
+    std::fprintf(out, ") -> %s {", ty_name(f.ret_ty));
+    IrrefKeys k{out};
+    k.num("next_id", f.next_id);
+    if (f.attrs) k.hex("attrs", f.attrs);
+    if (!f.writes_other) k.num("writes_other", 0);
+    if (f.written_params != ~u64{0}) k.hex("written_params", f.written_params);
+    if (!f.no_capture.empty())
+        irref_list(k, "no_capture", f.no_capture, [](FILE* o, u8 v) { std::fprintf(o, "%u", unsigned(v)); });
+    if (!f.restrict_params.empty())
+        irref_list(k, "restrict_params", f.restrict_params, [](FILE* o, u8 v) { std::fprintf(o, "%u", unsigned(v)); });
+    if (!f.deref_params.empty())
+        irref_list(k, "deref_params", f.deref_params, [](FILE* o, u32 v) { std::fprintf(o, "%u", v); });
+    k.bits("reg_ret", f.reg_ret);
+    k.bits("ret_bool", f.ret_bool);
+    if (f.sret_size) k.unum("sret_size", f.sret_size);
+    if (f.late_size) k.unum("late_size", f.late_size);
+    if (f.ret_align != 1) k.unum("ret_align", f.ret_align);
+    if (f.align) k.unum("align", f.align);
+    if (f.decl_line) k.unum("decl_line", f.decl_line);
+    k.bits("grows", f.grows);
+    k.bits("may_rem", f.may_rem);
+    k.bits("may_div", f.may_div);
+    k.bits("reachable", f.reachable);
+    k.bits("is_runtime", f.is_runtime);
+    k.bits("c_runtime", f.c_runtime);
+    k.bits("fnptr_thunk", f.fnptr_thunk);
+    k.bits("fnptr_unchecked", f.fnptr_unchecked);
+    k.bits("undefined", f.undefined);
+    k.bits("undefined_called", f.undefined_called);
+    k.bits("user_body", f.user_body);
+    k.bits("stack_vectors", f.stack_vectors);
+    k.bits("declared_inline", f.declared_inline);
+    k.bits("in_class", f.in_class);
+    k.bits("tmpl_inst", f.tmpl_inst);
+    k.bits("always_inline", f.always_inline);
+    k.bits("raises_isa", f.raises_isa);
+    k.bits("byte_loop", f.byte_loop);
+    k.bits("o0_vector", f.o0_vector);
+    k.bits("calls_setjmp", f.calls_setjmp);
+    k.bits("never_entered", f.never_entered);
+    k.bits("weak_inline", f.weak_inline);
+    k.bits("exc_entry_clear", f.exc_entry_clear);
+    k.bits("keeps_exc_flag", f.keeps_exc_flag);
+    k.bits("exc_always", f.exc_always);
+    k.bits("loops", f.loops);
+    k.bits("constant_p", f.constant_p);
+    k.bits("naked_asm", f.naked_asm);
+    k.bits("cross_valid", f.cross_valid);
+    if (!f.float_selects) k.num("float_selects", 0);
+    k.bits("vec_alloc", f.vec_alloc);
+    k.bits("calls_vec_alloc", f.calls_vec_alloc);
+    k.bits("profiled", f.profiled);
+    k.bits("has_call_hi", f.has_call_hi);
+    k.bits("avx512_target", f.avx512_target);
+    k.bits("no_popcnt", f.no_popcnt);
+    if (f.allocator != -1) k.num("allocator", f.allocator);
+    if (f.dispatch_arg != -1) k.num("dispatch_arg", f.dispatch_arg);
+    if (f.dispatch_targets) k.unum("dispatch_targets", f.dispatch_targets);
+    if (f.byval_plan != -1) k.num("byval_plan", f.byval_plan);
+    if (f.inline_id != ~0u) k.unum("inline_id", f.inline_id);
+    if (f.lowered_scan) k.unum("lowered_scan", f.lowered_scan);
+    if (f.target_isa) k.hex("target_isa", f.target_isa);
+    if (f.low_isa) k.hex("low_isa", f.low_isa);
+    if (f.asm_impossible_at) k.hex("asm_impossible_at", f.asm_impossible_at);
+    if (!f.global_uses.escaped.empty())
+        irref_list(k, "global_escaped", f.global_uses.escaped, [](FILE* o, u32 v) { std::fprintf(o, "%u", v); });
+    if (!f.global_uses.taken_in.empty())
+        irref_list(k, "global_taken_in", f.global_uses.taken_in, [](FILE* o, u32 v) { std::fprintf(o, "%u", v); });
+    if (!f.global_uses.loads.empty())
+        irref_list(k, "global_loads", f.global_uses.loads, [](FILE* o, const Pair<Block*, Inst*>& p) {
+            std::fprintf(o, "b%d:%%%d", p.first ? p.first->id : -1, p.second ? p.second->id : -1);
+        });
+    if (!f.lowered_callees.empty())
+        irref_list(k, "lowered_callees", f.lowered_callees, [](FILE* o, const Function* g) {
+            std::fprintf(o, "%s", g ? g->name.c_str() : "<null>");
+        });
+    if (!f.fnptr_table.empty())
+        irref_list(k, "fnptr_table", f.fnptr_table, [](FILE* o, const Function* g) {
+            std::fprintf(o, "%s", g ? g->name.c_str() : "<null>");
+        });
+    if (!f.cross_users.empty())
+        irref_list(k, "cross_users", f.cross_users, [](FILE* o, const Inst* i) {
+            std::fprintf(o, "%%%d", i ? i->id : -1);
+        });
+    if (!f.local_const_globals.empty())
+        irref_list(k, "local_const_globals", f.local_const_globals, [](FILE* o, i32 v) { std::fprintf(o, "%d", v); });
+    if (!f.local_consts.empty()) k.unum("local_consts", f.local_consts.size());
+    std::fprintf(out, "\n");
+    for (const Block* b : f.blocks) irref_block_full(f, b, out);
+    std::fprintf(out, "}\n\n");
+}
+
+static void irref_module_full(const Module& m, FILE* out) {
+    std::fprintf(out, "; irref-full 1\n");
+    std::fprintf(out,
+                 "; module main=%s optimize_size=%d null_checks=%d lazy_guards=%d coroutines=%d gnu_vectors=%d "
+                 "reactor=%d global_uses_ready=%d exc_flag=%lld isa=0x%llx avx2=%d zmm=%d popcnt=%d fma=%d "
+                 "avx512=%d max_memory=%llu\n",
+                 m.main ? m.main->name.c_str() : "none", m.optimize_size, m.null_checks, m.lazy_guards,
+                 m.coroutines, m.gnu_vectors, m.reactor, m.global_uses_ready, static_cast<long long>(m.exc_flag),
+                 static_cast<unsigned long long>(m.isa), m.avx2, m.zmm, m.popcnt, m.fma, m.avx512,
+                 static_cast<unsigned long long>(m.max_memory));
+    for (usize g = 0; g < m.globals.size(); ++g) {
+        const Global& gl = m.globals[g];
+        std::fprintf(out,
+                     "; global %llu name=%s size=%u align=%u zero=%d tls=%d lazy_guard=%d readonly=%d "
+                     "written=%s taken=%s\n",
+                     static_cast<unsigned long long>(g), gl.name.c_str(), gl.size, gl.align, gl.zero, gl.tls,
+                     gl.lazy_guard, gl.readonly, irref_flag(m.written_globals, g),
+                     irref_flag(m.address_taken_globals, g));
+        if (!gl.data.empty()) {
+            std::fprintf(out, "; data %llu size=%llu hex=", static_cast<unsigned long long>(g),
+                         static_cast<unsigned long long>(gl.data.size()));
+            for (u8 byte : gl.data) std::fprintf(out, "%02x", unsigned(byte));
+            std::fprintf(out, "\n");
+        }
+        for (const Global::Reloc& r : gl.relocs) {
+            if (r.global_index >= 0)
+                std::fprintf(out, "; reloc global=%llu offset=%u to=g%d addend=%lld\n",
+                             static_cast<unsigned long long>(g), r.offset, r.global_index,
+                             static_cast<long long>(r.addend));
+            else
+                std::fprintf(out, "; reloc global=%llu offset=%u to=str%d addend=%lld\n",
+                             static_cast<unsigned long long>(g), r.offset, r.string_index,
+                             static_cast<long long>(r.addend));
+        }
+    }
+    for (usize s = 0; s < m.strings.size(); ++s) {
+        const String& str = m.strings[s];
+        std::fprintf(out, "; string %llu used=%s len=%llu hex=", static_cast<unsigned long long>(s),
+                     irref_flag(m.string_used, s), static_cast<unsigned long long>(str.size()));
+        for (char c : str) std::fprintf(out, "%02x", unsigned(static_cast<unsigned char>(c)));
+        std::fprintf(out, "\n");
+    }
+}
+
+static void irref_print(const Module& m, FILE* out) {
+    if (!irref_full()) {
+        print(m, out);
+        return;
+    }
+    irref_module_full(m, out);
+    for (const Function* f : m.funcs) irref_func_full(*f, out);
+}
+
 }  // namespace
 
 struct PassEntry {
@@ -693,10 +1031,10 @@ void optimize(Module& m, int level, FunctionSink*) {
     }
     if (g_out_mode == 0) {
         std::printf("===== BEFORE %s %s =====\n", g_pass_name, g_source_name);
-        print(m, stdout);
+        irref_print(m, stdout);
         std::fflush(stdout);
     } else if (g_out_mode == 1) {
-        print(m, stdout);
+        irref_print(m, stdout);
         std::fflush(stdout);
     }
     if (g_out_mode != 1) {
@@ -705,7 +1043,7 @@ void optimize(Module& m, int level, FunctionSink*) {
         for (Function* f : m.funcs)
             if (!f->blocks.empty()) drop_dead(*f);
         if (g_out_mode == 0) std::printf("===== AFTER %s %s =====\n", g_pass_name, g_source_name);
-        print(m, stdout);
+        irref_print(m, stdout);
     }
     std::fflush(stdout);
     std::exit(0);

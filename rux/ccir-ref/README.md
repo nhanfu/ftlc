@@ -202,6 +202,189 @@ provided for focused tests of one function.  The other pass-file entries use
 the file name and a `promote_allocas` prerequisite unless noted above; they
 are exposed for reference testing and do not have stored snapshots yet.
 
+## Full format (IRREF_FULL=1)
+
+FTLC's `print()` hides several things that passes read.  With the environment
+variable `IRREF_FULL=1` set, `irpass-ref` prints a fuller module text instead.
+It applies to the default two-section output and to `--before` and `--after`
+alike.  With `IRREF_FULL` unset, or set to anything other than exactly `1`,
+the output is FTLC's `print()` unchanged, byte for byte.
+
+The full text is a superset in the same line style, so a reader of the plain
+format needs only small additions.  The harness writes it itself
+(`irref_print` in `irpass_ref.cpp`); no FTLC file is changed.
+
+### Lines
+
+- Before the first `func`, `;` lines hold module facts.  A reader that already
+  skips `;` lines needs no change.
+
+  ```
+  ; irref-full 1
+  ; module main=NAME optimize_size=0|1 null_checks=0|1 lazy_guards=0|1 coroutines=0|1 gnu_vectors=0|1 reactor=0|1 global_uses_ready=0|1 exc_flag=N isa=0xHEX avx2=0|1 zmm=0|1 popcnt=0|1 fma=0|1 avx512=0|1 max_memory=N
+  ; global N name=S size=S align=A zero=0|1 tls=0|1 lazy_guard=0|1 readonly=0|1 written=0|1|? taken=0|1|?
+  ; data N size=S hex=HEX           (only for a global with data bytes)
+  ; reloc global=N offset=O to=gG|strS addend=A
+  ; string N used=0|1|? len=L hex=HEX
+  ```
+
+  `written` is `m.written_globals[N]` and `taken` is
+  `m.address_taken_globals[N]`.  `?` means the vector is shorter than the
+  global list (`fold_unwritten_globals` has not run yet).  `to=gG` names a
+  global index, `to=strS` a string index.  A `GlobalAddr #N` instruction uses
+  the same N as the `global N` line.
+
+- A `func` line is as before, with a trailing comment group after `{`:
+
+  ```
+  func NAME(i32, i64) -> i32 {  ; next_id=N attrs=0xHEX ...
+  ```
+
+- A block line is `bN:`, then the predecessor group `  ; preds b1 b2` (as
+  before), then a block group `  ; key=value ...` when any block key is set.
+
+- An instruction line is as before.  Constants are now lines too.  Each
+  instruction may end with one group `  ; key=value ...`.
+
+- Trailing comment groups start with two spaces and `;`.  Inside a group, keys
+  are separated by single spaces.  A group may be followed by another group on
+  the same line (the block line with preds).
+
+- Constants:
+
+  ```
+  %7:i64 = Const #5
+  %8:f64 = FConst #0.5            (printed with %.17g)
+  %9:i64 = Add 5@%7, %3
+  ```
+
+  An operand that is a constant is written `value@%id`: `5@%7` above, or
+  `%.17g@%id` for an `FConst`.  Any other operand is `%id`, as before.  In the
+  full format a constant operand is never a bare number.
+
+- `#imm` follows the opcode, as before.  It is always printed for `Arg`,
+  `Alloca`, `GlobalAddr`, `StrAddr`, `MemCopy`, `VConst`, `FRound` and `Ovf`.
+  For other opcodes it is printed only when non-zero.  It is not printed for
+  `Call` (the union holds the callee), `Switch` (the table index is `table=`),
+  `VOp` and `VMem` (their `[hex]` form is unchanged), `Const` and `FConst`.
+
+### Keys
+
+"Default" is the value that makes the key absent.  "always" means the key is
+printed on every line of that kind.
+
+Function group (on the `func` line):
+
+| Key | Default | Meaning |
+|---|---|---|
+| `next_id` | always | `Function::next_id` |
+| `attrs` | 0 | `Function::attrs` as hex, bits as in the table below |
+| `writes_other` | 1 | printed as `0` when the function may write memory it does not name |
+| `written_params` | `~0` | bitmask of parameters written, as hex |
+| `no_capture`, `restrict_params` | empty | per-parameter byte lists `[0,1,...]` |
+| `deref_params` | empty | per-parameter `u32` list |
+| `reg_ret`, `ret_bool` | 0 | flags |
+| `sret_size`, `late_size`, `decl_line` | 0 | numbers |
+| `ret_align` | 1 | return alignment |
+| `align` | 0 | function alignment |
+| `grows`, `may_rem`, `may_div`, `reachable`, `is_runtime`, `c_runtime`, `fnptr_thunk`, `fnptr_unchecked`, `undefined`, `undefined_called`, `user_body`, `stack_vectors`, `declared_inline`, `in_class`, `tmpl_inst`, `always_inline`, `raises_isa`, `byte_loop`, `o0_vector`, `calls_setjmp`, `never_entered`, `weak_inline`, `exc_entry_clear`, `keeps_exc_flag`, `exc_always`, `loops`, `constant_p`, `naked_asm`, `cross_valid`, `vec_alloc`, `calls_vec_alloc`, `profiled`, `has_call_hi`, `avx512_target`, `no_popcnt` | 0 | flags, printed as `1` |
+| `float_selects` | 1 | printed as `0` when false |
+| `allocator`, `dispatch_arg` | -1 | numbers |
+| `dispatch_targets` | 0 | number |
+| `byval_plan` | -1 | number |
+| `inline_id` | `~0` | number |
+| `lowered_scan` | 0 | number |
+| `target_isa`, `low_isa`, `asm_impossible_at` | 0 | hex |
+| `global_escaped`, `global_taken_in` | empty | lists of global indices (`GlobalUses::escaped`, `taken_in`) |
+| `global_loads` | empty | list `bN:%id` of `GlobalUses::loads` |
+| `lowered_callees`, `fnptr_table` | empty | lists of callee names |
+| `cross_users` | empty | list `%id` |
+| `local_const_globals` | empty | list of global indices |
+| `local_consts` | 0 | number of `local_consts` entries |
+
+Block group:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `cold`, `hint_cold`, `dispatch`, `vector_loop`, `in_handler` | 0 | flags, printed as `1` |
+| `count` | 0 | `Block::count` |
+| `rpo` | -1 | `Block::rpo` |
+| `loop_depth` | 0 | `Block::loop_depth` |
+| `freq`, `loop_freq`, `branch_w` | 0 | `Block` float fields, `%.9g` |
+| `idom` | none | `bN` of the immediate dominator |
+| `dom` | absent | `PRE-POST` dominator numbering, printed when `dom_pre >= 0` |
+
+Instruction group:
+
+| Key | Default | Meaning |
+|---|---|---|
+| `callee_attrs` | always (on `Call`) | callee `attrs`, hex |
+| `callee_writes_other` | 1 | printed as `0` when the callee may write other memory |
+| `callee_written_params` | `~0` | callee bitmask, hex |
+| `callee_ret` | always (on `Call`) | callee return type |
+| `callee_reg_ret`, `callee_grows`, `callee_is_runtime`, `callee_undefined`, `callee_reachable` | 0 | flags |
+| `table` | always (on `Switch`) | index into `Function::switches` |
+| `in_range` | 0 | `SwitchTable::in_range` |
+| `weights` | absent | the `SwitchTable::weights` floats, one per successor, from `switch_weights`.  Printed only when `weights != ~0` |
+| `mem` | none | `Inst::mem` for ops other than `Load`/`Store` (those print it in the opcode) |
+| `mem_signed` | 0 | `Inst::mem_signed` for ops other than `Load` |
+| `dead`, `nsw`, `inbounds`, `unpredictable`, `extent`, `crossing`, `int_addr`, `call_copy`, `fresh`, `lifetime`, `boolean` | 0 | `Inst` flags, printed as `1` |
+| `spare` | 0 | the two-bit `Inst::spare` field, printed as `1` |
+| `align` | 1 | `Inst::align()` in bytes (from `align_log`) |
+
+`Ovf` immediate: `#imm` is the flag word: bits 0-1 are the operation (0 add,
+1 sub, 2 mul), bit 2 (value 4) is unsigned.
+
+Attribute bits for `attrs` (`FnAttr` in `support/common.h`):
+
+```
+NoInline 1, Cold 2, Hot 4, Pure 8, Const 16, NoDiscard 32, Weak 64,
+AlwaysInline 128, NoReturn 256, Deprecated 512, GnuInline 1024, Internal 2048,
+Naked 4096, Avx512 8192, NoPopcnt 16384, RaisesIsa 32768
+```
+
+`pure_call` (in `ir/util.h`) tests `Pure | Const`.  `licm.cpp` (line 454) and
+`lvn.cpp` (line 1062) test `Const` on their own.
+
+Not printed: epoch counters (`cfg_epoch`, `ir_epoch`, `rpo_epoch` and the
+rest), `Function::lines` and `debug_vars` (debug information), the ABI piece
+lists (`ret_pieces`, `arg_pieces`), `dom_children`, `Module::const_pool`,
+`host_imports`, `host_exports`, `fn_ids`.  These are not read by the passes
+in the table below.
+
+### Which pass needs which field
+
+These are the files that read each field (checked against the FTLC 0.4.28
+sources under `src/ir/`).  A port of one of these passes needs the field
+listed for it.
+
+| Field or fact | Printed as | Read by |
+|---|---|---|
+| Const/FConst ids, types, block positions; `N@%id` operands | Const/FConst lines | Any port that counts constants or tells two equal constants apart (passes count them; the plain format hides them) |
+| `Ovf` operation and unsigned flag | `Ovf #imm` | `ranges.cpp` (`fold_ranged_checks`, `expand_ovf`), `branches.cpp` (Ovf placement), `simplify.cpp` (line ~1635) |
+| Callee `attrs` (`Pure`, `Const`) | `callee_attrs` on `Call`, `attrs` on `func` | `util.h` (`pure_call`), `lvn.cpp` (`Const`), `licm.cpp` |
+| Callee `writes_other`, `written_params`, `reg_ret`, `grows` | `callee_*` on `Call`, function group | `util.h` (`readonly_call`, `grows_call`), `alias.cpp`, `inline.cpp`, `register_args.cpp`, `loadpromote.cpp` |
+| `written_globals`, `address_taken_globals` | `written=`, `taken=` on `global` lines | `constants.cpp` (`fold_unwritten_globals`, `fold_unwritten_loads`, sorted-table folds), `alias.cpp` (address-taken check, used by DSE's alias queries) |
+| Global data relocations | `reloc` lines, `data` lines | `constants.cpp` (refuses relocated globals), `lower.cpp` |
+| `GlobalUses` lists | `global_escaped`, `global_taken_in`, `global_loads` | `constants.cpp` (lines 441-491), `coroutines.cpp` |
+| `lifetime` | `lifetime` on `Inst` | `dse.cpp` (lines 89, 244, 276, 330), `mem2reg.cpp`, `memory.cpp`, `storemerge.cpp`, `constants.cpp` |
+| `mem_signed` on non-Load | `mem_signed` | `dse.cpp` (line 361, sign extension of stored bits) |
+| `nsw` | `nsw` | `simplify.cpp`, `lvn.cpp`, `extend.cpp`, `widen.cpp`, `unroll.cpp`, `vectorize.cpp`, `slp.cpp`, `constants.cpp`, `branches.cpp` |
+| `int_addr` | `int_addr` | `alias.cpp`, `lvn.cpp`, `reassoc.cpp`, `simplify.cpp`, `vectorize.cpp`, `licm.cpp`, `ifconvert.cpp` |
+| `inbounds`, `extent` | `inbounds`, `extent` | `memory.cpp`, `branches.cpp`, `licm.cpp`, `ifconvert.cpp` (`inbounds`); `memory.cpp` (`extent`) |
+| `crossing` | `crossing` | `extend.cpp`, `pipeline.cpp` |
+| `unpredictable` | `unpredictable` | `ifconvert.cpp` |
+| `boolean` | `boolean` | `simplify.cpp` (`is_boolean`), `extend.cpp`, `vectorize.cpp`, `constants.cpp`, `ifconvert.cpp`, `memory.cpp` |
+| `fresh` | `fresh` | `alias.cpp`, `inline.cpp` |
+| `call_copy` | `call_copy` | `lower.cpp` |
+| `align_log` | `align=` | `ifconvert.cpp` |
+| Switch `weights`, `in_range` | `weights=`, `in_range` on `Switch` | `cfg.cpp` (block frequencies from switch weights), `simplify.cpp`, `pipeline.cpp`, `inline.cpp` |
+| Parameter attributes `no_capture`, `restrict_params`, `deref_params` | function group | `alias.cpp`, `register_args.cpp`, `licm.cpp`, `vectorize.cpp` |
+| Block `cold`, `hint_cold`, `in_handler`, `dispatch` | block group | `branches.cpp`, `cfg.cpp`, `unswitch.cpp`, `inline.cpp`, `switch.cpp` |
+| Block `vector_loop` | block group | `vectorize.cpp` |
+| Block `count`, `freq`, `loop_freq`, `branch_w` | block group | `cfg.cpp` and the passes that use profile counts |
+| Dominator facts (`idom`, `dom`) | block group | `cfg.cpp` and most passes that call `compute_dominators` |
+
 ## Check
 
 ```sh
