@@ -1,6 +1,6 @@
 #!/bin/sh
-# check.sh: compile every rux/ccdriver/tests/*.c with ftlc-rux.sh and with FTLC,
-# compare exit status and stdout, and exit 1 on any failure.
+# check.sh: compile every rux/ccdriver/tests/*.c with ftlc-rux.sh and with FTLC
+# at -O0 and -O1, compare exit status and stdout, and exit 1 on any failure.
 
 set -u
 
@@ -23,54 +23,57 @@ failed=0
 
 for f in rux/ccdriver/tests/*.c; do
   [ -e "$f" ] || continue
-  name=$(basename "$f" .c)
-  ok=1
-  why=""
+  base=$(basename "$f" .c)
+  for opt in -O0 -O1; do
+    name="$base$opt"
+    ok=1
+    why=""
 
-  sh "$DRIVER" "$f" -o "$WORK/$name" > "$WORK/$name.driver.log" 2>&1
-  drc=$?
-  if [ "$drc" -ne 0 ]; then
-    ok=0
-    why="driver exited $drc: $(head -c 200 "$WORK/$name.driver.log")"
-  fi
-
-  got_rc=""
-  want_rc=""
-
-  if [ "$ok" -eq 1 ]; then
-    "$WORK/$name" > "$WORK/$name.got" 2> "$WORK/$name.got.err"
-    got_rc=$?
-  fi
-
-  if [ "$ok" -eq 1 ]; then
-    FTLC_NOCACHE=1 "$FTLC" -o "$WORK/$name.exp" "$f" > "$WORK/$name.ftlc.log" 2>&1
+    sh "$DRIVER" "$f" -o "$WORK/$name" "$opt" > "$WORK/$name.driver.log" 2>&1
     drc=$?
     if [ "$drc" -ne 0 ]; then
       ok=0
-      why="ftlc expected build exited $drc: $(head -c 200 "$WORK/$name.ftlc.log")"
-    else
-      "$WORK/$name.exp" > "$WORK/$name.want" 2> "$WORK/$name.want.err"
-      want_rc=$?
+      why="driver exited $drc: $(head -c 200 "$WORK/$name.driver.log")"
     fi
-  fi
 
-  if [ "$ok" -eq 1 ] && [ "$got_rc" -ne "$want_rc" ]; then
-    ok=0
-    why="exit $got_rc, expected $want_rc"
-  fi
+    got_rc=""
+    want_rc=""
 
-  if [ "$ok" -eq 1 ] && ! cmp -s "$WORK/$name.got" "$WORK/$name.want"; then
-    ok=0
-    why="stdout differs"
-  fi
+    if [ "$ok" -eq 1 ]; then
+      "$WORK/$name" > "$WORK/$name.got" 2> "$WORK/$name.got.err"
+      got_rc=$?
+    fi
 
-  if [ "$ok" -eq 1 ]; then
-    passed=$((passed + 1))
-    echo "ok $name (exit $got_rc)"
-  else
-    failed=$((failed + 1))
-    echo "FAIL $name: $why"
-  fi
+    if [ "$ok" -eq 1 ]; then
+      FTLC_NOCACHE=1 "$FTLC" -o "$WORK/$name.exp" "$f" "$opt" > "$WORK/$name.ftlc.log" 2>&1
+      drc=$?
+      if [ "$drc" -ne 0 ]; then
+        ok=0
+        why="ftlc expected build exited $drc: $(head -c 200 "$WORK/$name.ftlc.log")"
+      else
+        "$WORK/$name.exp" > "$WORK/$name.want" 2> "$WORK/$name.want.err"
+        want_rc=$?
+      fi
+    fi
+
+    if [ "$ok" -eq 1 ] && [ "$got_rc" -ne "$want_rc" ]; then
+      ok=0
+      why="exit $got_rc, expected $want_rc"
+    fi
+
+    if [ "$ok" -eq 1 ] && ! cmp -s "$WORK/$name.got" "$WORK/$name.want"; then
+      ok=0
+      why="stdout differs"
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+      passed=$((passed + 1))
+      echo "ok $name (exit $got_rc)"
+    else
+      failed=$((failed + 1))
+      echo "FAIL $name: $why"
+    fi
+  done
 done
 
 echo "ccdriver: $passed passed, $failed failed"

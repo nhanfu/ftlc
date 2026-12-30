@@ -1,11 +1,11 @@
 #!/bin/sh
-# ftlc-rux.sh FILE.c -o OUT: compile one C file through the Rux pipeline
-# (rux/pp | rux/ccsema/lower/lower.rux | rux/ccemit), then as and ld.
+# ftlc-rux.sh FILE.c -o OUT [-O0|-O1]: compile one C file through the Rux pipeline
+# (rux/pp | rux/ccsema/lower/lower.rux | IR passes at -O1 | rux/ccemit), then as and ld.
 
 set -u
 
 usage() {
-  echo "usage: ftlc-rux.sh FILE.c -o OUT" >&2
+  echo "usage: ftlc-rux.sh FILE.c -o OUT [-O0|-O1]" >&2
   exit 2
 }
 
@@ -17,8 +17,11 @@ BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
 
 FILE=
 OUT=
+OPT=-O0
 while [ $# -gt 0 ]; do
   case $1 in
+    -O0) OPT=-O0; shift ;;
+    -O1) OPT=-O1; shift ;;
     -o)
       [ $# -ge 2 ] || usage
       OUT=$2
@@ -69,6 +72,41 @@ build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/ru
 build_prog ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux"
 build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast"
 build_prog pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux"
+
+pass_src() {
+  case $1 in
+    ccfn-*) echo "$ROOT/rux/$1/${1#ccfn-}.rux" ;;
+    ccir-*) echo "$ROOT/rux/$1/$1.rux" ;;
+    *) return 1 ;;
+  esac
+}
+
+build_pass() {
+  name=$1
+  src=$(pass_src "$name") || exit 2
+  build_prog "p_$name" "$src" "$(dirname "$src")" "$ROOT/rux/irlib"
+}
+
+run_pass() {
+  name=$1
+  build_pass "$name"
+  tmp="$WORK/pass.$name.ir"
+  if ! { cat "$WORK/unit.meta" "$WORK/unit.ir"; } | "$BUILD/p_$name" > "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+  mv "$tmp" "$WORK/unit.ir" || exit 2
+  return 0
+}
+
+opt_passes() {
+  if [ -n "${FTLC_RUX_PASSES+x}" ]; then
+    printf '%s\n' "$FTLC_RUX_PASSES" | tr ' ' '\n' | sed '/^$/d'
+    return 0
+  fi
+  cat <<'EOF_PASSES'
+EOF_PASSES
+}
 
 START_OBJ="$BUILD/start.o"
 if [ ! -f "$START_OBJ" ] || [ "$ROOT/rux/ccemit/start.s" -nt "$START_OBJ" ]; then
@@ -141,6 +179,11 @@ awk -v stubs="$STUBS" '
 ' "$WORK/unit.raw.ir" > "$WORK/unit.ir0" || fail 2
 sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$WORK/unit.ir0" > "$WORK/unit.ir" || fail 2
 "$BUILD/meta" < "$WORK/unit.stitched.c" > "$WORK/unit.meta" || fail $?
+if [ "$OPT" = "-O1" ]; then
+  for p in $(opt_passes); do
+    run_pass "$p" || fail $?
+  done
+fi
 cat "$WORK/unit.meta" "$WORK/unit.ir" > "$WORK/unit.full.ir" || fail 2
 "$BUILD/ccemit" < "$WORK/unit.full.ir" > "$WORK/unit.s" || fail $?
 as -o "$WORK/unit.o" "$WORK/unit.s" || fail $?
