@@ -29,12 +29,137 @@ const CCAST_CALL_NAME = 1
 const CCAST_DECL_NAME = 1
 const CCAST_STEP = 1
 
+# the symbol field of the FTLC function id of an address-taken function (a field of the model's symbol record)
+const SY_FID = 12
+const SY_FKEY = 13
+const SY_FKLEN = 14
+
+# temporary variables of the current function body: records of (ccast temp id, model symbol, created flag)
+arena adt: i64 len 1024
+# the model type made for each ccast struct or union type: pairs, count in word 0
+arena stmap: i64 len 128
+
+fn stmap_get(i: i64) -> i64 {
+  return stmap[i & 127]
+}
+
+fn stmap_set(i: i64, v: i64) -> i64 {
+  stmap[i & 127] = v
+  return 0
+}
+
+fn stmap_find(t: i64) -> i64 {
+  let n = stmap_get(0)
+  var i = 0
+  while i < n {
+    if stmap_get(1 + 2 * i) == t {
+      return stmap_get(2 + 2 * i)
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn stmap_add(t: i64, m: i64) -> i64 {
+  let n = stmap_get(0)
+  if n < 0 || n >= 63 {
+    tok::fail(3)
+  }
+  stmap_set(1 + 2 * n, t)
+  stmap_set(2 + 2 * n, m)
+  stmap_set(0, n + 1)
+  return 0
+}
+
+fn adt_get(i: i64) -> i64 {
+  return adt[i & 1023]
+}
+
+fn adt_set(i: i64, v: i64) -> i64 {
+  adt[i & 1023] = v
+  return 0
+}
+
+fn adt_find(id: i64) -> i64 {
+  let n = adt_get(0)
+  var i = 0
+  while i < n {
+    if adt_get(1 + 3 * i) == id {
+      return i
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn adt_new(id: i64, ty: i64) -> i64 {
+  let n = adt_get(0)
+  if n < 0 || 300 <= n {
+    tok::fail(3)
+  }
+  let off = model::text_begin()
+  model::text_put(95)
+  model::text_put(95)
+  model::text_put(116)
+  model::text_put(109)
+  model::text_put(112)
+  let sym = model::sy_add(off, 5, model::SYK_VAR, ty)
+  if sym < 0 {
+    tok::fail(3)
+  }
+  model::sy_set(sym, model::SY_SCOPE, -1)
+  model::sy_set(sym, model::SY_GLOBAL, 0)
+  let at = 1 + 3 * n
+  adt_set(at, id)
+  adt_set(at + 1, sym)
+  adt_set(at + 2, 0)
+  adt_set(0, n + 1)
+  return n
+}
+
+# declare a file-scope function symbol in the model (reuse an existing one with the same name)
+fn declare_func(off: i64, n: i64, rty: i64) -> i64 {
+  let s = model::sym_lookup(off, n)
+  if s >= 0 {
+    if model::sy_get(s, model::SY_KIND) != model::SYK_FUNC {
+      tok::fail(3)
+    }
+    model::sy_set(s, model::SY_TY, rty)
+    return s
+  }
+  let s2 = model::sym_declare(off, n, model::SYK_FUNC, rty)
+  if s2 < 0 {
+    tok::fail(3)
+  }
+  return s2
+}
+
 # the model kind of a ccast expression kind (N_*), or -1 when the model has no kind for it
 # the model's type of a ccast type code (ccast.cty): the int types of FTLC; a type it does not model refuses
+fn qualify_model(t: i64, pq: i64) -> i64 {
+  if pq == 0 {
+    return t
+  }
+  if model::ty_get(t, model::TY_QUAL) == pq {
+    return t
+  }
+  let kind = model::ty_kind(t)
+  let base = model::ty_get(t, model::TY_BASE)
+  let count = model::ty_get(t, model::TY_COUNT)
+  let q = model::ty_add(kind, base, count)
+  if q < 0 { tok::fail(3) }
+  model::ty_set(q, model::TY_QUAL, pq)
+  return q
+}
+
 fn tk_of(t0: i64) -> i64 {
   let t = t0 % 1024
   if ccast_cty::ty_is_ptr(t) == 1 {
-    let b = tk_of(ccast_cty::ty_base(t))
+    var b = tk_of(ccast_cty::ty_base(t))
+    let pq = ccast_cty::ty_pointee_qual(t)
+    if pq != 0 {
+      b = qualify_model(b, pq)
+    }
     let r = model::ty_ptr(b)
     if r < 0 { tok::fail(3) }
     return r
@@ -45,6 +170,51 @@ fn tk_of(t0: i64) -> i64 {
     if r < 0 { tok::fail(3) }
     return r
   }
+  if ccast_cty::ty_is_func(t) == 1 {
+    let rt = tk_of(ccast_cty::ty_func_ret(t))
+    let ft = model::ty_func_new(rt)
+    if ft < 0 { tok::fail(3) }
+    let np = ccast_cty::ty_func_nparams(t)
+    var k = 0
+    while k < np {
+      let pt = tk_of(ccast_cty::ty_func_param(t, k))
+      if model::ty_func_param(ft, pt) < 0 { tok::fail(3) }
+      k = k + 1
+    }
+    return ft
+  }
+  if ccast_cty::ty_is_struct(t) == 1 {
+    let m0 = stmap_find(t)
+    if m0 >= 0 {
+      return m0
+    }
+    var isun = 0
+    if ccast_cty::ty_is_union(t) == 1 {
+      isun = 1
+    }
+    let mt = model::ty_struct_new(isun)
+    if mt < 0 { tok::fail(3) }
+    stmap_add(t, mt)
+    let cnt = ccast_cty::ty_field_count(t)
+    var i = 0
+    while i < cnt {
+      let fo = ccast_cty::ty_field_get(t, i, 0)
+      let fl = ccast_cty::ty_field_get(t, i, 1)
+      let ft = ccast_cty::ty_field_type(t, i)
+      let fm = tk_of(ft)
+      let noff = copy_src(fo, fl)
+      let fi = model::ty_field_add(mt, noff, fl, fm)
+      if fi < 0 { tok::fail(3) }
+      let bw = ccast_cty::ty_field_bitwidth(t, i)
+      if bw > 0 {
+        model::ty_field_set_bits(fi, bw)
+      }
+      i = i + 1
+    }
+    model::ty_struct_finish(mt)
+    return mt
+  }
+  if t == ccast_cty::TY_VOID { return model::TK_VOID }
   if t == ccast_cty::TY_INT { return model::TK_INT }
   if t == ccast_cty::TY_UINT { return model::TK_UINT }
   if t == ccast_cty::TY_CHAR { return model::TK_CHAR }
@@ -94,6 +264,8 @@ fn expr_nk(k: i64) -> i64 {
   if k == ast::N_ADDROF { return model::NK_ADDROF }
   if k == ast::N_STR { return model::NK_STR }
   if k == ast::N_INITLIST { return model::NK_INITLIST }
+  if k == ast::N_MEMBER { return model::NK_MEMBER }
+  if k == ast::N_HOLE { return model::NK_EMPTY }
   return -1
 }
 
@@ -146,6 +318,16 @@ fn expr_to_model(m: i64, parent: i64) -> i64 {
     model::nd_set_str(n, off, ast::nl_get(m), model::STR_BASE + ast::nc_get(m))
     return n
   }
+  if k == ast::N_HOLE {
+    model::gl_set(model::G_HIDE, 1)
+    let n = model::nd_add(parent, model::NK_EMPTY, 0, 0)
+    model::gl_set(model::G_HIDE, 0)
+    if n < 0 {
+      tok::fail(3)
+    }
+    model::nd_set_ty(n, tk_of(ast::nt_get(m)))
+    return n
+  }
   if k == ast::N_INITLIST {
     let n = model::nd_add(parent, model::NK_INITLIST, 0, 0)
     if n < 0 {
@@ -161,7 +343,7 @@ fn expr_to_model(m: i64, parent: i64) -> i64 {
   }
   var toff = 0
   var tlen = 0
-  if k == ast::N_VAR {
+  if k == ast::N_VAR || k == ast::N_MEMBER {
     toff = copy_src(ast::nv_get(m), ast::nl_get(m))
     tlen = ast::nl_get(m)
   }
@@ -181,15 +363,48 @@ fn expr_to_model(m: i64, parent: i64) -> i64 {
   if n < 0 {
     tok::fail(3)
   }
-  model::nd_set_ty(n, tk_of(ast::nt_get(m)))
+  var mty = tk_of(ast::nt_get(m))
+  if k == ast::N_DEREF {
+    let ce = ast::na_get(m)
+    if ce >= 0 {
+      let ct = ast::nt_get(ce)
+      if ccast_cty::ty_is_ptr(ct) == 1 {
+        let pq = ccast_cty::ty_pointee_qual(ct)
+        if pq != 0 {
+          mty = qualify_model(mty, pq)
+        }
+      }
+    }
+  }
+  model::nd_set_ty(n, mty)
   if k == ast::N_VAR {
-    model::nd_set_sym(n, model::sym_lookup(toff, tlen))
+    let tid = ast::nid_get(m)
+    if tid >= 0 {
+      var ti = adt_find(tid)
+      if ti < 0 {
+        ti = adt_new(tid, mty)
+      }
+      let tsym = adt_get(2 + 3 * ti)
+      model::nd_set_sym(n, tsym)
+      if adt_get(3 + 3 * ti) == 0 {
+        adt_set(3 + 3 * ti, 1)
+        model::gl_set(model::G_HIDE, 1)
+        let d = model::nd_add(n, model::NK_DECL, 0, 0)
+        model::nd_set_sym(d, tsym)
+        model::gl_set(model::G_HIDE, 0)
+      }
+    } else {
+      model::nd_set_sym(n, model::sym_lookup(toff, tlen))
+    }
   }
   if k == ast::N_INT || k == ast::N_FLOAT {
     model::nd_set_val(n, ast::nv_get(m))
   }
   if k == ast::N_PREINC || k == ast::N_POSTINC {
     model::nd_set_step(n, ast::nv_get(m))
+  }
+  if k == ast::N_MEMBER {
+    model::nd_set_field(n, ast::nid_get(m))
   }
   # the arguments of a call are the chain of nx from na; the other kinds have up to three children a, b, c
   if k == ast::N_CALL {
@@ -441,10 +656,18 @@ fn declare_var(off: i64, n: i64, mt: i64, q: i64) -> i64 {
   return s2
 }
 
+# the model function symbol of the ccast function symbol sym (a prototype or definition)
+fn func_model_sym(sym: i64, nlen: i64, noff: i64) -> i64 {
+  let rc = sym::yt_get(sym)
+  return declare_func(noff, nlen, tk_of(rc))
+}
+
 # the body of the function of the symbol sym: a `func` node at the file scope, its parameters (declared in a scope of
 # their own, in order, as the symbols first, first+1, ...), then its body under it. Returns the function node.
 fn define_body(sym: i64, rty: i64) -> i64 {
   tok::advance()
+  tok::st_set(tok::S_TMPN, 0)
+  adt_set(0, 0)
   let body = ast::new_stmt(ast::S_BLOCK)
   let g0 = glob::g_count()
   stmt::parse_items(body, tok::K_RBRACE)
@@ -454,33 +677,45 @@ fn define_body(sym: i64, rty: i64) -> i64 {
   if f < 0 {
     tok::fail(3)
   }
-  let s = model::sym_declare(noff, nlen, model::SYK_FUNC, -1)
-  if s < 0 {
-    tok::fail(3)
-  }
+  let s = declare_func(noff, nlen, rty)
   model::nd_set_sym(f, s)
-  model::sy_set(s, model::SY_TY, rty)
   model::scope_push()
   let np = sym::yp_get(sym)
-  var first = 0
+  var first = -1
+  var total = 0
   var k = 0
   while k < np {
     let ps = sym + 1 + k
     let plen = sym::yn_get(ps)
-    if plen == 0 {
-      tok::fail(3)
+    let pty = tk_of(sym::yt_get(ps))
+    var p = -1
+    if plen > 0 {
+      let poff = copy_src(sym::ys_get(ps), plen)
+      p = model::sym_declare(poff, plen, model::SYK_PARAM, pty)
+    } else {
+      p = model::sy_add(0, 0, model::SYK_PARAM, pty)
     }
-    let p = model::sym_declare(copy_src(sym::ys_get(ps), plen), plen, model::SYK_PARAM, tk_of(sym::yt_get(ps)))
     if p < 0 {
       tok::fail(3)
     }
-    quals::set(p, sym::qual_get(ps) % 4)
-    if k == 0 {
+    if first < 0 {
       first = p
     }
+    quals::set(p, sym::qual_get(ps) % 4)
+    total = total + 1
     k = k + 1
   }
-  model::fn_set_params(f, first, np)
+  if (sym::flags_get(sym) & 1) != 0 {
+    let hp = model::sy_add(0, 0, model::SYK_PARAM, model::ty_ptr(model::TK_CHAR))
+    if hp < 0 {
+      tok::fail(3)
+    }
+    if first < 0 {
+      first = hp
+    }
+    total = total + 1
+  }
+  model::fn_set_params(f, first, total)
   var gi = g0
   while gi < glob::g_count() {
     let glen = glob::g_len(gi)
@@ -498,6 +733,10 @@ fn define_body(sym: i64, rty: i64) -> i64 {
 
 # one external declaration (see the note at the top: the loop of ccast's unit.rux)
 fn parse_external() -> i64 {
+  if decl::at_static_assert() == 1 {
+    decl::parse_static_assert()
+    return 0
+  }
   let base = decl::parse_specs(0)
   let istd = (base / 4096) % 2
   if tok::peek_kind() == tok::K_SEMI {
@@ -530,6 +769,9 @@ fn parse_external() -> i64 {
       return 0
     }
     if kind == decl::DK_FUNC {
+      let nl = sym::yn_get(sym)
+      let noff = copy_src(sym::ys_get(sym), nl)
+      func_model_sym(sym, nl, noff)
       sym::sym_reset(sym + 1)
     }
     if kind != decl::DK_FUNC {
@@ -551,6 +793,56 @@ fn parse_external() -> i64 {
   return 0
 }
 
+# 1 when the model symbol ms has the name of ccast symbol cs (the model's text has its own offsets)
+fn model_name_is(ms: i64, cs: i64) -> i64 {
+  let cl = sym::yn_get(cs)
+  if model::sy_get(ms, model::SY_NAME_LEN) != cl {
+    return 0
+  }
+  let mo = model::sy_get(ms, model::SY_NAME_OFF)
+  let co = sym::ys_get(cs)
+  var k = 0
+  while k < cl {
+    if model::src_at(mo + k) != tok::src_get(co + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# give the model's function symbols the FTLC function ids that the parser assigned to ccast's function symbols
+fn finish_unit() -> i64 {
+  let ns = tok::st_get(tok::S_NS)
+  var i = 0
+  while i < ns {
+    let k = sym::yk_get(i)
+    if k == sym::SY_IFUNC || k == sym::SY_OFUNC {
+      let id = sym::fid_get(i)
+      if id >= 0 {
+        let ft = sym::fty_get(i)
+        let ko = tok::name_begin()
+        if ft >= 0 {
+          ccast_cty::ty_key_put(ft)
+        }
+        let kl = tok::name_len(ko)
+        var ms = 0
+        while ms < model::sy_count() {
+          if model::sy_get(ms, model::SY_KIND) == model::SYK_FUNC && model_name_is(ms, i) == 1 {
+            let mko = copy_src(ko, kl)
+            model::sy_set(ms, SY_FID, id)
+            model::sy_set(ms, SY_FKEY, mko)
+            model::sy_set(ms, SY_FKLEN, kl)
+          }
+          ms = ms + 1
+        }
+      }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
 # read the translation unit on stdin into the model (the model is reset first)
 fn read_unit() -> i64 {
   model::reset()
@@ -558,5 +850,6 @@ fn read_unit() -> i64 {
   while tok::peek_kind() != tok::K_EOF {
     parse_external()
   }
+  finish_unit()
   return 0
 }

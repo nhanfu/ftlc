@@ -38,11 +38,12 @@ fn find_root(off: i64, n: i64) -> i64 {
   return -1
 }
 
-# a callee (in postorder: the arguments before the call) queued when it is first seen, as FTLC's reach does
+# a callee (in postorder: the arguments before the call) queued when it is first seen, as FTLC's reach does.
+# An undefined function (a prototype with no body) is not printed and not an error here.
 fn note_call(off: i64, n: i64) -> i64 {
   let k = find_root(off, n)
   if k < 0 {
-    lower_ctx::refuse()
+    return 0
   }
   if lower_ctx::rget(lower_ctx::SEENB, k) == 0 {
     lower_ctx::rset(lower_ctx::SEENB, k, 1)
@@ -56,6 +57,133 @@ fn note_call(off: i64, n: i64) -> i64 {
   return 0
 }
 
+# the model symbol fields of the FTLC function id, type key and key length of an address-taken function
+const SY_FID = 12
+const SY_FKEY = 13
+const SY_FKLEN = 14
+
+# the dispatcher signatures seen in the unit, in a free region of lw: two words (model text offset, length) each,
+# a count word, and the seen marks. A work or order item below RMAX is a function root; one from RMAX up is a
+# dispatcher signature (RMAX + its index), which expands to the address-taken functions of its signature.
+const DFB = 3520
+const DFN = 3552
+const DSEEN = 3560
+const DFMAX = 16
+
+# 1 when the name is a function pointer call of the runtime (lowering's internal dispatcher)
+fn is_fnptr_call(off: i64, n: i64) -> i64 {
+  if n < 17 {
+    return 0
+  }
+  if model::src_at(off) != 95 || model::src_at(off + 1) != 95 {
+    return 0
+  }
+  if model::src_at(off + 2) != 102 || model::src_at(off + 3) != 116 || model::src_at(off + 4) != 108 {
+    return 0
+  }
+  if model::src_at(off + 5) != 95 || model::src_at(off + 6) != 102 || model::src_at(off + 7) != 110 {
+    return 0
+  }
+  if model::src_at(off + 8) != 112 || model::src_at(off + 9) != 116 || model::src_at(off + 10) != 114 {
+    return 0
+  }
+  if model::src_at(off + 11) != 95 || model::src_at(off + 12) != 99 || model::src_at(off + 13) != 97 {
+    return 0
+  }
+  if model::src_at(off + 14) != 108 || model::src_at(off + 15) != 108 || model::src_at(off + 16) != 60 {
+    return 0
+  }
+  return 1
+}
+
+# the dispatcher index of the signature name, making one when it is new
+fn disp_find(off: i64, len: i64) -> i64 {
+  let n = lower_ctx::wget(DFN)
+  var d = 0
+  while d < n {
+    if model::src_same(lower_ctx::rget(DFB, 2 * d), lower_ctx::rget(DFB, 2 * d + 1), off, len) == 1 {
+      return d
+    }
+    d = d + 1
+  }
+  if n < 0 || DFMAX <= n {
+    lower_ctx::refuse()
+  }
+  lower_ctx::rset(DFB, 2 * n, off)
+  lower_ctx::rset(DFB, 2 * n + 1, len)
+  lower_ctx::rset(DSEEN, n, 0)
+  lower_ctx::wset(DFN, n + 1)
+  return n
+}
+
+# note a call through a function pointer: its dispatcher signature is a work item
+fn note_disp(off: i64, len: i64) -> i64 {
+  let d = disp_find(off, len)
+  if lower_ctx::rget(DSEEN, d) == 0 {
+    lower_ctx::rset(DSEEN, d, 1)
+    let code = lower_ctx::RMAX + d
+    let no = lower_ctx::wget(lower_ctx::W_NORD)
+    lower_ctx::rset(lower_ctx::ORDB, no, code)
+    lower_ctx::wset(lower_ctx::W_NORD, no + 1)
+    let nw = lower_ctx::wget(lower_ctx::W_NWORK)
+    lower_ctx::rset(lower_ctx::WORKB, nw, code)
+    lower_ctx::wset(lower_ctx::W_NWORK, nw + 1)
+  }
+  return 0
+}
+
+# 1 when the function symbol s has the type key of the dispatcher signature at sig_off..sig_off+sig_len
+fn key_matches(s: i64, sig_off: i64, sig_len: i64) -> i64 {
+  if model::sy_get(s, SY_FKLEN) != sig_len {
+    return 0
+  }
+  let ko = model::sy_get(s, SY_FKEY)
+  var k = 0
+  while k < sig_len {
+    if model::src_at(ko + k) != model::src_at(sig_off + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# expand a dispatcher item: queue the defined address-taken functions of its signature, in function id order
+fn expand_disp(d: i64) -> i64 {
+  let off = lower_ctx::rget(DFB, 2 * d)
+  let len = lower_ctx::rget(DFB, 2 * d + 1)
+  let sig_off = off + 17
+  let sig_len = len - 18
+  if sig_len < 0 {
+    return 0
+  }
+  let ns = model::sy_count()
+  var maxid = 15
+  var i = 0
+  while i < ns {
+    if model::sy_get(i, model::SY_KIND) == model::SYK_FUNC {
+      let id = model::sy_get(i, SY_FID)
+      if id > maxid {
+        maxid = id
+      }
+    }
+    i = i + 1
+  }
+  var id = 16
+  while id <= maxid {
+    var j = 0
+    while j < ns {
+      if model::sy_get(j, model::SY_KIND) == model::SYK_FUNC && model::sy_get(j, SY_FID) == id
+          && key_matches(j, sig_off, sig_len) == 1 {
+        note_call(model::sy_get(j, model::SY_NAME_OFF), model::sy_get(j, model::SY_NAME_LEN))
+      }
+      j = j + 1
+    }
+    id = id + 1
+  }
+  return 0
+}
+
 # the calls under node n, in postorder
 fn scan_calls(n: i64) -> i64 {
   var c = model::nd_first(n)
@@ -64,7 +192,13 @@ fn scan_calls(n: i64) -> i64 {
     c = model::nd_next(c)
   }
   if model::nd_kind(n) == model::NK_CALL {
-    note_call(model::nd_txt_off(n), model::nd_txt_len(n))
+    let off = model::nd_txt_off(n)
+    let len = model::nd_txt_len(n)
+    if is_fnptr_call(off, len) == 1 {
+      note_disp(off, len)
+    } else {
+      note_call(off, len)
+    }
   }
   return 0
 }
@@ -75,7 +209,7 @@ fn alloca(sym: i64) -> i64 {
     lower_ctx::refuse()
   }
   let tk = model::sy_get(sym, model::SY_TY)
-  if lower_types::is_scalar(tk) == 0 && lower_types::is_array(tk) == 0 {
+  if lower_types::is_scalar(tk) == 0 && lower_types::is_array(tk) == 0 && lower_types::is_struct(tk) == 0 {
     lower_ctx::refuse()
   }
   let ii = lower_ctx::emit(ir::O_ALLOCA, ir::TY_I64)
@@ -192,6 +326,7 @@ fn lower_module() -> i64 {
     lower_ctx::refuse()
   }
   # reach: main first; then, from the work list (last in, first out), the callees of each function
+  lower_ctx::wset(DFN, 0)
   lower_ctx::rset(lower_ctx::SEENB, mainr, 1)
   lower_ctx::rset(lower_ctx::ORDB, 0, mainr)
   lower_ctx::wset(lower_ctx::W_NORD, 1)
@@ -200,16 +335,23 @@ fn lower_module() -> i64 {
   while lower_ctx::wget(lower_ctx::W_NWORK) > 0 {
     let nw = lower_ctx::wget(lower_ctx::W_NWORK) - 1
     lower_ctx::wset(lower_ctx::W_NWORK, nw)
-    scan_calls(root(lower_ctx::rget(lower_ctx::WORKB, nw)))
+    let item = lower_ctx::rget(lower_ctx::WORKB, nw)
+    if item < lower_ctx::RMAX {
+      scan_calls(root(item))
+    } else {
+      expand_disp(item - lower_ctx::RMAX)
+    }
   }
   var i = 0
   while i < lower_ctx::wget(lower_ctx::W_NORD) {
     let r = lower_ctx::rget(lower_ctx::ORDB, i)
-    var stop = nd
-    if r + 1 < nr {
-      stop = root(r + 1)
+    if r < lower_ctx::RMAX {
+      var stop = nd
+      if r + 1 < nr {
+        stop = root(r + 1)
+      }
+      lower_function(root(r), stop)
     }
-    lower_function(root(r), stop)
     i = i + 1
   }
   ir::finish_cfg()

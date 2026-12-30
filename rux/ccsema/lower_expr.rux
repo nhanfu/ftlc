@@ -17,6 +17,7 @@ use ccsema.lower_assign
 use ccsema.lower_call
 use ccsema.lower_types
 use ccsema.lower_init
+use ccsema.lower_struct
 use ccast.fnum
 
 # IR types and the FTrunc operation used at a call boundary
@@ -34,6 +35,14 @@ fn addr_node(n: i64) -> i64 {
   if k == model::NK_DEREF {
     return expr(model::nd_first(n))
   }
+  if k == model::NK_MEMBER {
+    let obj = model::nd_first(n)
+    let base = addr_node(obj)
+    let pt = model::nd_ty(obj)
+    let fi = model::nd_field(n)
+    let off = model::ty_field_off(pt, fi)
+    return lower_init::offset_h(base, off)
+  }
   if k == model::NK_STR {
     return lower_init::str_addr(model::nd_str_id(n))
   }
@@ -46,15 +55,186 @@ fn addr_node(n: i64) -> i64 {
   return 0
 }
 
+# 1 when the lvalue n is a dereference into the temporary array of a variadic call (a punned access, no tbaa)
+fn temp_deref(n: i64) -> i64 {
+  if model::nd_kind(n) != model::NK_DEREF {
+    return 0
+  }
+  var x = model::nd_first(n)
+  var guard = 0
+  while model::nd_kind(x) == model::NK_CAST && guard < 4 {
+    x = model::nd_first(x)
+    guard = guard + 1
+  }
+  if model::nd_kind(x) != model::NK_ADD {
+    return 0
+  }
+  let y = model::nd_first(x)
+  if model::nd_kind(y) != model::NK_ADDROF {
+    return 0
+  }
+  let v = model::nd_first(y)
+  if model::nd_kind(v) != model::NK_VAR {
+    return 0
+  }
+  let s = model::nd_sym(v)
+  if s < 0 {
+    return 0
+  }
+  if model::sy_get(s, model::SY_SCOPE) == -1 {
+    return 1
+  }
+  return 0
+}
+
+# 1 when list has one item for every element of the array type tk and each item is a whole scalar element (FTLC's
+# whole_elements: such an initializer needs no zero fill)
+fn whole_elements(tk: i64, list: i64) -> i64 {
+  if model::ty_kind(tk) != model::TK_ARRAY {
+    return 0
+  }
+  let cnt = model::ty_count_of(tk)
+  if cnt <= 0 {
+    return 0
+  }
+  var n = 0
+  var c = model::nd_first(list)
+  while c >= 0 {
+    if model::nd_kind(c) == model::NK_INITLIST || model::nd_kind(c) == model::NK_EMPTY || lower_types::is_array(model::nd_ty(c)) == 1 {
+      return 0
+    }
+    n = n + 1
+    c = model::nd_next(c)
+  }
+  if n == cnt {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's zero_padding: for a struct list with one item per field, no bit-field/array/nested list gap, zero only the
+# padding bytes of the object. Returns 1 when it did (and no full zero fill is needed).
+fn zero_padding(base: i64, tk: i64, list: i64) -> i64 {
+  if model::ty_is_struct(tk) == 0 || model::ty_is_union(tk) == 1 {
+    return 0
+  }
+  let nf = model::ty_field_count(tk)
+  if nf <= 0 {
+    return 0
+  }
+  var c = model::nd_first(list)
+  var n = 0
+  var end = 0
+  while c >= 0 {
+    if n >= nf {
+      return 0
+    }
+    let ft = model::ty_field_type(tk, n)
+    let off = model::ty_field_off(tk, n)
+    let k = model::nd_kind(c)
+    if model::ty_field_bitwidth(tk, n) > 0 || lower_types::is_array(ft) == 1 || k == model::NK_INITLIST || k == model::NK_EMPTY {
+      return 0
+    }
+    if off < end {
+      return 0
+    }
+    end = off + model::ty_size(ft)
+    n = n + 1
+    c = model::nd_next(c)
+  }
+  if n != nf {
+    return 0
+  }
+  end = 0
+  var i = 0
+  while i < nf {
+    let off = model::ty_field_off(tk, i)
+    if off > end {
+      lower_init::zero_fill(lower_init::offset_h(base, end), off - end)
+    }
+    end = off + model::ty_size(model::ty_field_type(tk, i))
+    i = i + 1
+  }
+  if model::ty_size(tk) > end {
+    lower_init::zero_fill(lower_init::offset_h(base, end), model::ty_size(tk) - end)
+  }
+  return 1
+}
+
+# the stores of one initializer list (FTLC's init_list): an item of type tk at base, then the next element off bytes on
+fn init_list(base: i64, tk: i64, list: i64) -> i64 {
+  var i = 0
+  var c = model::nd_first(list)
+  while c >= 0 {
+    var et = 0
+    var off = 0
+    if lower_types::is_array(tk) == 1 {
+      et = model::ty_base(tk)
+      off = i * model::ty_size(et)
+    } else {
+      if i >= model::ty_field_count(tk) {
+        lower_ctx::refuse()
+      }
+      et = model::ty_field_type(tk, i)
+      off = model::ty_field_off(tk, i)
+    }
+    let a = lower_init::offset_h(base, off)
+    let kk = model::nd_kind(c)
+    if model::ty_is_struct(tk) == 1 && model::ty_field_bitwidth(tk, i) > 0 {
+      if kk != model::NK_INITLIST && kk != model::NK_EMPTY {
+        let h = expr(c)
+        lower_struct::init_field_store(a, tk, i, h)
+      }
+    } else if kk == model::NK_INITLIST {
+      init_list(a, et, c)
+    } else if kk == model::NK_EMPTY {
+      # an empty slot of a designated initializer: the address is made, no store
+    } else if kk == model::NK_STR && lower_types::is_array(et) == 1 {
+      lower_init::store_string(a, model::nd_txt_off(c), model::nd_txt_len(c), model::ty_size(et))
+    } else if model::ty_is_struct(et) == 1 {
+      let h = expr(c)
+      lower_struct::copy(a, h, model::ty_size(et), lower_ctx::TBAA_NONE)
+    } else {
+      let h = expr(c)
+      lower_init::store_value(a, et, h)
+    }
+    c = model::nd_next(c)
+    i = i + 1
+  }
+  return 0
+}
+
 # the value of an assignment: the left side is a variable or a dereference; the right side is evaluated, then the
 # left side's address, then the store; the value is the stored value (no reload)
 fn assign_expr(n: i64) -> i64 {
   let lhs = model::nd_first(n)
   let k = model::nd_kind(lhs)
-  if k != model::NK_VAR && k != model::NK_DEREF {
+  if k != model::NK_VAR && k != model::NK_DEREF && k != model::NK_MEMBER {
     lower_ctx::refuse()
   }
   let tk = model::nd_ty(lhs)
+  if model::ty_is_struct(tk) == 1 {
+    let rhsnode = model::nd_next(lhs)
+    if model::nd_kind(rhsnode) == model::NK_INITLIST {
+      let a = addr_node(lhs)
+      if zero_padding(a, tk, rhsnode) == 0 {
+        lower_init::zero_fill(a, model::ty_size(tk))
+      }
+      init_list(a, tk, rhsnode)
+      return a
+    }
+    let rhs = expr(rhsnode)
+    let a = addr_node(lhs)
+    var tb = lower_types::uniform_tbaa(tk)
+    if tb < 0 {
+      tb = 0
+    }
+    if k == model::NK_MEMBER && lower_struct::in_union_node(lhs) == 1 {
+      tb = 0
+    }
+    lower_struct::copy(a, rhs, model::ty_size(tk), tb)
+    return a
+  }
   if lower_types::is_scalar(tk) == 0 {
     lower_ctx::refuse()
   }
@@ -64,8 +244,21 @@ fn assign_expr(n: i64) -> i64 {
     lower_assign::store(sym, rhs, lower_assign::tbaa(sym))
     return rhs
   }
+  if k == model::NK_MEMBER {
+    let obj = model::nd_first(lhs)
+    let pt = model::nd_ty(obj)
+    let fs = lower_struct::pack_fi(model::nd_field(lhs), lower_struct::in_union_node(lhs))
+    let a = addr_node(lhs)
+    return lower_struct::store_member(a, pt, fs, rhs)
+  }
   let a = addr_node(lhs)
-  lower_assign::store_at(a, tk, rhs)
+  if lower_types::is_volatile(tk) == 1 {
+    lower_assign::volatile_store_at(a, tk, rhs)
+  } else if temp_deref(lhs) == 1 {
+    lower_assign::store_at_none(a, tk, rhs)
+  } else {
+    lower_assign::store_at(a, tk, rhs)
+  }
   return rhs
 }
 
@@ -74,12 +267,14 @@ fn assign_expr(n: i64) -> i64 {
 fn incdec_expr(n: i64, post: i64) -> i64 {
   let v = model::nd_first(n)
   let k = model::nd_kind(v)
-  if k != model::NK_VAR && k != model::NK_DEREF {
+  if k != model::NK_VAR && k != model::NK_DEREF && k != model::NK_MEMBER {
     lower_ctx::refuse()
   }
   let tk = model::nd_ty(v)
   var old = 0
   var a = -1
+  var objty = -1
+  var fs = -1
   if k == model::NK_VAR {
     let sym = model::nd_sym(v)
     if lower_assign::is_global(sym) == 1 {
@@ -88,6 +283,11 @@ fn incdec_expr(n: i64, post: i64) -> i64 {
     } else {
       old = lower_assign::load(sym)
     }
+  } else if k == model::NK_MEMBER {
+    a = addr_node(v)
+    objty = model::nd_ty(model::nd_first(v))
+    fs = lower_struct::pack_fi(model::nd_field(v), lower_struct::in_union_node(v))
+    old = lower_struct::load_member(a, objty, fs)
   } else {
     a = addr_node(v)
     old = lower_assign::load_at(a, tk)
@@ -113,6 +313,8 @@ fn incdec_expr(n: i64, post: i64) -> i64 {
     } else {
       lower_assign::store(sym, nw, lower_assign::tbaa(sym))
     }
+  } else if k == model::NK_MEMBER {
+    lower_struct::store_member(a, objty, fs, nw)
   } else {
     lower_assign::store_at(a, tk, nw)
   }
@@ -289,7 +491,7 @@ fn expr(n: i64) -> i64 {
     return lower_init::str_addr(model::nd_str_id(n))
   }
   if k == model::NK_VAR {
-    if lower_types::is_array(t) == 1 {
+    if lower_types::is_array(t) == 1 || lower_types::is_struct(t) == 1 {
       return addr_node(n)
     }
     if lower_types::is_scalar(t) == 0 {
@@ -298,13 +500,27 @@ fn expr(n: i64) -> i64 {
     return lower_assign::load(model::nd_sym(n))
   }
   if k == model::NK_DEREF {
-    if lower_types::is_array(t) == 1 {
+    if lower_types::is_array(t) == 1 || lower_types::is_struct(t) == 1 {
       return addr_node(n)
     }
     if lower_types::is_scalar(t) == 0 {
       lower_ctx::refuse()
     }
-    return lower_assign::load_at(addr_node(n), t)
+    let a = addr_node(n)
+    if lower_types::is_volatile(t) == 1 {
+      return lower_assign::volatile_load_at(a, t)
+    }
+    return lower_assign::load_at(a, t)
+  }
+  if k == model::NK_MEMBER {
+    if lower_types::is_array(t) == 1 || lower_types::is_struct(t) == 1 {
+      return addr_node(n)
+    }
+    let obj = model::nd_first(n)
+    let pt = model::nd_ty(obj)
+    let fs = lower_struct::pack_fi(model::nd_field(n), lower_struct::in_union_node(n))
+    let a = addr_node(n)
+    return lower_struct::load_member(a, pt, fs)
   }
   if k == model::NK_ADDROF {
     return addr_node(model::nd_first(n))

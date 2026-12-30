@@ -1,0 +1,374 @@
+# rux/ccast/initlist.rux: the module ccast.initlist. Turns a parsed initializer list (with designators and nested
+# lists) into the normalized positional InitList the model and lowering use, as FTLC's fill_aggregate does: one child
+# per initialized slot, in slot order, with Hole nodes for gaps before the last initialized slot. The type is set.
+
+use ccast.tok
+use ccast.ast
+use ccast.cty
+use ccast.sym
+use ccast.fnum
+
+arena isl: i64 len 2048
+arena iret: i64 len 16
+const IS_ROW = 128
+const IS_DEPTH = 16
+
+fn ecur_get(d: i64) -> i64 {
+  return iret[d & 15]
+}
+
+fn ecur_set(d: i64, v: i64) -> i64 {
+  iret[d & 15] = v
+  return 0
+}
+
+fn isl_get(d: i64, i: i64) -> i64 {
+  return isl[(d & 15) * IS_ROW + (i & 127)]
+}
+
+fn isl_set(d: i64, i: i64, v: i64) -> i64 {
+  isl[(d & 15) * IS_ROW + (i & 127)] = v
+  return 0
+}
+
+fn slots_reset(d: i64) -> i64 {
+  var i = 0
+  while i < IS_ROW {
+    isl_set(d, i, -1)
+    i += 1
+  }
+  return 0
+}
+
+fn agg_count(t: i64) -> i64 {
+  if cty::ty_is_array(t) == 1 {
+    let c = cty::ty_count(t)
+    if c < 0 {
+      return IS_ROW
+    }
+    return c
+  }
+  return cty::ty_field_count(t)
+}
+
+fn slot_type(t: i64, i: i64) -> i64 {
+  if cty::ty_is_array(t) == 1 {
+    return cty::ty_base(t)
+  }
+  return cty::ty_field_type(t, i)
+}
+
+fn is_agg(t: i64) -> i64 {
+  if cty::ty_is_array(t) == 1 || cty::ty_is_struct(t) == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn desig_slot(t: i64, d: i64) -> i64 {
+  let nlen = ast::nl_get(d)
+  if nlen > 0 {
+    if cty::ty_is_struct(t) == 0 {
+      tok::fail(3)
+    }
+    let fi = cty::ty_field_find(t, ast::nv_get(d), nlen)
+    if fi < 0 {
+      tok::fail(3)
+    }
+    return fi
+  }
+  if cty::ty_is_array(t) == 0 {
+    tok::fail(3)
+  }
+  let e = ast::nb_get(d)
+  if e < 0 || ast::kind_of(e) != ast::N_INT {
+    tok::fail(3)
+  }
+  let v = ast::nv_get(e)
+  if v < 0 {
+    tok::fail(3)
+  }
+  let cnt = cty::ty_count(t)
+  if cnt >= 0 && v >= cnt {
+    tok::fail(3)
+  }
+  return v
+}
+
+fn build_node(t: i64, depth: i64, maxi: i64) -> i64 {
+  let n = ast::new_node(ast::N_INITLIST, 0, 0, -1)
+  ast::nt_set(n, t)
+  var first = -1
+  var last = -1
+  var i = 0
+  while i <= maxi {
+    var c = isl_get(depth, i)
+    if c < 0 {
+      c = ast::new_node(ast::N_HOLE, 0, 0, -1)
+      ast::nt_set(c, slot_type(t, i))
+    }
+    if first < 0 {
+      first = c
+    } else {
+      ast::nx_set(last, c)
+    }
+    last = c
+    i += 1
+  }
+  if last >= 0 {
+    ast::nx_set(last, -1)
+  }
+  ast::na_set(n, first)
+  return n
+}
+
+fn conv_value(e: i64, t: i64) -> i64 {
+  var x = e
+  let st0 = ast::nt_get(x)
+  if cty::ty_is_array(st0) == 1 {
+    let p = ast::new_node(ast::N_ADDROF, 0, 0, x)
+    ast::nt_set(p, cty::ty_ptr(cty::ty_base(st0)))
+    x = p
+  }
+  let st = ast::nt_get(x)
+  if st == t {
+    return x
+  }
+  let ek = ast::kind_of(x)
+  if cty::ty_is_int(t) == 1 {
+    if ek == ast::N_INT && cty::ty_is_int(st) == 1 {
+      ast::nv_set(x, cty::ty_wrap(ast::nv_get(x), t))
+      ast::nt_set(x, t)
+      return x
+    }
+    if ek == ast::N_FLOAT && cty::ty_is_float(st) == 1 {
+      var nb = 64
+      if t == cty::TY_CHAR || t == cty::TY_UCHAR {
+        nb = 8
+      } else if t == cty::TY_SHORT || t == cty::TY_USHORT {
+        nb = 16
+      } else if t == cty::TY_INT || t == cty::TY_UINT {
+        nb = 32
+      }
+      let v = fnum::fp_to_int(ast::nv_get(x), nb, cty::ty_unsigned(t))
+      let f = ast::new_node(ast::N_INT, cty::ty_wrap(v, t), 0, -1)
+      ast::nt_set(f, t)
+      return f
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, x)
+    ast::nt_set(c, t)
+    return c
+  }
+  if cty::ty_is_float(t) == 1 {
+    if ek == ast::N_INT && cty::ty_is_int(st) == 1 {
+      var f32 = 0
+      if t == cty::TY_FLOAT {
+        f32 = 1
+      }
+      let bits = fnum::int_to_bits(ast::nv_get(x), cty::ty_unsigned(st), f32)
+      let f = ast::new_node(ast::N_FLOAT, bits, 0, -1)
+      ast::nt_set(f, t)
+      return f
+    }
+    if ek == ast::N_FLOAT && cty::ty_is_float(st) == 1 {
+      var bits = ast::nv_get(x)
+      if t == cty::TY_FLOAT && st != cty::TY_FLOAT {
+        bits = fnum::round_f32(bits)
+      }
+      let f = ast::new_node(ast::N_FLOAT, bits, 0, -1)
+      ast::nt_set(f, t)
+      return f
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, x)
+    ast::nt_set(c, t)
+    return c
+  }
+  if cty::ty_is_ptr(t) == 1 {
+    if ek == ast::N_INT {
+      ast::nt_set(x, t)
+      return x
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, x)
+    ast::nt_set(c, t)
+    return c
+  }
+  if cty::ty_is_struct(t) == 1 && ast::nt_get(x) == t {
+    return x
+  }
+  tok::fail(3)
+  return -1
+}
+
+fn norm_value(t: i64, node: i64, depth: i64) -> i64 {
+  let k = ast::kind_of(node)
+  if is_agg(t) == 1 {
+    if cty::ty_is_array(t) == 1 && k == ast::N_STR {
+      return node
+    }
+    if k == ast::N_INITLIST {
+      return norm_list(t, ast::na_get(node), depth)
+    }
+    if k == ast::N_DESIG {
+      tok::fail(3)
+    }
+    if cty::ty_is_struct(t) == 1 && ast::nt_get(node) == t {
+      return node
+    }
+    tok::fail(3)
+  }
+  if k == ast::N_INITLIST {
+    let first = ast::na_get(node)
+    if first < 0 || ast::nx_get(first) >= 0 {
+      tok::fail(3)
+    }
+    return norm_value(t, first, depth)
+  }
+  if k == ast::N_DESIG {
+    tok::fail(3)
+  }
+  return conv_value(node, t)
+}
+
+fn apply_chain(t: i64, d: i64, depth: i64) -> i64 {
+  if depth >= IS_DEPTH {
+    tok::fail(3)
+  }
+  slots_reset(depth)
+  let i = desig_slot(t, d)
+  let inner = ast::na_get(d)
+  var val = -1
+  if ast::kind_of(inner) == ast::N_DESIG {
+    val = apply_chain(slot_type(t, i), inner, depth + 1)
+  } else {
+    val = norm_value(slot_type(t, i), inner, depth + 1)
+  }
+  isl_set(depth, i, val)
+  return build_node(t, depth, i)
+}
+
+fn is_elide(t: i64, k: i64, node: i64) -> i64 {
+  if is_agg(t) == 0 {
+    return 0
+  }
+  if k == ast::N_INITLIST || k == ast::N_DESIG {
+    return 0
+  }
+  if cty::ty_is_array(t) == 1 && k == ast::N_STR {
+    return 0
+  }
+  if cty::ty_is_struct(t) == 1 && ast::nt_get(node) % 1024 == t {
+    return 0
+  }
+  return 1
+}
+
+fn norm_elided(t: i64, cursor: i64, depth: i64) -> i64 {
+  if depth >= IS_DEPTH {
+    tok::fail(3)
+  }
+  slots_reset(depth)
+  let cnt = agg_count(t)
+  let isuni = cty::ty_is_union(t)
+  var cur = 0
+  var maxi = -1
+  var c = cursor
+  var more = 1
+  while more == 1 && c >= 0 && cur < cnt {
+    if ast::kind_of(c) == ast::N_DESIG {
+      more = 0
+    } else {
+      let st = slot_type(t, cur)
+      let k = ast::kind_of(c)
+      var val = -1
+      if is_elide(st, k, c) == 1 {
+        val = norm_elided(st, c, depth + 1)
+        c = ecur_get(depth + 1)
+      } else {
+        val = norm_value(st, c, depth + 1)
+        c = ast::nx_get(c)
+      }
+      isl_set(depth, cur, val)
+      if maxi < cur {
+        maxi = cur
+      }
+      if isuni == 1 {
+        cur = cnt
+      } else {
+        cur += 1
+      }
+    }
+  }
+  ecur_set(depth, c)
+  return build_node(t, depth, maxi)
+}
+
+fn norm_list(t: i64, raw: i64, depth: i64) -> i64 {
+  if depth >= IS_DEPTH {
+    tok::fail(3)
+  }
+  slots_reset(depth)
+  let cnt = agg_count(t)
+  let isuni = cty::ty_is_union(t)
+  var cur = 0
+  var maxi = -1
+  var cursor = raw
+  while cursor >= 0 {
+    let next = ast::nx_get(cursor)
+    let k = ast::kind_of(cursor)
+    if k == ast::N_DESIG {
+      let i = desig_slot(t, cursor)
+      let inner = ast::na_get(cursor)
+      var val = -1
+      if ast::kind_of(inner) == ast::N_DESIG {
+        val = apply_chain(slot_type(t, i), inner, depth + 1)
+      } else {
+        val = norm_value(slot_type(t, i), inner, depth + 1)
+      }
+      isl_set(depth, i, val)
+      if maxi < i {
+        maxi = i
+      }
+      cur = i + 1
+      if isuni == 1 {
+        cur = cnt
+      }
+    } else {
+      if cur >= cnt || (isuni == 1 && cur > 0) {
+        tok::fail(3)
+      }
+      let st = slot_type(t, cur)
+      var val = -1
+      if is_elide(st, k, cursor) == 1 {
+        val = norm_elided(st, cursor, depth + 1)
+        cursor = ecur_get(depth + 1)
+        isl_set(depth, cur, val)
+        if maxi < cur {
+          maxi = cur
+        }
+        if isuni == 1 {
+          cur = cnt
+        } else {
+          cur += 1
+        }
+        continue
+      }
+      val = norm_value(st, cursor, depth + 1)
+      isl_set(depth, cur, val)
+      if maxi < cur {
+        maxi = cur
+      }
+      if isuni == 1 {
+        cur = cnt
+      } else {
+        cur += 1
+      }
+    }
+    cursor = next
+  }
+  return build_node(t, depth, maxi)
+}
+
+# normalize the raw list node for the target type t; returns the positional InitList node
+fn normalize(t: i64, raw_list: i64) -> i64 {
+  return norm_list(t, ast::na_get(raw_list), 0)
+}

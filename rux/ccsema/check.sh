@@ -56,8 +56,8 @@ reject() {
 }
 reject 'int main(void) { return 1 +; }' 'syntax error'
 reject 'int main(void) { return y; }' 'undeclared name'
-reject 'struct S { int x; };' 'struct type'
-reject 'int main(void) { struct S s; return 0; }' 'struct declaration'
+reject 'struct S { int x; }; int main(void) { return sizeof(struct T); }' 'unknown struct tag'
+reject 'struct S { int x; }; int main(void) { struct S s; return s.y; }' 'unknown member'
 
 # the symbol table, scopes and constructors
 timeout 900 "$ruxc" --lib="$rux" "$here/selftest.rux" "$scratch/selftest" > "$scratch/build.log" 2>&1 || { echo "FAIL build selftest.rux"; cat "$scratch/build.log"; exit 2; }
