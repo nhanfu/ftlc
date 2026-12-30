@@ -1,0 +1,993 @@
+# rux/ccsema/model.rux: the module ccsema.model, the shared state of the C semantic analysis.
+#
+#   use ccsema.model
+#
+# It holds, and is the only place that writes:
+#   - the source text (read from stdin by src_read) and the names that point into it;
+#   - the typed AST as nodes in creation order (preorder when the adapter builds them): kind, name or value, the
+#     type, and the annotations (value category, constant flag and value, symbol);
+#   - the type table: one record per type (basic types are records 0..11, equal to their TK_ number);
+#   - the symbol table and the scope stack;
+#   - the output buffer and the dump routines, which print the same text for the same input.
+# The program (cap STDIO|DIVERGE) declares the capabilities; this module does not. The module's arrays are private:
+# a program calls the functions below as model::NAME and reads the constants as model::NAME.
+# See rux/ccsema/README.md for the full list.
+
+# the source text and the names
+arena src: u8 len 1048576
+# the nodes: 65536 records of 16 words
+arena nd: i64 len 1048576
+# the types: 4096 records of 16 words, and the parameter types of function types
+arena ty: i64 len 65536
+arena tpar: i64 len 65536
+# the symbols: 4096 records of 16 words; the scope stack of symbol indices and the marks of its depth
+arena sy: i64 len 65536
+arena scp: i64 len 4096
+arena scm: i64 len 256
+# the output buffer, and the module words
+arena outb: u8 len 1048576
+arena gl: i64 len 64
+
+const SRC_MAX = 1048576
+const ND_MAX = 65536
+const TY_MAX = 4096
+const TPAR_MAX = 65536
+const SY_MAX = 4096
+const SCM_MAX = 256
+const OUT_MAX = 1048576
+const OUT_FLUSH = 1000000
+
+# module words (gl)
+const G_SRCN = 0
+const G_NND = 1
+const G_NTY = 2
+const G_NTPAR = 3
+const G_NSY = 4
+const G_NSCP = 5
+const G_NSCM = 6
+const G_OUT = 7
+
+# node fields (record width 16)
+const ND_KIND = 0
+const ND_TXT_OFF = 1
+const ND_TXT_LEN = 2
+const ND_HAS_VAL = 3
+const ND_VAL = 4
+const ND_TY = 5
+const ND_PARENT = 6
+const ND_FIRST = 7
+const ND_LAST = 8
+const ND_NEXT = 9
+const ND_DEPTH = 10
+const ND_CAT = 11
+const ND_CONST = 12
+const ND_CVAL = 13
+const ND_SYM = 14
+
+# value categories (ND_CAT)
+const CAT_NONE = 0
+const CAT_RVALUE = 1
+const CAT_LVALUE = 2
+
+# type fields (record width 16)
+const TY_KIND = 0
+const TY_SIZE = 1
+const TY_ALIGN = 2
+const TY_SIGNED = 3
+const TY_BASE = 4
+const TY_COUNT = 5
+const TY_PBEGIN = 6
+const TY_NPARAMS = 7
+const TY_QUAL = 8
+
+# type kinds: the TypeKind values of FTLC (src/front/ast.h:11); the basic kinds are the records 0..11
+const TK_VOID = 0
+const TK_BOOL = 1
+const TK_CHAR = 2
+const TK_UCHAR = 3
+const TK_SHORT = 4
+const TK_USHORT = 5
+const TK_INT = 6
+const TK_UINT = 7
+const TK_LONG = 8
+const TK_ULONG = 9
+const TK_FLOAT = 10
+const TK_DOUBLE = 11
+const TK_PTR = 12
+const TK_ARRAY = 13
+const TK_FUNC = 14
+const TK_STRUCT = 15
+const TK_REF = 16
+const TK_STRING = 17
+const TK_TPARAM = 18
+const TK_DEP = 19
+
+# type qualifiers (TY_QUAL)
+const TQ_CONST = 1
+const TQ_VOLATILE = 2
+const TQ_RESTRICT = 4
+
+# symbol fields (record width 16)
+const SY_NAME_OFF = 0
+const SY_NAME_LEN = 1
+const SY_KIND = 2
+const SY_TY = 3
+const SY_SCOPE = 4
+const SY_GLOBAL = 5
+const SY_HAS_CVAL = 6
+const SY_CVAL = 7
+const SY_DEFINED = 8
+
+# symbol kinds (SY_KIND)
+const SYK_VAR = 0
+const SYK_PARAM = 1
+const SYK_FUNC = 2
+
+# node kinds: the names of ccparse's dump (rux/ccparse/ref/dump.cpp), in the order of the KINDS list below
+const NK_INT = 0
+const NK_FLOAT = 1
+const NK_STR = 2
+const NK_VAR = 3
+const NK_FUNCREF = 4
+const NK_NEG = 5
+const NK_BITNOT = 6
+const NK_LOGNOT = 7
+const NK_DEREF = 8
+const NK_ADDROF = 9
+const NK_ADD = 10
+const NK_SUB = 11
+const NK_MUL = 12
+const NK_DIV = 13
+const NK_REM = 14
+const NK_SHL = 15
+const NK_SHR = 16
+const NK_BITAND = 17
+const NK_BITOR = 18
+const NK_BITXOR = 19
+const NK_EQ = 20
+const NK_NE = 21
+const NK_LT = 22
+const NK_LE = 23
+const NK_GT = 24
+const NK_GE = 25
+const NK_LOGAND = 26
+const NK_LOGOR = 27
+const NK_ASSIGN = 28
+const NK_COND = 29
+const NK_CALL = 30
+const NK_CAST = 31
+const NK_COMMA = 32
+const NK_MEMBER = 33
+const NK_PREINC = 34
+const NK_POSTINC = 35
+const NK_SYSCALL = 36
+const NK_SQRT = 37
+const NK_FMA = 38
+const NK_FROUND = 39
+const NK_INITLIST = 40
+const NK_DESIG = 41
+const NK_STMTEXPR = 42
+const NK_OVF = 43
+const NK_BLOCK = 44
+const NK_EXPR = 45
+const NK_DECL = 46
+const NK_IF = 47
+const NK_WHILE = 48
+const NK_DOWHILE = 49
+const NK_FOR = 50
+const NK_RETURN = 51
+const NK_BREAK = 52
+const NK_CONTINUE = 53
+const NK_SWITCH = 54
+const NK_CASE = 55
+const NK_EMPTY = 56
+const NK_TRY = 57
+const NK_GOTO = 58
+const NK_LABEL = 59
+const NK_FUNC = 60
+
+# the names of the kinds and of the types, the words of the dump; data d0 is read with dch
+data d0 {
+  KINDS = "Int|Float|Str|Var|FuncRef|Neg|BitNot|LogNot|Deref|AddrOf|Add|Sub|Mul|Div|Rem|Shl|Shr|BitAnd|BitOr|BitXor|Eq|Ne|Lt|Le|Gt|Ge|LogAnd|LogOr|Assign|Cond|Call|Cast|Comma|Member|PreInc|PostInc|Syscall|Sqrt|Fma|FRound|InitList|Desig|StmtExpr|Ovf|Block|Expr|Decl|If|While|DoWhile|For|Return|Break|Continue|Switch|Case|Empty|Try|Goto|Label|func"
+  TYNAMES = "void|bool|char|uchar|short|ushort|int|uint|long|ulong|float|double|ptr|array|func|struct|ref|string|tparam|dep"
+  L_TYPES = "; types"
+  L_SYMS = "; symbols"
+  L_ANNS = "; annotations"
+  L_TYPE = "type "
+  L_SYM = "sym "
+  L_ANN = "ann "
+  L_SIZE = " size "
+  L_ALIGN = " align "
+  L_SIGNED = " signed "
+  L_BASE = " base "
+  L_COUNT = " count "
+  L_PARAMS = " params"
+  L_SCOPE = " scope "
+  L_GLOBAL = " global "
+  L_TY = " ty "
+  L_CAT = " cat "
+  L_CONST = " const "
+  L_CVAL = " cval "
+  L_SYMREF = " sym "
+
+  L_COLON = " : "
+  L_VAR = "var"
+  L_PARAM = "param"
+  L_FUNC = "func"
+
+}
+
+# ---- module words and the byte of the data group
+
+fn gl_get(g: i64) -> i64 {
+  return gl[g & 63]
+}
+
+fn gl_set(g: i64, v: i64) -> i64 {
+  gl[g & 63] = v
+  return 0
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+# the byte of the source, or 0 outside
+fn src_at(i: i64) -> i64 {
+  if 0 <= i && i < gl[G_SRCN] {
+    return i64(src[i & 1048575])
+  }
+  return 0
+}
+
+# ---- the source text
+
+# read the whole of stdin into src (the program must declare cap STDIO); exits with status 4 when it does not fit
+fn src_read() -> i64 {
+  gl[G_SRCN] = 0
+  var more = 1
+  while more == 1 {
+    let n = gl[G_SRCN]
+    if 0 <= n && n <= SRC_MAX - 65536 {
+      let got = sys_read(0, src, n, 65536)
+      if got < 0 {
+        fail(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_SRCN] = n + got
+      }
+    } else {
+      fail(4)
+    }
+  }
+  return 0
+}
+
+# the bytes src[off..off+n) and the data d0[off..off+n) are equal
+fn src_same_data(doff: i64, soff: i64, n: i64) -> i64 {
+  var i = 0
+  var ok = 1
+  while i < n {
+    if dch(doff + i) != src_at(soff + i) {
+      ok = 0
+    }
+    i = i + 1
+  }
+  return ok
+}
+
+# the bytes src[a..a+na) and src[b..b+nb) are equal
+fn src_same(a: i64, na: i64, b: i64, nb: i64) -> i64 {
+  if na != nb {
+    return 0
+  }
+  var i = 0
+  var ok = 1
+  while i < na {
+    if src_at(a + i) != src_at(b + i) {
+      ok = 0
+    }
+    i = i + 1
+  }
+  return ok
+}
+
+# ---- '|' separated lists in the data group: the item idx of the list at loff (llen bytes)
+
+# the position in the list where item idx starts (llen when there is none)
+fn list_start(loff: i64, llen: i64, idx: i64) -> i64 {
+  var p = 0
+  var k = 0
+  while p < llen && k < idx {
+    if dch(loff + p) == 124 {
+      k = k + 1
+    }
+    p = p + 1
+  }
+  return p
+}
+
+# the position where item idx ends (the next '|' or llen)
+fn list_end(loff: i64, llen: i64, idx: i64) -> i64 {
+  var p = list_start(loff, llen, idx)
+  while p < llen && dch(loff + p) != 124 {
+    p = p + 1
+  }
+  return p
+}
+
+# the index of the item that equals src[off..off+n), or -1
+fn list_find(loff: i64, llen: i64, off: i64, n: i64) -> i64 {
+  var idx = 0
+  var found = -1
+  var p = 0
+  var start = 0
+  while p <= llen {
+    if p == llen || dch(loff + p) == 124 {
+      if found < 0 && p - start == n && src_same_data(loff + start, off, n) == 1 {
+        found = idx
+      }
+      idx = idx + 1
+      start = p + 1
+    }
+    p = p + 1
+  }
+  return found
+}
+
+# the kind of a node name in src[off..off+n), or -1
+fn kind_by_name(off: i64, n: i64) -> i64 {
+  return list_find("KINDS.off", "KINDS.len", off, n)
+}
+
+# ---- output: the buffer is written to stdout by out_flush
+
+fn out_flush() -> i64 {
+  let n = gl[G_OUT]
+  if 0 < n && n <= OUT_MAX {
+    let w = sys_write(1, outb, 0, n)
+    if w < 0 {
+      fail(1)
+    }
+  }
+  gl[G_OUT] = 0
+  return 0
+}
+
+fn out_byte(c: i64) -> i64 {
+  if OUT_FLUSH <= gl[G_OUT] {
+    out_flush()
+  }
+  let m = gl[G_OUT]
+  if 0 <= m && m < OUT_MAX {
+    outb[m] = u8(c & 255)
+    gl[G_OUT] = m + 1
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn out_src(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    out_byte(src_at(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn out_data(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    out_byte(dch(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+# item idx of a list of the data group
+fn out_item(loff: i64, llen: i64, idx: i64) -> i64 {
+  let s = list_start(loff, llen, idx)
+  let e = list_end(loff, llen, idx)
+  return out_data(loff + s, e - s)
+}
+
+# a decimal number, with a minus sign when negative (the values here are below 10^18 in size)
+fn out_num(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  var x = v
+  if x < 0 {
+    out_byte(45)
+    x = 0 - x
+  }
+  if x == 0 {
+    out_byte(48)
+    return 0
+  }
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      out_byte(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+
+# ---- nodes
+
+fn nd_get(n: i64, f: i64) -> i64 {
+  return nd[(n & 65535) * 16 + (f & 15)]
+}
+
+fn nd_set(n: i64, f: i64, v: i64) -> i64 {
+  nd[(n & 65535) * 16 + (f & 15)] = v
+  return 0
+}
+
+# the number of nodes made so far
+fn nd_count() -> i64 {
+  return gl[G_NND]
+}
+
+# make a node of kind kind, as the last child of parent (-1 for a root); the name is src[toff..toff+tlen) (tlen 0 for
+# none). Returns the node, or -1 when there is no room.
+fn nd_add(parent: i64, kind: i64, toff: i64, tlen: i64) -> i64 {
+  let n = gl[G_NND]
+  if n < 0 || ND_MAX <= n {
+    return -1
+  }
+  gl[G_NND] = n + 1
+  nd_set(n, ND_KIND, kind)
+  nd_set(n, ND_TXT_OFF, toff)
+  nd_set(n, ND_TXT_LEN, tlen)
+  nd_set(n, ND_HAS_VAL, 0)
+  nd_set(n, ND_VAL, 0)
+  nd_set(n, ND_TY, -1)
+  nd_set(n, ND_PARENT, parent)
+  nd_set(n, ND_FIRST, -1)
+  nd_set(n, ND_LAST, -1)
+  nd_set(n, ND_NEXT, -1)
+  nd_set(n, ND_CAT, CAT_NONE)
+  nd_set(n, ND_CONST, 0)
+  nd_set(n, ND_CVAL, 0)
+  nd_set(n, ND_SYM, -1)
+  if parent < 0 {
+    nd_set(n, ND_DEPTH, 0)
+  } else {
+    nd_set(n, ND_DEPTH, nd_get(parent, ND_DEPTH) + 1)
+    let last = nd_get(parent, ND_LAST)
+    if last < 0 {
+      nd_set(parent, ND_FIRST, n)
+    } else {
+      nd_set(last, ND_NEXT, n)
+    }
+    nd_set(parent, ND_LAST, n)
+  }
+  return n
+}
+
+fn nd_kind(n: i64) -> i64 {
+  return nd_get(n, ND_KIND)
+}
+
+fn nd_parent(n: i64) -> i64 {
+  return nd_get(n, ND_PARENT)
+}
+
+fn nd_first(n: i64) -> i64 {
+  return nd_get(n, ND_FIRST)
+}
+
+fn nd_next(n: i64) -> i64 {
+  return nd_get(n, ND_NEXT)
+}
+
+fn nd_depth(n: i64) -> i64 {
+  return nd_get(n, ND_DEPTH)
+}
+
+fn nd_txt_off(n: i64) -> i64 {
+  return nd_get(n, ND_TXT_OFF)
+}
+
+fn nd_txt_len(n: i64) -> i64 {
+  return nd_get(n, ND_TXT_LEN)
+}
+
+fn nd_has_val(n: i64) -> i64 {
+  return nd_get(n, ND_HAS_VAL)
+}
+
+fn nd_val(n: i64) -> i64 {
+  return nd_get(n, ND_VAL)
+}
+
+fn nd_ty(n: i64) -> i64 {
+  return nd_get(n, ND_TY)
+}
+
+fn nd_cat(n: i64) -> i64 {
+  return nd_get(n, ND_CAT)
+}
+
+fn nd_is_const(n: i64) -> i64 {
+  return nd_get(n, ND_CONST)
+}
+
+fn nd_cval(n: i64) -> i64 {
+  return nd_get(n, ND_CVAL)
+}
+
+fn nd_sym(n: i64) -> i64 {
+  return nd_get(n, ND_SYM)
+}
+
+# the value of a number token (the adapter sets it with nd_set_val)
+fn nd_set_val(n: i64, v: i64) -> i64 {
+  nd_set(n, ND_HAS_VAL, 1)
+  nd_set(n, ND_VAL, v)
+  return 0
+}
+
+fn nd_set_ty(n: i64, t: i64) -> i64 {
+  nd_set(n, ND_TY, t)
+  return 0
+}
+
+fn nd_set_cat(n: i64, c: i64) -> i64 {
+  nd_set(n, ND_CAT, c)
+  return 0
+}
+
+# a constant value of an expression node
+fn nd_set_const(n: i64, v: i64) -> i64 {
+  nd_set(n, ND_CONST, 1)
+  nd_set(n, ND_CVAL, v)
+  return 0
+}
+
+fn nd_set_sym(n: i64, s: i64) -> i64 {
+  nd_set(n, ND_SYM, s)
+  return 0
+}
+
+# ---- types
+
+fn ty_get(t: i64, f: i64) -> i64 {
+  return ty[(t & 4095) * 16 + (f & 15)]
+}
+
+fn ty_set(t: i64, f: i64, v: i64) -> i64 {
+  ty[(t & 4095) * 16 + (f & 15)] = v
+  return 0
+}
+
+fn ty_count() -> i64 {
+  return gl[G_NTY]
+}
+
+fn ty_kind(t: i64) -> i64 {
+  return ty_get(t, TY_KIND)
+}
+
+fn ty_size(t: i64) -> i64 {
+  return ty_get(t, TY_SIZE)
+}
+
+fn ty_align(t: i64) -> i64 {
+  return ty_get(t, TY_ALIGN)
+}
+
+fn ty_signed(t: i64) -> i64 {
+  return ty_get(t, TY_SIGNED)
+}
+
+fn ty_base(t: i64) -> i64 {
+  return ty_get(t, TY_BASE)
+}
+
+fn ty_count_of(t: i64) -> i64 {
+  return ty_get(t, TY_COUNT)
+}
+
+# the parameter k (0 based) of a function type t
+fn ty_param(t: i64, k: i64) -> i64 {
+  return tpar[(ty_get(t, TY_PBEGIN) + k) & 65535]
+}
+
+fn ty_nparams(t: i64) -> i64 {
+  return ty_get(t, TY_NPARAMS)
+}
+
+# set size, align and signedness of record t from its kind (the struct layout is filled by its own task)
+fn ty_layout(t: i64) -> i64 {
+  let k = ty_get(t, TY_KIND)
+  var sz = 0
+  var al = 1
+  var sg = 0
+  if k == TK_BOOL || k == TK_CHAR || k == TK_UCHAR {
+    sz = 1
+    al = 1
+  } else if k == TK_SHORT || k == TK_USHORT {
+    sz = 2
+    al = 2
+  } else if k == TK_INT || k == TK_UINT || k == TK_FLOAT {
+    sz = 4
+    al = 4
+  } else if k == TK_LONG || k == TK_ULONG || k == TK_DOUBLE || k == TK_PTR || k == TK_REF {
+    sz = 8
+    al = 8
+  } else if k == TK_ARRAY {
+    let b = ty_get(t, TY_BASE)
+    let c = ty_get(t, TY_COUNT)
+    if 0 <= b && 0 <= c {
+      sz = ty_get(b, TY_SIZE) * c
+      al = ty_get(b, TY_ALIGN)
+    }
+  }
+  if k == TK_CHAR || k == TK_SHORT || k == TK_INT || k == TK_LONG {
+    sg = 1
+  }
+  ty_set(t, TY_SIZE, sz)
+  ty_set(t, TY_ALIGN, al)
+  ty_set(t, TY_SIGNED, sg)
+  return 0
+}
+
+# a new type record of kind kind, with base and count (-1 for none); returns it, or -1 when the table is full
+fn ty_add(kind: i64, base: i64, count: i64) -> i64 {
+  let t = gl[G_NTY]
+  if t < 0 || TY_MAX <= t {
+    return -1
+  }
+  gl[G_NTY] = t + 1
+  ty_set(t, TY_KIND, kind)
+  ty_set(t, TY_BASE, base)
+  ty_set(t, TY_COUNT, count)
+  ty_set(t, TY_PBEGIN, 0)
+  ty_set(t, TY_NPARAMS, 0)
+  ty_set(t, TY_QUAL, 0)
+  ty_layout(t)
+  return t
+}
+
+# the type of this kind, base and count: an existing record when there is one (not for function types)
+fn ty_intern(kind: i64, base: i64, count: i64) -> i64 {
+  var i = 0
+  while i < gl[G_NTY] {
+    if ty_get(i, TY_KIND) == kind && ty_get(i, TY_BASE) == base && ty_get(i, TY_COUNT) == count {
+      if ty_get(i, TY_NPARAMS) == 0 && kind != TK_FUNC {
+        return i
+      }
+    }
+    i = i + 1
+  }
+  return ty_add(kind, base, count)
+}
+
+fn ty_ptr(base: i64) -> i64 {
+  return ty_intern(TK_PTR, base, -1)
+}
+
+# an array of count elements of base (count -1 for an array of unknown size)
+fn ty_array(base: i64, count: i64) -> i64 {
+  return ty_intern(TK_ARRAY, base, count)
+}
+
+# a function type with return type ret. Its parameters are added with ty_func_param, one after another, before any
+# other function type is made.
+fn ty_func_new(ret: i64) -> i64 {
+  let t = ty_add(TK_FUNC, ret, -1)
+  if t < 0 {
+    return -1
+  }
+  ty_set(t, TY_PBEGIN, gl[G_NTPAR])
+  return t
+}
+
+fn ty_func_param(t: i64, p: i64) -> i64 {
+  let k = gl[G_NTPAR]
+  if k < 0 || TPAR_MAX <= k {
+    return -1
+  }
+  tpar[k & 65535] = p
+  gl[G_NTPAR] = k + 1
+  ty_set(t, TY_NPARAMS, ty_get(t, TY_NPARAMS) + 1)
+  return 0
+}
+
+# the type named by the word src[off..off+n) of ccparse's dump (a basic name, or the kind of a derived type with
+# unknown details, which is the record with base -1 and count -1); -1 for an unknown word
+fn ty_named(off: i64, n: i64) -> i64 {
+  let k = list_find("TYNAMES.off", "TYNAMES.len", off, n)
+  if k < 0 {
+    return -1
+  }
+  if k <= TK_DOUBLE {
+    return k
+  }
+  return ty_intern(k, -1, -1)
+}
+
+# ---- symbols and scopes
+
+fn sy_get(s: i64, f: i64) -> i64 {
+  return sy[(s & 4095) * 16 + (f & 15)]
+}
+
+fn sy_set(s: i64, f: i64, v: i64) -> i64 {
+  sy[(s & 4095) * 16 + (f & 15)] = v
+  return 0
+}
+
+fn sy_count() -> i64 {
+  return gl[G_NSY]
+}
+
+# the depth of the current scope (0 at file scope)
+fn scope_depth() -> i64 {
+  return gl[G_NSCM]
+}
+
+# enter a scope; returns -1 when the scopes are nested too deep
+fn scope_push() -> i64 {
+  let d = gl[G_NSCM]
+  if d < 0 || SCM_MAX <= d {
+    return -1
+  }
+  scm[d & 255] = gl[G_NSCP]
+  gl[G_NSCM] = d + 1
+  return 0
+}
+
+# leave the innermost scope: its symbols stop being visible
+fn scope_pop() -> i64 {
+  let d = gl[G_NSCM]
+  if d <= 0 {
+    return -1
+  }
+  gl[G_NSCP] = scm[(d - 1) & 255]
+  gl[G_NSCM] = d - 1
+  return 0
+}
+
+# add a symbol of kind kind and type ty, named src[off..off+n), in the current scope. Returns it, or -1 when full.
+fn sy_add(off: i64, n: i64, kind: i64, tyidx: i64) -> i64 {
+  let s = gl[G_NSY]
+  if s < 0 || SY_MAX <= s {
+    return -1
+  }
+  gl[G_NSY] = s + 1
+  let d = gl[G_NSCM]
+  sy_set(s, SY_NAME_OFF, off)
+  sy_set(s, SY_NAME_LEN, n)
+  sy_set(s, SY_KIND, kind)
+  sy_set(s, SY_TY, tyidx)
+  sy_set(s, SY_SCOPE, d)
+  sy_set(s, SY_GLOBAL, 0)
+  if d == 0 {
+    sy_set(s, SY_GLOBAL, 1)
+  }
+  sy_set(s, SY_HAS_CVAL, 0)
+  sy_set(s, SY_CVAL, 0)
+  sy_set(s, SY_DEFINED, 0)
+  return s
+}
+
+# declare a symbol in the current scope and make it visible; -1 when the name is already declared in this scope
+fn sym_declare(off: i64, n: i64, kind: i64, tyidx: i64) -> i64 {
+  let d = gl[G_NSCM]
+  var i = 0
+  while i < gl[G_NSCP] {
+    let o = scp[i & 4095]
+    if sy_get(o, SY_SCOPE) == d && src_same(sy_get(o, SY_NAME_OFF), sy_get(o, SY_NAME_LEN), off, n) == 1 {
+      return -1
+    }
+    i = i + 1
+  }
+  let s = sy_add(off, n, kind, tyidx)
+  if s < 0 {
+    return -1
+  }
+  let k = gl[G_NSCP]
+  if k < 0 || 4096 <= k {
+    return -1
+  }
+  scp[k & 4095] = s
+  gl[G_NSCP] = k + 1
+  return s
+}
+
+# the visible symbol named src[off..off+n) of the innermost scope, or -1
+fn sym_lookup(off: i64, n: i64) -> i64 {
+  var i = gl[G_NSCP] - 1
+  var found = -1
+  while 0 <= i && found < 0 {
+    let o = scp[i & 4095]
+    if src_same(sy_get(o, SY_NAME_OFF), sy_get(o, SY_NAME_LEN), off, n) == 1 {
+      found = o
+    }
+    i = i - 1
+  }
+  return found
+}
+
+# ---- the module state
+
+# the words and the basic types: call it before anything else (the adapter calls reset first)
+fn reset() -> i64 {
+  var i = 0
+  while i < 8 {
+    gl[i] = 0
+    i = i + 1
+  }
+  gl[G_NSCM] = 0
+  gl[G_NSCP] = 0
+  gl[G_OUT] = 0
+  var k = 0
+  while k <= TK_DOUBLE {
+    ty_add(k, -1, -1)
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- the dump: the tree in ccparse's format, then the types, symbols and annotations
+
+# the name of the type t as the dump prints it (its kind's word)
+fn out_ty_name(t: i64) -> i64 {
+  return out_item("TYNAMES.off", "TYNAMES.len", ty_get(t, TY_KIND))
+}
+
+# the tree, one node per line in creation order: KIND[ VALUE|NAME][ : TYPE], two spaces per depth
+fn dump_tree() -> i64 {
+  var n = 0
+  while n < gl[G_NND] {
+    var i = 0
+    while i < nd_get(n, ND_DEPTH) {
+      out_byte(32)
+      out_byte(32)
+      i = i + 1
+    }
+    out_item("KINDS.off", "KINDS.len", nd_get(n, ND_KIND))
+    if 0 < nd_get(n, ND_TXT_LEN) {
+      out_byte(32)
+      out_src(nd_get(n, ND_TXT_OFF), nd_get(n, ND_TXT_LEN))
+    }
+    if nd_get(n, ND_HAS_VAL) == 1 {
+      out_byte(32)
+      out_num(nd_get(n, ND_VAL))
+    }
+    let t = nd_get(n, ND_TY)
+    if 0 <= t && t < gl[G_NTY] {
+      out_data("L_COLON.off", "L_COLON.len")
+      out_ty_name(t)
+    }
+    out_byte(10)
+    n = n + 1
+  }
+  return 0
+}
+
+# the types: one line each, with the details that are set
+fn dump_types() -> i64 {
+  out_data("L_TYPES.off", "L_TYPES.len")
+  out_byte(10)
+  var t = 0
+  while t < gl[G_NTY] {
+    out_data("L_TYPE.off", "L_TYPE.len")
+    out_num(t)
+    out_byte(32)
+    out_ty_name(t)
+    out_data("L_SIZE.off", "L_SIZE.len")
+    out_num(ty_get(t, TY_SIZE))
+    out_data("L_ALIGN.off", "L_ALIGN.len")
+    out_num(ty_get(t, TY_ALIGN))
+    out_data("L_SIGNED.off", "L_SIGNED.len")
+    out_num(ty_get(t, TY_SIGNED))
+    if 0 <= ty_get(t, TY_BASE) {
+      out_data("L_BASE.off", "L_BASE.len")
+      out_num(ty_get(t, TY_BASE))
+    }
+    if 0 <= ty_get(t, TY_COUNT) {
+      out_data("L_COUNT.off", "L_COUNT.len")
+      out_num(ty_get(t, TY_COUNT))
+    }
+    if 0 < ty_get(t, TY_NPARAMS) {
+      out_data("L_PARAMS.off", "L_PARAMS.len")
+      var k = 0
+      while k < ty_get(t, TY_NPARAMS) {
+        out_byte(32)
+        out_num(ty_param(t, k))
+        k = k + 1
+      }
+    }
+    out_byte(10)
+    t = t + 1
+  }
+  return 0
+}
+
+# the symbols: one line each
+fn dump_syms() -> i64 {
+  out_data("L_SYMS.off", "L_SYMS.len")
+  out_byte(10)
+  var s = 0
+  while s < gl[G_NSY] {
+    out_data("L_SYM.off", "L_SYM.len")
+    out_num(s)
+    out_byte(32)
+    out_src(sy_get(s, SY_NAME_OFF), sy_get(s, SY_NAME_LEN))
+    out_byte(32)
+    let k = sy_get(s, SY_KIND)
+    if k == SYK_VAR {
+      out_data("L_VAR.off", "L_VAR.len")
+    } else if k == SYK_PARAM {
+      out_data("L_PARAM.off", "L_PARAM.len")
+    } else {
+      out_data("L_FUNC.off", "L_FUNC.len")
+    }
+    out_data("L_SCOPE.off", "L_SCOPE.len")
+    out_num(sy_get(s, SY_SCOPE))
+    out_data("L_GLOBAL.off", "L_GLOBAL.len")
+    out_num(sy_get(s, SY_GLOBAL))
+    out_data("L_TY.off", "L_TY.len")
+    out_num(sy_get(s, SY_TY))
+    out_byte(10)
+    s = s + 1
+  }
+  return 0
+}
+
+# the annotations: one line for each node that has a category, a constant or a symbol, in node order
+fn dump_anns() -> i64 {
+  out_data("L_ANNS.off", "L_ANNS.len")
+  out_byte(10)
+  var n = 0
+  while n < gl[G_NND] {
+    let c = nd_get(n, ND_CAT)
+    let k = nd_get(n, ND_CONST)
+    let s = nd_get(n, ND_SYM)
+    if c != CAT_NONE || k == 1 || 0 <= s {
+      out_data("L_ANN.off", "L_ANN.len")
+      out_num(n)
+      out_data("L_CAT.off", "L_CAT.len")
+      out_num(c)
+      if k == 1 {
+        out_data("L_CONST.off", "L_CONST.len")
+        out_num(nd_get(n, ND_CVAL))
+      }
+      if 0 <= s {
+        out_data("L_SYMREF.off", "L_SYMREF.len")
+        out_num(s)
+      }
+      out_byte(10)
+    }
+    n = n + 1
+  }
+  return 0
+}
+
+# everything: the tree, then the types, the symbols and the annotations
+fn dump_all() -> i64 {
+  dump_tree()
+  dump_types()
+  dump_syms()
+  dump_anns()
+  return 0
+}
