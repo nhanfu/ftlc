@@ -1,24 +1,27 @@
-# rux/ccparse/decl/decl.rux: the C declarations of FTLC (src/front/parse_decl.cpp, with parse_stmt.cpp and parse_expr.cpp)
+# rux/ccparse/decl/decl.rux: the C declarations of FTLC (src/front/parse_decls.cpp, with parse_stmts.cpp and parse_exprs.cpp)
 # as a program, the start of the declaration parser.
 #
 #   decl < FILE > TREE
 #
 # It reads a translation unit on stdin and prints, for each function definition in source order, `func NAME` and the
 # tree of its body, two spaces of indentation per level, the way ../../ccparse-corpus/expected/*.expected show it.
-# Declarations print nothing of their own; a local declaration prints a Block with one Decl per declarator.
+# Declarations print nothing of their own; a local declaration prints a Block with one Decl per declarator, and a
+# local extern declaration an empty Block. check.sh runs the corpus.
 #
 # Declarations covered: the type words int, signed, and the words that make another scalar type (char, short, long,
-# unsigned, void, _Bool, float, double), the qualifiers const and volatile, and at file scope static, extern and
-# inline (a local static, extern, register or auto declaration ends the program). A declarator is any number of `*`,
-# a name (unnamed in a parameter list), a parenthesized pointer declarator `(*name)`, arrays `[N]` and `[]`, and
-# parameter lists `(...)`, `(void)` and `()`. A function definition needs an int return type; calls need an int
+# unsigned, void, _Bool, float, double), the qualifiers const and volatile, at file scope static, extern and inline,
+# and in a block extern, register and auto (a local static ends the program). A declarator is any number of `*`, a
+# name (unnamed in a parameter list), a parenthesized pointer declarator `(*name)`, arrays `[N]` and `[]`, and one
+# parameter list `(...)`, `(void)` or `()`. A function definition needs an int return type; a call needs an int
 # function whose parameters are all int and whose argument count matches. Global initializers are parsed and not
-# printed; a local initializer is printed as Assign, and only for a plain int object.
+# printed; a local initializer is printed as Assign, and only for a plain int object (a const int is folded by FTLC,
+# so its use ends the program).
 #
 # Anything the expression or statement parser does not cover ends the program with status 3 and prints nothing, as do
-# the names of a non-int object or function in an expression (the lowering of pointers and arrays is not written
-# yet), typedef, struct, union, enum, string and char literals, hexadecimal and suffixed literals, and an initializer
-# list. Octal literals are read as octal.
+# a name of a non-int object or of a function in an expression (the lowering of pointers and arrays is not written
+# yet), typedef, struct, union, enum, string literals, suffixed literals, sizeof, an initializer list, and a local
+# static. Integer literals may be decimal, octal (a leading 0) or hexadecimal (0x); a character constant is one plain
+# byte or one of the escapes \n \t \r \0 \\ \' \". The else of an If and the step of a For are not in the tree.
 #
 # Memory is in fixed arenas. A token is a record in the arenas tk, tv and tl (kind, value or start of a name in src,
 # and the length of a name). A node is a record in nk, nv, nl, na, nb, nc and nx (see new_node). A statement is a
@@ -309,6 +312,41 @@ fn is_alpha(c: i64) -> i64 {
   return 0
 }
 
+# the value of a hexadecimal digit, -1 when c is not one
+fn hex_val(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return -1
+}
+
+# the value of the character after a backslash in a character constant; ends the program for an escape it does not cover
+fn esc_val(c: i64) -> i64 {
+  if c == 110 {
+    return 10
+  }
+  if c == 116 {
+    return 9
+  }
+  if c == 114 {
+    return 13
+  }
+  if c == 48 {
+    return 0
+  }
+  if c == 92 || c == 39 || c == 34 {
+    return c
+  }
+  fail(3)
+  return 0
+}
+
 fn is_digit(c: i64) -> i64 {
   if 48 <= c && c <= 57 {
     return 1
@@ -495,13 +533,17 @@ fn lex() -> i64 {
     } else if is_digit(c) == 1 {
       var j = i
       var v = 0
-      # a literal that starts with 0 is octal
+      # a literal that starts with 0 is octal, and 0x or 0X starts a hexadecimal one
       var base = 10
       if c == 48 && i + 1 < n && is_digit(i64(src[(i + 1) & 65535])) == 1 {
         base = 8
       }
-      while j < n && is_digit(i64(src[j & 65535])) == 1 {
-        let dg = i64(src[j & 65535]) - 48
+      if c == 48 && i + 1 < n && (i64(src[(i + 1) & 65535]) == 120 || i64(src[(i + 1) & 65535]) == 88) {
+        base = 16
+        j = i + 2
+      }
+      while j < n && hex_val(i64(src[j & 65535])) >= 0 {
+        let dg = hex_val(i64(src[j & 65535]))
         if dg >= base {
           fail(3)
         }
@@ -510,6 +552,9 @@ fn lex() -> i64 {
           fail(3)
         }
         j += 1
+      }
+      if base == 16 && j == i + 2 {
+        fail(3)
       }
       let t = st[(S_TN) & 15]
       if t >= MAXTOK {
@@ -520,6 +565,34 @@ fn lex() -> i64 {
       tl[t & 4095] = j - i
       st[(S_TN) & 15] = t + 1
       i = j
+    } else if c == 39 {
+      # a character constant: one byte or a simple escape, and its value is an int
+      var j = i + 1
+      var v = 0
+      if j + 1 < n && i64(src[j & 65535]) == 92 {
+        v = esc_val(i64(src[(j + 1) & 65535]))
+        j += 2
+      } else if j < n {
+        v = i64(src[j & 65535])
+        if v >= 128 || v == 39 || v == 10 {
+          fail(3)
+        }
+        j += 1
+      } else {
+        fail(3)
+      }
+      if j >= n || i64(src[j & 65535]) != 39 {
+        fail(3)
+      }
+      let t = st[(S_TN) & 15]
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk[t & 4095] = K_NUM
+      tv[t & 4095] = v
+      tl[t & 4095] = j + 1 - i
+      st[(S_TN) & 15] = t + 1
+      i = j + 1
     } else if c == 32 {
       i += 1
     } else {
@@ -1395,13 +1468,14 @@ fn at_qualifier() -> i64 {
 }
 
 # the declaration specifiers. It returns 1 when the base type is int (int, signed, signed int), 0 for another scalar
-# type or void, plus 2 when there is a const; it ends the program with status 3 for a specifier it does not cover, for a typedef name, and for a
+# type or void, plus 2 when there is a const and 4 when there is an extern; it ends the program with status 3 for a specifier it does not cover, for a typedef name, and for a
 # storage class in a local declaration (local = 1)
 fn parse_specs(local: i64) -> i64 {
   var nint = 0
   var nsigned = 0
   var nother = 0
   var isconst = 0
+  var isext = 0
   while is_decl_start() == 1 {
     let w = tv[(st[(S_POS) & 15]) & 4095]
     if w == 1 {
@@ -1415,8 +1489,13 @@ fn parse_specs(local: i64) -> i64 {
       if w == KW_CONST {
         isconst = 1
       }
-    } else if (w == 26 || w == 27 || w == 28) && local == 0 {
-      # static, extern and inline at file scope
+    } else if w == 27 {
+      # extern: at file scope, or in a block (a declaration there names the file-scope object)
+      isext = 1
+    } else if (w == 26 || w == 28) && local == 0 {
+      # static and inline at file scope
+    } else if (w == 30 || w == 33) && local == 1 {
+      # register and auto in a block
     } else {
       fail(3)
     }
@@ -1432,7 +1511,7 @@ fn parse_specs(local: i64) -> i64 {
   if nother == 0 {
     base = 1
   }
-  return base + 2 * isconst
+  return base + 2 * isconst + 4 * isext
 }
 
 # whether the tokens at the position are `void )`, the parameter list of no parameters
@@ -1483,7 +1562,7 @@ fn parse_params() -> i64 {
 # declarator, a parameter of function type) or DK_FUNC (a function, whose symbol stays with its parameters).
 fn parse_declarator(spec: i64, param: i64) -> i64 {
   let base = spec % 2
-  let cst = spec / 2
+  let cst = (spec / 2) % 2
   var stars = 0
   while peek_kind() == K_STAR {
     advance()
@@ -1584,34 +1663,41 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
 }
 
 # a declaration in a block or in a for statement: a Block with one Decl per declarator, each with its Assign when it has
-# an initializer (only for an int object). It ends with the semicolon.
+# an initializer (only for an int object). An extern declaration gives an empty Block. It ends with the semicolon.
 fn parse_local_decl() -> i64 {
-  let base = parse_specs(1)
+  let spec = parse_specs(1)
+  let ext = (spec / 4) % 2
   let m = new_stmt(S_BLOCK)
   var last = -1
   var more = 1
   while more == 1 {
-    let kind = parse_declarator(base, 0)
+    let kind = parse_declarator(spec, 0)
     if kind == DK_FUNC {
       fail(3)
     }
     let sym = st[(S_DSYM) & 15]
-    let d = new_stmt(S_DECL)
-    if peek_kind() == K_ASSIGN {
-      if kind != DK_INT || base / 2 == 1 {
+    if ext == 1 {
+      if peek_kind() == K_ASSIGN {
         fail(3)
       }
-      advance()
-      let rhs = parse_assign()
-      let lhs = new_node(N_VAR, ys[sym & 255], yn[sym & 255], -1)
-      se[d & 2047] = new_bin(N_ASSIGN, lhs, rhs)
-    }
-    if last < 0 {
-      sl[m & 2047] = d
     } else {
-      snx[last & 2047] = d
+      let d = new_stmt(S_DECL)
+      if peek_kind() == K_ASSIGN {
+        if kind != DK_INT || (spec / 2) % 2 == 1 {
+          fail(3)
+        }
+        advance()
+        let rhs = parse_assign()
+        let lhs = new_node(N_VAR, ys[sym & 255], yn[sym & 255], -1)
+        se[d & 2047] = new_bin(N_ASSIGN, lhs, rhs)
+      }
+      if last < 0 {
+        sl[m & 2047] = d
+      } else {
+        snx[last & 2047] = d
+      }
+      last = d
     }
-    last = d
     if peek_kind() == K_COMMA {
       advance()
     } else {
