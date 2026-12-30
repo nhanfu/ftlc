@@ -1,0 +1,448 @@
+# rux/ccparse/expr/expr.rux: the C expression parser of FTLC (src/front/parse_expr.cpp), stage 1, as a program.
+#
+#   expr < FILE > TREE
+#
+# It reads one C expression on stdin, in which the identifiers are int variables, and prints its tree, one node per
+# line, two spaces of indentation per level, the way ref/dump.cpp prints a body (the reference wraps the expression
+# in `return EXPR;` of a function with four int parameters a, b, c, d and prints the expression under Return):
+#
+#   KIND[ VALUE|NAME] : int
+#
+# Stage 1 covers decimal integer literals that fit in an int, identifiers, unary minus, parentheses, and the binary
+# operators * / % (higher) and + - (lower), all left associative. Anything else (other tokens, a literal that does not
+# fit in int, a syntax error, too much input) ends the program with status 3, and nothing is printed for it.
+#
+# Memory is in fixed arenas. A token is a record in the arenas tk/tv/tl, a node in the arenas nk/nv/nl/na/nb, and the
+# children are the indices of nodes (-1 for none). Every index is checked against its arena size before use.
+
+cap STDIO|DIVERGE
+
+# the input text
+arena src: u8 slot 0 len 65536
+# the tokens: kind, value (a number), name start and name length in src
+arena tk: i64 slot 1 len 4096
+arena tv: i64 slot 2 len 4096
+arena tl: i64 slot 3 len 4096
+# the nodes: kind, value, name start and name length in src, the children a and b (-1 for none)
+arena nk: i64 slot 4 len 4096
+arena nv: i64 slot 5 len 4096
+arena nl: i64 slot 6 len 4096
+arena na: i64 slot 7 len 4096
+arena nb: i64 slot 8 len 4096
+# global state, see the S_ constants
+arena st: i64 slot 9 len 16
+# the output, written at the end
+arena outb: u8 slot 10 len 65536
+# the start and the length of each kind name in data group kn
+arena kat: i64 slot 11 len 16
+arena klen: i64 slot 12 len 16
+
+const MAXTOK = 4096
+const MAXNODE = 4096
+const MAXIN = 65536
+const OUTMAX = 65536
+const MAXINT = 2147483647
+
+# token kinds
+const K_EOF = 0
+const K_ID = 1
+const K_NUM = 2
+const K_PLUS = 3
+const K_MINUS = 4
+const K_STAR = 5
+const K_SLASH = 6
+const K_PERCENT = 7
+const K_LP = 8
+const K_RP = 9
+
+# node kinds, the numbers of the names in data group kn
+const N_INT = 0
+const N_VAR = 1
+const N_ADD = 2
+const N_SUB = 3
+const N_MUL = 4
+const N_DIV = 5
+const N_REM = 6
+const N_NEG = 7
+
+# globals, in st
+const S_N = 0
+const S_TN = 1
+const S_POS = 2
+const S_NN = 3
+const S_OUT = 4
+
+# the names of the node kinds, in the order of the numbers above
+data kn {
+  KN = "Int@Var@Add@Sub@Mul@Div@Rem@Neg"
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn kn_init() -> i64 {
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "KN.len" {
+    if i64(kn["KN.off" + i]) == 64 {
+      kat[k & 15] = at
+      klen[k & 15] = i - at
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  kat[k & 15] = at
+  klen[k & 15] = i - at
+  return 0
+}
+
+fn read_input() -> i64 {
+  var n = 0
+  var eof = 0
+  # one byte at a time: the range n .. n + 1 is inside src, which the proof kernel can check
+  while eof == 0 && 0 <= n && n < MAXIN {
+    let got = sys_read(0, src, n, 1)
+    if got <= 0 {
+      eof = 1
+    } else {
+      n = n + 1
+    }
+  }
+  if eof == 0 {
+    fail(3)
+  }
+  st[(S_N) & 15] = n
+  return 0
+}
+
+fn is_alpha(c: i64) -> i64 {
+  if 97 <= c && c <= 122 {
+    return 1
+  }
+  if 65 <= c && c <= 90 {
+    return 1
+  }
+  if c == 95 {
+    return 1
+  }
+  return 0
+}
+
+fn is_digit(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+# the tokens of the input, the last one is K_EOF
+fn lex() -> i64 {
+  let n = st[(S_N) & 15]
+  var i = 0
+  while i < n {
+    let c = i64(src[(i) & 65535])
+    if c == 32 || c == 9 || c == 10 || c == 13 {
+      i += 1
+    } else if is_alpha(c) == 1 {
+      var j = i
+      while j < n && (is_alpha(i64(src[(j) & 65535])) == 1 || is_digit(i64(src[(j) & 65535])) == 1) {
+        j += 1
+      }
+      let t = st[(S_TN) & 15]
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk[(t) & 4095] = K_ID
+      tv[(t) & 4095] = i
+      tl[(t) & 4095] = j - i
+      st[(S_TN) & 15] = t + 1
+      i = j
+    } else if is_digit(c) == 1 {
+      var j = i
+      var v = 0
+      while j < n && is_digit(i64(src[(j) & 65535])) == 1 {
+        v = v * 10 + (i64(src[(j) & 65535]) - 48)
+        if v > MAXINT {
+          fail(3)
+        }
+        j += 1
+      }
+      let t = st[(S_TN) & 15]
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk[(t) & 4095] = K_NUM
+      tv[(t) & 4095] = v
+      tl[(t) & 4095] = j - i
+      st[(S_TN) & 15] = t + 1
+      i = j
+    } else {
+      var kind = 0
+      if c == 43 {
+        kind = K_PLUS
+      } else if c == 45 {
+        kind = K_MINUS
+      } else if c == 42 {
+        kind = K_STAR
+      } else if c == 47 {
+        kind = K_SLASH
+      } else if c == 37 {
+        kind = K_PERCENT
+      } else if c == 40 {
+        kind = K_LP
+      } else if c == 41 {
+        kind = K_RP
+      } else {
+        fail(3)
+      }
+      let t = st[(S_TN) & 15]
+      if t >= MAXTOK {
+        fail(3)
+      }
+      tk[(t) & 4095] = kind
+      tv[(t) & 4095] = 0
+      tl[(t) & 4095] = 1
+      st[(S_TN) & 15] = t + 1
+      i += 1
+    }
+  }
+  let t = st[(S_TN) & 15]
+  if t >= MAXTOK {
+    fail(3)
+  }
+  tk[(t) & 4095] = K_EOF
+  tv[(t) & 4095] = 0
+  tl[(t) & 4095] = 0
+  st[(S_TN) & 15] = t + 1
+  return 0
+}
+
+fn peek_kind() -> i64 {
+  return tk[(st[(S_POS) & 15]) & 4095]
+}
+
+fn advance() -> i64 {
+  st[(S_POS) & 15] = st[(S_POS) & 15] + 1
+  return 0
+}
+
+# a node with the value v (or the name at v of length n) and the child a (-1 for none)
+fn new_node(k: i64, v: i64, n: i64, a: i64) -> i64 {
+  let m = st[(S_NN) & 15]
+  if m >= MAXNODE {
+    fail(3)
+  }
+  nk[(m) & 4095] = k
+  nv[(m) & 4095] = v
+  nl[(m) & 4095] = n
+  na[(m) & 4095] = a
+  nb[(m) & 4095] = -1
+  st[(S_NN) & 15] = m + 1
+  return m
+}
+
+# a binary node with the children a and b
+fn new_bin(k: i64, a: i64, b: i64) -> i64 {
+  let m = new_node(k, 0, 0, a)
+  nb[(m) & 4095] = b
+  return m
+}
+
+# primary: a number, an identifier or a parenthesized expression
+fn parse_primary() -> i64 {
+  let p = st[(S_POS) & 15]
+  let k = tk[(p) & 4095]
+  if k == K_NUM {
+    advance()
+    return new_node(N_INT, tv[(p) & 4095], 0, -1)
+  }
+  if k == K_ID {
+    advance()
+    return new_node(N_VAR, tv[(p) & 4095], tl[(p) & 4095], -1)
+  }
+  if k == K_LP {
+    advance()
+    let e = parse_add()
+    if peek_kind() != K_RP {
+      fail(3)
+    }
+    advance()
+    return e
+  }
+  fail(3)
+  return -1
+}
+
+# unary: a minus in front of a unary expression
+fn parse_unary() -> i64 {
+  if peek_kind() == K_MINUS {
+    advance()
+    let a = parse_unary()
+    return new_node(N_NEG, 0, 0, a)
+  }
+  return parse_primary()
+}
+
+# multiplicative: * / %
+fn parse_mul() -> i64 {
+  var left = parse_unary()
+  var more = 1
+  while more == 1 {
+    let k = peek_kind()
+    var nk2 = -1
+    if k == K_STAR {
+      nk2 = N_MUL
+    } else if k == K_SLASH {
+      nk2 = N_DIV
+    } else if k == K_PERCENT {
+      nk2 = N_REM
+    }
+    if nk2 < 0 {
+      more = 0
+    } else {
+      advance()
+      let right = parse_unary()
+      left = new_bin(nk2, left, right)
+    }
+  }
+  return left
+}
+
+# additive: + -
+fn parse_add() -> i64 {
+  var left = parse_mul()
+  var more = 1
+  while more == 1 {
+    let k = peek_kind()
+    var nk2 = -1
+    if k == K_PLUS {
+      nk2 = N_ADD
+    } else if k == K_MINUS {
+      nk2 = N_SUB
+    }
+    if nk2 < 0 {
+      more = 0
+    } else {
+      advance()
+      let right = parse_mul()
+      left = new_bin(nk2, left, right)
+    }
+  }
+  return left
+}
+
+# the bytes of the output buffer
+fn put(c: i64) -> i64 {
+  let m = st[(S_OUT) & 15]
+  if m >= OUTMAX {
+    fail(3)
+  }
+  outb[(m) & 65535] = u8(c & 255)
+  st[(S_OUT) & 15] = m + 1
+  return 0
+}
+
+fn put_kind(k: i64) -> i64 {
+  let at = kat[k & 15]
+  let n = klen[k & 15]
+  var i = 0
+  while i < n {
+    put(i64(kn[at + i]))
+    i += 1
+  }
+  return 0
+}
+
+# the name of an identifier node: the bytes of src from v, n of them
+fn put_name(v: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(i64(src[(v + i) & 65535]))
+    i += 1
+  }
+  return 0
+}
+
+fn put_num(v: i64) -> i64 {
+  if v == 0 {
+    put(48)
+    return 0
+  }
+  var p = 1000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 {
+      put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# the tree below node m, at depth d
+fn print_tree(m: i64, d: i64) -> i64 {
+  var i = 0
+  while i < d {
+    put(32)
+    put(32)
+    i += 1
+  }
+  let k = nk[(m) & 4095]
+  put_kind(k)
+  if k == N_INT {
+    put(32)
+    put_num(nv[(m) & 4095])
+  }
+  if k == N_VAR {
+    put(32)
+    put_name(nv[(m) & 4095], nl[(m) & 4095])
+  }
+  put(32)
+  put(58)
+  put(32)
+  put(105)
+  put(110)
+  put(116)
+  put(10)
+  let a = na[(m) & 4095]
+  let b = nb[(m) & 4095]
+  if a >= 0 {
+    print_tree(a, d + 1)
+  }
+  if b >= 0 {
+    print_tree(b, d + 1)
+  }
+  return 0
+}
+
+fn flush() -> i64 {
+  let n = st[(S_OUT) & 15]
+  if 0 < n && n <= OUTMAX {
+    let w = sys_write(1, outb, 0, n)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  kn_init()
+  st[(S_N) & 15] = 0
+  st[(S_TN) & 15] = 0
+  st[(S_POS) & 15] = 0
+  st[(S_NN) & 15] = 0
+  st[(S_OUT) & 15] = 0
+  read_input()
+  lex()
+  let root = parse_add()
+  if peek_kind() != K_EOF {
+    fail(3)
+  }
+  print_tree(root, 0)
+  flush()
+  sys_exit(0)
+}
