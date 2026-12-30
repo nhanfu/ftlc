@@ -1,0 +1,568 @@
+// Reference tool for FTLC's IR passes: compiles one source file with FTLC's
+// own front end and lowering, then runs one named IR pass and prints the
+// module before and after it.  It includes FTLC's unity.cpp source list with
+// only one change: pipeline.cpp's optimize() is renamed, and our own
+// Ftl::IR::optimize() takes its place so the normal driver reaches us.
+//
+// FTLC's sources are not modified.  Build with build.sh.
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+
+#define main ftlc_driver_main
+
+#include "targets.h"
+#include "support/support.cpp"
+#include "plugin/plugin.cpp"
+#include "plugin/explain.cpp"
+#include "front/predef.cpp"
+#include "front/lexer_raw.cpp"
+#include "front/preprocess.cpp"
+#include "front/lexer.cpp"
+#include "front/libimage.cpp"
+#include "front/types.cpp"
+#include "arch/x64/att_asm.cpp"
+#include "plugin/derive.cpp"
+#include "front/parser_state.cpp"
+#include "front/sema_exprs.cpp"
+#include "front/sema_arith_ext.cpp"
+#include "front/sema_library.cpp"
+#include "front/parse_exprs.cpp"
+#include "front/parse_init.cpp"
+#include "front/parser.cpp"
+#include "front/parse_decls.cpp"
+#include "front/parse_stmts.cpp"
+#include "front/sema_overload.cpp"
+#include "front/sema_classes.cpp"
+#include "front/sema_deduce.cpp"
+#include "front/sema_templates.cpp"
+#include "front/sema_partial_order.cpp"
+#include "front/sema_lambdas.cpp"
+#include "front/sema_funcptr.cpp"
+#include "front/sema_exceptions.cpp"
+#include "front/sema_contracts.cpp"
+#include "front/sema_consteval.cpp"
+#include "front/sema_coroutines.cpp"
+#include "plugin/view.cpp"
+#include "plugin/collect.cpp"
+#include "plugin/load.cpp"
+#include "plugin/emit.cpp"
+#if defined(FTLC_PLUGINS)
+#include "ftlc_plugins.inc"
+#endif
+#include "front/explain_std.cpp"
+#include "front/diagnose.cpp"
+#include "front/type_display.cpp"
+#include "front/recover.cpp"
+#include "front/explain_overload.cpp"
+#include "front/warnings.cpp"
+#include "front/lint.cpp"
+#include "front/lifetime.cpp"
+#include "ir/print.cpp"
+#include "ir/cfg.cpp"
+#if !defined(FTL_OS_LINUX)
+#include "ir/host_names.cpp"
+#endif
+#include "ir/lower.cpp"
+#include "ir/alias.cpp"
+#include "ir/mem2reg.cpp"
+#include "ir/simplify.cpp"
+#include "ir/lvn.cpp"
+#include "ir/licm.cpp"
+#include "ir/memory.cpp"
+#include "ir/builtins.cpp"
+#include "ir/branches.cpp"
+#include "ir/ranges.cpp"
+#include "ir/constants.cpp"
+#include "ir/register_args.cpp"
+#include "ir/prepare_codegen.cpp"
+
+#define optimize ftlc_optimize_impl
+#include "ir/pipeline.cpp"
+#undef optimize
+
+#include "ir/inline.cpp"
+#include "ir/coroutines.cpp"
+#include "ir/tailrec.cpp"
+#include "ir/ifconvert.cpp"
+#include "ir/condchain.cpp"
+#include "ir/switch.cpp"
+#include "ir/jumpthread.cpp"
+#include "ir/exception_flag.cpp"
+#include "ir/bitloop.cpp"
+#include "ir/unroll_jam.cpp"
+#include "ir/widen.cpp"
+#include "ir/vectorize.cpp"
+#include "ir/promote.cpp"
+#include "ir/loadpromote.cpp"
+#include "ir/vector_buffers.cpp"
+#include "ir/unroll.cpp"
+#include "ir/slp.cpp"
+#include "ir/narrow.cpp"
+#include "ir/storemerge.cpp"
+#include "ir/dse.cpp"
+#include "ir/extend.cpp"
+#include "ir/reassoc.cpp"
+#include "ir/unswitch.cpp"
+#include "ir/profile.cpp"
+#if FTL_STRUCTURE
+#include "backend/flowgraph.cpp"
+#include "arch/wasm/structure.cpp"
+#endif
+#if !defined(FTL_ARCH_X64) || defined(FTL_CHECKED)
+#include "ir/target_ops.cpp"
+#endif
+#if defined(FTL_ARCH_X64) || defined(FTL_ARCH_A64)
+#include "backend/regalloc.cpp"
+#endif
+#if defined(FTL_ARCH_X64)
+#include "arch/x64/codegen.cpp"
+#elif defined(FTL_ARCH_A64)
+#include "arch/a64/codegen.cpp"
+#elif defined(FTL_ARCH_WASM)
+#include "arch/wasm/locals.cpp"
+#include "arch/wasm/codegen.cpp"
+#endif
+#if defined(FTL_OS_LINUX) || defined(FTL_OS_WINDOWS)
+#include "os/dwarf.cpp"
+#include "os/linux/elf.cpp"
+#elif defined(FTL_OS_WASI)
+#include "os/wasi/wasm.cpp"
+#elif defined(FTL_OS_MACOS)
+#include "os/dwarf.cpp"
+#include "os/macos/macho.cpp"
+#endif
+#include "driver/cache.cpp"
+#include "driver/include_report.cpp"
+#include "driver/facts.cpp"
+#include "front/include_expand.cpp"
+#include "front/intrinsic_macros.cpp"
+#include "driver/asm_listing.cpp"
+#include "front/preprocessed_text.cpp"
+#include "driver/vscode.cpp"
+#include "driver/upgrade.cpp"
+#include "driver/main.cpp"
+#include "runtime_embed.cpp"
+#include "libimage_embed.cpp"
+#include "front/unsupported.cpp"
+
+#undef main
+
+namespace Ftl::IR {
+
+namespace {
+
+// Runs fn for every function that has a body.  Function-level passes are
+// ordered by m.funcs (the same order print() uses), one function at a time.
+template <class F> static void irref_each(Module& m, F&& fn) {
+    for (Function* f : m.funcs)
+        if (!f->blocks.empty()) fn(*f);
+}
+
+static void irref_refresh(Function& f) {
+    compute_rpo(f);
+    compute_dominators(f);
+    compute_loop_depth(f);
+}
+
+// The base state every pass sees: compact ids and current CFG analyses.
+// This does not otherwise change the IR.
+static void irref_base_prep(Module& m) {
+    m.optimize_size = false;
+    for (Function* f : m.funcs) {
+        if (f->blocks.empty()) continue;
+        compact_ids(*f);
+        irref_refresh(*f);
+    }
+}
+
+// Prerequisite used by most passes: promote scalar allocas so the lowered
+// function is in SSA form, then refresh the analyses and compact ids.
+static void irref_prep_ssa(Module& m) {
+    irref_each(m, [&](Function& f) { promote_allocas(f); });
+    for (Function* f : m.funcs) {
+        if (f->blocks.empty()) continue;
+        compact_ids(*f);
+        irref_refresh(*f);
+    }
+}
+
+// Prerequisite for passes that read m.written_globals/address_taken_globals.
+static void irref_prep_globals(Module& m) {
+    irref_prep_ssa(m);
+    fold_unwritten_globals(m);
+    for (Function* f : m.funcs) {
+        if (f->blocks.empty()) continue;
+        compact_ids(*f);
+        irref_refresh(*f);
+    }
+}
+
+}  // namespace
+
+struct PassEntry {
+    const char* name;
+    const char* source;
+    const char* needs;
+    void (*prep)(Module&);
+    void (*run)(Module&);
+};
+
+// All pass lambdas are stateless and run the named FTLC function over every
+// function in m.funcs, unless they are module passes (they call it once).
+static const PassEntry passes[] = {
+    // Primary file-level pass names (one per required src/ir pass).
+    {"lvn", "src/ir/lvn.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { local_value_numbering(m, f); }); }},
+    {"simplify", "src/ir/simplify.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { simplify(f, true); }); }},
+    {"branches", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_dominated_branches(f, !m.null_checks, nullptr); }); }},
+    {"jumpthread", "src/ir/jumpthread.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { thread_decided_branches(f, false); }); }},
+    {"switch", "src/ir/switch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { form_switches(f); }); }},
+    {"ifconvert", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) { if_convert(f, vectors_free(m, f), false, false); });
+     }},
+    {"extend", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_extensions(f); }); }},
+    {"constants", "src/ir/constants.cpp", "none", nullptr,
+     [](Module& m) { fold_unwritten_globals(m); }},
+    {"memory", "src/ir/memory.cpp", "none (needs lowered allocas)",
+     nullptr,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) {
+             Sroa how;
+             how.small = true;
+             how.fields = true;
+             how.promote = true;
+             sroa(f, how);
+         });
+     }},
+
+    // Individual entry points of the same files.
+    {"local_value_numbering", "src/ir/lvn.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { local_value_numbering(m, f); }); }},
+    {"propagate_equalities", "src/ir/lvn.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { propagate_equalities(f); }); }},
+    {"merge_duplicate_phis", "src/ir/lvn.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_duplicate_phis(f); }); }},
+    {"canonicalize_constants", "src/ir/lvn.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { canonicalize_constants(f); }); }},
+
+    {"fold_known_compares", "src/ir/simplify.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_known_compares(f); }); }},
+    {"eliminate_dead_code", "src/ir/simplify.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { eliminate_dead_code(f); }); }},
+    {"fold_constant_branches", "src/ir/simplify.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_constant_branches(f); }); }},
+    {"simplify_cfg", "src/ir/simplify.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { simplify_cfg(f); }); }},
+
+    {"thread_constant_branches", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { thread_constant_branches(f); }); }},
+    {"duplicate_small_joins", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { duplicate_small_joins(f); }); }},
+    {"fold_dominated_branches", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_dominated_branches(f, !m.null_checks, nullptr); }); }},
+    {"thread_phi_branches", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { thread_phi_branches(f); }); }},
+    {"split_branch_compares", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) {
+             Vec<u32> uses;
+             split_branch_compares(f, uses);
+         });
+     }},
+    {"split_branch_conjunctions", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) {
+             Vec<u32> uses;
+             count_operand_uses(f, uses);
+             split_branch_conjunctions(f, uses);
+         });
+     }},
+    {"sink_into_arms", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { sink_into_arms(f); }); }},
+    {"sink_increments", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { sink_increments(f); }); }},
+    {"sink_single_uses", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { sink_single_uses(f); }); }},
+    {"test_remainders_by_mask", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { test_remainders_by_mask(f); }); }},
+    {"merge_select_diamonds", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_select_diamonds(f); }); }},
+    {"fold_three_way_compares", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_three_way_compares(f); }); }},
+
+    {"end_noreturn_blocks", "src/ir/jumpthread.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { end_noreturn_blocks(f); }); }},
+    {"infer_noreturn", "src/ir/jumpthread.cpp", "none", nullptr,
+     [](Module& m) { infer_noreturn(m); }},
+    {"fold_edge_decided_compares", "src/ir/jumpthread.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_edge_decided_compares(f); }); }},
+    {"thread_decided_branches", "src/ir/jumpthread.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { thread_decided_branches(f, false); }); }},
+    {"thread_decided_branches_copy_joins", "src/ir/jumpthread.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { thread_decided_branches(f, true); }); }},
+
+    {"form_switches", "src/ir/switch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { form_switches(f); }); }},
+    {"lower_switches", "src/ir/switch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { lower_switches(f, false); }); }},
+    {"lower_switches_dense", "src/ir/switch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { lower_switches(f, true); }); }},
+    {"switches_to_branches", "src/ir/switch.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { switches_to_branches(f); }); }},
+
+    {"if_convert", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) { if_convert(f, vectors_free(m, f), false, false); });
+     }},
+    {"if_convert_floats", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) { if_convert(f, vectors_free(m, f), true, false); });
+     }},
+    {"if_convert_extremes", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) { if_convert(f, vectors_free(m, f), false, true); });
+     }},
+    {"fold_branch_selects", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_branch_selects(f); }); }},
+    {"branch_loaded_steps", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { branch_loaded_steps(f); }); }},
+    {"branch_recurrent_selects", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { branch_recurrent_selects(f); }); }},
+    {"prefetch_tree_descents", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { prefetch_tree_descents(f); }); }},
+    {"prefetch_search_probes", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { prefetch_search_probes(f); }); }},
+
+    {"fold_extensions", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_extensions(f); }); }},
+    {"fold_load_extensions", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) {
+             bool exts = false, low = false;
+             fold_load_extensions(f, exts, low);
+         });
+     }},
+    {"narrow_low_half_arith", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { narrow_low_half_arith(f); }); }},
+    {"zero_extend_unread_signs", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { zero_extend_unread_signs(f); }); }},
+    {"split_chain_sign_loads", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { split_chain_sign_loads(f); }); }},
+    {"drop_undemanded_extensions", "src/ir/extend.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { drop_undemanded_extensions(f); }); }},
+
+    {"fold_unwritten_globals", "src/ir/constants.cpp", "none", nullptr,
+     [](Module& m) { fold_unwritten_globals(m); }},
+    {"fold_unwritten_loads", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_unwritten_loads(m, f); }); }},
+    {"vector_shift_immediates", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { vector_shift_immediates(m, f); }); }},
+    {"fold_vector_constants", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_vector_constants(m, f); }); }},
+    {"search_sorted_tables", "src/ir/constants.cpp", "fold_unwritten_globals", irref_prep_globals,
+     [](Module& m) { irref_each(m, [&](Function& f) { search_sorted_tables(m, f); }); }},
+    {"scan_sorted_tables", "src/ir/constants.cpp", "fold_unwritten_globals", irref_prep_globals,
+     [](Module& m) { irref_each(m, [&](Function& f) { scan_sorted_tables(m, f); }); }},
+    {"propagate_loop_constants", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { propagate_loop_constants(f); }); }},
+    {"remove_empty_counted_loops", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { remove_empty_counted_loops(f); }); }},
+    {"evaluate_constant_loops", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { evaluate_constant_loops(f); }); }},
+    {"fold_counting_loops", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_counting_loops(f); }); }},
+    {"count_up_loops", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { count_up_loops(f); }); }},
+    {"propagate_constant_arguments", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { propagate_constant_arguments(m); }},
+    {"form_value_tables", "src/ir/constants.cpp", "fold_unwritten_globals", irref_prep_globals,
+     [](Module& m) { irref_each(m, [&](Function& f) { form_value_tables(m, f); }); }},
+    {"reload_constant_loads", "src/ir/constants.cpp", "fold_unwritten_globals", irref_prep_globals,
+     [](Module& m) { irref_each(m, [&](Function& f) { reload_constant_loads(m, f); }); }},
+    {"constant_local_tables", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { constant_local_tables(m, f); }); }},
+    {"resolve_local_constants", "src/ir/constants.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { resolve_local_constants(m); }},
+
+    {"sroa", "src/ir/memory.cpp", "none (needs lowered allocas)", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { sroa(f); }); }},
+    {"sroa_fields", "src/ir/memory.cpp", "none (needs lowered allocas)", nullptr,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) {
+             Sroa how;
+             how.fields = true;
+             sroa(f, how);
+         });
+     }},
+    {"sroa_small_fields", "src/ir/memory.cpp", "none (needs lowered allocas)", nullptr,
+     [](Module& m) {
+         irref_each(m, [&](Function& f) {
+             Sroa how;
+             how.small = true;
+             how.fields = true;
+             how.promote = true;
+             sroa(f, how);
+         });
+     }},
+    {"expand_small_mem_copies", "src/ir/memory.cpp", "none (needs lowered allocas)", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { expand_small_mem_copies(f, false, false); }); }},
+    {"split_copy_words", "src/ir/memory.cpp", "none (needs lowered allocas)", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { split_copy_words(f); }); }},
+    {"load_through_alloca_phis", "src/ir/memory.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { load_through_alloca_phis(f); }); }},
+    {"phi_join_reloads", "src/ir/memory.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { phi_join_reloads(f, false); }); }},
+    {"phi_join_reloads_loops", "src/ir/memory.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { phi_join_reloads(f, true); }); }},
+    {"forward_stores_through_joins", "src/ir/memory.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { forward_stores_through_joins(f); }); }},
+    {"vector_lane_accesses", "src/ir/memory.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { vector_lane_accesses(m, f); }); }},
+    {"vector_from_lane_loads", "src/ir/memory.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { vector_from_lane_loads(f); }); }},
+
+    // Useful neighbours from the same directory.
+    {"promote_allocas", "src/ir/mem2reg.cpp", "none", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { promote_allocas(f); }); }},
+    {"eliminate_dead_stores", "src/ir/dse.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { eliminate_dead_stores(m, f); }); }},
+    {"fold_fresh_local_loads", "src/ir/dse.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_fresh_local_loads(f); }); }},
+    {"drop_stores_of_loaded_values", "src/ir/dse.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { drop_stores_of_loaded_values(f); }); }},
+    {"fold_branch_conditions", "src/ir/condchain.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_branch_conditions(f, false); }); }},
+    {"fold_branch_conditions_one_bit", "src/ir/condchain.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_branch_conditions(f, true); }); }},
+    {"merge_equality_chains", "src/ir/condchain.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { merge_equality_chains(f); }); }},
+};
+
+static const PassEntry* find_pass(const char* name) {
+    for (const PassEntry& p : passes)
+        if (!std::strcmp(p.name, name)) return &p;
+    return nullptr;
+}
+
+static const char* g_pass_name = nullptr;
+static const char* g_source_name = nullptr;
+static int g_out_mode = 0;  // 0 = both, 1 = before only, 2 = after only
+static bool g_bad_extra = false;
+static const char* g_bad_extra_arg = nullptr;
+static const PassEntry* g_entry = nullptr;
+
+void optimize(Module& m, int level, FunctionSink*) {
+    m.optimize_size = level == 2;
+    // Our lowering was just built; the per-function global-use cache from
+    // lower() is not used, so invalidate it before any structural prep.
+    m.global_uses_ready = false;
+    irref_base_prep(m);
+    const PassEntry* e = g_entry;
+    if (e->prep) e->prep(m);
+    if (g_out_mode == 0) {
+        std::printf("===== BEFORE %s %s =====\n", g_pass_name, g_source_name);
+        print(m, stdout);
+        std::fflush(stdout);
+    } else if (g_out_mode == 1) {
+        print(m, stdout);
+        std::fflush(stdout);
+    }
+    if (g_out_mode != 1) {
+        e->run(m);
+        if (g_out_mode == 0) std::printf("===== AFTER %s %s =====\n", g_pass_name, g_source_name);
+        print(m, stdout);
+    }
+    std::fflush(stdout);
+    std::exit(0);
+}
+
+}  // namespace Ftl::IR
+
+namespace {
+
+static void print_usage(FILE* out) {
+    std::fprintf(out,
+                 "usage: irpass-ref <pass> <source> [--before|--after|--both] [FTLC options...]\n"
+                 "       irpass-ref --list\n"
+                 "       irpass-ref --help\n");
+}
+
+static void print_list() {
+    for (const Ftl::IR::PassEntry& p : Ftl::IR::passes)
+        std::printf("%s\t%s\t%s\n", p.name, p.source, p.needs);
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    using namespace Ftl;
+    using namespace Ftl::IR;
+    if (argc >= 2 && (!std::strcmp(argv[1], "--help") || !std::strcmp(argv[1], "-h"))) {
+        print_usage(stdout);
+        return 0;
+    }
+    if (argc >= 2 && !std::strcmp(argv[1], "--list")) {
+        print_list();
+        return 0;
+    }
+    if (argc < 3) {
+        print_usage(stderr);
+        return 2;
+    }
+    g_pass_name = argv[1];
+    g_source_name = argv[2];
+    g_entry = find_pass(g_pass_name);
+    if (!g_entry) {
+        std::fprintf(stderr, "irpass-ref: unsupported pass '%s'\n", g_pass_name);
+        return 2;
+    }
+    Vec<char*> ftlc_args;
+    ftlc_args.push_back(argv[0]);
+    ftlc_args.push_back("--emit-ir");
+    for (int i = 3; i < argc; ++i) {
+        const char* a = argv[i];
+        if (!std::strcmp(a, "--before")) {
+            g_out_mode = 1;
+        } else if (!std::strcmp(a, "--after")) {
+            g_out_mode = 2;
+        } else if (!std::strcmp(a, "--both")) {
+            g_out_mode = 0;
+        } else if (!std::strcmp(a, "-E") || !std::strcmp(a, "-c") || !std::strcmp(a, "-S")
+                   || !std::strcmp(a, "-fsyntax-only") || !std::strcmp(a, "-M") || !std::strcmp(a, "-MM")
+                   || !std::strcmp(a, "-MD") || !std::strcmp(a, "-MMD") || !std::strcmp(a, "-o")
+                   || !std::strncmp(a, "-o", 2) || !std::strcmp(a, "--version")) {
+            std::fprintf(stderr, "irpass-ref: unsupported option '%s'\n", a);
+            return 3;
+        } else {
+            ftlc_args.push_back(argv[i]);
+        }
+    }
+    ftlc_args.push_back(argv[2]);
+    (void)g_bad_extra;
+    (void)g_bad_extra_arg;
+    if (setenv("FTLC_NOCACHE", "1", 1) != 0) {
+        std::fprintf(stderr, "irpass-ref: cannot set FTLC_NOCACHE\n");
+        return 3;
+    }
+    struct Args {
+        int argc;
+        char** argv;
+    };
+    static Args args;
+    args.argc = int(ftlc_args.size());
+    args.argv = ftlc_args.data();
+    return Ftl::run_with_large_stack(usize{256} << 20, [](void* p) {
+        Args* a = static_cast<Args*>(p);
+        main_argc = a->argc;
+        main_argv = a->argv;
+        return main_on_large_stack(a->argc, a->argv);
+    }, &args);
+}
