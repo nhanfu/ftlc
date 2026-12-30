@@ -49,17 +49,23 @@ match the same program assembled with `as` and linked with `ld`.
 
 ## Exact lines for rux/ccdriver/ftlc-rux.sh
 
-The driver can stop invoking `as` and `ld` with these changes. Build the two
-programs in `ensure_compiler()`:
+The driver can stop invoking `as` and `ld` with these changes. Add the two
+programs to `with_prog()`:
 
 ```sh
-  build_prog ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm"
-  build_prog ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf"
+    ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
+    ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
 ```
 
-Call it before the compile loop (for `.s` inputs) and before the link loop
-(for `.o`/`.s` inputs), adding `  ensure_compiler` after `  compile)` and
-adding `ensure_compiler` after `: > "$WORK/objects"`.
+and add them to the `build_parallel` list in `ensure_compiler()`:
+
+```sh
+  build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
+```
+
+Call `ensure_compiler` before the compile loop (for `.s` inputs) and before
+the link loop (for `.o`/`.s` inputs), adding `  ensure_compiler` after
+`  compile)` and adding `ensure_compiler` after `: > "$WORK/objects"`.
 
 Replace `as` in `assemble_to_obj()`:
 
