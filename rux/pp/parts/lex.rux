@@ -12,6 +12,7 @@ fn new_tok() -> i64 {
     tk[n].foff = 0
     tk[n].flen = 0
     tk[n].line = 0
+    tk[n].eline = 0
     tk[n].col = 0
     tk[n].fl = 0
     tk[n].next = 0 - 1
@@ -111,6 +112,7 @@ fn copy_tok(t: i64) -> i64 {
     tk[n].foff = tk[t].foff
     tk[n].flen = tk[t].flen
     tk[n].line = tk[t].line
+    tk[n].eline = tk[t].eline
     tk[n].col = tk[t].col
     tk[n].fl = tk[t].fl
     tk[n].aux = tk[t].aux
@@ -124,6 +126,7 @@ fn set_pos(t: i64, at: i64) -> i64 {
     tk[t].foff = tk[at].foff
     tk[t].flen = tk[at].flen
     tk[t].line = tk[at].line
+    tk[t].eline = tk[at].eline
     tk[t].col = tk[at].col
     tk[t].fl = (tk[t].fl & (0 - 7)) | (tk[at].fl & F_BL)
   }
@@ -521,19 +524,19 @@ fn lex(s: i64, e: i64, name: i64) -> i64 {
   # a block comment before the token: a space in a stringified argument, not in the printed text
   var cm = 0
   var k = 0
-  var held = 0
+  var rawtok = 0
   let nspl = g[G_NSPL]
   while i < e {
-    # a logical line keeps the number of its first line; the lines joined to it are counted at its end
+    # a splice is a physical line of its own: the token after it is on that line, at its physical column
     while k < nspl && spl_at(k) <= i {
-      held += 1
+      line += 1
+      lstart = spl_at(k)
       k += 1
     }
     let c = at(i, e)
     let c1 = at(i + 1, e)
     if c == 10 {
-      line += 1 + held
-      held = 0
+      line += 1
       i += 1
       lstart = i
       sp = 1
@@ -558,12 +561,12 @@ fn lex(s: i64, e: i64, name: i64) -> i64 {
           i += 2
         } else {
           while k < nspl && spl_at(k) <= i {
-            held += 1
+            line += 1
+            lstart = spl_at(k)
             k += 1
           }
           if at(i, e) == 10 {
-            line += 1 + held
-            held = 0
+            line += 1
             lstart = i + 1
           }
           i += 1
@@ -616,6 +619,7 @@ fn lex(s: i64, e: i64, name: i64) -> i64 {
             } else if q == 34 {
               j = suffix_end(raw_string(j, e), e)
               tkind = K_STR
+              rawtok = 1
             }
           }
         }
@@ -641,8 +645,26 @@ fn lex(s: i64, e: i64, name: i64) -> i64 {
       if e < j {
         j = e
       }
+      # a raw string with a splice in it keeps the splice: its text is the file's bytes, copied to the end of text
+      var toff = i
+      var tlen = j - i
+      if rawtok == 1 && k < nspl && spl_at(k) < j {
+        let rs = raw_pos(i, s, k)
+        var k2 = k
+        while k2 < nspl && spl_at(k2) < j {
+          k2 += 1
+        }
+        let re = raw_pos(j - 1, s, k2) + 1
+        toff = g[G_NTEXT]
+        var r = rs
+        while r < re {
+          put_text(raw_at(r, re))
+          r += 1
+        }
+        tlen = g[G_NTEXT] - toff
+      }
       let t = new_tok()
-      set_text(t, tkind, i, j - i)
+      set_text(t, tkind, toff, tlen)
       if 0 <= t && t < 1048576 {
         tk[t].foff = name / 65536
         tk[t].flen = name % 65536
@@ -651,14 +673,23 @@ fn lex(s: i64, e: i64, name: i64) -> i64 {
         tk[t].fl = sp * F_SP + ls * F_LS + bl * F_BL + cm * F_CM
         cm = 0
       }
-      # a raw string may hold newlines
+      # a raw string may hold newlines, and splices: each is a physical line
       var m = i
       while m < j {
+        while k < nspl && spl_at(k) <= m {
+          line += 1
+          lstart = spl_at(k)
+          k += 1
+        }
         if at(m, e) == 10 {
           line += 1
           lstart = m + 1
         }
         m += 1
+      }
+      # the line where the token ends: the next token on that line is not moved to a new line
+      if 0 <= t && t < 1048576 {
+        tk[t].eline = line
       }
       i = j
       sp = 0
@@ -672,6 +703,21 @@ fn lex(s: i64, e: i64, name: i64) -> i64 {
 fn spl_at(k: i64) -> i64 {
   if 0 <= k && k < 1048576 {
     return spl[k]
+  }
+  return 0
+}
+
+# raw_pos(p, s, k): the index in raw of the byte of text offset p, k splices being at or before p (s: text offset of raw 0)
+fn raw_pos(p: i64, s: i64, k: i64) -> i64 {
+  if 0 < k && k <= 1048576 {
+    return splr_at(k - 1) + (p - spl_at(k - 1))
+  }
+  return p - s
+}
+
+fn splr_at(k: i64) -> i64 {
+  if 0 <= k && k < 1048576 {
+    return splr[k]
   }
   return 0
 }
@@ -693,17 +739,25 @@ fn clean(n: i64) -> i64 {
   g[G_NSPL] = 0
   while i < n {
     let c = raw_at(i, n)
-    let c1 = raw_at(i + 1, n)
-    let c2 = raw_at(i + 2, n)
+    # a backslash, then blanks, then a newline is a splice too (as FTLC and GCC take it)
+    var j = i + 1
+    while raw_at(j, n) == 32 || raw_at(j, n) == 9 {
+      j += 1
+    }
+    let c1 = raw_at(j, n)
+    let c2 = raw_at(j + 1, n)
     if c == 92 && (c1 == 10 || (c1 == 13 && c2 == 10)) {
       let k = g[G_NSPL]
       if 0 <= k && k < 1048576 {
         spl[k] = g[G_NTEXT]
         g[G_NSPL] = k + 1
       }
-      i += 2
+      i = j + 1
       if c1 == 13 {
         i += 1
+      }
+      if 0 <= k && k < 1048576 {
+        splr[k] = i
       }
     } else {
       put_text(c)
