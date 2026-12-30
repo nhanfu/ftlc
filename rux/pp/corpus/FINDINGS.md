@@ -1,23 +1,23 @@
 # pp against `ftlc -E`: disagreements
 
 Run: `sh run.sh [-v] [-s] FTLC PP` in this directory (`-s` adds the open-source headers of system.txt).
-Last run: 252 cases, 182 same, 52 disagreements, 18 where both fail.
-Local cases: 236 (235 `.c`/`.cpp` files here plus chain/main.c). System headers: 16.
+Last run (`-s`): 255 cases, 222 same, 8 system/known diffs, 1 ftlc-error (known), 24 where both fail, 0 pp-error.
+Diffs now: x41 (known, two-pass gate order), and system lzma.h, uv.h, c++ vector, string, map, algorithm, bits/stl_vector.h.
 
-| kind | local | system | meaning |
-|---|---|---|---|
-| diff | 25 | 8 | both accept, output differs |
-| ftlc-error | 7 | 0 | FTLC rejects, pp accepts |
-| pp-error | 6 | 6 | FTLC accepts, pp rejects |
-| both-error | 18 | | not counted as disagreement |
+| kind | count | meaning |
+|---|---|---|
+| diff | 8 | both accept, output differs |
+| ftlc-error | 1 | FTLC rejects, pp accepts |
+| pp-error | 0 | FTLC accepts, pp rejects |
+| both-error | 24 | not counted as disagreement |
 
 "gcc" below is GCC 15 (`gcc -E`, `g++ -E`), checked by hand on each case. It is not the reference here, only a tie-breaker. Where gcc agrees with pp and not with FTLC, the cause is most likely on the FTLC side (section B).
 
 ## A. pp differs from FTLC, and gcc agrees with FTLC
 
-1. **`#include_next` is not supported** (pp-error). Cases: `chain/main.c` (with `chain/a/x.h`, `chain/b/x.h`), `x07_include_next_in_main.c`, and system headers zlib.h, png.h, uv.h, libxml2 parser.h, c++/15/string, c++/15/algorithm.
+1. **FIXED: `#include_next`** (was pp-error; now accepted, same output). Old note: Cases: `chain/main.c` (with `chain/a/x.h`, `chain/b/x.h`), `x07_include_next_in_main.c`, and system headers zlib.h, png.h, uv.h, libxml2 parser.h, c++/15/string, c++/15/algorithm.
    Minimal repro: `#define __GNUC__ 16` then `#include <limits.h>`, with `-I /usr/include`. FTLC prints `INT_MAX` fine; pp fails with `bad preprocessor directive` on `limits.h`. The glibc header uses `# include_next <limits.h>` in that branch. (In `x07` FTLC treats it as `#include` and gcc warns, so pp should do the same.)
-2. **`__has_builtin` is not supported** (`x31_has_builtin.cpp`). FTLC and gcc: `__has_builtin(__is_array)` and `__has_builtin(__builtin_expect)` are true. pp: false. This is why `vector` and `map` differ in the type_traits branch (`is_array` partial specializations instead of `__is_array`).
+2. **FIXED: `__has_builtin`** (`x31_has_builtin.cpp`; macro-built tests and the `_GLIBCXX_USE_BUILTIN_TRAIT` path now match). Old note: FTLC and gcc: `__has_builtin(__is_array)` and `__has_builtin(__builtin_expect)` are true. pp: false. This is why `vector` and `map` differ in the type_traits branch (`is_array` partial specializations instead of `__is_array`).
 3. **`__has_attribute` is not supported** (`x03_has_attribute.c`): FTLC and gcc true for `noreturn`, pp false.
 4. **`__has_cpp_attribute` is not supported** (`c25_has_cpp_attr.cpp`): FTLC and gcc true for `nodiscard`, pp false.
 5. **A macro that expands to `defined` is not evaluated** (`x01_defined_from_macro.c`): `#define D defined(X)`, `#if D`. FTLC and gcc take the branch; pp does not.
