@@ -50,38 +50,40 @@ Checked against the corpus (`task4_locals`). The rules, in the order they apply:
 6. Functions are printed in FTLC's reach order: `main`, then its callees in the order of their calls, with a last-in,
    first-out work list (`lower_func::lower_module`; FTLC's `reach`, lower.cpp:445-459).
 
-## Requested changes in rux/ccast (not made here)
+## The ccast changes it depends on (made in rux/ccast)
 
-The adapter needs three things the committed ccast does not keep. Each one is a few lines in the ccast owner's files; the
-adapter refuses the construct until the flag is set (`rux/ccsema/adapter.rux`, `CCAST_*`).
+The adapter needs three things from the parser. They are in the tree now, and the adapter's flags are 1 (`CCAST_*` in
+`rux/ccsema/adapter.rux`; with a flag at 0 the construct is refused):
 
-- `CCAST_CALL_NAME`: `expr.rux`, the call node: `ast::new_node(ast::N_CALL, sym::ys_get(fy), sym::yn_get(fy), first)`
-  instead of `new_node(N_CALL, 0, 0, first)`. The callee's name is then nv (start) and nl (length). The printer does not
-  print a call's name, so the tree output does not change.
-- `CCAST_DECL_NAME`: `decl.rux`, `parse_local_decl`: for a declaration without an initializer, `sx` of the S_DECL statement
-  is an N_VAR node that names it (`ast::sx_set(d, ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1))`).
-  `sx` is not printed for a declaration, so the tree output does not change.
-- `CCAST_STEP`: `expr.rux`, the increment nodes: N_PREINC and N_POSTINC take nv = 1 for `++` and -1 for `--` (the parser
-  builds both with 0 now, so `x--` and `x++` look the same).
+- a call's node carries the callee's name: `N_CALL` nv and nl are its start and length in the source (`expr.rux`, only in
+  symbol mode; the printer does not print a call's name);
+- a bare declaration carries its name and type: `S_DECL` sx is an `N_VAR` node that names it (`decl.rux`; the tree text is
+  still `Decl` alone, so typing refuses it, see `rux/ccsema/README.md`);
+- `++` and `--` carry their step: `N_PREINC` and `N_POSTINC` nv are 1 or -1 (`expr.rux`).
 
-A copy with the three changes gives the results below; the scratch copy used for them is not committed. Its `ccsema`
-check passes all 75 corpus trees, as the committed one does with the flags off.
+A fourth change came with the merge: the shift count is converted to int (FTLC's typed dump: `c << n` with a long `n`
+gets a Cast to int, `a >> b` with an int `b` gets none), in `make_bin` of `expr.rux`.
 
 ## Results (run.sh, stdin mode)
 
-| folder | committed ccast (flags 0) | with the three ccast changes |
-|---|---|---|
-| task4_locals | same=0 different=0 unsupported=18 | same=14 different=0 unsupported=4 |
-| task2_integers | same=0 different=0 unsupported=22 | same=1 different=0 unsupported=21 |
+`check.sh` prints one line per folder (`same` equal to lower-ref after renumbering, `different`, `unsupported`):
 
-The four task4 files unsupported with the changes are 12 (char), 15 (unsigned), 16 (long) and 17 (a `for` loop). The
-task2 files are unsupported because they use types other than int, except 01 (return int).
+| folder | same | different | unsupported |
+|---|---|---|---|
+| task2_integers | 1 | 0 | 21 |
+| task3_operators | 5 | 0 | 18 |
+| task4_locals | 14 | 0 | 4 |
+| task5_control | 0 | 0 | 23 |
+
+The four task4 files refused are 12 (char), 15 (unsigned), 16 (long) and 17 (a `for` loop). The task2 and task3 files are
+mostly other types or operators the lowering does not cover yet.
 
 ## Limits to know about
 
 - A block that holds only declarations is treated as a declaration list, not a scope (ccast builds `int x, y;` and a
   block `{ int y; }` the same way). A name declared in such a block stays visible after it. Only an invalid program
   can rely on that; the fix is a marker from ccast on the declaration list.
-- The arena count of the program is 59 of 64: ccast 28, irlib 20, the model 9, the adapter 1, lower_ctx 1.
+- The program uses all 64 arenas: ccast 35, irlib 20, the model 8 (its module words share `scm`), lower_ctx 1. A new arena
+  must come from an existing one.
 - Types are int only: the model's symbols and the lowering take TK_INT. The next type adds its size, its tbaa id and its
   load and store type to `lower_assign` and `lower_func` (alloca size), and its operator types to `lower_arith`.

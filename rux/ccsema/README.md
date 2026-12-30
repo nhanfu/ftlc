@@ -19,6 +19,10 @@ Files:
 - `min/`: Task 1, `int main(void){return E;}` to IR text, built on this module and on `rux/irlib` (see `min/README.md`).
 - `lower_*.rux` and `lower/`: the lowering of Task 4 and the function part of Task 9 (see `lower/README.md`): one module per
   construct, and the program `lower/lower.rux`.
+- `layout.rux`: the module `ccsema.layout`. Sizes, alignments and member offsets of the struct and union types, on top of
+  `ccsema.model` (each struct is a model record). It does not change `model.rux`.
+- `layout_tool.rux`: the program that reads struct text and prints the laid-out struct entries.
+- `layout_check.sh`: the check of the layout against FTLC (below).
 
 ## Build and run
 
@@ -110,9 +114,8 @@ Output
 - Four inputs the parser must refuse: status 3 and nothing printed.
 - `selftest` must print the values worked out by hand.
 
-Last run with the committed ccast (the three CCAST flags off): 58 corpus files matched the expected trees, 107 unsupported
-(calls, bare declarations and increments are refused until ccast keeps them), 4 refused, the self-test passed, 0 failed. With
-the three ccast changes applied in a scratch copy: all 75 match, 89 unsupported.
+Last run (the CCAST flags are 1): 79 passed (the corpus trees that the parser covers and that match, a second run, and the
+self-test), 4 inputs rejected, 86 corpus files unsupported (status 3), 0 failed.
 
 ## Limits and rules
 
@@ -124,3 +127,48 @@ the three ccast changes applied in a scratch copy: all 75 match, 89 unsupported.
   functions.
 - Not done here: qualifiers (`TQ_*` exist, nothing sets them), struct and union members, function parameters as symbols,
   the lookup of `Var` nodes to symbols, and any check against FTLC's own types.
+  functions. A change to `model.rux` goes through the owner of Task 0.
+- Not done here: qualifiers (`TQ_*` exist, no parser sets them), struct and union members, function parameters as symbols,
+  the lookup of `Var` nodes to symbols, and any check against FTLC's own types. The adapter only reads ccparse's text.
+
+## Layout check: `layout_check.sh`
+
+`layout.rux` lays out the struct and union types as FTLC does (members at the next multiple of their alignment, union
+members all at 0, size rounded to the alignment). The check takes the types section that the dump binary (`SYMREF`, default
+`/home/nhanjs/projects/ftlc-oc/_run/sym-ref`) prints for each `rux/ccsema/ref/tests/*.c`, removes the size, alignment and
+offset numbers, lays the structs out again with `layout_tool`, and compares the result byte for byte with the section.
+It also checks that malformed input (a struct that contains itself, a bit-field, an unknown type, a line of no format)
+gives status 3 with no output, and that a pointer to the struct itself lays out.
+
+Build: `ruxc --lib=$PWD/rux rux/ccsema/layout_tool.rux OUT`. Run: `sh rux/ccsema/layout_check.sh` (`TMPDIR` a private directory).
+
+Not done: bit-fields, packed structs, `alignas`, and the C++ rules.
+  functions.
+- Not done here: qualifiers (`TQ_*` exist, nothing sets them), struct and union members, function parameters as symbols,
+  the lookup of `Var` nodes to symbols, and any check against FTLC's own types.
+
+## Typing: `typing.rux`, `typing_tool.rux`, `typing_check.sh`
+
+The parser (`rux/ccast`) owns the types and the implicit conversions: every node of its tree carries its type, and a
+`Cast` node is where a conversion is needed (FTLC's rules, checked against the typed dump). `ccsema.typing` does not
+repeat that work. It reads the tree of `rux/ccast/tu.rux` (`tu < FILE.c | typing_tool`) and prints it in the typed
+dump's format with each node's type and its category (a Var is an lvalue, every other expression a prvalue), and the
+functions and statements of the body.
+
+Build: `ruxc --lib=$PWD/rux rux/ccsema/typing_tool.rux OUT`. Check: `sh rux/ccsema/typing_check.sh` (`SYMREF`, `RUXC`,
+`TMPDIR`). Exit 3 from the program: a construct it does not print (a statement other than Block, Expr, Decl, Return; a
+`Decl` without its name, which the parser's tree text does not carry; a node without a type).
+
+Public functions of `ccsema.typing`:
+- `run()`: reads stdin into the model (`model::src_read` first) and prints every function.
+- `tp_rtype(n) -> t`: the type of node n, as the tree gives it (exit 3 if it has none).
+- `tp_child(n, i) -> node`: operand i of n (0 a, 1 b, 2 c), or -1.
+
+Results (`typing_check.sh`, last run): parser inputs (`corpus/task2_integers`, `corpus/task3_operators`, `ref/tests`):
+same 45, different 0, unsupported 11 (8 at the parser, 3 for a `Decl` without its name). Shaped inputs
+(`typing_tests/*.c`, the same check through the parser): same 10, different 0, unsupported 1 (`t04_assign`, a `Decl`
+without its name).
+
+Gap: a bare local declaration (`int x;`) is printed as `Decl` alone in the parser's tree text, which the expected files
+of `rux/ccparse-corpus` require. The dump prints `Decl x`, so typing refuses such inputs (exit 3). Printing the name would
+change the parser's format for those files; that is a decision for the parser's owner.

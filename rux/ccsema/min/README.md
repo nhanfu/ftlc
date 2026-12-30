@@ -14,7 +14,7 @@ OUT < rux/ccsema/min/corpus/sum.c
 
 Check: `sh rux/ccsema/min/check.sh [LOWER_REF]`. The truth is the lowering-only reference
 `/home/nhanjs/projects/ftlc-oc/_run/lower-ref` (rux/ccir-ref/lower-ref): each `corpus/*.c` must print the same bytes and
-exit 0. Each `corpus/later/*.c` (division, a global variable, two functions) and a syntax error must exit 3 with no output.
+exit 0. Each `corpus/later/*.c` (a global variable, two functions) and a syntax error must exit 3 with no output.
 
-Not in this task: division and remainder, shifts, comparisons, variables and loads, a second function (lower-ref prints
+Constant division is accepted: the parser folds `7 / 2` to 3, as FTLC does, so `corpus/div.c` matches lower-ref. Not in this task: division and remainder of variables, shifts, comparisons, variables and loads, a second function (lower-ref prints
 only the functions it reaches from main, and this program refuses two roots), parameters. Those are later tasks.

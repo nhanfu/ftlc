@@ -2,7 +2,7 @@
 # rux/ccsema/min/check.sh: Task 1 check. The lowering-only reference (rux/ccir-ref/lower-ref) is the truth.
 #
 # corpus/*.c: min's output must equal lower-ref's output, byte for byte, and min must exit 0.
-# corpus/later/*.c: lower-ref prints IR for these, but they need the features of later tasks (division, a global
+# corpus/later/*.c: lower-ref prints IR for these, but they need the features of later tasks (a global
 #   variable, a second function), so min must exit 3 and print nothing.
 #
 # usage: check.sh [LOWER_REF_BINARY]   (or set LOWER_REF; RUXC is the ruxc to build with; TMPDIR is a private directory)

@@ -1,17 +1,250 @@
 # rux/ccast/expr.rux: the module ccast.expr, the C expression parser (src/front/parse_expr.cpp) on top of ccast.tok,
-# ccast.ast and ccast.sym. parse_expr reads one expression at the current token and returns its node.
+# ccast.ast, ccast.sym and ccast.cty. parse_expr reads one expression at the current token and returns its node.
 #
 #   use ccast.expr
 #
-# The names of the expression are int variables (N_VAR) unless tok::MODE_SYM is set; then a name is looked up in
-# ccast.sym and a call needs a declared function. Anything the grammar does not cover ends the program with status 3.
+# Every node has a type (ast::nt). The types follow FTLC's sema: the integer promotions and the usual arithmetic
+# conversions give a Cast node where a value changes type, a constant is retyped instead (its value wrapped to the
+# type), and two constants are folded into one. A cast to the type the operand already has is dropped. The names of
+# the expression are int variables (N_VAR, type int) unless tok::MODE_SYM is set; then a name is looked up in
+# ccast.sym (its type is the symbol's) and a call needs a declared function (its arguments are converted to the
+# parameter types). Anything the grammar does not cover ends the program with status 3.
 #
 # run() is the expression program: it parses the whole input as one expression and prints its tree.
 
 use ccast.tok
 use ccast.ast
 use ccast.sym
+use ccast.cty
 
+
+# the type of the node m
+fn ty_of(m: i64) -> i64 {
+  return ast::nt_get(m)
+}
+# the value e converted to the integer type t. A constant is retyped (its value wrapped); another node is wrapped in a
+# Cast to t, unless it already has type t
+fn conv(e: i64, t: i64) -> i64 {
+  if ty_of(e) == t {
+    return e
+  }
+  if ast::kind_of(e) == ast::N_INT {
+    ast::nv_set(e, cty::ty_wrap(ast::nv_get(e), t))
+    ast::nt_set(e, t)
+    return e
+  }
+  let c = ast::new_node(ast::N_CAST, 0, 0, e)
+  ast::nt_set(c, t)
+  return c
+}
+# the value of an integer literal with the suffix bits sfx (tok::tsf_get) and the value v: its type as C gives it
+fn literal_type(sfx: i64, v: i64) -> i64 {
+  let uns = sfx % 2
+  let lng = (sfx / 2) % 2
+  let nodec = (sfx / 4) % 2
+  if lng == 1 {
+    if uns == 1 {
+      return cty::TY_ULONG
+    }
+    return cty::TY_LONG
+  }
+  if uns == 1 {
+    if v <= cty::MASK32 {
+      return cty::TY_UINT
+    }
+    return cty::TY_ULONG
+  }
+  if v <= tok::MAXINT {
+    return cty::TY_INT
+  }
+  if nodec == 1 && v <= cty::MASK32 {
+    return cty::TY_UINT
+  }
+  return cty::TY_LONG
+}
+# whether the kind k is a comparison (its result is int)
+fn is_compare(k: i64) -> i64 {
+  if k == ast::N_LT || k == ast::N_LE || k == ast::N_GT || k == ast::N_GE || k == ast::N_EQ || k == ast::N_NE {
+    return 1
+  }
+  return 0
+}
+# the value of x shifted left by n places (a constant of at most 64 places)
+fn shl_value(x: i64, n: i64) -> i64 {
+  var v = x
+  var i = 0
+  while i < n && i < 64 {
+    v = v * 2
+    i += 1
+  }
+  return v
+}
+# the value of x shifted right by n places: arithmetic for a negative x (rounds toward minus infinity)
+fn shr_value(x: i64, n: i64) -> i64 {
+  var v = x
+  var i = 0
+  while i < n && i < 64 {
+    if v >= 0 {
+      v = v / 2
+    } else if v % 2 == 0 {
+      v = v / 2
+    } else {
+      v = (v - 1) / 2
+    }
+    i += 1
+  }
+  return v
+}
+# the value of the operator k on the constants x and y (both already of the operand type)
+fn fold_value(k: i64, x: i64, y: i64) -> i64 {
+  if k == ast::N_ADD {
+    return x + y
+  }
+  if k == ast::N_SUB {
+    return x - y
+  }
+  if k == ast::N_MUL {
+    return x * y
+  }
+  # a division is folded only by a positive divisor (the caller checks it too; the test here is for the prover)
+  if k == ast::N_DIV && y > 0 {
+    return x / y
+  }
+  if k == ast::N_REM && y > 0 {
+    return x - (x / y) * y
+  }
+  if k == ast::N_SHL {
+    return shl_value(x, y)
+  }
+  if k == ast::N_SHR {
+    return shr_value(x, y)
+  }
+  if k == ast::N_BITAND {
+    return x & y
+  }
+  if k == ast::N_BITOR {
+    return x | y
+  }
+  if k == ast::N_BITXOR {
+    return x ^ y
+  }
+  if k == ast::N_LT {
+    if x < y {
+      return 1
+    }
+    return 0
+  }
+  if k == ast::N_LE {
+    if x <= y {
+      return 1
+    }
+    return 0
+  }
+  if k == ast::N_GT {
+    if x > y {
+      return 1
+    }
+    return 0
+  }
+  if k == ast::N_GE {
+    if x >= y {
+      return 1
+    }
+    return 0
+  }
+  if k == ast::N_EQ {
+    if x == y {
+      return 1
+    }
+    return 0
+  }
+  if x != y {
+    return 1
+  }
+  return 0
+}
+# the node of the operator k on the operands l and r, both already of the type t of the operation (for a shift, l has the
+# type t and r its own promoted type). Two constants are folded into one. A division is folded only by a positive
+# constant: a zero or negative divisor is left in the tree (not covered)
+fn arith_node(k: i64, l: i64, r: i64, t: i64) -> i64 {
+  if ast::kind_of(l) == ast::N_INT && ast::kind_of(r) == ast::N_INT {
+    if (k != ast::N_DIV && k != ast::N_REM) || ast::nv_get(r) > 0 {
+      let v = fold_value(k, ast::nv_get(l), ast::nv_get(r))
+      let c = ast::new_node(ast::N_INT, cty::ty_wrap(v, t), 0, -1)
+      ast::nt_set(c, t)
+      return c
+    }
+  }
+  let m = ast::new_bin(k, l, r)
+  ast::nt_set(m, t)
+  return m
+}
+# the binary node of the kind k on a and b with the conversions of FTLC's sema. && and || give an int with no conversion;
+# a shift converts only the left operand to its promoted type; a comparison converts both to the common type and gives an
+# int; the arithmetic and bit operators convert both to the common type and give it
+fn make_bin(k: i64, a: i64, b: i64) -> i64 {
+  if k == ast::N_LOGAND || k == ast::N_LOGOR {
+    return ast::new_bin(k, a, b)
+  }
+  if k == ast::N_SHL || k == ast::N_SHR {
+    let t = cty::ty_promote(ty_of(a))
+    let l = conv(a, t)
+    # FTLC converts the count to int (a long count gets a Cast to int; an int count gets none)
+    let r = conv(b, cty::TY_INT)
+    return arith_node(k, l, r, t)
+  }
+  let t = cty::ty_common(ty_of(a), ty_of(b))
+  let l = conv(a, t)
+  let r = conv(b, t)
+  if is_compare(k) == 1 {
+    return arith_node(k, l, r, cty::TY_INT)
+  }
+  return arith_node(k, l, r, t)
+}
+# the node of the unary kind k (N_NEG, N_BITNOT) on a: the operand is promoted, a constant is folded
+fn make_unary(k: i64, a: i64) -> i64 {
+  let t = cty::ty_promote(ty_of(a))
+  let x = conv(a, t)
+  if ast::kind_of(x) == ast::N_INT {
+    var v = 0 - ast::nv_get(x)
+    if k == ast::N_BITNOT {
+      v = 0 - ast::nv_get(x) - 1
+    }
+    let c = ast::new_node(ast::N_INT, cty::ty_wrap(v, t), 0, -1)
+    ast::nt_set(c, t)
+    return c
+  }
+  let m = ast::new_node(k, 0, 0, x)
+  ast::nt_set(m, t)
+  return m
+}
+# whether the tokens from the position p are a type name in a cast or sizeof: type words (int, long, char, short,
+# unsigned, signed), then `)`. It returns the number of words (0 when there is no type name) and leaves the words
+# counted in cty for cty::spec_type
+fn type_words_at(p: i64) -> i64 {
+  var q = p
+  var cnt = 0
+  cty::spec_clear()
+  while tok::tk_get(q) == tok::K_KW && tok::tv_get(q) >= 1 && tok::tv_get(q) <= 6 {
+    cty::spec_word(tok::tv_get(q))
+    q += 1
+    cnt += 1
+  }
+  if cnt == 0 || tok::tk_get(q) != tok::K_RP {
+    return 0
+  }
+  return cnt
+}
+# the parameter type of argument number i of the call of the symbol fy (in MODE_SYM only; int otherwise)
+fn param_type(fy: i64, i: i64) -> i64 {
+  if tok::mode_has(tok::MODE_SYM) == 0 {
+    return cty::TY_INT
+  }
+  if i >= 8 {
+    tok::fail(3)
+  }
+  return sym::yq_get(fy * 8 + i)
+}
 
 # the binary operators: the precedence of the token k (0 when k is not a binary operator) and its node kind
 fn prec_of(k: i64) -> i64 {
@@ -135,20 +368,23 @@ fn compound_node(k: i64) -> i64 {
   }
   return -1
 }
+
 # the primary expression: a number, an identifier or a parenthesized expression
 fn parse_primary() -> i64 {
   let p = tok::st_get((tok::S_POS))
   let k = tok::tk_get(p)
   if k == tok::K_NUM {
     tok::advance()
-    return ast::new_node(ast::N_INT, tok::tv_get(p), 0, -1)
+    let m = ast::new_node(ast::N_INT, tok::tv_get(p), 0, -1)
+    ast::nt_set(m, literal_type(tok::tsf_get(p), tok::tv_get(p)))
+    return m
   }
   if k == tok::K_ID {
     tok::advance()
     if tok::mode_has(tok::MODE_SYM) == 0 {
       return ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
     }
-    # an identifier names a declared symbol: an int object, or a function (only as the callee of a call)
+    # an identifier names a declared symbol: an integer object, or a function (only as the callee of a call)
     let y = sym::sym_find(tok::tv_get(p), tok::tl_get(p))
     if y < 0 {
       tok::fail(3)
@@ -156,7 +392,9 @@ fn parse_primary() -> i64 {
     }
     let yki = sym::yk_get(y)
     if yki == sym::SY_INT {
-      return ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
+      let v = ast::new_node(ast::N_VAR, tok::tv_get(p), tok::tl_get(p), -1)
+      ast::nt_set(v, sym::yt_get(y))
+      return v
     }
     if yki == sym::SY_IFUNC || yki == sym::SY_OFUNC {
       return ast::new_node(ast::N_FUNREF, y, 0, -1)
@@ -186,8 +424,14 @@ fn parse_postfix() -> i64 {
       if ast::kind_of(e) != ast::N_VAR {
         tok::fail(3)
       }
+      var step = 1
+      if k == tok::K_DEC {
+        step = -1
+      }
       tok::advance()
-      e = ast::new_node(ast::N_POSTINC, 0, 0, e)
+      let t = ty_of(e)
+      e = ast::new_node(ast::N_POSTINC, step, 0, e)
+      ast::nt_set(e, t)
     } else if k == tok::K_LP {
       # only a function that can be called (see parse_primary) is the callee; its arguments must match its parameters
       if tok::mode_has(tok::MODE_SYM) == 1 {
@@ -206,14 +450,16 @@ fn parse_postfix() -> i64 {
       if tok::peek_kind() != tok::K_RP {
         var more2 = 1
         while more2 == 1 {
+          let pt = param_type(fy, cnt)
           let arg = parse_assign()
           cnt += 1
+          let cv = conv_arg(arg, pt)
           if first < 0 {
-            first = arg
+            first = cv
           } else {
-            ast::nx_set(last, arg)
+            ast::nx_set(last, cv)
           }
-          last = arg
+          last = cv
           if tok::peek_kind() == tok::K_COMMA {
             tok::advance()
           } else {
@@ -228,7 +474,18 @@ fn parse_postfix() -> i64 {
         tok::fail(3)
       }
       tok::advance()
-      e = ast::new_node(ast::N_CALL, 0, 0, first)
+      # the callee's name (its start and length in the source) so the model can name the call; the symbol index is
+      # not needed after the arguments are checked
+      var cof = 0
+      var col = 0
+      if tok::mode_has(tok::MODE_SYM) == 1 {
+        cof = sym::ys_get(fy)
+        col = sym::yn_get(fy)
+      }
+      e = ast::new_node(ast::N_CALL, cof, col, first)
+      if tok::mode_has(tok::MODE_SYM) == 1 {
+        ast::nt_set(e, sym::yt_get(fy))
+      }
     } else {
       more = 0
     }
@@ -238,6 +495,13 @@ fn parse_postfix() -> i64 {
   }
   return e
 }
+# an argument converted to the parameter type pt (only in MODE_SYM, where the parameters have types)
+fn conv_arg(arg: i64, pt: i64) -> i64 {
+  if tok::mode_has(tok::MODE_SYM) == 1 {
+    return conv(arg, pt)
+  }
+  return arg
+}
 # the unary operators. A minus in front of an integer literal is folded into it, as FTLC does
 fn parse_unary() -> i64 {
   let k = tok::peek_kind()
@@ -245,15 +509,21 @@ fn parse_unary() -> i64 {
     tok::advance()
     let a = parse_unary()
     if ast::kind_of(a) == ast::N_INT {
-      ast::nv_set(a, 0 - ast::nv_get(a))
+      ast::nv_set(a, cty::ty_wrap(0 - ast::nv_get(a), ty_of(a)))
       return a
     }
-    return ast::new_node(ast::N_NEG, 0, 0, a)
+    return make_unary(ast::N_NEG, a)
   }
   if k == tok::K_PLUS {
     tok::advance()
     let a = parse_unary()
-    return ast::new_node(ast::N_CAST, 0, 0, a)
+    # FTLC keeps a Cast for a unary plus (of a constant it is folded: see conv)
+    if ast::kind_of(a) == ast::N_INT {
+      return conv(a, cty::ty_promote(ty_of(a)))
+    }
+    let c = ast::new_node(ast::N_CAST, 0, 0, a)
+    ast::nt_set(c, cty::ty_promote(ty_of(a)))
+    return c
   }
   if k == tok::K_NOT {
     tok::advance()
@@ -264,35 +534,55 @@ fn parse_unary() -> i64 {
   if k == tok::K_TILDE {
     tok::advance()
     let a = parse_unary()
-    return ast::new_node(ast::N_BITNOT, 0, 0, a)
+    return make_unary(ast::N_BITNOT, a)
   }
   if k == tok::K_INC || k == tok::K_DEC {
+    var step = 1
+    if k == tok::K_DEC {
+      step = -1
+    }
     tok::advance()
     let a = parse_unary()
     if ast::kind_of(a) != ast::N_VAR {
       tok::fail(3)
     }
-    return ast::new_node(ast::N_PREINC, 0, 0, a)
+    let m = ast::new_node(ast::N_PREINC, step, 0, a)
+    ast::nt_set(m, ty_of(a))
+    return m
   }
-  if k == tok::K_LP && is_int_cast() == 1 {
+  if tok::at_kw(tok::KW_SIZEOF) == 1 {
     tok::advance()
-    tok::advance()
-    tok::advance()
-    return parse_unary()
+    var size = 0
+    var sz_type = 0
+    if tok::peek_kind() == tok::K_LP && type_words_at(tok::st_get((tok::S_POS)) + 1) > 0 {
+      let cnt = type_words_at(tok::st_get((tok::S_POS)) + 1)
+      let t = cty::spec_type()
+      var i = 0
+      while i < cnt + 2 {
+        tok::advance()
+        i += 1
+      }
+      size = cty::ty_size(t)
+    } else {
+      let a = parse_unary()
+      size = cty::ty_size(ty_of(a))
+    }
+    let c = ast::new_node(ast::N_INT, size, 0, -1)
+    ast::nt_set(c, cty::TY_ULONG)
+    return c
+  }
+  if k == tok::K_LP && type_words_at(tok::st_get((tok::S_POS)) + 1) > 0 {
+    let cnt = type_words_at(tok::st_get((tok::S_POS)) + 1)
+    let t = cty::spec_type()
+    var i = 0
+    while i < cnt + 2 {
+      tok::advance()
+      i += 1
+    }
+    let a = parse_unary()
+    return conv(a, t)
   }
   return parse_postfix()
-}
-# whether the tokens at the position are `( int )`, a cast to int (dropped from the tree)
-fn is_int_cast() -> i64 {
-  let p = tok::st_get((tok::S_POS))
-  if tok::tk_get((p + 1)) != tok::K_KW || tok::tk_get((p + 2)) != tok::K_RP {
-    return 0
-  }
-  # the keyword index 1 is int (see kw)
-  if tok::tv_get((p + 1)) == 1 {
-    return 1
-  }
-  return 0
 }
 # the binary operators by precedence climbing, all left associative
 fn parse_bin(minp: i64) -> i64 {
@@ -306,30 +596,35 @@ fn parse_bin(minp: i64) -> i64 {
     } else {
       tok::advance()
       let right = parse_bin(p + 1)
-      left = ast::new_bin(binop_node(k), left, right)
+      left = make_bin(binop_node(k), left, right)
     }
   }
   return left
 }
-# the conditional operator, right associative
+# the conditional operator, right associative. The two values have the common type of the usual conversions
 fn parse_cond() -> i64 {
   let c = parse_bin(1)
   if tok::peek_kind() == tok::K_QUEST {
     tok::advance()
-    let b = parse_expr()
+    var b = parse_expr()
     if tok::peek_kind() != tok::K_COLON {
       tok::fail(3)
     }
     tok::advance()
-    let d = parse_cond()
+    var d = parse_cond()
+    let t = cty::ty_common(ty_of(b), ty_of(d))
+    b = conv(b, t)
+    d = conv(d, t)
     let m = ast::new_node(ast::N_COND, 0, 0, c)
     ast::nb_set(m, b)
     ast::nc_set(m, d)
+    ast::nt_set(m, t)
     return m
   }
   return c
 }
-# the assignment operators, right associative. A compound assignment is printed as FTLC lowers it
+# the assignment operators, right associative. The value is converted to the type of the variable; a compound assignment
+# is printed as FTLC lowers it: the variable = (variable op value), converted to the variable's type
 fn parse_assign() -> i64 {
   let lhs = parse_cond()
   let k = tok::peek_kind()
@@ -338,8 +633,10 @@ fn parse_assign() -> i64 {
       tok::fail(3)
     }
     tok::advance()
-    let rhs = parse_assign()
-    return ast::new_bin(ast::N_ASSIGN, lhs, rhs)
+    let rhs = conv(parse_assign(), ty_of(lhs))
+    let m = ast::new_bin(ast::N_ASSIGN, lhs, rhs)
+    ast::nt_set(m, ty_of(lhs))
+    return m
   }
   let cn = compound_node(k)
   if cn >= 0 {
@@ -348,12 +645,14 @@ fn parse_assign() -> i64 {
     }
     tok::advance()
     let rhs = parse_assign()
-    let op = ast::new_bin(cn, lhs, rhs)
-    return ast::new_bin(ast::N_ASSIGN, lhs, op)
+    let op = make_bin(cn, lhs, rhs)
+    let m = ast::new_bin(ast::N_ASSIGN, lhs, conv(op, ty_of(lhs)))
+    ast::nt_set(m, ty_of(lhs))
+    return m
   }
   return lhs
 }
-# the expression, the comma operator, left associative
+# the expression, the comma operator, left associative (its type is the type of the right operand)
 fn parse_expr() -> i64 {
   var left = parse_assign()
   var more = 1
@@ -361,7 +660,9 @@ fn parse_expr() -> i64 {
     if tok::peek_kind() == tok::K_COMMA {
       tok::advance()
       let right = parse_assign()
-      left = ast::new_bin(ast::N_COMMA, left, right)
+      let m = ast::new_bin(ast::N_COMMA, left, right)
+      ast::nt_set(m, ty_of(right))
+      left = m
     } else {
       more = 0
     }
@@ -369,13 +670,15 @@ fn parse_expr() -> i64 {
   return left
 }
 
-# the expression program: the whole input is one expression, and its tree is printed
+# the expression program: the whole input is one expression, and its tree is printed. The expression is the value of an
+# int function's return (rux/ccparse/ref/gen.sh wraps it so), so it is converted to int
 fn run() -> i64 {
   ast::start(0)
-  let root = parse_expr()
+  var root = parse_expr()
   if tok::peek_kind() != tok::K_EOF {
     tok::fail(3)
   }
+  root = conv(root, cty::TY_INT)
   ast::print_tree(root, 0)
   ast::flush()
   return 0

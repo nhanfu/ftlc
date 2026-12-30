@@ -3,9 +3,8 @@
 # rux/ccsema/corpus/run.sh (stdin mode). Prints one run.sh summary line per folder: same (equal to lower-ref after
 # renumbering), different, unsupported (status 3: a construct a later task lowers).
 #
-# The committed ccast does not keep a callee's name, a bare declaration's name, or the step of ++ and --, so the
-# adapter refuses those (see rux/ccsema/adapter.rux, the CCAST_* flags). To check the lowering on them, set the flags
-# to 1 in a copy whose ccast has those fields (rux/ccsema/lower/README.md says how); this script runs on the tree it is in.
+# The adapter's CCAST_* flags are 1: rux/ccast keeps a callee's name, a bare declaration's name and the step of ++ and --
+# (lower/README.md lists them). Constructs the lowering does not cover are refused (status 3) and counted as unsupported.
 #
 # usage: check.sh [FOLDER...]     (default: task2_integers task3_operators task4_locals task5_control)
 # environment: RUXC (ruxc to build with), TMPDIR (a private directory)

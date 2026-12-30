@@ -1,16 +1,19 @@
 # rux/ccast/decl.rux: the module ccast.decl, the declarations inside a block or at file scope (src/front/parse_decls.cpp)
 # on top of ccast.tok, ccast.ast, ccast.sym and ccast.expr: type words and qualifiers, declarators, parameter lists,
-# and local declarations (a Decl per declarator, an Assign for a local initializer). parse_local_decl is called by
+# and local declarations (a Decl per declarator, an Assign for a local initializer, converted to the type of the
+# variable). The integer types are cty's codes. parse_local_decl is called by
 # ccast.stmt for a declaration inside a block. Declarations are allowed only when tok::MODE_DECL is set.
 #
 #   use ccast.decl
 #
-# Declarators: DK_INT, DK_OBJ, DK_FUNC (the kind of the one being parsed); see parse_declarator.
+# Declarators: DK_INT, DK_OBJ, DK_FUNC (the kind of the one being parsed); see parse_declarator. A specifier list gives a
+# spec: the type code of cty (TY_OTHER for a non-integer type) plus 16 when it is const and 32 when it is extern.
 
 use ccast.tok
 use ccast.ast
 use ccast.sym
 use ccast.expr
+use ccast.cty
 
 
 # the kinds of a declarator: an int object, another object, a function
@@ -46,23 +49,17 @@ fn at_qualifier() -> i64 {
   }
   return 0
 }
-# the declaration specifiers. It returns 1 when the base type is int (int, signed, signed int), 0 for another scalar
-# type or void, plus 2 when there is a const and 4 when there is an extern; it ends the program with status 3 for a specifier it does not cover, for a typedef name, and for a
-# storage class in a local declaration (local = 1)
+# the declaration specifiers, as a spec (see the header). Its type words are counted in cty and turned into the type code
+# there; it ends the program with status 3 for a specifier it does not cover, for a typedef name, and for a storage class
+# in a local declaration (local = 1)
 fn parse_specs(local: i64) -> i64 {
-  var nint = 0
-  var nsigned = 0
-  var nother = 0
   var isconst = 0
   var isext = 0
+  cty::spec_clear()
   while is_decl_start() == 1 {
     let w = tok::tv_get((tok::st_get((tok::S_POS))))
-    if w == 1 {
-      nint += 1
-    } else if w == 6 {
-      nsigned += 1
-    } else if w == 2 || w == 3 || w == 4 || w == 5 || w == 7 || w == 8 || w == 9 || w == 10 {
-      nother += 1
+    if 1 <= w && w <= 10 {
+      cty::spec_word(w)
     } else if w == tok::KW_CONST || w == tok::KW_VOLATILE {
       # a qualifier does not change the type of the tree; const is kept, see parse_declarator
       if w == tok::KW_CONST {
@@ -80,17 +77,8 @@ fn parse_specs(local: i64) -> i64 {
     }
     tok::advance()
   }
-  if nint > 1 || nsigned > 1 {
-    tok::fail(3)
-  }
-  if nint + nsigned + nother == 0 {
-    tok::fail(3)
-  }
-  var base = 0
-  if nother == 0 {
-    base = 1
-  }
-  return base + 2 * isconst + 4 * isext
+  let ty = cty::spec_type()
+  return ty + 16 * isconst + 32 * isext
 }
 # whether the tokens at the position are `void )`, the parameter list of no parameters
 fn at_void_params() -> i64 {
@@ -100,8 +88,20 @@ fn at_void_params() -> i64 {
   }
   return 0
 }
+# the parameter types of the last parameter list (entry i, in the order of the list), read by parse_declarator
+arena pty: i64 len 8
+
+fn pty_set(i: i64, v: i64) -> i64 {
+  pty[i & 7] = v
+  return 0
+}
+
+fn pty_get(i: i64) -> i64 {
+  return pty[i & 7]
+}
+
 # the parameter list after the `(`, up to and including the `)`. It declares the parameters (their symbols stay pushed)
-# and returns 2 * the number of parameters + 1 when all of them are int
+# and returns 2 * the number of parameters + 1 when all of them are integers (at most 8 parameters)
 fn parse_params() -> i64 {
   if tok::peek_kind() == tok::K_RP {
     tok::advance()
@@ -116,11 +116,15 @@ fn parse_params() -> i64 {
   var allint = 1
   var more = 1
   while more == 1 {
-    let base = parse_specs(1)
-    let k = parse_declarator(base, 1)
+    let spec = parse_specs(1)
+    let k = parse_declarator(spec, 1)
     if k != DK_INT {
       allint = 0
     }
+    if np >= 8 {
+      tok::fail(3)
+    }
+    pty_set(np, spec % 16)
     np += 1
     if tok::peek_kind() == tok::K_COMMA {
       tok::advance()
@@ -137,8 +141,8 @@ fn parse_params() -> i64 {
 # (the result is int) describes the last declarator; the kind is DK_INT, DK_OBJ (a pointer, an array, a parenthesized
 # declarator, a parameter of function type) or DK_FUNC (a function, whose symbol stays with its parameters).
 fn parse_declarator(spec: i64, param: i64) -> i64 {
-  let base = spec % 2
-  let cst = (spec / 2) % 2
+  let base = spec % 16
+  let cst = (spec / 16) % 2
   var stars = 0
   while tok::peek_kind() == tok::K_STAR {
     tok::advance()
@@ -209,7 +213,7 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
     if param == 1 {
       kind = DK_OBJ
     }
-  } else if has == 0 && nested == 0 && arr == 0 && stars == 0 && base == 1 {
+  } else if has == 0 && nested == 0 && arr == 0 && stars == 0 && base != cty::TY_OTHER {
     kind = DK_INT
   }
   if sym >= 0 {
@@ -221,19 +225,25 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
     } else if kind == DK_FUNC {
       sym::yp_set(sym, np)
       sym::yk_set(sym, sym::SY_OFUNC)
-      if base == 1 && stars == 0 && allint == 1 {
+      if base != cty::TY_OTHER && stars == 0 && allint == 1 {
         sym::yk_set(sym, sym::SY_IFUNC)
+      }
+      var i = 0
+      while i < np {
+        sym::yq_set(sym * 8 + i, pty_get(i))
+        i += 1
       }
     } else {
       sym::yk_set(sym, sym::SY_OBJ)
     }
+    sym::yt_set(sym, base)
   }
   tok::st_set((tok::S_DSYM), sym)
   tok::st_set((tok::S_DNP), np)
   tok::st_set((tok::S_DALL), allint)
-  tok::st_set((tok::S_DRET), 0)
-  if base == 1 && stars == 0 {
-    tok::st_set((tok::S_DRET), 1)
+  tok::st_set((tok::S_DRET), -1)
+  if base != cty::TY_OTHER && stars == 0 {
+    tok::st_set((tok::S_DRET), base)
   }
   return kind
 }
@@ -241,7 +251,7 @@ fn parse_declarator(spec: i64, param: i64) -> i64 {
 # an initializer (only for an int object). An extern declaration gives an empty Block. It ends with the semicolon.
 fn parse_local_decl() -> i64 {
   let spec = parse_specs(1)
-  let ext = (spec / 4) % 2
+  let ext = (spec / 32) % 2
   let m = ast::new_stmt(ast::S_BLOCK)
   var last = -1
   var more = 1
@@ -257,14 +267,21 @@ fn parse_local_decl() -> i64 {
       }
     } else {
       let d = ast::new_stmt(ast::S_DECL)
+      let vn = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
+      ast::nt_set(vn, sym::yt_get(sym))
+      ast::sx_set(d, vn)
       if tok::peek_kind() == tok::K_ASSIGN {
-        if kind != DK_INT || (spec / 2) % 2 == 1 {
+        if kind != DK_INT || (spec / 16) % 2 == 1 {
           tok::fail(3)
         }
         tok::advance()
-        let rhs = expr::parse_assign()
+        let t = sym::yt_get(sym)
+        let rhs = expr::conv(expr::parse_assign(), t)
         let lhs = ast::new_node(ast::N_VAR, sym::ys_get(sym), sym::yn_get(sym), -1)
-        ast::se_set(d, ast::new_bin(ast::N_ASSIGN, lhs, rhs))
+        ast::nt_set(lhs, t)
+        let asg = ast::new_bin(ast::N_ASSIGN, lhs, rhs)
+        ast::nt_set(asg, t)
+        ast::se_set(d, asg)
       }
       if last < 0 {
         ast::sl_set(m, d)
