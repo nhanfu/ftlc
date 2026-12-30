@@ -132,6 +132,7 @@ ccfn-merge_loop_entries
 ccfn-retire_narrow_counters
 ccfn-phi_join_reloads
 ccfn-promote_loop_loads
+ccfn-forward_stores_through_joins
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
 ccir-jumpthread
