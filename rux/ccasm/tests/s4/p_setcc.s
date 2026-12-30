@@ -1,0 +1,12 @@
+sete %al
+setb %r8b
+setne (%rax)
+setg %sil
+setnz %ah
+seta %bl
+setl %dl
+setbe %dil
+setc 2(%rsp)
+setge %r15b
+setz (%r13,%r14,8)
+setnae %cl

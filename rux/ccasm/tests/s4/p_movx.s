@@ -1,0 +1,16 @@
+movzbl %al, %eax
+movzbl (%rax), %ebx
+movzwl %ax, %ecx
+movzbq %sil, %rax
+movzbw %al, %ax
+movsbl %dl, %eax
+movswq (%rdi), %r8
+movslq %eax, %rdx
+movslq (%rsp), %rbx
+movzx %al, %ecx
+movsx %ax, %edx
+movzx %cl, %r9d
+movzwl 4(%rbp,%rax,2), %r11d
+movsbw (%r12), %bx
+movzbl %ah, %ecx
+movsbl %bh, %edx

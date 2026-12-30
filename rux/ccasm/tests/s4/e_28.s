@@ -1,0 +1,1 @@
+movzlq %eax, %rax

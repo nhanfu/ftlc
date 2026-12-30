@@ -1,0 +1,1 @@
+movslq %eax, %eax

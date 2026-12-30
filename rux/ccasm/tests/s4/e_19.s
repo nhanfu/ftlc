@@ -1,0 +1,1 @@
+shl %al, %eax

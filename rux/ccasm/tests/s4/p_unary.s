@@ -1,0 +1,15 @@
+incl %eax
+incq %rbx
+incb %al
+inc %r9w
+decw (%rax)
+decq 8(%rbp)
+negb %dil
+neg %r8
+notq (%rsp)
+not %sil
+notl (%rcx,%rdx,4)
+inc %ah
+dec %bh
+incb (%r12)
+incq (%rax)

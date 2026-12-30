@@ -35,6 +35,14 @@
 # abs64 (a 8 byte value) or abs32 (a 4 byte value); the field holds 0 in the output. A jump to a name with an addend,
 # and an absolute reference to a symbol of this file, end with status 3.
 #
+# Stage 4: push and pop (registers, immediates, memory), ret, retq (with an optional 16 bit immediate), leave and
+# nop, lea, the one operand inc, dec, neg and not, the shifts and rotates rol, ror, rcl, rcr, shl, shr, sal and sar
+# (by one, by an 8 bit immediate or by %cl), imul (one, two and three operand forms), movzx, movsx and the sized forms
+# movzbl, movzwq, movslq and so on, setcc and cmovcc (the condition names of Jcc), and the indirect jmp and call
+# through a register or a memory operand (*%rax, *8(%rbx,%rcx,2), *sym(%rip)). The encoding is FTLC's. A register of
+# another size than the mnemonic's in movz/movs, setcc with a register other than 8 bit, and the 8 bit forms of
+# cmov, imul, lea and the shifts are valid for FTLC but end with status 3 here.
+
 # Stage 2: the instructions mov, add, or, and, sub, xor, cmp, test and movabs with the suffixes b, w, l, q (or the
 # size of a register), with registers (%rax ... %r15, %eax ... %r15d, %ax ... %r15w, %al ... %r15b, %ah ... %bh),
 # immediates ($expr) and memory operands disp(base,index,scale) or an absolute disp. The encoding is FTLC's: the
@@ -77,7 +85,7 @@ arena dwid: i64 slot 16 len 32
 # one byte, for stderr
 arena ebuf: u8 slot 17 len 1
 # the operands of an instruction: operand k has its fields at opa[8 * k + F_...]
-arena opa: i64 slot 18 len 32
+arena opa: i64 slot 18 len 48
 # the start and the length of each register name in data group regs, and of each mnemonic in data group insns
 arena rat: i64 slot 19 len 80
 arena rln: i64 slot 20 len 80
@@ -117,6 +125,9 @@ const G_ID = 16
 const G_NFX = 17
 const G_TMPN = 18
 const G_TMPA = 19
+const G_XF = 20
+const G_XT = 21
+const G_XS = 22
 
 const SEC_TEXT = 0
 const SEC_DATA = 1
@@ -185,9 +196,30 @@ const I_CMP = 6
 const I_TEST = 7
 const I_MOVABS = 8
 const NREG = 68
-const NINS = 27
+const NINS = 47
 const I_JMP = 9
 const I_CALL = 10
+# the jumps are I_JMP up to the one before I_PUSH
+const I_PUSH = 27
+const I_POP = 28
+const I_RET = 29
+const I_RETQ = 30
+const I_LEAVE = 31
+const I_NOP = 32
+const I_LEA = 33
+const I_INC = 34
+const I_DEC = 35
+const I_NEG = 36
+const I_NOT = 37
+const I_ROL = 38
+const I_ROR = 39
+const I_RCL = 40
+const I_RCR = 41
+const I_SHL = 42
+const I_SHR = 43
+const I_SAL = 44
+const I_SAR = 45
+const I_IMUL = 46
 const NFX = 580
 const F_NS = 8
 const F_NL = 9
@@ -228,7 +260,16 @@ data regs {
 
 # the names of the instructions, separated by @
 data insns {
-  INSNS = "mov@add@or@and@sub@xor@cmp@test@movabs@jmp@call@je@jz@jne@jnz@jl@jge@jle@jg@jb@jc@jae@jnc@jbe@ja@js@jns"
+  INSNS = "mov@add@or@and@sub@xor@cmp@test@movabs@jmp@call@je@jz@jne@jnz@jl@jge@jle@jg@jb@jc@jae@jnc@jbe@ja@js@jns@push@pop@ret@retq@leave@nop@lea@inc@dec@neg@not@rol@ror@rcl@rcr@shl@shr@sal@sar@imul"
+}
+
+# the names of the condition codes of setcc and cmovcc, separated by @, and the code of each one as a hex digit
+data conds {
+  CONDS = "o@no@b@nb@e@ne@be@nbe@s@ns@p@np@l@nl@le@nle@c@nc@nae@ae@z@nz@na@a@pe@po@nge@ge@ng@g"
+}
+
+data ccodes {
+  CCODES = "0123456789abcdef23234567abcdef"
 }
 
 # the names of the directives, separated by @
@@ -1440,14 +1481,14 @@ fn iln_set(k: i64, v: i64) -> i64 {
 }
 
 fn op_get(k: i64, f: i64) -> i64 {
-  if 0 <= k && k < 2 && 0 <= f && f < 16 {
+  if 0 <= k && k < 3 && 0 <= f && f < 16 {
     return opa[k * 16 + f]
   }
   return 0
 }
 
 fn op_set(k: i64, f: i64, v: i64) -> i64 {
-  if 0 <= k && k < 2 && 0 <= f && f < 16 {
+  if 0 <= k && k < 3 && 0 <= f && f < 16 {
     opa[k * 16 + f] = v
   } else {
     fail(4, M_CAP)
@@ -1894,22 +1935,24 @@ fn modrm_emit(rnum: i64, mk: i64) -> i64 {
   return 0
 }
 
-# the operand size of the instruction, from the registers and the suffix; 2 when they disagree
-fn op_size(suf: i64) -> i64 {
+# the operand size of the instruction from the register operands k in [from, to) and the suffix; a fail with the
+# status code when they disagree, and status 2 when no size is known
+fn op_size(suf: i64, from: i64, to: i64, code: i64) -> i64 {
   var sz = 0
-  if op_get(0, F_KIND) == K_REG {
-    sz = op_get(0, F_SIZE)
-  }
-  if op_get(1, F_KIND) == K_REG {
-    let r1 = op_get(1, F_SIZE)
-    if sz != 0 && sz != r1 {
-      fail(2, M_OPSIZE)
+  var k = from
+  while k < to {
+    if op_get(k, F_KIND) == K_REG {
+      let r = op_get(k, F_SIZE)
+      if sz != 0 && sz != r {
+        fail(code, M_OPSIZE)
+      }
+      sz = r
     }
-    sz = r1
+    k += 1
   }
   if suf != 0 {
     if sz != 0 && sz != suf {
-      fail(2, M_OPSIZE)
+      fail(code, M_OPSIZE)
     }
     sz = suf
   }
@@ -2081,7 +2124,7 @@ fn encode(id: i64, suf: i64) -> i64 {
   if s0 == K_MEM && s1 == K_MEM {
     fail(2, M_BADARGS)
   }
-  let sz = op_size(suf)
+  let sz = op_size(suf, 0, 2, 2)
   if id == I_MOVABS {
     if s0 != K_IMM || s1 != K_REG || sz != 64 {
       fail(2, M_BADARGS)
@@ -2099,35 +2142,15 @@ fn encode(id: i64, suf: i64) -> i64 {
   return 0
 }
 
-# an instruction line: the mnemonic inp[p, q) and its operands inp[a, e)
-fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
-  if mn_lookup(p, q) == 0 {
-    fail(3, M_INSN)
-  }
-  let id = gl[G_ID]
-  let suf = gl[G_SUF]
-  if is_jump(id) == 1 {
-    if suf != 0 {
-      fail(3, M_INSN)
-    }
-    let js = trim_lo(a, e)
-    let jt = trim_hi(js, e)
-    if jt <= js || is_ident_start(byte_at(js)) == 0 {
-      fail(3, M_INSN)
-    }
-    let ns = sym_parse(js, jt)
-    if gl[G_TMPA] != 0 {
-      fail(3, M_VALUE)
-    }
-    jump_form(id, ns, gl[G_TMPN], gl[G_TMPA])
-    return 0
-  }
+# the operands of an instruction: inp[a, e) split at the commas outside parentheses, at most 3; the unused operands
+# get the kind K_NONE. Returns their number.
+fn ops_parse(a: i64, e: i64) -> i64 {
   var n = 0
   var s = a
   if trim_lo(a, e) < e {
     var more = 1
     while more == 1 {
-      if n == 2 {
+      if n == 3 {
         fail(3, M_INSN)
       }
       let t = op_end(s, e)
@@ -2139,6 +2162,603 @@ fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
         more = 0
       }
     }
+  }
+  var k = n
+  while k < 3 {
+    op_set(k, F_KIND, K_NONE)
+    k += 1
+  }
+  return n
+}
+
+# the condition names CONDS: the code of the name inp[p, q), or -1
+fn cc_find(p: i64, q: i64) -> i64 {
+  var i = 0
+  var k = 0
+  var start = 0
+  var found = -1
+  while i <= "CONDS.len" {
+    if i == "CONDS.len" || cond_at(i) == 64 {
+      if found < 0 && i - start == q - p && cond_eq(start, i, p) == 1 {
+        found = digit_value(ccode_at(k))
+      }
+      k += 1
+      start = i + 1
+    }
+    i += 1
+  }
+  return found
+}
+
+fn cond_at(i: i64) -> i64 {
+  if 0 <= i && i < "CONDS.len" {
+    return i64(conds[i])
+  }
+  return 0
+}
+
+fn ccode_at(k: i64) -> i64 {
+  if 0 <= k && k < "CCODES.len" {
+    return i64(ccodes[k])
+  }
+  return 99
+}
+
+# 1 when CONDS[s, t) is the name inp[p, p + t - s)
+fn cond_eq(s: i64, t: i64, p: i64) -> i64 {
+  var j = 0
+  while s + j < t {
+    if cond_at(s + j) != byte_at(p + j) {
+      return 0
+    }
+    j += 1
+  }
+  return 1
+}
+
+# the size letter of movz and movs in bits: b 8, w 16, l 32, q 64, or 0
+fn letter_size(c: i64) -> i64 {
+  if c == 98 {
+    return 8
+  }
+  if c == 119 {
+    return 16
+  }
+  if c == 108 {
+    return 32
+  }
+  if c == 113 {
+    return 64
+  }
+  return 0
+}
+
+# 1 when inp[p, q) is movzx or movsx (the source size is the register's: G_XF 0) or a sized form movzbl, movswq,
+# movslq and so on (G_XF the source size, G_XT the destination size); G_XS is 1 for a sign extension
+fn ext_name(p: i64, q: i64) -> i64 {
+  let n = q - p
+  if n != 5 && n != 6 {
+    return 0
+  }
+  if byte_at(p) != 109 || byte_at(p + 1) != 111 || byte_at(p + 2) != 118 {
+    return 0
+  }
+  let c = byte_at(p + 3)
+  if c != 122 && c != 115 {
+    return 0
+  }
+  gl[G_XS] = 0
+  if c == 115 {
+    gl[G_XS] = 1
+  }
+  if n == 5 {
+    if byte_at(p + 4) != 120 {
+      return 0
+    }
+    gl[G_XF] = 0
+    gl[G_XT] = 0
+    return 1
+  }
+  let f = letter_size(byte_at(p + 4))
+  let t = letter_size(byte_at(p + 5))
+  if (f != 8 && f != 16 && f != 32) || (t != 16 && t != 32 && t != 64) {
+    return 0
+  }
+  gl[G_XF] = f
+  gl[G_XT] = t
+  return 1
+}
+
+# an instruction with the opcode byte opc (0F xx when opc is 256 + xx), the ModRM byte with the register field rnum
+# and the r/m operand mk; sz is the operand size: 16 adds the 66 prefix, 64 the W bit. The register field is never an
+# 8 bit register here, so it needs no REX check
+fn put_rm(sz: i64, rnum: i64, mk: i64, opc: i64) -> i64 {
+  if sz == 16 {
+    out1(102)
+  }
+  rex_emit(w64(sz), rnum, -1, mk)
+  if opc >= 256 {
+    out1(15)
+  }
+  out1(opc & 255)
+  modrm_emit(rnum, mk)
+  return 0
+}
+
+# the operand size of push and pop with a memory or an immediate operand: 0 (no prefix) or 16 (66 prefix)
+fn stack_sz(suf: i64) -> i64 {
+  if suf == 0 || suf == 64 {
+    return 0
+  }
+  if suf == 16 {
+    return 16
+  }
+  fail(2, M_OPSIZE)
+  return 0
+}
+
+# push: a 64 or 16 bit register (50+r), an immediate (6A ib, or 68 id) and a memory operand (FF /6)
+fn push_form(suf: i64, n: i64) -> i64 {
+  if n != 1 {
+    fail(3, M_INSN)
+  }
+  let k = op_get(0, F_KIND)
+  if k == K_REG {
+    let sz = op_size(suf, 0, 1, 2)
+    if sz != 16 && sz != 64 {
+      fail(2, M_OPSIZE)
+    }
+    if sz == 16 {
+      out1(102)
+    }
+    if op_get(0, F_REG) >= 8 {
+      out1(65)
+    }
+    out1(80 + (op_get(0, F_REG) & 7))
+  } else if k == K_IMM {
+    if stack_sz(suf) == 16 {
+      fail(3, M_INSN)
+    }
+    let v = op_get(0, F_VAL)
+    if fits8(v) == 1 {
+      out1(106)
+      out_imm(v, 1)
+    } else {
+      if fits32(v) == 0 {
+        fail(2, M_RANGE)
+      }
+      out1(104)
+      out_imm(v, 4)
+    }
+  } else if k == K_MEM {
+    put_rm(stack_sz(suf), 6, 0, 255)
+  } else {
+    fail(2, M_BADARGS)
+  }
+  return 0
+}
+
+# pop: a 64 or 16 bit register (58+r) and a memory operand (8F /0)
+fn pop_form(suf: i64, n: i64) -> i64 {
+  if n != 1 {
+    fail(3, M_INSN)
+  }
+  let k = op_get(0, F_KIND)
+  if k == K_REG {
+    let sz = op_size(suf, 0, 1, 2)
+    if sz != 16 && sz != 64 {
+      fail(2, M_OPSIZE)
+    }
+    if sz == 16 {
+      out1(102)
+    }
+    if op_get(0, F_REG) >= 8 {
+      out1(65)
+    }
+    out1(88 + (op_get(0, F_REG) & 7))
+  } else if k == K_MEM {
+    put_rm(stack_sz(suf), 0, 0, 143)
+  } else {
+    fail(2, M_BADARGS)
+  }
+  return 0
+}
+
+# ret (C3), retq, leave (C9) and nop (90); ret with a 16 bit immediate (C2 iw)
+fn fixed_form(id: i64, suf: i64, n: i64) -> i64 {
+  if suf != 0 {
+    fail(3, M_INSN)
+  }
+  if id == I_RET || id == I_RETQ {
+    if n == 0 {
+      out1(195)
+      return 0
+    }
+    if n == 1 && op_get(0, F_KIND) == K_IMM {
+      let v = op_get(0, F_VAL)
+      if v < 0 || v > 65535 {
+        fail(3, M_INSN)
+      }
+      out1(194)
+      out_imm(v, 2)
+      return 0
+    }
+    fail(2, M_BADARGS)
+  }
+  if n != 0 {
+    fail(2, M_BADARGS)
+  }
+  if id == I_LEAVE {
+    out1(201)
+  } else {
+    out1(144)
+  }
+  return 0
+}
+
+# lea: a memory operand and a 16, 32 or 64 bit register (8D /r); rip-relative addresses as in the memory operands
+fn lea_form(suf: i64, n: i64) -> i64 {
+  if n != 2 || op_get(0, F_KIND) != K_MEM || op_get(1, F_KIND) != K_REG {
+    fail(2, M_BADARGS)
+  }
+  let sz = op_size(suf, 0, 2, 2)
+  if sz == 8 {
+    fail(3, M_INSN)
+  }
+  put_rm(sz, op_get(1, F_REG), 0, 141)
+  return 0
+}
+
+# inc, dec (FE/FF /0 /1), not and neg (F6/F7 /2 /3) with one register or memory operand
+fn unary_form(id: i64, suf: i64, n: i64) -> i64 {
+  let k = op_get(0, F_KIND)
+  if n != 1 || (k != K_REG && k != K_MEM) {
+    fail(2, M_BADARGS)
+  }
+  let sz = op_size(suf, 0, 1, 2)
+  var digit = 0
+  var base = 255
+  if id == I_DEC {
+    digit = 1
+  } else if id == I_NOT {
+    digit = 2
+    base = 247
+  } else if id == I_NEG {
+    digit = 3
+    base = 247
+  }
+  var opc = base
+  if sz == 8 {
+    opc = base - 1
+  }
+  put_rm(sz, digit, 0, opc)
+  return 0
+}
+
+# the digit of the shift or rotate id in the ModRM register field
+fn shift_ext(id: i64) -> i64 {
+  if id == I_ROL {
+    return 0
+  }
+  if id == I_ROR {
+    return 1
+  }
+  if id == I_RCL {
+    return 2
+  }
+  if id == I_RCR {
+    return 3
+  }
+  if id == I_SHR {
+    return 5
+  }
+  if id == I_SAR {
+    return 7
+  }
+  return 4
+}
+
+# shifts and rotates: by one (D0/D1), by an immediate (C0/C1 ib, the count 1 uses D0/D1 as FTLC does) and by %cl
+# (D2/D3); one operand shifts the operand by one
+fn shift_form(id: i64, suf: i64, n: i64) -> i64 {
+  let ext = shift_ext(id)
+  if n == 1 {
+    let k = op_get(0, F_KIND)
+    if k != K_REG && k != K_MEM {
+      fail(2, M_BADARGS)
+    }
+    let sz = op_size(suf, 0, 1, 3)
+    var opc1 = 209
+    if sz == 8 {
+      opc1 = 208
+    }
+    put_rm(sz, ext, 0, opc1)
+    return 0
+  }
+  if n != 2 {
+    fail(3, M_INSN)
+  }
+  let k1 = op_get(1, F_KIND)
+  if k1 != K_REG && k1 != K_MEM {
+    fail(2, M_BADARGS)
+  }
+  if op_get(0, F_KIND) == K_IMM {
+    let sz = op_size(suf, 0, 2, 3)
+    let v = op_get(0, F_VAL)
+    var opc2 = 209
+    if sz == 8 {
+      opc2 = 208
+    }
+    if v == 1 {
+      put_rm(sz, ext, 1, opc2)
+      return 0
+    }
+    if v < -128 || v > 255 {
+      fail(2, M_RANGE)
+    }
+    var opc3 = 193
+    if sz == 8 {
+      opc3 = 192
+    }
+    put_rm(sz, ext, 1, opc3)
+    out1(v & 255)
+    return 0
+  }
+  if op_get(0, F_KIND) == K_REG && op_get(0, F_SIZE) == 8 && op_get(0, F_REG) == 1 && op_get(0, F_HI) == 0 {
+    let sz = op_size(suf, 1, 2, 3)
+    var opc4 = 211
+    if sz == 8 {
+      opc4 = 210
+    }
+    put_rm(sz, ext, 1, opc4)
+    return 0
+  }
+  fail(2, M_BADARGS)
+  return 0
+}
+
+# imul by an immediate: 6B ib when it fits 8 bits, else 69 with 16 or 32 bits (sz 16 or 32 or 64)
+fn imul_imm(sz: i64, v: i64, rnum: i64, mk: i64) -> i64 {
+  if fits8(v) == 1 {
+    put_rm(sz, rnum, mk, 107)
+    out_imm(v, 1)
+    return 0
+  }
+  if sz == 16 {
+    if v < -32768 || v > 65535 {
+      fail(3, M_INSN)
+    }
+    put_rm(sz, rnum, mk, 105)
+    out_imm(v, 2)
+    return 0
+  }
+  if fits32(v) == 0 {
+    fail(2, M_RANGE)
+  }
+  put_rm(sz, rnum, mk, 105)
+  out_imm(v, 4)
+  return 0
+}
+
+# imul: one operand (F6/F7 /5), two operands (0F AF, or 6B/69 with an immediate to a register) and three operands
+# (an immediate, a register or memory operand and a register)
+fn imul_form(suf: i64, n: i64) -> i64 {
+  let k0 = op_get(0, F_KIND)
+  if n == 1 {
+    if k0 != K_REG && k0 != K_MEM {
+      fail(2, M_BADARGS)
+    }
+    let sz = op_size(suf, 0, 1, 2)
+    var opc = 247
+    if sz == 8 {
+      opc = 246
+    }
+    put_rm(sz, 5, 0, opc)
+    return 0
+  }
+  if n == 2 && k0 == K_IMM {
+    if op_get(1, F_KIND) != K_REG {
+      fail(2, M_BADARGS)
+    }
+    let sz = op_size(suf, 0, 2, 2)
+    if sz == 8 {
+      fail(3, M_INSN)
+    }
+    imul_imm(sz, op_get(0, F_VAL), op_get(1, F_REG), 1)
+    return 0
+  }
+  if n == 2 {
+    if op_get(1, F_KIND) != K_REG {
+      fail(3, M_INSN)
+    }
+    if k0 != K_REG && k0 != K_MEM {
+      fail(2, M_BADARGS)
+    }
+    let sz = op_size(suf, 0, 2, 2)
+    if sz == 8 {
+      fail(3, M_INSN)
+    }
+    put_rm(sz, op_get(1, F_REG), 0, 431)
+    return 0
+  }
+  if n == 3 && k0 == K_IMM && op_get(2, F_KIND) == K_REG && (op_get(1, F_KIND) == K_REG || op_get(1, F_KIND) == K_MEM) {
+    let sz = op_size(suf, 0, 3, 2)
+    if sz == 8 {
+      fail(3, M_INSN)
+    }
+    imul_imm(sz, op_get(0, F_VAL), op_get(2, F_REG), 1)
+    return 0
+  }
+  fail(3, M_INSN)
+  return 0
+}
+
+# setcc (0F 90+cc /0): an 8 bit register or a memory operand
+fn setcc_form(cc: i64, n: i64) -> i64 {
+  let k = op_get(0, F_KIND)
+  if n != 1 {
+    fail(2, M_BADARGS)
+  }
+  if k == K_REG {
+    if op_get(0, F_SIZE) != 8 {
+      fail(3, M_INSN)
+    }
+  } else if k != K_MEM {
+    fail(2, M_BADARGS)
+  }
+  put_rm(0, 0, 0, 256 + 144 + cc)
+  return 0
+}
+
+# cmovcc (0F 40+cc /r): a 16, 32 or 64 bit register or memory source and a register destination
+fn cmov_form(cc: i64, n: i64) -> i64 {
+  if n != 2 || op_get(1, F_KIND) != K_REG {
+    fail(3, M_INSN)
+  }
+  let k0 = op_get(0, F_KIND)
+  if k0 != K_REG && k0 != K_MEM {
+    fail(2, M_BADARGS)
+  }
+  let sz = op_size(0, 0, 2, 2)
+  if sz == 8 {
+    fail(3, M_INSN)
+  }
+  put_rm(sz, op_get(1, F_REG), 0, 256 + 64 + cc)
+  return 0
+}
+
+# movzx, movsx and the sized forms: the source is operand 0 (a register or a memory operand), the destination the
+# register operand 1. FTLC takes the sizes from the mnemonic and does not check the registers against them, so a
+# register of another size ends with status 3 here. The sign extension of a 32 bit source is movslq (63 /r).
+fn movx_form(n: i64) -> i64 {
+  let k0 = op_get(0, F_KIND)
+  if n != 2 || op_get(1, F_KIND) != K_REG || (k0 != K_REG && k0 != K_MEM) {
+    fail(2, M_BADARGS)
+  }
+  let to = op_get(1, F_SIZE)
+  var from = gl[G_XF]
+  if k0 == K_REG {
+    if from == 0 {
+      from = op_get(0, F_SIZE)
+    } else if op_get(0, F_SIZE) != from {
+      fail(3, M_INSN)
+    }
+  } else if from == 0 {
+    fail(2, M_NOSIZE)
+  }
+  if gl[G_XT] != 0 && gl[G_XT] != to {
+    fail(3, M_INSN)
+  }
+  let sign = gl[G_XS]
+  let dst = op_get(1, F_REG)
+  if from == 32 {
+    if sign == 0 || to != 64 {
+      fail(2, M_BADARGS)
+    }
+    put_rm(64, dst, 0, 99)
+    return 0
+  }
+  if (from != 8 && from != 16) || from >= to {
+    fail(2, M_BADARGS)
+  }
+  var opc = 182
+  if sign == 1 {
+    opc = 190
+  }
+  if from == 16 {
+    opc += 1
+  }
+  put_rm(to, dst, 0, 256 + opc)
+  return 0
+}
+
+# jmp and call through a 64 bit register or a memory operand: FF /4 and FF /2 (the operand is after the '*')
+fn indirect_form(id: i64, s: i64, e: i64) -> i64 {
+  let t = op_end(s, e)
+  if t != e {
+    fail(2, M_BADARGS)
+  }
+  parse_op(0, s, t)
+  var digit = 2
+  if id == I_JMP {
+    digit = 4
+  }
+  if op_get(0, F_KIND) == K_REG {
+    if op_get(0, F_SIZE) != 64 {
+      fail(3, M_INSN)
+    }
+  } else if op_get(0, F_KIND) != K_MEM {
+    fail(2, M_BADARGS)
+  }
+  put_rm(0, digit, 0, 255)
+  return 0
+}
+
+# an instruction line: the mnemonic inp[p, q) and its operands inp[a, e)
+fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
+  if q - p > 3 && byte_at(p) == 115 && byte_at(p + 1) == 101 && byte_at(p + 2) == 116 {
+    let cs = cc_find(p + 3, q)
+    if cs >= 0 {
+      let ns = ops_parse(a, e)
+      return setcc_form(cs, ns)
+    }
+  }
+  if q - p > 4 && byte_at(p) == 99 && byte_at(p + 1) == 109 && byte_at(p + 2) == 111 && byte_at(p + 3) == 118 {
+    let cc = cc_find(p + 4, q)
+    if cc >= 0 {
+      let nc = ops_parse(a, e)
+      return cmov_form(cc, nc)
+    }
+  }
+  if ext_name(p, q) == 1 {
+    let nx = ops_parse(a, e)
+    return movx_form(nx)
+  }
+  if mn_lookup(p, q) == 0 {
+    fail(3, M_INSN)
+  }
+  let id = gl[G_ID]
+  let suf = gl[G_SUF]
+  if is_jump(id) == 1 {
+    if suf != 0 {
+      fail(3, M_INSN)
+    }
+    let js = trim_lo(a, e)
+    if (id == I_JMP || id == I_CALL) && js < e && byte_at(js) == 42 {
+      return indirect_form(id, js + 1, e)
+    }
+    let jt = trim_hi(js, e)
+    if jt <= js || is_ident_start(byte_at(js)) == 0 {
+      fail(3, M_INSN)
+    }
+    let ns = sym_parse(js, jt)
+    if gl[G_TMPA] != 0 {
+      fail(3, M_VALUE)
+    }
+    jump_form(id, ns, gl[G_TMPN], gl[G_TMPA])
+    return 0
+  }
+  let n = ops_parse(a, e)
+  if id == I_PUSH {
+    return push_form(suf, n)
+  }
+  if id == I_POP {
+    return pop_form(suf, n)
+  }
+  if id == I_RET || id == I_RETQ || id == I_LEAVE || id == I_NOP {
+    return fixed_form(id, suf, n)
+  }
+  if id == I_LEA {
+    return lea_form(suf, n)
+  }
+  if id == I_INC || id == I_DEC || id == I_NEG || id == I_NOT {
+    return unary_form(id, suf, n)
+  }
+  if id >= I_ROL && id <= I_SAR {
+    return shift_form(id, suf, n)
+  }
+  if id == I_IMUL {
+    return imul_form(suf, n)
   }
   if n != 2 {
     fail(3, M_INSN)
@@ -2367,7 +2987,7 @@ fn jcc_code(id: i64) -> i64 {
 }
 
 fn is_jump(id: i64) -> i64 {
-  if id >= I_JMP {
+  if id >= I_JMP && id < I_PUSH {
     return 1
   }
   return 0

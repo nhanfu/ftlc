@@ -1,0 +1,1 @@
+movzbx %al, %eax

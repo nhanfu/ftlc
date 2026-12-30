@@ -1,0 +1,1 @@
+movsbl %al, %al
