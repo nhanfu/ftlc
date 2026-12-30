@@ -1,0 +1,1597 @@
+# rux/cclocals/locals.rux: the local slot sharing of the WebAssembly back end of FTLC (src/arch/wasm/locals.cpp,
+# share_locals) as a program.
+#
+#   locals < INPUT > OUTPUT
+#
+# It reads a function in the text format of FORMAT.md (the same format ref/harness.cpp reads) on stdin and writes, on
+# stdout, the local slot of each value, the class of each local slot and, when the input asks for it, the early flags of
+# the blocks:
+#
+#   local L0 L1 ... L(N-1)        L(k) is the slot of value k, or -1 when value k gets no slot
+#   classes C0 C1 ...             the class of each slot, in the order the slots were made
+#   early E0 E1 ...               (only when the input has `early`) one bit per block, bit 0 for the true edge, 1 for false
+#
+# Exit status: 0 the function was shared; 2 the input is not valid (the line and the reason go to stderr as
+# "locals: line N: REASON", or "locals: REASON" for a check over the whole function); 3 valid input that this program does
+# not support (a class number of 128 or more); 4 the input or the tables are too large for the arenas; 1 a read or write
+# error. The output is not written when the status is not 0.
+#
+# The algorithm is FTLC's, line for line, on indices: a value is its id, an instruction is its index in the input (its
+# value id is IID), a block is its id. Every arena index is checked against the arena length before it is used (rg and
+# rs check the region and the arena), so no index can leave its region.
+#
+#   * cross-block uses: the uses of a value in a block other than its own, and the phi operands per predecessor, with
+#     the folded values expanded to the values they read (Backend::cross_block_uses);
+#   * liveness: the live-in and live-out sets of the blocks, as a bit set over the values that are used across blocks
+#     (Backend::solve_liveness; the worklist is FTLC's, and the sets are the same least fixed point);
+#   * the early flags of the conditional branches (share_locals, `early`);
+#   * the live interval of each value, as the first and the last position (the positions are FTLC's numbering: one for
+#     the start of each block, one per instruction that is not folded, one for the end of each block);
+#   * the values sorted by the start of their interval (a counting sort, the order of FTLC's std sort by (start, id));
+#   * the linear scan: the active intervals are a min heap by (end, slot); a freed slot goes to the free list of its class
+#     and the free list is a stack, as FTLC's free_by_cls is.
+#
+# Memory is in fixed arenas: W holds every table as a region (rg and rs take the region base, its length and the index),
+# G the scalar state (gv and gs). The input is at most INMAX bytes.
+
+cap STDIO|DIVERGE
+
+# the input text, the output
+arena inp: u8 slot 0 len 4194304
+arena outb: u8 slot 1 len 1048576
+# the tables, one region each (see the B_ constants)
+arena W: i64 slot 2 len 262144
+# the scalar state (see the G_ constants)
+arena G: i64 slot 3 len 64
+# the keyword names and the message texts, separated by @
+data kws {
+  KWS = "first@values@cls@folded@early@block@succ@pred@inst@phi@val@void@store@br@condbr@ret@dead"
+}
+data msgs {
+  MSGS = "locals: line @: @locals: @not a number@unknown keyword@wrong number of arguments@values must come before cls and folded@given twice@folded takes 0 or 1@blocks are numbered 0, 1, ... in order@inst before any block@inst id out of range or given twice@unknown kind@dead is for phi only@capacity exceeded@class number not supported yet (0..127)@a terminator is the last instruction of its block, and only that@phi must come first in its block@phi must have one operand per pred@br has one succ, condbr two succs and one operand, ret no succ@operand is not an inst of the input@succ and pred lists disagree@block without instructions@values and cls are required@number out of range@internal index error@read error@local@classes@early@folded values depend on themselves@folded id is not an instruction@write error"
+}
+
+# the sizes of the tables
+const NV = 2048
+const NI = 2048
+const NB = 256
+const NO = 8192
+const NE = 2048
+const NU = 16384
+const NW = 34
+const LN = 8704
+const NCLS = 128
+const NTK = 4096
+const NSTK = 65536
+const PMAX = 2568
+const NKW = 17
+const INMAX = 4194304
+const OMAX = 1048576
+const WN = 262144
+
+# the regions of W, one after the other
+const B_CLS = 0
+const B_FO = B_CLS + NV
+const B_II = B_FO + NV
+const B_STAMP = B_II + NV
+const B_IDX = B_STAMP + NV
+const B_VAL = B_IDX + NV
+const B_LO = B_VAL + NV
+const B_HI = B_LO + NV
+const B_LOC = B_HI + NV
+const B_ORD = B_LOC + NV
+const B_NXT = B_ORD + NV
+const B_HK = B_NXT + NV
+const B_HL = B_HK + NV
+const B_CLOC = B_HL + NV
+const B_HEAD = B_CLOC + NV
+const B_CNT = B_HEAD + NCLS
+const B_IK = B_CNT + PMAX
+const B_IID = B_IK + NI
+const B_IB = B_IID + NI
+const B_IDEAD = B_IB + NI
+const B_IST = B_IDEAD + NI
+const B_ICNT = B_IST + NI
+const B_OPF = B_ICNT + NI
+const B_BFST = B_OPF + NO
+const B_BCNT = B_BFST + NB
+const B_SST = B_BCNT + NB
+const B_SCNT = B_SST + NB
+const B_PST = B_SCNT + NB
+const B_PCNT = B_PST + NB
+const B_BEND = B_PCNT + NB
+const B_WORK = B_BEND + NB
+const B_QUEUED = B_WORK + NB
+const B_EARLY = B_QUEUED + NB
+const B_SF = B_EARLY + NB
+const B_PF = B_SF + NE
+const B_UB = B_PF + NE
+const B_UV = B_UB + NU
+const B_PHB = B_UV + NU
+const B_PHV = B_PHB + NU
+const B_LIN = B_PHV + NU
+const B_LOUT = B_LIN + LN
+const B_LUSE = B_LOUT + LN
+const B_LDEF = B_LUSE + LN
+const B_STK = B_LDEF + LN
+const B_TKS = B_STK + NSTK
+const B_TKN = B_TKS + NTK
+const B_KWAT = B_TKN + NTK
+const B_KWLN = B_KWAT + 32
+const B_MAT = B_KWLN + 32
+const B_MLN = B_MAT + 64
+# the walk of the folded values for the cycle check: the state of each value, its next operand, the stack
+const B_DST = B_MLN + 64
+const B_DPOS = B_DST + NV
+const B_DSK = B_DPOS + NV
+const WUSED = B_DSK + NV
+
+# the scalar state
+const G_NV = 0
+const G_NI = 1
+const G_NB = 2
+const G_NO = 3
+const G_NE = 4
+const G_NP = 5
+const G_FIRST = 6
+const G_EARLY = 7
+const G_FOLD = 8
+const G_NUSE = 9
+const G_NPHI = 10
+const G_WORDS = 11
+const G_NVAL = 12
+const G_NLOC = 13
+const G_HN = 14
+const G_CUR = 15
+const G_HAVENV = 16
+const G_HAVECLS = 17
+const G_N = 18
+const G_P = 19
+const G_LINE = 20
+const G_OUT = 21
+const G_SP = 22
+const G_NT = 23
+
+# the keywords, by their number in kws
+const KW_FIRST = 0
+const KW_VALUES = 1
+const KW_CLS = 2
+const KW_FOLDED = 3
+const KW_EARLY = 4
+const KW_BLOCK = 5
+const KW_SUCC = 6
+const KW_PRED = 7
+const KW_INST = 8
+const KW_DEAD = 16
+
+# the messages, by their number in msgs
+const M_LINE = 0
+const M_COLON = 1
+const M_PLAIN = 2
+const M_NUM = 3
+const M_KW = 4
+const M_ARGS = 5
+const M_ORDER = 6
+const M_TWICE = 7
+const M_FLAG = 8
+const M_BLOCKNO = 9
+const M_NOBLOCK = 10
+const M_IDRANGE = 11
+const M_KIND = 12
+const M_DEAD = 13
+const M_CAP = 14
+const M_CLASS = 15
+const M_TERM = 16
+const M_PHI = 17
+const M_PHIN = 18
+const M_BRANCH = 19
+const M_OPREF = 20
+const M_EDGE = 21
+const M_EMPTY = 22
+const M_REQ = 23
+const M_RANGE = 24
+const M_INTERNAL = 25
+const M_READ = 26
+const M_OLOCAL = 27
+const M_OCLS = 28
+const M_OEARLY = 29
+const M_CYCLE = 30
+const M_FOLDID = 31
+const M_WRITE = 32
+
+# the kinds of instructions: phi, val (defines a value), void (no value, not a store), store, br, condbr, ret
+const K_PHI = 0
+const K_VAL = 1
+const K_VOID = 2
+const K_STORE = 3
+const K_BR = 4
+const K_CONDBR = 5
+const K_RET = 6
+
+const BIG = 1099511627776
+
+# ---- the errors and the output ----
+
+fn errc(c: i64) -> i64 {
+  ebuf[0] = u8(c & 255)
+  let w = sys_write(2, ebuf, 0, 1)
+  return 0
+}
+
+arena ebuf: u8 slot 4 len 1
+
+fn msg_err(k: i64) -> i64 {
+  var i = 0
+  let at = mat_get(k)
+  let n = mlen_get(k)
+  while i < n {
+    errc(i64(msg_at(at + i)))
+    i += 1
+  }
+  return 0
+}
+
+# a failure in the input: the line and the reason
+fn fail_at(code: i64, k: i64) -> i64 {
+  msg_err(M_LINE)
+  num_err(gv(G_LINE))
+  msg_err(M_COLON)
+  msg_err(k)
+  errc(10)
+  sys_exit(code)
+  return 0
+}
+
+# a failure of a check over the whole function, or of the program
+fn fail_nl(code: i64, k: i64) -> i64 {
+  msg_err(M_PLAIN)
+  msg_err(k)
+  errc(10)
+  sys_exit(code)
+  return 0
+}
+
+fn num_err(v: i64) -> i64 {
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      errc(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn put(c: i64) -> i64 {
+  let m = gv(G_OUT)
+  if 0 <= m && m < OMAX {
+    outb[m] = u8(c & 255)
+    gs(G_OUT, m + 1)
+  } else {
+    fail_nl(4, M_CAP)
+  }
+  return 0
+}
+
+fn put_msg(k: i64) -> i64 {
+  var i = 0
+  let at = mat_get(k)
+  let n = mlen_get(k)
+  while i < n {
+    put(i64(msg_at(at + i)))
+    i += 1
+  }
+  return 0
+}
+
+# a number with its sign, in decimal
+fn put_num(v: i64) -> i64 {
+  var x = v
+  if x < 0 {
+    put(45)
+    x = 0 - x
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn flush_out() -> i64 {
+  let n = gv(G_OUT)
+  var off = 0
+  while 0 <= off && off < n && n <= OMAX {
+    let w = sys_write(1, outb, off, n - off)
+    if w <= 0 || n - off < w {
+      fail_nl(1, M_WRITE)
+    }
+    off += w
+  }
+  return 0
+}
+
+# ---- the tables, the scalars, the regions ----
+
+fn gv(k: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    return G[k]
+  }
+  fail_nl(4, M_INTERNAL)
+  return 0
+}
+
+fn gs(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    G[k] = v
+  } else {
+    fail_nl(4, M_INTERNAL)
+  }
+  return 0
+}
+
+# element k of the region at base, whose length is len: checked against the region and against W
+fn rg(base: i64, len: i64, k: i64) -> i64 {
+  if 0 <= k && k < len {
+    let i = base + k
+    if 0 <= i && i < WN {
+      return W[i]
+    }
+  }
+  fail_nl(4, M_INTERNAL)
+  return 0
+}
+
+fn rs(base: i64, len: i64, k: i64, v: i64) -> i64 {
+  if 0 <= k && k < len {
+    let i = base + k
+    if 0 <= i && i < WN {
+      W[i] = v
+      return 0
+    }
+  }
+  fail_nl(4, M_INTERNAL)
+  return 0
+}
+
+# the same as rg, but -1 for an index outside the region: for a condition of && or ||, which is evaluated in full
+fn rgs(base: i64, len: i64, k: i64) -> i64 {
+  if 0 <= k && k < len {
+    let i = base + k
+    if 0 <= i && i < WN {
+      return W[i]
+    }
+  }
+  return 0 - 1
+}
+
+fn inb(i: i64) -> i64 {
+  if 0 <= i && i < INMAX {
+    return i64(inp[i])
+  }
+  return 0
+}
+
+fn kwb(i: i64) -> i64 {
+  if 0 <= i && i < "KWS.len" {
+    return i64(kws[i])
+  }
+  return 0
+}
+
+fn msg_at(i: i64) -> i64 {
+  if 0 <= i && i < "MSGS.len" {
+    return i64(msgs[i])
+  }
+  return 0
+}
+
+# the start and the length of each keyword and each message, from the @ separators of their data; every table starts
+# at zero, and the value ids have no instruction yet
+fn tables_init() -> i64 {
+  var z = 0
+  while z < WUSED {
+    rs(0, WN, z, 0)
+    z += 1
+  }
+  var g = 0
+  while g < 64 {
+    gs(g, 0)
+    g += 1
+  }
+  var v = 0
+  while v < NV {
+    rs(B_II, NV, v, 0 - 1)
+    v += 1
+  }
+  var k = 0
+  var at = 0
+  var i = 0
+  while i < "KWS.len" {
+    if kwb(i) == 64 {
+      rs(B_KWAT, 32, k, at)
+      rs(B_KWLN, 32, k, i - at)
+      k += 1
+      at = i + 1
+    }
+    i += 1
+  }
+  rs(B_KWAT, 32, k, at)
+  rs(B_KWLN, 32, k, "KWS.len" - at)
+  if k + 1 != NKW {
+    fail_nl(4, M_INTERNAL)
+  }
+  var m = 0
+  var mat0 = 0
+  var j = 0
+  while j < "MSGS.len" {
+    if msg_at(j) == 64 {
+      rs(B_MAT, 64, m, mat0)
+      rs(B_MLN, 64, m, j - mat0)
+      m += 1
+      mat0 = j + 1
+    }
+    j += 1
+  }
+  rs(B_MAT, 64, m, mat0)
+  rs(B_MLN, 64, m, "MSGS.len" - mat0)
+  return 0
+}
+
+fn mat_get(k: i64) -> i64 {
+  return rg(B_MAT, 64, k)
+}
+
+fn mlen_get(k: i64) -> i64 {
+  return rg(B_MLN, 64, k)
+}
+
+# does the token of the input at s with n bytes spell keyword k
+fn kwmatch(s: i64, n: i64, k: i64) -> i64 {
+  if rg(B_KWLN, 32, k) != n {
+    return 0
+  }
+  let at = rg(B_KWAT, 32, k)
+  var i = 0
+  while i < n {
+    if inb(s + i) != kwb(at + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# the number of the keyword that token t spells, or -1
+fn kw_of(t: i64) -> i64 {
+  let s = rg(B_TKS, NTK, t)
+  let n = rg(B_TKN, NTK, t)
+  var k = 0
+  while k < NKW {
+    if kwmatch(s, n, k) == 1 {
+      return k
+    }
+    k += 1
+  }
+  return -1
+}
+
+fn tok_is(t: i64, k: i64) -> i64 {
+  return kwmatch(rg(B_TKS, NTK, t), rg(B_TKN, NTK, t), k)
+}
+
+# the value of token t, a decimal number with an optional minus sign of at most 15 digits
+fn tok_num(t: i64) -> i64 {
+  let s = rg(B_TKS, NTK, t)
+  let n = rg(B_TKN, NTK, t)
+  var i = 0
+  var neg = 0
+  if 0 < n && inb(s) == 45 {
+    neg = 1
+    i = 1
+  }
+  if i >= n || n > 16 {
+    fail_at(2, M_NUM)
+  }
+  var v = 0
+  while i < n {
+    let c = inb(s + i)
+    if c < 48 || c > 57 {
+      fail_at(2, M_NUM)
+    }
+    v = v * 10 + (c - 48)
+    i += 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+# ---- the input ----
+
+fn read_input() -> i64 {
+  var more = 1
+  while more == 1 {
+    let n = gv(G_N)
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got < 0 {
+        fail_nl(1, M_READ)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gs(G_N, n + got)
+      }
+    } else {
+      fail_nl(4, M_CAP)
+    }
+  }
+  return 0
+}
+
+fn delim(c: i64) -> i64 {
+  if c == 32 || c == 9 || c == 13 || c == 10 || c == 35 {
+    return 1
+  }
+  return 0
+}
+
+# the tokens of the next line, from G_P; G_P moves past its end. A '#' starts a comment to the end of the line.
+fn read_line() -> i64 {
+  var nt = 0
+  var p = gv(G_P)
+  let n = gv(G_N)
+  while p < n && inb(p) != 10 {
+    let c = inb(p)
+    if c == 35 {
+      while p < n && inb(p) != 10 {
+        p += 1
+      }
+    } else if delim(c) == 1 {
+      p += 1
+    } else {
+      let s = p
+      while p < n && delim(inb(p)) == 0 {
+        p += 1
+      }
+      if nt >= NTK {
+        fail_at(4, M_CAP)
+      }
+      rs(B_TKS, NTK, nt, s)
+      rs(B_TKN, NTK, nt, p - s)
+      nt += 1
+    }
+  }
+  if p < n {
+    p += 1
+  }
+  gs(G_P, p)
+  gs(G_NT, nt)
+  return nt
+}
+
+# ---- the function: the parse ----
+
+fn process_line(nt: i64) -> i64 {
+  if nt == 0 {
+    return 0
+  }
+  let k = kw_of(0)
+  if k == KW_FIRST {
+    if nt != 2 {
+      fail_at(2, M_ARGS)
+    }
+    let v = tok_num(1)
+    if v < 0 {
+      fail_at(2, M_RANGE)
+    }
+    gs(G_FIRST, v)
+  } else if k == KW_VALUES {
+    if nt != 2 || gv(G_HAVENV) == 1 {
+      fail_at(2, M_ARGS)
+    }
+    let v = tok_num(1)
+    if v < 0 {
+      fail_at(2, M_RANGE)
+    }
+    if v > NV {
+      fail_at(4, M_CAP)
+    }
+    gs(G_NV, v)
+    gs(G_HAVENV, 1)
+  } else if k == KW_CLS {
+    if gv(G_HAVENV) == 0 {
+      fail_at(2, M_ORDER)
+    }
+    if nt != gv(G_NV) + 1 {
+      fail_at(2, M_ARGS)
+    }
+    if gv(G_HAVECLS) == 1 {
+      fail_at(2, M_TWICE)
+    }
+    var v = 0
+    while v < gv(G_NV) {
+      rs(B_CLS, NV, v, tok_num(v + 1))
+      v += 1
+    }
+    gs(G_HAVECLS, 1)
+  } else if k == KW_FOLDED {
+    if gv(G_HAVENV) == 0 {
+      fail_at(2, M_ORDER)
+    }
+    if nt != gv(G_NV) + 1 {
+      fail_at(2, M_ARGS)
+    }
+    if gv(G_FOLD) == 1 {
+      fail_at(2, M_TWICE)
+    }
+    var v = 0
+    while v < gv(G_NV) {
+      let f = tok_num(v + 1)
+      if f != 0 && f != 1 {
+        fail_at(2, M_FLAG)
+      }
+      rs(B_FO, NV, v, f)
+      v += 1
+    }
+    gs(G_FOLD, 1)
+  } else if k == KW_EARLY {
+    if nt != 1 {
+      fail_at(2, M_ARGS)
+    }
+    gs(G_EARLY, 1)
+  } else if k == KW_BLOCK {
+    process_block(nt)
+  } else if k == KW_INST {
+    process_inst(nt)
+  } else {
+    fail_at(2, M_KW)
+  }
+  return 0
+}
+
+# block B succ S... pred P...
+fn process_block(nt: i64) -> i64 {
+  if nt < 4 || tok_is(2, KW_SUCC) == 0 {
+    fail_at(2, M_ARGS)
+  }
+  let b = tok_num(1)
+  if b != gv(G_NB) {
+    fail_at(2, M_BLOCKNO)
+  }
+  if b >= NB {
+    fail_at(4, M_CAP)
+  }
+  rs(B_BFST, NB, b, gv(G_NI))
+  rs(B_SST, NB, b, gv(G_NE))
+  var j = 3
+  var more = 1
+  while more == 1 {
+    if j >= nt {
+      more = 0
+    } else if tok_is(j, KW_PRED) == 1 {
+      more = 0
+    } else {
+      let se = gv(G_NE)
+      if se >= NE {
+        fail_at(4, M_CAP)
+      }
+      rs(B_SF, NE, se, tok_num(j))
+      gs(G_NE, se + 1)
+      rs(B_SCNT, NB, b, rg(B_SCNT, NB, b) + 1)
+      j += 1
+    }
+  }
+  if j >= nt {
+    fail_at(2, M_ARGS)
+  }
+  rs(B_PST, NB, b, gv(G_NP))
+  j += 1
+  while j < nt {
+    let pe = gv(G_NP)
+    if pe >= NE {
+      fail_at(4, M_CAP)
+    }
+    rs(B_PF, NE, pe, tok_num(j))
+    gs(G_NP, pe + 1)
+    rs(B_PCNT, NB, b, rg(B_PCNT, NB, b) + 1)
+    j += 1
+  }
+  gs(G_CUR, b)
+  gs(G_NB, b + 1)
+  return 0
+}
+
+# inst ID KIND [dead] OPERANDS...
+fn process_inst(nt: i64) -> i64 {
+  if nt < 3 {
+    fail_at(2, M_ARGS)
+  }
+  let id = tok_num(1)
+  if id < 0 || id >= gv(G_NV) {
+    fail_at(2, M_IDRANGE)
+  }
+  if rg(B_II, NV, id) != 0 - 1 {
+    fail_at(2, M_IDRANGE)
+  }
+  if gv(G_CUR) < 0 {
+    fail_at(2, M_NOBLOCK)
+  }
+  let kw = kw_of(2)
+  if kw < 9 || kw > 15 {
+    fail_at(2, M_KIND)
+  }
+  let kind = kw - 9
+  var j = 3
+  var dead = 0
+  if nt > 3 && tok_is(3, KW_DEAD) == 1 {
+    if kind != K_PHI {
+      fail_at(2, M_DEAD)
+    }
+    dead = 1
+    j = 4
+  }
+  let q = gv(G_NI)
+  if q >= NI {
+    fail_at(4, M_CAP)
+  }
+  let o0 = gv(G_NO)
+  while j < nt {
+    let o = tok_num(j)
+    if o < 0 || o >= gv(G_NV) {
+      fail_at(2, M_RANGE)
+    }
+    let no = gv(G_NO)
+    if no >= NO {
+      fail_at(4, M_CAP)
+    }
+    rs(B_OPF, NO, no, o)
+    gs(G_NO, no + 1)
+    j += 1
+  }
+  rs(B_IK, NI, q, kind)
+  rs(B_IID, NI, q, id)
+  rs(B_IB, NI, q, gv(G_CUR))
+  rs(B_IDEAD, NI, q, dead)
+  rs(B_IST, NI, q, o0)
+  rs(B_ICNT, NI, q, gv(G_NO) - o0)
+  rs(B_II, NV, id, q)
+  gs(G_NI, q + 1)
+  return 0
+}
+
+fn parse_all() -> i64 {
+  gs(G_P, 0)
+  gs(G_LINE, 1)
+  while gv(G_P) < gv(G_N) {
+    let nt = read_line()
+    process_line(nt)
+    gs(G_LINE, gv(G_LINE) + 1)
+  }
+  return 0
+}
+
+# the number of entries of the list at start, of length len, of the table at base that equal x
+fn count_in(base: i64, start: i64, len: i64, x: i64) -> i64 {
+  var c = 0
+  var i = 0
+  while i < len {
+    if rg(base, NE, start + i) == x {
+      c += 1
+    }
+    i += 1
+  }
+  return c
+}
+
+# the checks over the whole function: what FTLC's IR requires
+fn check_all() -> i64 {
+  let nv = gv(G_NV)
+  let nb = gv(G_NB)
+  let ni = gv(G_NI)
+  if gv(G_HAVENV) == 0 || gv(G_HAVECLS) == 0 {
+    fail_nl(2, M_REQ)
+  }
+  var q = 0
+  while q < ni {
+    var k = 0
+    while k < rg(B_ICNT, NI, q) {
+      let o = rg(B_OPF, NO, rg(B_IST, NI, q) + k)
+      if rg(B_II, NV, o) < 0 {
+        fail_nl(2, M_OPREF)
+      }
+      k += 1
+    }
+    q += 1
+  }
+  var b = 0
+  while b < nb {
+    let f = rg(B_BFST, NB, b)
+    var endb = ni
+    if b + 1 < nb {
+      endb = rg(B_BFST, NB, b + 1)
+    }
+    let c = endb - f
+    rs(B_BCNT, NB, b, c)
+    if c < 1 {
+      fail_nl(2, M_EMPTY)
+    }
+    var j = 0
+    while j < c {
+      let qq = f + j
+      let kd = rg(B_IK, NI, qq)
+      var term = 0
+      if kd >= K_BR {
+        term = 1
+      }
+      if j == c - 1 {
+        if term == 0 {
+          fail_nl(2, M_TERM)
+        }
+      } else {
+        if term == 1 {
+          fail_nl(2, M_TERM)
+        }
+      }
+      if kd == K_PHI {
+        if j > 0 && rgs(B_IK, NI, qq - 1) != K_PHI {
+          fail_nl(2, M_PHI)
+        }
+        if rg(B_ICNT, NI, qq) != rg(B_PCNT, NB, b) {
+          fail_nl(2, M_PHIN)
+        }
+      }
+      j += 1
+    }
+    let t = f + c - 1
+    let kt = rg(B_IK, NI, t)
+    let ns = rg(B_SCNT, NB, b)
+    let nt = rg(B_ICNT, NI, t)
+    var ok = 0
+    if kt == K_BR && ns == 1 && nt == 0 {
+      ok = 1
+    }
+    if kt == K_CONDBR && ns == 2 && nt == 1 {
+      ok = 1
+    }
+    if kt == K_RET && ns == 0 && nt <= 1 {
+      ok = 1
+    }
+    if ok == 0 {
+      fail_nl(2, M_BRANCH)
+    }
+    var k = 0
+    while k < ns {
+      let s = rg(B_SF, NE, rg(B_SST, NB, b) + k)
+      if s < 0 || s >= nb {
+        fail_nl(2, M_EDGE)
+      }
+      k += 1
+    }
+    k = 0
+    let np = rg(B_PCNT, NB, b)
+    while k < np {
+      let p = rg(B_PF, NE, rg(B_PST, NB, b) + k)
+      if p < 0 || p >= nb {
+        fail_nl(2, M_EDGE)
+      }
+      k += 1
+    }
+    k = 0
+    while k < ns {
+      let s = rg(B_SF, NE, rg(B_SST, NB, b) + k)
+      let want = count_in(B_SF, rg(B_SST, NB, b), ns, s)
+      let have = count_in(B_PF, rg(B_PST, NB, s), rg(B_PCNT, NB, s), b)
+      if want != have {
+        fail_nl(2, M_EDGE)
+      }
+      k += 1
+    }
+    k = 0
+    while k < np {
+      let p = rg(B_PF, NE, rg(B_PST, NB, b) + k)
+      let want = count_in(B_SF, rg(B_SST, NB, p), rg(B_SCNT, NB, p), b)
+      let have = count_in(B_PF, rg(B_PST, NB, b), np, p)
+      if want != have {
+        fail_nl(2, M_EDGE)
+      }
+      k += 1
+    }
+    b += 1
+  }
+  fold_acyclic()
+  var v = 0
+  while v < nv {
+    if rg(B_CLS, NV, v) >= 128 {
+      fail_nl(3, M_CLASS)
+    }
+    v += 1
+  }
+  return 0
+}
+
+# the folded values read their operands, which may be folded too: a cycle among them would make the walk of
+# cross_block_uses never end, so it is an invalid input
+fn fold_acyclic() -> i64 {
+  var v = 0
+  while v < gv(G_NV) {
+    if is_fold(v) == 1 && rg(B_II, NV, v) < 0 {
+      fail_nl(2, M_FOLDID)
+    }
+    rs(B_DST, NV, v, 0)
+    v += 1
+  }
+  var root = 0
+  while root < gv(G_NV) {
+    if is_fold(root) == 1 && rg(B_DST, NV, root) == 0 {
+      var sp = 0
+      rs(B_DST, NV, root, 1)
+      rs(B_DPOS, NV, root, 0)
+      rs(B_DSK, NV, 0, root)
+      sp = 1
+      while sp > 0 {
+        let u = rg(B_DSK, NV, sp - 1)
+        let w = rg(B_II, NV, u)
+        let k = rg(B_DPOS, NV, u)
+        if k < rg(B_ICNT, NI, w) {
+          rs(B_DPOS, NV, u, k + 1)
+          let x = rg(B_OPF, NO, rg(B_IST, NI, w) + k)
+          if is_fold(x) == 1 {
+            if rg(B_DST, NV, x) == 1 {
+              fail_nl(2, M_CYCLE)
+            }
+            if rg(B_DST, NV, x) == 0 {
+              rs(B_DST, NV, x, 1)
+              rs(B_DPOS, NV, x, 0)
+              rs(B_DSK, NV, sp, x)
+              sp += 1
+            }
+          }
+        } else {
+          rs(B_DST, NV, u, 2)
+          sp -= 1
+        }
+      }
+    }
+    root += 1
+  }
+  return 0
+}
+
+# ---- the algorithm (share_locals) ----
+
+fn is_fold(v: i64) -> i64 {
+  if rg(B_FO, NV, v) == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn push_stk(v: i64) -> i64 {
+  let sp = gv(G_SP)
+  if sp >= NSTK {
+    fail_nl(4, M_CAP)
+  }
+  rs(B_STK, NSTK, sp, v)
+  gs(G_SP, sp + 1)
+  return 0
+}
+
+# the leaves of the operands of instruction q: a folded value is expanded to its operands, the other values with a
+# class are leaves. mode 0 records the uses across the block b (its stamp is b + 1), mode 1 extends the interval of a leaf to pos.
+fn walk(q: i64, mode: i64, b: i64, pos: i64) -> i64 {
+  gs(G_SP, 0)
+  var k = 0
+  while k < rg(B_ICNT, NI, q) {
+    push_stk(rg(B_OPF, NO, rg(B_IST, NI, q) + k))
+    k += 1
+  }
+  while gv(G_SP) > 0 {
+    let sp = gv(G_SP) - 1
+    gs(G_SP, sp)
+    let v = rg(B_STK, NSTK, sp)
+    if is_fold(v) == 1 {
+      let w = rg(B_II, NV, v)
+      var j = 0
+      while j < rg(B_ICNT, NI, w) {
+        push_stk(rg(B_OPF, NO, rg(B_IST, NI, w) + j))
+        j += 1
+      }
+    } else if rg(B_CLS, NV, v) >= 0 {
+      if mode == 0 {
+        if rg(B_STAMP, NV, v) != b + 1 {
+          push_use(b, v)
+        }
+      } else {
+        at(v, pos)
+      }
+    }
+  }
+  return 0
+}
+
+fn push_use(b: i64, v: i64) -> i64 {
+  let n = gv(G_NUSE)
+  if n >= NU {
+    fail_nl(4, M_CAP)
+  }
+  rs(B_UB, NU, n, b)
+  rs(B_UV, NU, n, v)
+  gs(G_NUSE, n + 1)
+  return 0
+}
+
+fn push_phi(b: i64, v: i64) -> i64 {
+  let n = gv(G_NPHI)
+  if n >= NU {
+    fail_nl(4, M_CAP)
+  }
+  rs(B_PHB, NU, n, b)
+  rs(B_PHV, NU, n, v)
+  gs(G_NPHI, n + 1)
+  return 0
+}
+
+# Backend::cross_block_uses
+fn cross_block_uses() -> i64 {
+  var v = 0
+  while v < gv(G_NV) {
+    rs(B_STAMP, NV, v, 0)
+    v += 1
+  }
+  var b = 0
+  while b < gv(G_NB) {
+    let stamp = b + 1
+    let f = rg(B_BFST, NB, b)
+    let c = rg(B_BCNT, NB, b)
+    var q = f
+    while q < f + c {
+      if rg(B_IK, NI, q) == K_PHI {
+        rs(B_STAMP, NV, rg(B_IID, NI, q), stamp)
+        var k = 0
+        while k < rg(B_ICNT, NI, q) {
+          let o = rg(B_OPF, NO, rg(B_IST, NI, q) + k)
+          if is_fold(o) == 0 {
+            push_phi(rg(B_PF, NE, rg(B_PST, NB, b) + k), o)
+          }
+          k += 1
+        }
+      } else if is_fold(rg(B_IID, NI, q)) == 0 {
+        walk(q, 0, b, 0)
+        if rg(B_IK, NI, q) == K_VAL {
+          rs(B_STAMP, NV, rg(B_IID, NI, q), stamp)
+        }
+      }
+      q += 1
+    }
+    b += 1
+  }
+  return 0
+}
+
+# the bit of value v in the set at base, in the row of block b
+fn set_bit(base: i64, b: i64, v: i64) -> i64 {
+  let g = rg(B_IDX, NV, v)
+  let i = b * gv(G_WORDS) + g / 62
+  rs(base, LN, i, rg(base, LN, i) | (1 << (g % 62)))
+  return 0
+}
+
+fn has_bit(base: i64, b: i64, g: i64) -> i64 {
+  let i = b * gv(G_WORDS) + g / 62
+  return (rg(base, LN, i) >> (g % 62)) & 1
+}
+
+# LivenessSets::live_in_at
+fn live_in_at(v: i64, b: i64) -> i64 {
+  let g = rg(B_IDX, NV, v)
+  if g < 0 {
+    return 0
+  }
+  return has_bit(B_LIN, b, g)
+}
+
+# Backend::solve_liveness with the uses of cross_block_uses; the live-out sets come back in B_LOUT
+fn solve_liveness() -> i64 {
+  let nv = gv(G_NV)
+  let nb = gv(G_NB)
+  var v = 0
+  while v < nv {
+    rs(B_IDX, NV, v, 0 - 1)
+    v += 1
+  }
+  var u = 0
+  while u < gv(G_NUSE) {
+    rs(B_IDX, NV, rg(B_UV, NU, u), 0)
+    u += 1
+  }
+  var pi = 0
+  while pi < gv(G_NPHI) {
+    rs(B_IDX, NV, rg(B_PHV, NU, pi), 0)
+    pi += 1
+  }
+  var nvals = 0
+  v = 0
+  while v < nv {
+    if rg(B_IDX, NV, v) == 0 {
+      rs(B_VAL, NV, nvals, v)
+      rs(B_IDX, NV, v, nvals)
+      nvals += 1
+    }
+    v += 1
+  }
+  gs(G_NVAL, nvals)
+  let words = (nvals + 61) / 62
+  gs(G_WORDS, words)
+  if words == 0 {
+    return 0
+  }
+  if nb * words > LN {
+    fail_nl(4, M_CAP)
+  }
+  var i = 0
+  while i < nb * words {
+    rs(B_LIN, LN, i, 0)
+    rs(B_LOUT, LN, i, 0)
+    rs(B_LUSE, LN, i, 0)
+    rs(B_LDEF, LN, i, 0)
+    i += 1
+  }
+  u = 0
+  while u < gv(G_NUSE) {
+    set_bit(B_LUSE, rg(B_UB, NU, u), rg(B_UV, NU, u))
+    u += 1
+  }
+  pi = 0
+  while pi < gv(G_NPHI) {
+    set_bit(B_LOUT, rg(B_PHB, NU, pi), rg(B_PHV, NU, pi))
+    pi += 1
+  }
+  var q = 0
+  while q < gv(G_NI) {
+    let kd = rg(B_IK, NI, q)
+    let x = rg(B_IID, NI, q)
+    if rg(B_IDX, NV, x) >= 0 && (kd == K_PHI || kd == K_VAL) {
+      set_bit(B_LDEF, rg(B_IB, NI, q), x)
+    }
+    q += 1
+  }
+  # the worklist: all the blocks, the last one first
+  var sp = 0
+  var bq = 0
+  while bq < nb {
+    rs(B_WORK, NB, sp, bq)
+    rs(B_QUEUED, NB, bq, 1)
+    sp += 1
+    bq += 1
+  }
+  while sp > 0 {
+    sp -= 1
+    let bi = rg(B_WORK, NB, sp)
+    rs(B_QUEUED, NB, bi, 0)
+    let ns = rg(B_SCNT, NB, bi)
+    var k = 0
+    while k < ns {
+      let x = rg(B_SF, NE, rg(B_SST, NB, bi) + k)
+      var w = 0
+      while w < words {
+        let o = bi * words + w
+        rs(B_LOUT, LN, o, rg(B_LOUT, LN, o) | rg(B_LIN, LN, x * words + w))
+        w += 1
+      }
+      k += 1
+    }
+    var grew = 0
+    var w2 = 0
+    while w2 < words {
+      let o = rg(B_LOUT, LN, bi * words + w2)
+      let d = rg(B_LDEF, LN, bi * words + w2)
+      let nvv = rg(B_LUSE, LN, bi * words + w2) | (o - (o & d))
+      if nvv != rg(B_LIN, LN, bi * words + w2) {
+        rs(B_LIN, LN, bi * words + w2, nvv)
+        grew = 1
+      }
+      w2 += 1
+    }
+    if grew == 1 {
+      let np = rg(B_PCNT, NB, bi)
+      var k2 = 0
+      while k2 < np {
+        let p = rg(B_PF, NE, rg(B_PST, NB, bi) + k2)
+        if rg(B_QUEUED, NB, p) == 0 {
+          rs(B_QUEUED, NB, p, 1)
+          rs(B_WORK, NB, sp, p)
+          sp += 1
+        }
+        k2 += 1
+      }
+    }
+  }
+  return 0
+}
+
+# the early flags of share_locals (only when the input asks for them)
+fn early_flags() -> i64 {
+  var b = 0
+  while b < gv(G_NB) {
+    rs(B_EARLY, NB, b, 0)
+    b += 1
+  }
+  b = 0
+  while b < gv(G_NB) {
+    let c = rg(B_BCNT, NB, b)
+    let t = rg(B_BFST, NB, b) + c - 1
+    if c >= 1 && rgs(B_IK, NI, t) == K_CONDBR && rg(B_SCNT, NB, b) == 2 {
+      let s0 = rg(B_SF, NE, rg(B_SST, NB, b))
+      let s1 = rg(B_SF, NE, rg(B_SST, NB, b) + 1)
+      if s0 != s1 {
+        let cv = rg(B_OPF, NO, rg(B_IST, NI, t))
+        let cq = rg(B_II, NV, cv)
+        var k = 0
+        while k < 2 {
+          var to = s0
+          var other = s1
+          if k == 1 {
+            to = s1
+            other = s0
+          }
+          var ok = 0
+          if rg(B_IK, NI, cq) != K_PHI || rg(B_IB, NI, cq) != to {
+            ok = 1
+          }
+          let pidx = pred_index(other, b)
+          var j = 0
+          while j < rg(B_BCNT, NB, other) && ok == 1 {
+            let qq = rg(B_BFST, NB, other) + j
+            if rg(B_IK, NI, qq) != K_PHI {
+              j = rg(B_BCNT, NB, other)
+            } else {
+              let vv = rg(B_OPF, NO, rg(B_IST, NI, qq) + pidx)
+              let vq = rg(B_II, NV, vv)
+              if rg(B_IK, NI, vq) == K_PHI && rg(B_IB, NI, vq) == to {
+                ok = 0
+              }
+              j += 1
+            }
+          }
+          j = 0
+          while j < rg(B_BCNT, NB, to) && ok == 1 {
+            let pq = rg(B_BFST, NB, to) + j
+            if rg(B_IK, NI, pq) != K_PHI {
+              j = rg(B_BCNT, NB, to)
+            } else {
+              let pv = rg(B_IID, NI, pq)
+              if rg(B_IDEAD, NI, pq) == 0 {
+                if rg(B_CLS, NV, pv) < 0 || live_in_at(pv, other) == 1 {
+                  ok = 0
+                }
+              }
+              j += 1
+            }
+          }
+          if ok == 1 {
+            rs(B_EARLY, NB, b, rg(B_EARLY, NB, b) | (1 << k))
+          }
+          k += 1
+        }
+      }
+    }
+    b += 1
+  }
+  return 0
+}
+
+# the index in the preds of b of the block p
+fn pred_index(b: i64, p: i64) -> i64 {
+  var k = 0
+  while k < rg(B_PCNT, NB, b) {
+    if rg(B_PF, NE, rg(B_PST, NB, b) + k) == p {
+      return k
+    }
+    k += 1
+  }
+  return 0 - 1
+}
+
+# the interval of value v: its first and its last position
+fn at(v: i64, pos: i64) -> i64 {
+  if rg(B_CLS, NV, v) < 0 {
+    return 0
+  }
+  if pos < rg(B_LO, NV, v) {
+    rs(B_LO, NV, v, pos)
+  }
+  if pos > rg(B_HI, NV, v) {
+    rs(B_HI, NV, v, pos)
+  }
+  return 0
+}
+
+# the intervals, the positions as FTLC numbers them
+fn intervals() -> i64 {
+  var v = 0
+  while v < gv(G_NV) {
+    rs(B_LO, NV, v, BIG)
+    rs(B_HI, NV, v, 0 - 1)
+    v += 1
+  }
+  let words = gv(G_WORDS)
+  let nb = gv(G_NB)
+  let nvals = gv(G_NVAL)
+  var p = 0
+  var b = 0
+  while b < nb {
+    let from = p
+    p += 1
+    if words > 0 {
+      var g = 0
+      while g < nvals {
+        if has_bit(B_LIN, b, g) == 1 {
+          at(rg(B_VAL, NV, g), from)
+        }
+        g += 1
+      }
+    }
+    let f = rg(B_BFST, NB, b)
+    let c = rg(B_BCNT, NB, b)
+    var q = f
+    while q < f + c {
+      let kd = rg(B_IK, NI, q)
+      let x = rg(B_IID, NI, q)
+      if kd == K_PHI {
+        at(x, from)
+      } else if is_fold(x) == 0 {
+        let qq = p
+        p += 1
+        walk(q, 1, 0, qq)
+        if kd == K_VAL {
+          at(x, qq)
+        }
+      }
+      q += 1
+    }
+    rs(B_BEND, NB, b, p)
+    p += 1
+    if words > 0 {
+      var g2 = 0
+      while g2 < nvals {
+        if has_bit(B_LOUT, b, g2) == 1 {
+          at(rg(B_VAL, NV, g2), rg(B_BEND, NB, b))
+        }
+        g2 += 1
+      }
+    }
+    b += 1
+  }
+  b = 0
+  while b < nb {
+    let f = rg(B_BFST, NB, b)
+    let c = rg(B_BCNT, NB, b)
+    var j = 0
+    while j < c && rgs(B_IK, NI, f + j) == K_PHI {
+      let x = rg(B_IID, NI, f + j)
+      var k = 0
+      while k < rg(B_PCNT, NB, b) {
+        let pr = rg(B_PF, NE, rg(B_PST, NB, b) + k)
+        at(x, rg(B_BEND, NB, pr) - 1)
+        at(x, rg(B_BEND, NB, pr))
+        k += 1
+      }
+      j += 1
+    }
+    b += 1
+  }
+  return 0
+}
+
+fn heap_less(a: i64, b: i64) -> i64 {
+  let ka = rg(B_HK, NV, a)
+  let kb = rg(B_HK, NV, b)
+  if ka < kb {
+    return 1
+  }
+  if ka == kb && rg(B_HL, NV, a) < rg(B_HL, NV, b) {
+    return 1
+  }
+  return 0
+}
+
+fn heap_swap(a: i64, b: i64) -> i64 {
+  let ka = rg(B_HK, NV, a)
+  let la = rg(B_HL, NV, a)
+  rs(B_HK, NV, a, rg(B_HK, NV, b))
+  rs(B_HL, NV, a, rg(B_HL, NV, b))
+  rs(B_HK, NV, b, ka)
+  rs(B_HL, NV, b, la)
+  return 0
+}
+
+fn heap_push(k: i64, l: i64) -> i64 {
+  var i = gv(G_HN)
+  rs(B_HK, NV, i, k)
+  rs(B_HL, NV, i, l)
+  gs(G_HN, i + 1)
+  while i > 0 {
+    let par = (i - 1) / 2
+    if heap_less(i, par) == 1 {
+      heap_swap(i, par)
+      i = par
+    } else {
+      i = 0
+    }
+  }
+  return 0
+}
+
+# removes the least (end, slot) and returns its slot
+fn heap_pop() -> i64 {
+  let top = rg(B_HL, NV, 0)
+  let n = gv(G_HN) - 1
+  gs(G_HN, n)
+  if n > 0 {
+    rs(B_HK, NV, 0, rg(B_HK, NV, n))
+    rs(B_HL, NV, 0, rg(B_HL, NV, n))
+    var i = 0
+    while i >= 0 {
+      var c = 2 * i + 1
+      if c >= n {
+        i = 0 - 1
+      } else {
+        if c + 1 < n {
+          if heap_less(c + 1, c) == 1 {
+            c += 1
+          }
+        }
+        if heap_less(c, i) == 1 {
+          heap_swap(c, i)
+          i = c
+        } else {
+          i = 0 - 1
+        }
+      }
+    }
+  }
+  return top
+}
+
+# the values with an interval, by (start, id), in B_ORD; returns their number
+fn order_values() -> i64 {
+  var p = 0
+  while p < PMAX {
+    rs(B_CNT, PMAX, p, 0)
+    p += 1
+  }
+  var v = 0
+  while v < gv(G_NV) {
+    if rg(B_CLS, NV, v) >= 0 && rg(B_HI, NV, v) >= 0 {
+      let lo = rg(B_LO, NV, v)
+      rs(B_CNT, PMAX, lo, rg(B_CNT, PMAX, lo) + 1)
+    }
+    v += 1
+  }
+  var run = 0
+  p = 0
+  while p < PMAX {
+    let c = rg(B_CNT, PMAX, p)
+    rs(B_CNT, PMAX, p, run)
+    run += c
+    p += 1
+  }
+  v = 0
+  while v < gv(G_NV) {
+    if rg(B_CLS, NV, v) >= 0 && rg(B_HI, NV, v) >= 0 {
+      let lo = rg(B_LO, NV, v)
+      let at0 = rg(B_CNT, PMAX, lo)
+      rs(B_ORD, NV, at0, v)
+      rs(B_CNT, PMAX, lo, at0 + 1)
+    }
+    v += 1
+  }
+  return run
+}
+
+# the linear scan: LOC gets the slot of each value, B_CLOC the class of each slot
+fn scan(first: i64, m: i64) -> i64 {
+  var v = 0
+  while v < gv(G_NV) {
+    rs(B_LOC, NV, v, 0 - 1)
+    v += 1
+  }
+  var c = 0
+  while c < NCLS {
+    rs(B_HEAD, NCLS, c, 0 - 1)
+    c += 1
+  }
+  gs(G_HN, 0)
+  gs(G_NLOC, 0)
+  var idx = 0
+  while idx < m {
+    let x = rg(B_ORD, NV, idx)
+    while gv(G_HN) > 0 && rg(B_HK, NV, 0) < rg(B_LO, NV, x) {
+      let l = heap_pop()
+      let cl = rg(B_CLOC, NV, l)
+      rs(B_NXT, NV, l, rg(B_HEAD, NCLS, cl))
+      rs(B_HEAD, NCLS, cl, l)
+    }
+    let cx = rg(B_CLS, NV, x)
+    if cx < 0 || cx >= NCLS {
+      fail_nl(3, M_CLASS)
+    }
+    var l = 0
+    if rg(B_HEAD, NCLS, cx) >= 0 {
+      l = rg(B_HEAD, NCLS, cx)
+      rs(B_HEAD, NCLS, cx, rg(B_NXT, NV, l))
+    } else {
+      l = gv(G_NLOC)
+      if l >= NV {
+        fail_nl(4, M_CAP)
+      }
+      rs(B_CLOC, NV, l, cx)
+      gs(G_NLOC, l + 1)
+    }
+    rs(B_LOC, NV, x, first + l)
+    heap_push(rg(B_HI, NV, x), l)
+    idx += 1
+  }
+  return 0
+}
+
+fn write_output() -> i64 {
+  put_msg(M_OLOCAL)
+  var v = 0
+  while v < gv(G_NV) {
+    put(32)
+    put_num(rg(B_LOC, NV, v))
+    v += 1
+  }
+  put(10)
+  put_msg(M_OCLS)
+  var l = 0
+  while l < gv(G_NLOC) {
+    put(32)
+    put_num(rg(B_CLOC, NV, l))
+    l += 1
+  }
+  put(10)
+  if gv(G_EARLY) == 1 {
+    put_msg(M_OEARLY)
+    var b = 0
+    while b < gv(G_NB) {
+      put(32)
+      put_num(rg(B_EARLY, NB, b))
+      b += 1
+    }
+    put(10)
+  }
+  flush_out()
+  return 0
+}
+
+entry fn main() -> i64 {
+  tables_init()
+  read_input()
+  parse_all()
+  check_all()
+  cross_block_uses()
+  solve_liveness()
+  if gv(G_EARLY) == 1 {
+    early_flags()
+  }
+  intervals()
+  let m = order_values()
+  scan(gv(G_FIRST), m)
+  write_output()
+  sys_exit(0)
+  return 0
+}
