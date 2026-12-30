@@ -79,6 +79,16 @@ function text is still the one from `lower-ref`.
   `.rodata` bytes with a terminating zero. Unreferenced declarations are not
   emitted. Entries with TLS or lazy-guard flags are refused.
 - `MemCopy` (inline `rep movsb`), `Copy`, `Select`.
+- `Syscall` of the form `Syscall 0, addr` and `Syscall 0, addr, value`, the
+  volatile 64-bit load/store pattern the lowering emits (other syscalls are
+  refused).
+- Calls to `@printf` use the literal format string (through its `StrAddr`) to
+  choose integer vs floating-point argument registers for bare numeric
+  constants, and `%al` is set to the number of vector registers used.
+- Calls to the lowering's `__ftl_fnptr_call<sig>` names without a definition
+  are dispatched by comparing the trailing function id against the
+  `fnid=<id>:<hex name>:<hex key>` metadata tokens on the `; module` line and
+  calling the matching defined function with the same signature.
 - Stack frames are 16-byte aligned at calls; `%rbp` is the only preserved
   register used.
 
@@ -90,8 +100,9 @@ function text is still the one from `lower-ref`.
 - Globals with `tls` or `lazy_guard`, and `GlobalAddr`/`StrAddr` when the input
   does not declare the referenced global/string (plain IR without metadata is
   refused, never guessed).
-- `Phi`, `Syscall`, `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`, `MulHU`,
-  `Rotl`, `Bswap`, `Clz`, `Ctz`, `Popcnt`, and all other unlisted ops.
+- `Phi`, `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`, `MulHU`, `Rotl`,
+  `Bswap`, `Clz`, `Ctz`, `Popcnt`, non-volatile `Syscall`s, and all other
+  unlisted ops.
 - `Alloca` with a non-positive size.
 - `Null` operands.
 - Function names that are not plain C-like identifiers (`[A-Za-z_][A-Za-z0-9_]*`,
