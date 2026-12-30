@@ -84,3 +84,9 @@ name, location, IR and codegen numbers, `inlined`, `calls` (with the reason of e
 reference writes (`ref/facts_ref.cpp`, FTLC's own `facts.cpp`, unmodified, with the records set up from the input).
 With `REF=path/to/facts_ref` the reference is also run and must still give the expected files. The malformed inputs
 in `tests/bad/` must each be rejected with status 3 by the port.
+
+## Limits
+
+The program is in fixed arenas, so an input beyond these ends with status 4 (not a guess): 256 functions, 8192
+events (the body lines and the hook records together), 1024 loops, 1024 loop refusals, 786432 bytes of input, 15
+fields on a line. The reference has no such limits.
