@@ -19,5 +19,6 @@ int main() {
     for (unsigned char c : std::string(out.begin(), out.end())) std::printf("%02x", c);
     std::printf("\n");
     for (auto& l : labels) std::printf("label %s %zu\n", l.first.c_str(), (size_t)l.second);
+    for (auto& e : ext) std::printf("ext %s addend %lld at %u kind %c line %u\n", e.name.c_str(), (long long)e.addend, (unsigned)e.at, e.kind, (unsigned)e.line);
     return 0;
 }

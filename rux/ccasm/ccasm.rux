@@ -23,6 +23,18 @@
 # .value .2byte .long .int .4byte .quad .8byte with numeric values, the alignment directives .align .balign .p2align,
 # labels, .globl and .global, and comments from '#' to the end of the line.
 #
+# Stage 3: jumps (jmp, call and the conditional jumps je jz jne jnz jl jge jle jg jb jc jae jnc jbe ja js jns) to a
+# symbol, with rel32 displacements as FTLC encodes them; memory operands sym(%rip) and sym+N(%rip) (no immediate after
+# them); and .quad, .long values that are symbols (sym or sym+N). A symbol defined in this file is resolved (the
+# displacement is target + addend - (field + 4)) when it is in the same section; a symbol this file does not define
+# is a relocation. The output has, after the symbols, one line per relocation:
+#
+#   reloc SECTION OFFSET NAME KIND ADDEND
+#
+# KIND is pc32 (a jump or a rip-relative displacement: the field holds 0 and the value is S + ADDEND - (P + 4)),
+# abs64 (a 8 byte value) or abs32 (a 4 byte value); the field holds 0 in the output. A jump to a name with an addend,
+# and an absolute reference to a symbol of this file, end with status 3.
+#
 # Stage 2: the instructions mov, add, or, and, sub, xor, cmp, test and movabs with the suffixes b, w, l, q (or the
 # size of a register), with registers (%rax ... %r15, %eax ... %r15d, %ax ... %r15w, %al ... %r15b, %ah ... %bh),
 # immediates ($expr) and memory operands disp(base,index,scale) or an absolute disp. The encoding is FTLC's: the
@@ -65,12 +77,14 @@ arena dwid: i64 slot 16 len 32
 # one byte, for stderr
 arena ebuf: u8 slot 17 len 1
 # the operands of an instruction: operand k has its fields at opa[8 * k + F_...]
-arena opa: i64 slot 18 len 16
+arena opa: i64 slot 18 len 32
 # the start and the length of each register name in data group regs, and of each mnemonic in data group insns
 arena rat: i64 slot 19 len 80
 arena rln: i64 slot 20 len 80
-arena iat: i64 slot 21 len 16
-arena iln: i64 slot 22 len 16
+arena iat: i64 slot 21 len 64
+arena iln: i64 slot 22 len 64
+# the references to symbols: per reference the section, offset, name start, name length, kind, addend, defined flag
+arena fxa: i64 slot 23 len 4096
 
 const INMAX = 16777216
 const TMAX = 1048576
@@ -100,6 +114,9 @@ const G_RS = 13
 const G_RH = 14
 const G_SUF = 15
 const G_ID = 16
+const G_NFX = 17
+const G_TMPN = 18
+const G_TMPA = 19
 
 const SEC_TEXT = 0
 const SEC_DATA = 1
@@ -138,6 +155,10 @@ const M_REG = 29
 const M_RANGE = 30
 const M_ADDR32 = 31
 const M_BIGNUM = 32
+const M_RELOC = 33
+const M_PC32 = 34
+const M_ABS64 = 35
+const M_ABS32 = 36
 
 # the operand fields, and the kinds of operands
 const F_KIND = 0
@@ -164,7 +185,26 @@ const I_CMP = 6
 const I_TEST = 7
 const I_MOVABS = 8
 const NREG = 68
-const NINS = 9
+const NINS = 27
+const I_JMP = 9
+const I_CALL = 10
+const NFX = 580
+const F_NS = 8
+const F_NL = 9
+const F_ADD = 10
+const F_SYM = 11
+const K_SYM = 4
+const FX_SEC = 0
+const FX_OFF = 1
+const FX_NS = 2
+const FX_NL = 3
+const FX_KIND = 4
+const FX_ADD = 5
+const FX_DEF = 6
+const FX_J = 1
+const FX_R = 2
+const FX_Q = 3
+const FX_A = 4
 
 # the directives, in data group dirs; the data directives are the numbers 0 to 9
 const D_ALIGN = 10
@@ -178,7 +218,7 @@ const D_GLOBAL = 17
 
 # the names of the messages, separated by @
 data msgs {
-  MSGS = "ccasm: line @: @unexpected character@bad number@duplicate label not supported yet@bad arguments@alignment not a power of two@alignment out of range@instruction not supported yet@directive not supported yet@symbol value not supported yet@expression operator not supported yet@missing closing quote@input or output too large@global symbol not defined@';' statement separator not supported yet@division by zero@expression nested too deeply@too many arguments@ccasm 1@section @bytes@symbol@local@global@.text@.data@operand size mismatch@operand size missing@unknown register@value out of range@32-bit address registers not supported yet@number out of 64 bit range not supported yet"
+  MSGS = "ccasm: line @: @unexpected character@bad number@duplicate label not supported yet@bad arguments@alignment not a power of two@alignment out of range@instruction not supported yet@directive not supported yet@symbol value not supported yet@expression operator not supported yet@missing closing quote@input or output too large@global symbol not defined@';' statement separator not supported yet@division by zero@expression nested too deeply@too many arguments@ccasm 1@section @bytes@symbol@local@global@.text@.data@operand size mismatch@operand size missing@unknown register@value out of range@32-bit address registers not supported yet@number out of 64 bit range not supported yet@reloc@pc32@abs64@abs32"
 }
 
 # the names of the 64, 32, 16 and 8 bit registers by number (groups of 16), then the high byte registers ah to bh
@@ -188,7 +228,7 @@ data regs {
 
 # the names of the instructions, separated by @
 data insns {
-  INSNS = "mov@add@or@and@sub@xor@cmp@test@movabs"
+  INSNS = "mov@add@or@and@sub@xor@cmp@test@movabs@jmp@call@je@jz@jne@jnz@jl@jge@jle@jg@jb@jc@jae@jnc@jbe@ja@js@jns"
 }
 
 # the names of the directives, separated by @
@@ -1183,11 +1223,29 @@ fn directive(d: i64, a: i64, e: i64) -> i64 {
     var more = 1
     while more == 1 {
       let t = arg_end(s, e)
-      let v = value_of(s, t)
-      var k = 0
-      while k < w {
-        emit(sec, (v >> (8 * k)) & 255)
-        k += 1
+      let x0 = trim_lo(s, t)
+      if x0 < t && is_ident_start(byte_at(x0)) == 1 {
+        if w != 4 && w != 8 {
+          fail(3, M_VALUE)
+        }
+        let ns = sym_parse(x0, trim_hi(x0, t))
+        var kind = FX_A
+        if w == 8 {
+          kind = FX_Q
+        }
+        fx_add(ns, gl[G_TMPN], kind, gl[G_TMPA])
+        var z = 0
+        while z < w {
+          emit(sec, 0)
+          z += 1
+        }
+      } else {
+        let v = value_of(s, t)
+        var k = 0
+        while k < w {
+          emit(sec, (v >> (8 * k)) & 255)
+          k += 1
+        }
       }
       if t < e {
         s = t + 1
@@ -1350,21 +1408,21 @@ fn rln_set(k: i64, v: i64) -> i64 {
 }
 
 fn iat_get(k: i64) -> i64 {
-  if 0 <= k && k < 16 {
+  if 0 <= k && k < 64 {
     return iat[k]
   }
   return 0
 }
 
 fn iln_get(k: i64) -> i64 {
-  if 0 <= k && k < 16 {
+  if 0 <= k && k < 64 {
     return iln[k]
   }
   return 0
 }
 
 fn iat_set(k: i64, v: i64) -> i64 {
-  if 0 <= k && k < 16 {
+  if 0 <= k && k < 64 {
     iat[k] = v
   } else {
     fail(4, M_CAP)
@@ -1373,7 +1431,7 @@ fn iat_set(k: i64, v: i64) -> i64 {
 }
 
 fn iln_set(k: i64, v: i64) -> i64 {
-  if 0 <= k && k < 16 {
+  if 0 <= k && k < 64 {
     iln[k] = v
   } else {
     fail(4, M_CAP)
@@ -1382,15 +1440,15 @@ fn iln_set(k: i64, v: i64) -> i64 {
 }
 
 fn op_get(k: i64, f: i64) -> i64 {
-  if 0 <= k && k < 2 && 0 <= f && f < 8 {
-    return opa[k * 8 + f]
+  if 0 <= k && k < 2 && 0 <= f && f < 16 {
+    return opa[k * 16 + f]
   }
   return 0
 }
 
 fn op_set(k: i64, f: i64, v: i64) -> i64 {
-  if 0 <= k && k < 2 && 0 <= f && f < 8 {
-    opa[k * 8 + f] = v
+  if 0 <= k && k < 2 && 0 <= f && f < 16 {
+    opa[k * 16 + f] = v
   } else {
     fail(4, M_CAP)
   }
@@ -1538,6 +1596,9 @@ fn addr_reg(a: i64, b: i64) -> i64 {
   if b - a < 2 || byte_at(a) != 37 {
     fail(2, M_BADARGS)
   }
+  if b - a == 4 && byte_at(a + 1) == 114 && byte_at(a + 2) == 105 && byte_at(a + 3) == 112 {
+    return -2
+  }
   if reg_lookup(a + 1, b - a - 1) == 0 {
     fail(2, M_REG)
   }
@@ -1563,7 +1624,7 @@ fn mem_group(k: i64, s: i64, e: i64) -> i64 {
       op_set(k, F_BASE, addr_reg(x, y))
     } else if f == 1 && x < y {
       let r = addr_reg(x, y)
-      if r == 4 {
+      if r < 0 || r == 4 {
         fail(2, M_BADARGS)
       }
       op_set(k, F_INDEX, r)
@@ -1582,6 +1643,9 @@ fn mem_group(k: i64, s: i64, e: i64) -> i64 {
       f = 3
     }
   }
+  if op_get(k, F_BASE) == -2 && op_get(k, F_INDEX) >= 0 {
+    fail(2, M_BADARGS)
+  }
   return 0
 }
 
@@ -1592,6 +1656,10 @@ fn parse_op(k: i64, s: i64, t: i64) -> i64 {
   if b <= a {
     fail(2, M_BADARGS)
   }
+  op_set(k, F_SYM, 0)
+  op_set(k, F_ADD, 0)
+  op_set(k, F_NS, 0)
+  op_set(k, F_NL, 0)
   let c = byte_at(a)
   if c == 37 {
     if b - a == 4 && byte_at(a + 1) == 114 && byte_at(a + 2) == 105 && byte_at(a + 3) == 112 {
@@ -1647,7 +1715,15 @@ fn parse_op(k: i64, s: i64, t: i64) -> i64 {
     let g = trim_lo(found + 1, b - 1)
     if g < b - 1 && (byte_at(g) == 37 || byte_at(g) == 44) {
       mem_group(k, found + 1, b - 1)
-      if a < found {
+      let x0 = trim_lo(a, found)
+      let y0 = trim_hi(x0, found)
+      if x0 < y0 && is_ident_start(byte_at(x0)) == 1 {
+        let ns = sym_parse(x0, y0)
+        op_set(k, F_NS, ns)
+        op_set(k, F_NL, gl[G_TMPN])
+        op_set(k, F_ADD, gl[G_TMPA])
+        op_set(k, F_SYM, 1)
+      } else if a < found {
         op_set(k, F_VAL, value_of(a, found))
       }
       return 0
@@ -1757,6 +1833,18 @@ fn modrm_emit(rnum: i64, mk: i64) -> i64 {
   let base = op_get(mk, F_BASE)
   let idx = op_get(mk, F_INDEX)
   let disp = op_get(mk, F_VAL)
+  if base == -2 {
+    if op_get(mk, F_SYM) == 0 {
+      fail(3, M_VALUE)
+    }
+    out1(reg | 5)
+    fx_add(op_get(mk, F_NS), op_get(mk, F_NL), FX_R, op_get(mk, F_ADD))
+    out_imm(0, 4)
+    return 0
+  }
+  if op_get(mk, F_SYM) == 1 {
+    fail(3, M_VALUE)
+  }
   var ss = 0
   let sc = op_get(mk, F_SCALE)
   if idx < 0 {
@@ -1854,6 +1942,9 @@ fn alu_digit(id: i64) -> i64 {
 # an instruction with an immediate source and a register or memory destination (operand 1)
 fn imm_form(id: i64, sz: i64) -> i64 {
   let v = op_get(0, F_VAL)
+  if op_get(1, F_BASE) == -2 {
+    fail(3, M_VALUE)
+  }
   let dreg = op_get(1, F_KIND) == K_REG
   if id == I_MOV {
     if sz == 8 {
@@ -2015,6 +2106,22 @@ fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
   }
   let id = gl[G_ID]
   let suf = gl[G_SUF]
+  if is_jump(id) == 1 {
+    if suf != 0 {
+      fail(3, M_INSN)
+    }
+    let js = trim_lo(a, e)
+    let jt = trim_hi(js, e)
+    if jt <= js || is_ident_start(byte_at(js)) == 0 {
+      fail(3, M_INSN)
+    }
+    let ns = sym_parse(js, jt)
+    if gl[G_TMPA] != 0 {
+      fail(3, M_VALUE)
+    }
+    jump_form(id, ns, gl[G_TMPN], gl[G_TMPA])
+    return 0
+  }
   var n = 0
   var s = a
   if trim_lo(a, e) < e {
@@ -2037,6 +2144,247 @@ fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
     fail(3, M_INSN)
   }
   encode(id, suf)
+  return 0
+}
+
+fn fx_get(i: i64, f: i64) -> i64 {
+  if 0 <= i && i < NFX && 0 <= f && f < 7 {
+    return fxa[i * 7 + f]
+  }
+  return 0
+}
+
+fn fx_set(i: i64, f: i64, v: i64) -> i64 {
+  if 0 <= i && i < NFX && 0 <= f && f < 7 {
+    fxa[i * 7 + f] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+# a reference: the field at offset off of section sec refers to the name symn[ns, ns + nl), with the addend
+fn fx_add(ns: i64, nl: i64, kind: i64, addend: i64) -> i64 {
+  let sec = gl[G_SEC]
+  let off = sec_len(sec)
+  let i = gl[G_NFX]
+  if i < 0 || NFX <= i {
+    fail(4, M_CAP)
+  }
+  fx_set(i, FX_SEC, sec)
+  fx_set(i, FX_OFF, off)
+  fx_set(i, FX_NS, ns)
+  fx_set(i, FX_NL, nl)
+  fx_set(i, FX_KIND, kind)
+  fx_set(i, FX_ADD, addend)
+  fx_set(i, FX_DEF, 0)
+  gl[G_NFX] = i + 1
+  return 0
+}
+
+# the defined symbol k has the name symn[p, p + n)
+fn sym_named(k: i64, p: i64, n: i64) -> i64 {
+  if sln_get(k) != n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if symn_get(sat_get(k) + i) != symn_get(p + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn sym_named_find(p: i64, n: i64) -> i64 {
+  var k = 0
+  var found = -1
+  while k < gl[G_NSYM] {
+    if found < 0 && sym_named(k, p, n) == 1 {
+      found = k
+    }
+    k += 1
+  }
+  return found
+}
+
+# a byte of section sec at idx is set to v
+fn set_byte(sec: i64, idx: i64, v: i64) -> i64 {
+  if sec == SEC_TEXT {
+    if 0 <= idx && idx < TMAX {
+      tb[idx] = u8(v & 255)
+    } else {
+      fail(4, M_CAP)
+    }
+  } else {
+    if 0 <= idx && idx < DMAX {
+      db[idx] = u8(v & 255)
+    } else {
+      fail(4, M_CAP)
+    }
+  }
+  return 0
+}
+
+# the references: a reference to a symbol defined in this file is resolved (a pc relative displacement, which
+# is target + addend - (field + 4)); the others stay as relocations. An absolute reference to a symbol of
+# this file is not supported yet.
+fn fx_resolve() -> i64 {
+  var i = 0
+  while i < gl[G_NFX] {
+    let sec = fx_get(i, FX_SEC)
+    let off = fx_get(i, FX_OFF)
+    let kind = fx_get(i, FX_KIND)
+    let k = sym_named_find(fx_get(i, FX_NS), fx_get(i, FX_NL))
+    if k >= 0 {
+      fx_set(i, FX_DEF, 1)
+      if kind != FX_J && kind != FX_R {
+        fail(3, M_VALUE)
+      }
+      if ssec_get(k) != sec {
+        fail(3, M_VALUE)
+      }
+      let rel = soff_get(k) + fx_get(i, FX_ADD) - (off + 4)
+      var b = 0
+      while b < 4 {
+        set_byte(sec, off + b, (rel >> (8 * b)) & 255)
+        b += 1
+      }
+    }
+    i += 1
+  }
+  return 0
+}
+
+# the signed decimal of v
+fn put_snum(v: i64) -> i64 {
+  if v < 0 {
+    put(45)
+    put_num(0 - v)
+  } else {
+    put_num(v)
+  }
+  return 0
+}
+
+# the relocations of the references to symbols that this file does not define
+fn put_relocs() -> i64 {
+  var i = 0
+  while i < gl[G_NFX] {
+    if fx_get(i, FX_DEF) == 0 {
+      put_msg(M_RELOC)
+      put(32)
+      if fx_get(i, FX_SEC) == SEC_TEXT {
+        put_msg(M_TEXT)
+      } else {
+        put_msg(M_DATA)
+      }
+      put(32)
+      put_num(fx_get(i, FX_OFF))
+      put(32)
+      var j = 0
+      while j < fx_get(i, FX_NL) {
+        put(i64(symn_get(fx_get(i, FX_NS) + j)))
+        j += 1
+      }
+      put(32)
+      let kind = fx_get(i, FX_KIND)
+      if kind == FX_J || kind == FX_R {
+        put_msg(M_PC32)
+      } else if kind == FX_Q {
+        put_msg(M_ABS64)
+      } else {
+        put_msg(M_ABS32)
+      }
+      put(32)
+      put_snum(fx_get(i, FX_ADD))
+      put(10)
+    }
+    i += 1
+  }
+  return 0
+}
+
+# the symbol of inp[a, b): a name, optionally followed by +N or -N. The name is copied into symn: its start is
+# returned, its length is gl[G_TMPN] and the addend gl[G_TMPA].
+fn sym_parse(a: i64, b: i64) -> i64 {
+  var q = a + 1
+  while q < b && is_ident(byte_at(q)) == 1 {
+    q += 1
+  }
+  if q < b {
+    let c = byte_at(q)
+    if c != 43 && c != 45 {
+      fail(3, M_VALUE)
+    }
+  }
+  let ns = name_store(a, q - a)
+  gl[G_TMPN] = q - a
+  gl[G_TMPA] = 0
+  if q < b {
+    gl[G_TMPA] = value_of(q, b)
+  }
+  return ns
+}
+
+# the condition code of the jump with id (jumps other than jmp and call)
+fn jcc_code(id: i64) -> i64 {
+  if id == 11 || id == 12 {
+    return 4
+  }
+  if id == 13 || id == 14 {
+    return 5
+  }
+  if id == 15 {
+    return 12
+  }
+  if id == 16 {
+    return 13
+  }
+  if id == 17 {
+    return 14
+  }
+  if id == 18 {
+    return 15
+  }
+  if id == 19 || id == 20 {
+    return 2
+  }
+  if id == 21 || id == 22 {
+    return 3
+  }
+  if id == 23 {
+    return 6
+  }
+  if id == 24 {
+    return 7
+  }
+  if id == 25 {
+    return 8
+  }
+  return 9
+}
+
+fn is_jump(id: i64) -> i64 {
+  if id >= I_JMP {
+    return 1
+  }
+  return 0
+}
+
+# the jump or call with id to the symbol named at ns with length nl and addend add
+fn jump_form(id: i64, ns: i64, nl: i64, add: i64) -> i64 {
+  if id == I_JMP {
+    out1(233)
+  } else if id == I_CALL {
+    out1(232)
+  } else {
+    out1(15)
+    out1(128 + jcc_code(id))
+  }
+  fx_add(ns, nl, FX_J, add)
+  out_imm(0, 4)
   return 0
 }
 
@@ -2113,6 +2461,7 @@ entry fn main() -> i64 {
   gl[G_LINE] = 1
   gl[G_SEC] = SEC_TEXT
   gl[G_OUT] = 0
+  gl[G_NFX] = 0
   var more = 1
   while more == 1 {
     let n = gl[G_N]
@@ -2157,6 +2506,7 @@ entry fn main() -> i64 {
     }
     j += 1
   }
+  fx_resolve()
   put_msg(M_SECTION)
   put_msg(M_TEXT)
   put(32)
@@ -2201,6 +2551,7 @@ entry fn main() -> i64 {
     put(10)
     sk += 1
   }
+  put_relocs()
   flush_out()
   sys_exit(0)
   return 0
