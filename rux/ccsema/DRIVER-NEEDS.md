@@ -37,3 +37,25 @@ macros `__attribute__`/`__asm__` smooth for the parser (the parser also recogniz
 they appear in source).
 
 No changes are needed in `rux/ccemit` or in any other stage.
+
+## Compound literals in static and global initializers (`meta.rux`)
+
+`LOWER-BUGS.md` records that a compound literal in a static local or file-scope initializer
+(`static int *p = &(int){7};`, `struct P *g = &(struct P){5, 6};`) lowers fine but
+`rux/ccdriver/meta.rux` exits 3, so the driver cannot emit the data/relocation metadata for the
+anonymous `__ftl_clitN` global.  The parser change belongs in `rux/ccdriver/parts/parse.rux`
+(mirroring `rux/ccsema/adapter.rux`):
+
+- `p_local_decl` must set `tok::S_GINIT` to 1 around the static initializer and `parse_external`
+  must set it to 2 around a file-scope initializer (or call `decl::parse_global_initializer`), as
+  `ccast/decl.rux` does.  Otherwise `ccast/expr.rux` builds a local temp assignment expression that
+  `parts/eval.rux` refuses.
+- The anonymous global created for the compound literal (`__ftl_clitN`, counted by
+  `tok::S_CLITN`; the outer name is `__ftl_clitN`) must be added to the metadata with its own
+  initializer bytes/relocations, and the outer global's pointer initializer must relocate to it.
+  For static locals, `define_body` already loops over `ccast.glob` records; for file-scope
+  globals, `parse_external` must loop over the records added while parsing the initializer
+  (the way `adapter::parse_external` uses `S_CLITN`/`glob::g_count`).  `ccast.glob::g_add` currently
+  keeps only the name and type, not the initializer AST, so the parser needs to retain the
+  compound literal's normalized initializer (or expose it from `ccast`) so metadata can write the
+  bytes and relocations.
