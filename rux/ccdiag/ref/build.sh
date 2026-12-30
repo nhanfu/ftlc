@@ -6,6 +6,7 @@
 set -e
 src="$1"; out="$2"
 here=$(cd "$(dirname "$0")" && pwd)
-g++ -std=c++23 -O1 -w -DFTL_ARCH_X64 -DFTL_OS_LINUX -I"$src/src" -I"$src/build/gen" \
+if command -v clang++-21 >/dev/null 2>&1; then cxx=clang++-21; else cxx=${CXX:-g++}; fi
+"$cxx" -std=c++23 -O1 -w -DFTL_ARCH_X64 -DFTL_OS_LINUX -I"$src/src" -I"$src/build/gen" \
     -I"$src/src/front" -I"$src/src/support" -I"$src/src" -iquote "$src/src" \
     "$here/harness.cpp" -static -o "$out"

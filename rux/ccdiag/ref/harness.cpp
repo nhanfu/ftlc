@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <deque>
 
 using namespace Ftl;
 
@@ -154,6 +155,18 @@ int main() {
         std::string cmd = in.substr(p, ce - p);
         std::size_t as = (ce < l2 && (in[ce] == ' ' || in[ce] == '\t')) ? ce + 1 : ce;
         auto rest = [&](std::size_t a) { return parse_text(in, a, l2); };
+        auto rd = [&](std::size_t& q, std::size_t end) -> u32 {
+            while (q < end && (in[q] == ' ' || in[q] == '\t')) ++q;
+            if (q >= end || in[q] < '0' || in[q] > '9') fail(2, lineno, "bad number");
+            long long v = 0;
+            int n = 0;
+            while (q < end && in[q] >= '0' && in[q] <= '9') {
+                v = v * 10 + (in[q] - '0');
+                ++q;
+                if (++n > 10 || v > 2147483647LL) fail(2, lineno, "bad number");
+            }
+            return u32(v);
+        };
         if (cmd == "file") {
             file = in.substr(as, l2 - as);
             set_diag_file(file.c_str());
@@ -200,10 +213,10 @@ int main() {
         } else if (!g) {
             fail(2, lineno, "directive outside a diagnostic");
         } else if (cmd == "loc") {
-            Eater e{in, as, l2};
-            unsigned long l = e.num();
-            unsigned long c = e.num();
-            g->loc = SrcLoc{u32(l), u32(c)};
+            std::size_t q = as;
+            u32 l = rd(q, l2);
+            u32 c = rd(q, l2);
+            g->loc = SrcLoc{l, c};
         } else if (cmd == "message") {
             g->message = String(rest(as));
         } else if (cmd == "flag") {
@@ -222,8 +235,70 @@ int main() {
         } else if (cmd == "help") {
             g->help = String(rest(as));
         } else if (cmd == "help-after") {
-            Eater e{in, as, l2};
-            g->help_at = e.num();
+            std::size_t q = as;
+            g->help_at = rd(q, l2);
+        } else if (cmd == "note" || cmd == "note-at" || cmd == "listing" || cmd == "labeled" ||
+                   cmd == "labeled-msg" || cmd == "type-diff" || cmd == "instantiation" || cmd == "note-kind") {
+            DiagNote n;
+            std::size_t q = as;
+            if (cmd == "note") {
+                n.kind = DiagNote::Plain;
+                n.text = String(rest(as));
+            } else if (cmd == "note-at") {
+                n.kind = DiagNote::Plain;
+                n.at.line = rd(q, l2);
+                n.at.col = rd(q, l2);
+                if (q < l2 && (in[q] == ' ' || in[q] == '\t')) ++q;
+                n.text = String(parse_text(in, q, l2));
+            } else if (cmd == "listing") {
+                n.kind = DiagNote::Listing;
+                n.at.line = rd(q, l2);
+                if (q < l2 && (in[q] == ' ' || in[q] == '\t')) ++q;
+                n.text = String(parse_text(in, q, l2));
+            } else if (cmd == "labeled") {
+                n.kind = DiagNote::Labeled;
+                n.at.line = rd(q, l2);
+                n.at.col = rd(q, l2);
+                n.len = rd(q, l2);
+                if (q < l2 && (in[q] == ' ' || in[q] == '\t')) ++q;
+                n.text = String(parse_text(in, q, l2));
+            } else if (cmd == "labeled-msg") {
+                n.kind = DiagNote::Labeled;
+                n.at.line = rd(q, l2);
+                n.at.col = rd(q, l2);
+                if (q < l2 && (in[q] == ' ' || in[q] == '\t')) ++q;
+                n.text2 = String(parse_text(in, q, l2));
+            } else if (cmd == "type-diff") {
+                n.kind = DiagNote::TypeDiff;
+                n.text = String(parse_quoted(in, q, l2));
+                n.text2 = String(parse_quoted(in, q, l2));
+            } else if (cmd == "instantiation") {
+                n.kind = DiagNote::Instantiation;
+                n.at.line = rd(q, l2);
+                n.at.col = rd(q, l2);
+                n.len = rd(q, l2);
+                if (q < l2 && (in[q] == ' ' || in[q] == '\t')) ++q;
+                n.text = String(parse_text(in, q, l2));
+            } else {
+                std::size_t ks = q;
+                while (ks < l2 && (in[ks] == ' ' || in[ks] == '\t')) ++ks;
+                std::size_t ke = ks;
+                while (ke < l2 && in[ke] != ' ' && in[ke] != '\t') ++ke;
+                std::string kind = in.substr(ks, ke - ks);
+                static const char* const names[] = {"plain", "type-diff", "instantiation", "loaded-here",
+                                                    "plugin-expansion", "inside-library", "listing", "labeled"};
+                int ki = -1;
+                for (int k = 0; k < 8; ++k) if (kind == names[k]) ki = k;
+                if (ki < 0) fail(2, lineno, "bad input");
+                n.kind = DiagNote::Kind(ki);
+                q = ke;
+                n.at.line = rd(q, l2);
+                n.at.col = rd(q, l2);
+                n.len = rd(q, l2);
+                n.text = String(parse_quoted(in, q, l2));
+                n.text2 = String(parse_quoted(in, q, l2));
+            }
+            g->notes.push_back(n);
         } else {
             fail(3, lineno, "unsupported feature");
         }
