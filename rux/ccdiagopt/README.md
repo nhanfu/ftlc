@@ -37,13 +37,13 @@ suggestions. It adds a dummy `ccdiagopt-dummy.cpp` input when `parse_args` has n
 `--pragma=` arguments as `diag_pragma` calls, then prints the same lines.
 
 ```sh
-sh rux/ccdiagopt/ref/build.sh /path/to/ftlc-0.4.28 /tmp/refdump
+sh rux/ccdiagopt/ref/build.sh /path/to/ftlc-0.5.5 /tmp/refdump
 REF=/tmp/refdump sh rux/ccdiagopt/check.sh   # compares byte for byte with the reference
 sh rux/ccdiagopt/check.sh                    # uses the recorded hashes in tests/expected
-FTLC_SRC=/path/to/ftlc-0.4.28 sh rux/ccdiagopt/check.sh   # builds the reference first
+FTLC_SRC=/path/to/ftlc-0.5.5 sh rux/ccdiagopt/check.sh   # builds the reference first
 ```
 
-`check.sh` builds the Rux program and compares it with the reference and with the 139 recorded
+`check.sh` builds the Rux program and compares it with the reference and with the 145 recorded
 cases in `tests/cases/` (each `.args` file has one argument per line; `tests/expected` has the
 status and the SHA-256 of stdout and stderr of each case). It also checks that unsupported options
 end with status 3, print no state, and name the option on stderr.

@@ -2,18 +2,23 @@
 #
 #   cclisting < INPUT > LISTING
 #
-# The input is described in README.md (the lines asmlisting 1, H, N, E and D). The listing is the text that the -S
+# The input is described in README.md (the lines asmlisting 1, H, N, E, D, R and T). The listing is the text that the -S
 # option of FTLC writes. The reference is ref/listing.cpp, which runs AsmListing::make of FTLC on the same input.
 #
 # Stage 1 covers: the symbols of the dump (the F and O lines), the functions that the input names, their instructions,
 # the branches to functions and to the labels inside them, the operands that name an object or a string of the ELF file
-# (absolute and rip-relative), and the .nops padding. Not yet (the program ends with status 3, it never guesses):
-# an indirect jump (a jump table, or a jump through a register), a number of 64 bits or more, two function symbols or
-# two object symbols at one address (where the listing would depend on the order of the sort), a function symbol after
-# the first code line of the dump, and an address of a listed function that no function symbol covers.
+# (absolute and rip-relative), the .nops padding, and the jump tables in the code: a table of addresses (a program at a
+# fixed address) and a table of distances from the table (a position-independent program). Not yet (the program ends with
+# status 3, it never guesses): an address or a jump target of 64 bits, two function symbols or two object symbols at one address
+# (where the listing would depend on the order of the sort), a function symbol after the first code line of the dump, and
+# an address of a listed function that no function symbol covers.
+#
+# FTLC runs objdump again on the code after a jump table when the dump has no instruction that starts there. This program
+# cannot: it takes that second dump from the input (the lines R and T), and when it is not there it ends with status 5 and
+# the line "redump 0xSTART 0xSTOP" on stderr.
 #
 # Exit status: 0 the listing was written; 2 the input is malformed (the line is named on stderr); 3 valid input that
-# this program does not support yet; 4 an arena is too small; 1 a read or write error.
+# this program does not support yet; 4 an arena is too small; 5 a second dump is needed (above); 1 a read or write error.
 #
 # Memory is in fixed arenas. Every index into an arena is checked before it is used, so the proof needs no run-time
 # check. The input is read into one byte arena, followed by the strings that are built for the names of the functions
@@ -45,6 +50,11 @@ arena nms: i64 slot 9 len 2048
 arena tbl: i64 slot 10 len 256
 # one byte, for stderr
 arena ebuf: u8 slot 11 len 1
+# the jump tables, 4 fields each (see TB_), and the targets of all of them
+arena tbs: i64 slot 12 len 4096
+arena tgs: i64 slot 13 len 65536
+# the second dumps that the input gives, 4 fields each (see RD_)
+arena rds: i64 slot 14 len 4096
 
 const TXCAP = 16777216
 const INCAP = 8388608
@@ -60,6 +70,9 @@ const MAXI = 65536
 const MAXLAB = 16384
 const MAXN = 1024
 const MSGBASE = 128
+const MAXT = 1024
+const MAXTG = 65536
+const MAXR = 1024
 
 const G_N = 0
 const G_LINE = 1
@@ -96,6 +109,9 @@ const G_SS = 31
 const G_SL = 32
 const G_PA = 33
 const G_PS = 34
+const G_NT = 35
+const G_NTG = 36
+const G_NR = 37
 
 # the sinks of the output: 0 the text (tx), 1 the temporary text (tmp), 2 the listing (outb)
 const SINK_TX = 0
@@ -118,7 +134,19 @@ const I_ADDR = 0
 const I_TS = 1
 const I_TL = 2
 
-# the keywords (the entries 0 to 51 of data group KW, separated by |), by number
+# the fields of a jump table (tbs): its address, its targets in tgs (none: the code has no such table after all), and 1
+# when they are distances from the table. A table in the instructions is one entry of ins with an empty text
+const TB_AT = 0
+const TB_FIRST = 1
+const TB_CNT = 2
+const TB_REL = 3
+# the fields of a second dump (rds): the addresses it was made for, and its instructions in ins
+const RD_START = 0
+const RD_STOP = 1
+const RD_FIRST = 2
+const RD_CNT = 3
+
+# the keywords (the entries 0 to 59 of data group KW, separated by |), by number
 const K_PFX_LAST = 17
 const K_REX = 18
 const K_JMP = 19
@@ -131,6 +159,7 @@ const K_NOPW = 25
 const K_NOPL = 26
 const K_JMPQ = 27
 const K_CALLQ = 28
+const K_STAR0X = 29
 const K_RIP = 30
 const K_LT = 31
 const K_CMT = 32
@@ -150,6 +179,15 @@ const K_SIZE = 46
 const K_SUBTX = 47
 const K_HEADER = 50
 const K_STAR = 49
+const K_STARR = 51
+const K_ADDTAB = 52
+const K_JMPTAB = 53
+const K_ADD = 54
+const K_INT3 = 55
+const K_ALIGN = 56
+const K_ATABLE = 57
+const K_QUAD = 58
+const K_REDUMP = 59
 
 # the messages (MSGS, separated by |), by number
 const M_PREFIX = 0
@@ -157,7 +195,7 @@ const M_COLON = 1
 const M_NOTDUMP = 2
 const M_BADLINE = 3
 const M_CAP = 4
-const M_INDIRECT = 5
+const M_NODUMP = 5
 const M_SMALLELF = 6
 const M_SHARED = 7
 const M_LATEFN = 8
@@ -170,12 +208,12 @@ const M_NOELF = 14
 
 # the keywords, separated by |: the operand and comment texts of the listing, and the words of the dump
 data kw {
-  KW = "lock|rep|repz|repnz|repe|repne|notrack|data16|addr32|bnd|cs|ds|es|fs|gs|ss|xacquire|xrelease|rex|jmp|call|loop|xbegin|lea|nop|nopw|nopl|jmpq|callq|*0x|(%rip)| <|  # |+0x|0x| O | F |j|>|# |.nops|.L|.text|.globl|.type|, @function|.size|, .-| |*|asmlisting 1"
+  KW = "lock|rep|repz|repnz|repe|repne|notrack|data16|addr32|bnd|cs|ds|es|fs|gs|ss|xacquire|xrelease|rex|jmp|call|loop|xbegin|lea|nop|nopw|nopl|jmpq|callq|*0x|(%rip)| <|  # |+0x|0x| O | F |j|>|# |.nops|.L|.text|.globl|.type|, @function|.size|, .-| |*|asmlisting 1|*%r|,8),%r|,8)|add|int3|.p2align 3|# a jump table|.quad|redump 0x"
 }
 
 # the messages, separated by |
 data msgs {
-  MSGS = "asmlisting: line |: |input is not an asmlisting 1 file|malformed input line|input or output too large|indirect jump not supported yet|ELF file of less than 64 bytes not supported yet|two symbols of one kind at one address not supported yet|function symbol after the code not supported yet|a number of 64 bits or more not supported yet|a listed function has no function symbol|read error|write error|hexadecimal digit not allowed|input has no ELF file"
+  MSGS = "asmlisting: line |: |input is not an asmlisting 1 file|malformed input line|input or output too large|a second dump without its addresses|ELF file of less than 64 bytes not supported yet|two symbols of one kind at one address not supported yet|function symbol after the code not supported yet|an address of 64 bits not supported yet|a listed function has no function symbol|read error|write error|hexadecimal digit not allowed|input has no ELF file"
 }
 
 fn fail(code: i64, k: i64) -> i64 {
@@ -534,6 +572,58 @@ fn nms_set(k: i64, f: i64, v: i64) -> i64 {
   return 0
 }
 
+fn tb_get(k: i64, f: i64) -> i64 {
+  let i = 4 * k + f
+  if 0 <= i && i < 4 * MAXT {
+    return tbs[i]
+  }
+  return 0
+}
+
+fn tb_set(k: i64, f: i64, v: i64) -> i64 {
+  let i = 4 * k + f
+  if 0 <= i && i < 4 * MAXT {
+    tbs[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn rd_get(k: i64, f: i64) -> i64 {
+  let i = 4 * k + f
+  if 0 <= i && i < 4 * MAXR {
+    return rds[i]
+  }
+  return 0
+}
+
+fn rd_set(k: i64, f: i64, v: i64) -> i64 {
+  let i = 4 * k + f
+  if 0 <= i && i < 4 * MAXR {
+    rds[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
+fn tg_get(i: i64) -> i64 {
+  if 0 <= i && i < MAXTG {
+    return tgs[i]
+  }
+  return 0
+}
+
+fn tg_set(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < MAXTG {
+    tgs[i] = v
+  } else {
+    fail(4, M_CAP)
+  }
+  return 0
+}
+
 # the keyword k (kw entry) at [s, s + n): mode 0 is equal, 1 starts with, 2 ends with
 fn kw_cmp(s: i64, n: i64, k: i64, mode: i64) -> i64 {
   let len = kwlen(k)
@@ -640,9 +730,6 @@ fn hex_parse(s: i64, n: i64) -> i64 {
   if len == 0 || len > 16 {
     return 0
   }
-  if len == 16 && hexd(tx_get(p)) >= 8 {
-    fail(3, M_BIG)
-  }
   g[G_HV] = 0
   var i = 0
   while i < len {
@@ -654,6 +741,17 @@ fn hex_parse(s: i64, n: i64) -> i64 {
     i += 1
   }
   return 1
+}
+
+# hex_parse for the address or the size of a symbol, an instruction or a jump target: these are put in order with the signed
+# numbers of Rux, so one of 64 bits is refused. Everywhere else such a number is negative here, and is then no address in
+# the program, which is also what FTLC finds for it
+fn hex_addr(s: i64, n: i64) -> i64 {
+  let ok = hex_parse(s, n)
+  if ok == 1 && g[G_HV] < 0 {
+    fail(3, M_BIG)
+  }
+  return ok
 }
 
 # FTLC's sym_ref(): "<name>" or "<name+0xOFF>" at [s, s + n). G_NMS and G_NML are the name, G_OFF the offset
@@ -749,7 +847,7 @@ fn branch_target(s: i64, n: i64) -> i64 {
     return 0
   }
   g[G_HV] = 0
-  if hex_parse(os, lt) == 0 {
+  if hex_addr(os, lt) == 0 {
     return 0
   }
   g[G_TGT] = g[G_HV]
@@ -888,7 +986,7 @@ fn sym_line(s: i64, e: i64) -> i64 {
   while sp < e && tx_get(sp) != 32 {
     sp += 1
   }
-  var addr_ok = hex_parse(s, sp - s)
+  var addr_ok = hex_addr(s, sp - s)
   let addr = g[G_HV]
   let rs = tab + 1
   var rsp = rs
@@ -898,7 +996,7 @@ fn sym_line(s: i64, e: i64) -> i64 {
   if rsp >= e {
     return 1
   }
-  var size_ok = hex_parse(rs, rsp - rs)
+  var size_ok = hex_addr(rs, rsp - rs)
   let size = g[G_HV]
   if addr_ok == 1 && size_ok == 1 {
     if isf == 1 {
@@ -937,7 +1035,7 @@ fn label_line(s: i64, e: i64) -> i64 {
   if sp >= e {
     return 0
   }
-  if hex_parse(s, sp - s) == 0 {
+  if hex_addr(s, sp - s) == 0 {
     return 0
   }
   let addr = g[G_HV]
@@ -971,7 +1069,7 @@ fn label_line(s: i64, e: i64) -> i64 {
   return 1
 }
 
-# an instruction line of a kept function: "  ADDR:\tTEXT"
+# an instruction line "  ADDR:\tTEXT" to the end of ins; 1 when the line is one
 fn insn_line(s: i64, e: i64) -> i64 {
   var c = -1
   var i = s
@@ -988,7 +1086,7 @@ fn insn_line(s: i64, e: i64) -> i64 {
   while a < c && tx_get(a) == 32 {
     a += 1
   }
-  if hex_parse(a, c - a) == 0 {
+  if hex_addr(a, c - a) == 0 {
     return 0
   }
   let k = g[G_NI]
@@ -999,9 +1097,7 @@ fn insn_line(s: i64, e: i64) -> i64 {
   ins_set(k, I_TS, c + 2)
   ins_set(k, I_TL, e - c - 2)
   g[G_NI] = k + 1
-  let cur = g[G_CUR]
-  lf_set(cur, LF_CNT, lf_get(cur, LF_CNT) + 1)
-  return 0
+  return 1
 }
 
 fn dump_line(s: i64, e: i64) -> i64 {
@@ -1012,8 +1108,37 @@ fn dump_line(s: i64, e: i64) -> i64 {
     return 0
   }
   if g[G_KEEP] == 1 {
-    insn_line(s, e)
+    if insn_line(s, e) == 1 {
+      let cur = g[G_CUR]
+      lf_set(cur, LF_CNT, lf_get(cur, LF_CNT) + 1)
+    }
   }
+  return 0
+}
+
+# the R line of a second dump: "START STOP", in hexadecimal digits
+fn redump_line(s: i64, e: i64) -> i64 {
+  var sp = s
+  while sp < e && tx_get(sp) != 32 {
+    sp += 1
+  }
+  let k = g[G_NR]
+  if k >= MAXR {
+    fail(4, M_CAP)
+  }
+  if sp >= e || hex_addr(s, sp - s) == 0 {
+    fail(2, M_BADLINE)
+  }
+  rd_set(k, RD_START, g[G_HV])
+  if hex_addr(sp + 1, e - sp - 1) == 0 {
+    fail(2, M_BADLINE)
+  }
+  rd_set(k, RD_STOP, g[G_HV])
+  rd_set(k, RD_FIRST, g[G_NI])
+  rd_set(k, RD_CNT, 0)
+  g[G_NR] = k + 1
+  # the instructions of the first dump end here
+  g[G_KEEP] = 0
   return 0
 }
 
@@ -1065,7 +1190,21 @@ fn parse_line(s: i64, e: i64, k: i64) -> i64 {
   } else if t == 69 {
     hex_elf(ps, e)
   } else if t == 68 {
+    # the lines of the first dump come before those of the second ones, whose instructions are in one run of ins each
+    if g[G_NR] > 0 {
+      fail(2, M_BADLINE)
+    }
     dump_line(ps, e)
+  } else if t == 82 {
+    redump_line(ps, e)
+  } else if t == 84 {
+    let k = g[G_NR] - 1
+    if k < 0 {
+      fail(2, M_NODUMP)
+    }
+    if insn_line(ps, e) == 1 {
+      rd_set(k, RD_CNT, rd_get(k, RD_CNT) + 1)
+    }
   } else {
     fail(2, M_BADLINE)
   }
@@ -1109,8 +1248,8 @@ fn parse_all() -> i64 {
   return 0
 }
 
-# the byte at address a of the ELF file (FTLC's bytes_at for one byte), or -1
-fn addr_byte(a: i64) -> i64 {
+# the offset in the ELF file of the n bytes at address a (FTLC's bytes_at), or -1
+fn addr_off(a: i64, n: i64) -> i64 {
   if g[G_IMG] < 64 {
     return -1
   }
@@ -1123,12 +1262,21 @@ fn addr_byte(a: i64) -> i64 {
     let off = le_at(ph + 8, 8)
     let vaddr = le_at(ph + 16, 8)
     let filesz = le_at(ph + 32, 8)
-    if typ == 1 && vaddr <= a && a - vaddr + 1 <= filesz && off + (a - vaddr) + 1 <= g[G_IMG] {
-      return img_get(off + a - vaddr)
+    if typ == 1 && vaddr <= a && a - vaddr + n <= filesz && off + (a - vaddr) + n <= g[G_IMG] {
+      return off + a - vaddr
     }
     k += 1
   }
   return -1
+}
+
+# the byte at address a of the ELF file, or -1
+fn addr_byte(a: i64) -> i64 {
+  let off = addr_off(a, 1)
+  if off < 0 {
+    return -1
+  }
+  return img_get(off)
 }
 
 # FTLC's object_at(): the object symbol that covers address a, written to tmp; returns its length (0: none)
@@ -1366,12 +1514,27 @@ fn rewrite(ts: i64, tl: i64) -> i64 {
   addr_ops(os, ol)
   var o_s = g[G_OS]
   var o_l = g[G_OL]
-  if kw_find(o_s, o_l, K_STAR) >= 0 && kw_cmp(ms, ml, K_JMP, 1) == 1 {
-    fail(3, M_INDIRECT)
-  }
   addr_strs(os, ol)
   let ss = g[G_SS]
   let sl = g[G_SL]
+  # a jump through a table of addresses: the label of the table for its address
+  let star = kw_find(o_s, o_l, K_STAR0X)
+  if star >= 0 && kw_cmp(ms, ml, K_JMP, 1) == 1 {
+    let par = tx_find(o_s, o_l, star, 40)
+    if par < o_l {
+      if hex_parse(o_s + star + 1, par - star - 1) == 1 {
+        let t = tab_find(g[G_HV])
+        if t >= 0 {
+          let nst = g[G_TXN]
+          put_range(o_s, star + 1)
+          put_label(tb_get(t, TB_AT))
+          put_range(o_s + par, o_l - par)
+          o_s = nst
+          o_l = g[G_TXN] - nst
+        }
+      }
+    }
+  }
   var c_s = 0
   var c_l = 0
   if has == 1 && cl > 0 {
@@ -1388,8 +1551,15 @@ fn rewrite(ts: i64, tl: i64) -> i64 {
       spn = sp
     }
     let rip = kw_find(o_s, o_l, K_RIP)
+    # the address of a jump table: the label of the table
+    var tab = -1
+    if rip >= 0 {
+      if hex_parse(cs, spn) == 1 {
+        tab = tab_find(g[G_HV])
+      }
+    }
     var tflag = 0
-    if le_at(16, 2) == 3 && kw_cmp(ms, ml, K_LEA, 1) == 1 {
+    if tab < 0 && le_at(16, 2) == 3 && kw_cmp(ms, ml, K_LEA, 1) == 1 {
       g[G_HV] = 0
       if hex_parse(cs, spn) == 1 {
         let to = g[G_HV]
@@ -1401,8 +1571,8 @@ fn rewrite(ts: i64, tl: i64) -> i64 {
       }
     }
     var rewrote = 0
-    if tflag == 0 && sp >= 0 && rip >= 0 {
-      if sym_ref(cs + sp + 1, cl - sp - 1) == 1 {
+    if tflag == 0 && rip >= 0 && (sp >= 0 || tab >= 0) {
+      if tab >= 0 || sym_ref(cs + sp + 1, cl - sp - 1) == 1 {
         let cns = g[G_NMS]
         let cnl = g[G_NML]
         let coff = g[G_OFF]
@@ -1416,7 +1586,11 @@ fn rewrite(ts: i64, tl: i64) -> i64 {
         }
         let nst = g[G_TXN]
         put_range(o_s, b)
-        put_sym(cns, cnl, coff)
+        if tab >= 0 {
+          put_label(tb_get(tab, TB_AT))
+        } else {
+          put_sym(cns, cnl, coff)
+        }
         put_range(o_s + rip, o_l - rip)
         o_s = nst
         o_l = g[G_TXN] - nst
@@ -1511,22 +1685,262 @@ fn lab_add(a: i64) -> i64 {
   return 0
 }
 
-# the checks of the instructions and the labels: the functions that the input names are listed, their trailing nop
-# instructions are dropped, and a jump through a register or a table is refused
+# the first byte c at from or after it in the text [s, s + n), as an offset from s, or n
+fn tx_find(s: i64, n: i64, from: i64, c: i64) -> i64 {
+  var i = from
+  while i < n && tx_get(s + i) != c {
+    i += 1
+  }
+  return i
+}
+
+# the label of address a, which has one
+fn put_label(a: i64) -> i64 {
+  put_kw(K_DOTL)
+  put_num(lab_find(a) + 1)
+  return 0
+}
+
+# the record of the jump table at address a, or -1
+fn tab_rec(a: i64) -> i64 {
+  var k = 0
+  while k < g[G_NT] {
+    if tb_get(k, TB_AT) == a {
+      return k
+    }
+    k += 1
+  }
+  return -1
+}
+
+# the jump table at address a, or -1
+fn tab_find(a: i64) -> i64 {
+  let k = tab_rec(a)
+  if k >= 0 && tb_get(k, TB_CNT) == 0 {
+    return -1
+  }
+  return k
+}
+
+# the record of address a, a new one when there is none
+fn tab_make(a: i64) -> i64 {
+  let k = tab_rec(a)
+  if k >= 0 {
+    return k
+  }
+  let n = g[G_NT]
+  if n >= MAXT {
+    fail(4, M_CAP)
+  }
+  tb_set(n, TB_AT, a)
+  tb_set(n, TB_FIRST, 0)
+  tb_set(n, TB_CNT, 0)
+  tb_set(n, TB_REL, 0)
+  g[G_NT] = n + 1
+  return n
+}
+
+# FTLC's relative_table(): 1 when the jump at instruction k (the function starts at instruction first) goes through a
+# register that a lea of the table and an add from the table have set. The address of the table goes to G_HV
+fn relative_table(first: i64, k: i64) -> i64 {
+  if kw_find(ins_get(k, I_TS), ins_get(k, I_TL), K_STARR) < 0 {
+    return 0
+  }
+  var j = k - 1
+  while first <= j && k - j <= 4 {
+    let ts = ins_get(j, I_TS)
+    let tl = ins_get(j, I_TL)
+    let c = kw_find(ts, tl, K_HASH)
+    if kw_cmp(ts, tl, K_LEA, 1) == 1 && kw_find(ts, tl, K_RIP) >= 0 && c >= 0 {
+      let as = ins_get(j + 1, I_TS)
+      let al = ins_get(j + 1, I_TL)
+      if kw_cmp(as, al, K_ADD, 1) == 0 || kw_find(as, al, K_ADDTAB) < 0 {
+        return 0
+      }
+      return hex_parse(ts + c + 2, tx_find(ts, tl, c + 2, 32) - c - 2)
+    }
+    j -= 1
+  }
+  return 0
+}
+
+# the address in a jump "jmp *0xADDR(,%reg,8)": 1, and the address in G_HV
+fn absolute_table(ts: i64, tl: i64) -> i64 {
+  let star = kw_find(ts, tl, K_STAR0X)
+  if star < 0 || kw_cmp(ts, tl, K_JMPTAB, 2) == 0 {
+    return 0
+  }
+  let par = tx_find(ts, tl, star, 40)
+  if par >= tl {
+    return 0
+  }
+  return hex_parse(ts + star + 1, par - star - 1)
+}
+
+# the second dump of the code from start to stop, or the end of the program with status 5 when the input has none
+fn redump_find(start: i64, stop: i64) -> i64 {
+  var k = 0
+  while k < g[G_NR] {
+    if rd_get(k, RD_START) == start && rd_get(k, RD_STOP) == stop {
+      return k
+    }
+    k += 1
+  }
+  g[G_SINK] = SINK_TMP
+  g[G_TL] = 0
+  put_kw(K_REDUMP)
+  put_hexl(start)
+  put(32)
+  put(48)
+  put(120)
+  put_hexl(stop)
+  put(10)
+  var i = 0
+  while i < g[G_TL] && i < TMPCAP {
+    errc(i64(tmp[i]))
+    i += 1
+  }
+  sys_exit(5)
+  return -1
+}
+
+fn ins_copy(to: i64, from: i64) -> i64 {
+  ins_set(to, I_ADDR, ins_get(from, I_ADDR))
+  ins_set(to, I_TS, ins_get(from, I_TS))
+  ins_set(to, I_TL, ins_get(from, I_TL))
+  return 0
+}
+
+# the instructions of function j after the first `keep` ones become the table at address G_PA and the cnt instructions from
+# src. They stay where they are when they fit, and otherwise go to the end of ins
+fn splice(j: i64, keep: i64, src: i64, cnt: i64) -> i64 {
+  var first = lf_get(j, LF_FIRST)
+  let n = keep + 1 + cnt
+  if n > lf_get(j, LF_CNT) {
+    let to = g[G_NI]
+    if to + n > MAXI {
+      fail(4, M_CAP)
+    }
+    var i = 0
+    while i < keep {
+      ins_copy(to + i, first + i)
+      i += 1
+    }
+    g[G_NI] = to + n
+    lf_set(j, LF_FIRST, to)
+    first = to
+  }
+  ins_set(first + keep, I_ADDR, g[G_PA])
+  ins_set(first + keep, I_TS, 0)
+  ins_set(first + keep, I_TL, 0)
+  var i = 0
+  while i < cnt {
+    ins_copy(first + keep + 1 + i, src + i)
+    i += 1
+  }
+  lf_set(j, LF_CNT, n)
+  return 0
+}
+
+# the targets of the table at address at for a jump in function j, to the end of tgs; returns how many. A target is an
+# address of the function, and a table of distances (rel 1) ends at the first target after it
+fn read_targets(j: i64, at: i64, rel: i64) -> i64 {
+  let lo = ins_get(lf_get(j, LF_FIRST), I_ADDR)
+  let last = ins_get(lf_get(j, LF_FIRST) + lf_get(j, LF_CNT) - 1, I_ADDR)
+  var code = last
+  var n = 0
+  while at + 8 * n < code {
+    let off = addr_off(at + 8 * n, 8)
+    if off < 0 {
+      return n
+    }
+    var v = le_at(off, 8)
+    if rel == 1 {
+      v += at
+    }
+    if v < lo || v > last {
+      return n
+    }
+    if rel == 1 && v > at && v < code {
+      code = v
+    }
+    tg_set(g[G_NTG] + n, v)
+    n += 1
+  }
+  return n
+}
+
+# FTLC's scan_jump_tables() for the jump at instruction k (from 0) of function j: the bytes of a jump table, which objdump
+# decodes as instructions, become one table
+fn scan_jump(j: i64, k: i64) -> i64 {
+  let first = lf_get(j, LF_FIRST)
+  let cnt = lf_get(j, LF_CNT)
+  let ts = ins_get(first + k, I_TS)
+  let tl = ins_get(first + k, I_TL)
+  if kw_cmp(ts, tl, K_JMP, 1) == 0 {
+    return 0
+  }
+  let rel = relative_table(first, first + k)
+  if rel == 0 {
+    if absolute_table(ts, tl) == 0 {
+      return 0
+    }
+  }
+  let at = g[G_HV]
+  let last = ins_get(first + cnt - 1, I_ADDR)
+  if at <= ins_get(first + k, I_ADDR) || at > last {
+    return 0
+  }
+  let n = read_targets(j, at, rel)
+  if n == 0 {
+    return 0
+  }
+  let end = at + 8 * n
+  let t = tab_make(at)
+  if rel == 1 {
+    tb_set(t, TB_REL, 1)
+  }
+  let from = k + 1
+  var to = from
+  while to < cnt && ins_get(first + to, I_ADDR) < end {
+    to += 1
+  }
+  # only int3 padding may stand between the jump and the table
+  var pad = from
+  while pad < to && ins_get(first + pad, I_ADDR) < at {
+    if kw_cmp(ins_get(first + pad, I_TS), ins_get(first + pad, I_TL), K_INT3, 0) == 0 {
+      return 0
+    }
+    pad += 1
+  }
+  g[G_PA] = at
+  if to < cnt && ins_get(first + to, I_ADDR) == end {
+    splice(j, from, first + to, cnt - to)
+  } else {
+    let r = redump_find(end, last + 16)
+    var m = rd_get(r, RD_CNT)
+    while 0 < m && ins_get(rd_get(r, RD_FIRST) + m - 1, I_ADDR) > last {
+      m -= 1
+    }
+    splice(j, from, rd_get(r, RD_FIRST), m)
+  }
+  tb_set(t, TB_FIRST, g[G_NTG])
+  tb_set(t, TB_CNT, n)
+  g[G_NTG] = g[G_NTG] + n
+  return 0
+}
+
+# the jump tables of the functions that the input names, and then the end of each function without its trailing nops
 fn prepare() -> i64 {
   var j = 0
   while j < g[G_NL] {
-    let first = lf_get(j, LF_FIRST)
-    var cnt = lf_get(j, LF_CNT)
-    var k = first
-    while k < first + cnt {
-      let ts = ins_get(k, I_TS)
-      let tl = ins_get(k, I_TL)
-      if kw_cmp(ts, tl, K_JMP, 1) == 1 && kw_find(ts, tl, K_STAR) >= 0 {
-        fail(3, M_INDIRECT)
-      }
+    var k = 0
+    while k < lf_get(j, LF_CNT) {
+      scan_jump(j, k)
       k += 1
     }
+    let first = lf_get(j, LF_FIRST)
+    var cnt = lf_get(j, LF_CNT)
     while 0 < cnt {
       let last = first + cnt - 1
       if kw_cmp(ins_get(last, I_TS), ins_get(last, I_TL), K_NOP, 1) == 1 {
@@ -1560,6 +1974,45 @@ fn collect_labels() -> i64 {
       k += 1
     }
     j += 1
+  }
+  var t = 0
+  while t < g[G_NT] {
+    if tb_get(t, TB_CNT) > 0 {
+      lab_add(tb_get(t, TB_AT))
+      var i = 0
+      while i < tb_get(t, TB_CNT) {
+        lab_add(tg_get(tb_get(t, TB_FIRST) + i))
+        i += 1
+      }
+    }
+    t += 1
+  }
+  return 0
+}
+
+# the jump table t: its label and its targets, as addresses or as distances from the label
+fn emit_table(t: i64) -> i64 {
+  let at = tb_get(t, TB_AT)
+  put(9)
+  put_kw(K_ALIGN)
+  put(10)
+  put_label(at)
+  put(58)
+  put(9)
+  put_kw(K_ATABLE)
+  put(10)
+  var i = 0
+  while i < tb_get(t, TB_CNT) {
+    put(9)
+    put_kw(K_QUAD)
+    put(9)
+    put_label(tg_get(tb_get(t, TB_FIRST) + i))
+    if tb_get(t, TB_REL) == 1 {
+      put(45)
+      put_label(at)
+    }
+    put(10)
+    i += 1
   }
   return 0
 }
@@ -1599,8 +2052,12 @@ fn emit() -> i64 {
       let addr = ins_get(idx, I_ADDR)
       let ts = ins_get(idx, I_TS)
       let tl = ins_get(idx, I_TL)
+      var tab = -1
+      if tl == 0 {
+        tab = tab_find(addr)
+      }
       let li = lab_find(addr)
-      if li >= 0 {
+      if li >= 0 && tab < 0 {
         put_kw(K_DOTL)
         put_num(li + 1)
         put(58)
@@ -1609,7 +2066,9 @@ fn emit() -> i64 {
       split(ts, tl)
       let ms = g[G_MS]
       let ml = g[G_ML]
-      if kw_cmp(ms, ml, K_NOP, 2) == 1 || kw_cmp(ms, ml, K_NOPW, 2) == 1 || kw_cmp(ms, ml, K_NOPL, 2) == 1 {
+      if tab >= 0 {
+        emit_table(tab)
+      } else if kw_cmp(ms, ml, K_NOP, 2) == 1 || kw_cmp(ms, ml, K_NOPW, 2) == 1 || kw_cmp(ms, ml, K_NOPL, 2) == 1 {
         var cn = 1
         if k + 1 < cnt {
           cn = ins_get(idx + 1, I_ADDR) - addr
