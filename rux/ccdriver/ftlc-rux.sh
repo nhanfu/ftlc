@@ -657,9 +657,14 @@ compile_to_asm() {
   esac
 
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
-  if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c"; fi
+  : > "$U/weak"
+  if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c" "$U/weak"; fi
   "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" || return $?
   "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
+  # a call of a weak function must not be bound to this unit's body: the optimizer sees an unknown function
+  while read -r name; do
+    sed -i -E "s/Call @$name( |\$)/Call @__rux_weakref_$name\1/g" "$U/raw.ir"
+  done < "$U/weak"
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
   if [ "$OPT_LEVEL" -ge 1 ]; then
@@ -765,6 +770,10 @@ compile_to_asm() {
       printf '%s\n' "$l"
     done < "$U/unit.ftypes" >> "$asm_out" || return 2
   fi
+  if [ -s "$U/weak" ]; then
+    sed -i 's/__rux_weakref_//g' "$asm_out" || return 2
+    while read -r name; do echo ".weak $name"; done < "$U/weak" >> "$asm_out" || return 2
+  fi
   return 0
 }
 
@@ -785,12 +794,13 @@ add_ctors() {
   local h i kind name
   h=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
   i=0
-  echo "int atexit(void (*)(void));" >> "$3"
+  if grep -q '^[cd] ' "$2"; then echo "int atexit(void (*)(void));" >> "$3"; fi
   while read -r kind name; do
     i=$((i + 1))
     case $kind in
       c) echo "void __rux_ctor_${h}_$i(void) { $name(); }" >> "$3" ;;
       d) echo "void __rux_ctor_${h}_$i(void) { atexit($name); }" >> "$3" ;;
+      w) echo "$name" >> "$4" ;;
     esac
   done < "$2"
 }
