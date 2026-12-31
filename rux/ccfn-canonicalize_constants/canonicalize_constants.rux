@@ -1,0 +1,309 @@
+# rux/ccfn-canonicalize_constants/canonicalize_constants.rux: FTLC's pass canonicalize_constants (src/ir/lvn.cpp, the
+# public function of that name, which calls the static one with no Replacer), run on the IR that the module
+# irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every function and
+# prints the module with print_all_consts (the plain format plus the Const lines and value@%id operands): the plain
+# format has no Const records, so a pass that only merges constants changes nothing that it prints. Only this pass is
+# ported; the rest of the optimiser is not.
+#
+# Input must be the full format (IRREF_FULL=1 irpass-ref canonicalize_constants F.c --before). Compare with
+#   IRREF_FULL=1 irpass-ref canonicalize_constants F.c --after | sed -e '/^;/d' -e 's/  ; [a-z_]*=.*$//'
+# (the irlib README's form; cmp.sh compares against the plain after, which hides the constants).
+#
+#   canonicalize_constants < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-canonicalize_constants/canonicalize_constants.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or it has an
+# FConst (its bits are not in the text; no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own array: the fields of each pooled constant (its record copied before any instruction moves)
+arena pf: i64 slot 0 len 524288
+# rmap[id] = the kept value id + 1 for a merged constant id, 0 otherwise (cleared after each function); mlist: the merged ids
+arena rmap: i64 slot 1 len 262144
+arena mlist: i64 slot 2 len 131072
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NPOOL = 16384
+
+# ---- the pass canonicalize_constants (FTLC src/ir/lvn.cpp)
+#
+# A function that is already canonical is left alone: no Const outside the entry block and no dead record after
+# the entry, and the entry's leading constants (before any other instruction) are pairwise distinct.  Otherwise
+# every Const is removed from its block; the first Const with a given (type, value) is kept (in the order of the
+# blocks, then of the instructions), the later equal ones are replaced by it, and the kept ones are placed at the
+# front of the entry block.  The kept Const keeps its value id, so no other value is renumbered.
+
+fn f_op(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return ir::inst_get(ii, ir::IN_OP)
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn f_dead(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return ir::inst_get(ii, ir::IN_DEAD)
+  }
+  ir::fail(4)
+  return 0
+}
+
+# 1 when ii is a Const (an FConst is refused: its value is not in the text)
+fn is_const(ii: i64) -> i64 {
+  let op = f_op(ii)
+  if op == ir::O_FCONST {
+    ir::fail(3)
+  }
+  if op == ir::O_CONST {
+    return 1
+  }
+  return 0
+}
+
+# 1 when block bi holds no live-or-dead record that is a Const or dead (FTLC: the blocks after the entry)
+fn block_clean(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  var ok = 1
+  while j < n {
+    let ii = ir::blk_inst(bi, j)
+    if f_dead(ii) == 1 {
+      ok = 0
+    }
+    if is_const(ii) == 1 {
+      ok = 0
+    }
+    j = j + 1
+  }
+  return ok
+}
+
+# 1 when the function is canonical: FTLC returns without a change
+fn already_canonical(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 1
+  while b < nb {
+    if block_clean(ir::fn_block(fi, b)) == 0 {
+      return 0
+    }
+    b = b + 1
+  }
+  let e = ir::fn_block(fi, 0)
+  let n = ir::blk_get(e, ir::BK_NINSTS)
+  # k: the leading constants of the entry (live ones)
+  var k = 0
+  var more = 1
+  while more == 1 {
+    if k < n {
+      let ii = ir::blk_inst(e, k)
+      if f_dead(ii) == 0 && is_const(ii) == 1 {
+        k = k + 1
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  # the rest of the entry has no Const and no dead record
+  var j = k
+  while j < n {
+    let ii = ir::blk_inst(e, j)
+    if f_dead(ii) == 1 {
+      return 0
+    }
+    if is_const(ii) == 1 {
+      return 0
+    }
+    j = j + 1
+  }
+  # the leading constants are pairwise distinct (type and value)
+  var a = 0
+  while a < k {
+    var c = a + 1
+    while c < k {
+      let ia = ir::blk_inst(e, a)
+      let ic = ir::blk_inst(e, c)
+      if ir::inst_get(ia, ir::IN_TY) == ir::inst_get(ic, ir::IN_TY) {
+        if ir::inst_get(ia, ir::IN_IMM) == ir::inst_get(ic, ir::IN_IMM) {
+          return 0
+        }
+      }
+      c = c + 1
+    }
+    a = a + 1
+  }
+  return 1
+}
+
+# field f of the pooled constant k
+fn pf_get(k: i64, f: i64) -> i64 {
+  if 0 <= k && k < NPOOL && 0 <= f && f < 32 {
+    return pf[k * 32 + f]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn pf_set(k: i64, f: i64, v: i64) -> i64 {
+  if 0 <= k && k < NPOOL && 0 <= f && f < 32 {
+    pf[k * 32 + f] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# the pool position of the first kept constant with type ty and value imm, or -1
+fn find_pool(np: i64, ty: i64, imm: i64) -> i64 {
+  var k = 0
+  while k < np {
+    if pf_get(k, ir::IN_TY) == ty {
+      if pf_get(k, ir::IN_IMM) == imm {
+        return k
+      }
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+# keep record ii in the pool at position np: copy all its fields
+fn add_pool(np: i64, ii: i64) -> i64 {
+  var f = 0
+  while f < 32 {
+    pf_set(np, f, ir::inst_get(ii, f))
+    f = f + 1
+  }
+  return 0
+}
+
+# record that uses of value id read value kept instead (both are value ids of the function)
+fn map_set(id: i64, kept: i64, nm: i64) -> i64 {
+  if 0 <= id && id < 262144 && 0 <= kept && kept < 262144 && 0 <= nm && nm < 131072 {
+    rmap[id] = kept + 1
+    mlist[nm] = id
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# the kept id that uses of value id read, or -1
+fn map_get(id: i64) -> i64 {
+  if 0 <= id && id < 262144 {
+    return rmap[id] - 1
+  }
+  return 0 - 1
+}
+
+# every live operand that reads a merged constant (a value, or a number with its @%id) reads the kept one; the
+# number text stays, so the printed number is the same
+fn rewrite_fn(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if f_dead(ii) == 0 {
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        var m = 0
+        while m < ir::inst_get(ii, ir::IN_NOPS) {
+          let oi = ob + m
+          let kind = ir::op_get(oi, ir::OP_KIND)
+          if kind == ir::K_REF || (kind == ir::K_NUM && ir::op_get(oi, ir::OP_CST) == 1) {
+            let kept = map_get(ir::op_get(oi, ir::OP_VAL))
+            if kept >= 0 {
+              ir::op_set(oi, ir::OP_VAL, kept)
+              ir::op_set(oi, ir::OP_DEF, 0 - 1)
+            }
+          }
+          m = m + 1
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn canon_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb == 0 {
+    return 0
+  }
+  if already_canonical(fi) == 1 {
+    return 0
+  }
+  let e = ir::fn_block(fi, 0)
+  var np = 0
+  var nm = 0
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < n {
+      let ii = ir::blk_inst(bi, j)
+      if f_dead(ii) == 0 && is_const(ii) == 1 {
+        let ty = ir::inst_get(ii, ir::IN_TY)
+        let imm = ir::inst_get(ii, ir::IN_IMM)
+        let first = find_pool(np, ty, imm)
+        if first < 0 {
+          add_pool(np, ii)
+          np = np + 1
+        } else {
+          map_set(ir::inst_get(ii, ir::IN_ID), pf_get(first, ir::IN_ID), nm)
+          nm = nm + 1
+        }
+        ir::kill_inst(ii)
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  rewrite_fn(fi)
+  var q = 0
+  while q < nm {
+    if 0 <= q && q < 131072 {
+      rmap[mlist[q] & 262143] = 0
+    }
+    q = q + 1
+  }
+  # the kept constants go to the front of the entry, in the order they were found; each keeps its id
+  var k = 0
+  while k < np {
+    let ii = ir::insert_inst(fi, e, k, pf_get(k, ir::IN_OP))
+    var f = 0
+    while f < 32 {
+      ir::inst_set(ii, f, pf_get(k, f))
+      f = f + 1
+    }
+    ir::inst_set(ii, ir::IN_DEAD, 0)
+    ir::inst_set(ii, ir::IN_BLK, e)
+    ir::inst_set(ii, ir::IN_POS, k)
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var i = 0
+  while i < ir::gl_get(ir::G_NFUNC) {
+    canon_fn(i)
+    i = i + 1
+  }
+  ir::print_all_consts()
+  sys_exit(0)
+  return 0
+}

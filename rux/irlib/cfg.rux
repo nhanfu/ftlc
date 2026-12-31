@@ -1,0 +1,368 @@
+# rux/irlib/cfg.rux: the module irlib.cfg. FTLC's CFG analyses (src/ir/cfg.cpp) for one function at a time:
+# successors, reverse postorder, immediate dominators, dominator numbering and loop depth. Blocks are named by their
+# position k in the function (0 .. FN_NBLOCKS-1), which is also their BK_ID (irlib.edit keeps that so).
+
+use irlib.ir
+
+# 8 words per block position: rpo number, idom, dom pre, dom post, loop depth, visited stamp, loop mark stamp, scratch
+arena info: i64 len 262144
+# the reverse postorder (positions), the DFS stacks, and the work list of a loop body
+arena order: i64 len 32768
+arena stkb: i64 len 32768
+arena stkk: i64 len 32768
+arena work: i64 len 131072
+# the successor list of the block last asked for
+arena succ: i64 len 65536
+# 0 reachable count, 1 stamp, 2 successor count, 3 block position of the list
+arena cst: i64 len 8
+
+const RPO = 0
+const IDOM = 1
+const PRE = 2
+const POST = 3
+const DEPTH = 4
+const SEEN = 5
+const MARK = 6
+const CHILD = 7
+const BM = 32767
+
+fn get(k: i64, f: i64) -> i64 {
+  return info[(k & BM) * 8 + (f & 7)]
+}
+
+fn set(k: i64, f: i64, v: i64) -> i64 {
+  info[(k & BM) * 8 + (f & 7)] = v
+  return 0
+}
+
+# ---- successors
+
+# the last live instruction of the block at position k, or -1
+fn terminator(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  var j = ir::blk_get(bi, ir::BK_NINSTS) - 1
+  while j >= 0 {
+    let ii = ir::blk_inst(bi, j)
+    if ir::is_live(ii) == 1 {
+      return ii
+    }
+    j = wrapping_sub(j, 1)
+  }
+  return 0 - 1
+}
+
+fn succ_push(t: i64) -> i64 {
+  let n = cst[2]
+  var i = 0
+  while i < n {
+    if succ[i & 65535] == t {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  succ[n & 65535] = t
+  cst[2] = n + 1
+  return 0
+}
+
+# list the successors of block k and return their number; succ_at(i) reads them. CondBr: true, false (both kept even
+# when equal). Switch: the default, then the other targets in case order, each once.
+fn succs(fi: i64, k: i64) -> i64 {
+  cst[2] = 0
+  let t = terminator(fi, k)
+  if t < 0 {
+    return 0
+  }
+  let op = ir::inst_get(t, ir::IN_OP)
+  if op == ir::O_BR {
+    succ[0] = ir::inst_get(t, ir::IN_TARGET0)
+    cst[2] = 1
+  } else if op == ir::O_CONDBR {
+    succ[0] = ir::inst_get(t, ir::IN_TARGET0)
+    succ[1] = ir::inst_get(t, ir::IN_TARGET1)
+    cst[2] = 2
+  } else if op == ir::O_SWITCH {
+    succ_push(ir::inst_get(t, ir::IN_SW_DEFAULT))
+    let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+    var j = 0
+    while j < ir::inst_get(t, ir::IN_NCASE) {
+      succ_push(ir::case_get(cb + j, ir::CS_SUCC))
+      j = wrapping_add(j, 1)
+    }
+  }
+  return cst[2]
+}
+
+fn succ_at(i: i64) -> i64 {
+  return succ[i & 65535]
+}
+
+# ---- reverse postorder
+
+# FTLC's compute_rpo (without profile weights): depth first from block 0, successors in order. Blocks that cannot be
+# reached get rpo -1. Returns the number of reachable blocks; rpo_at(i) is the i-th block.
+fn rpo(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  let s = cst[1] + 1
+  cst[1] = s
+  var k = 0
+  while k < nb {
+    set(k, RPO, 0 - 1)
+    k = wrapping_add(k, 1)
+  }
+  if nb <= 0 {
+    cst[0] = 0
+    return 0
+  }
+  var top = 0
+  var done = 0
+  stkb[0] = 0
+  stkk[0] = 0
+  set(0, SEEN, s)
+  while top >= 0 {
+    let b = stkb[top & BM]
+    let next = stkk[top & BM]
+    let ns = succs(fi, b)
+    if next < ns {
+      stkk[top & BM] = next + 1
+      let t = succ_at(next)
+      if 0 <= t && t < nb && get(t, SEEN) != s {
+        set(t, SEEN, s)
+        top = wrapping_add(top, 1)
+        stkb[top & BM] = t
+        stkk[top & BM] = 0
+      }
+    } else {
+      work[done & 131071] = b
+      done = wrapping_add(done, 1)
+      top = wrapping_sub(top, 1)
+    }
+  }
+  var i = 0
+  while i < done {
+    let b = work[(done - 1 - i) & 131071]
+    order[i & BM] = b
+    set(b, RPO, i)
+    i = wrapping_add(i, 1)
+  }
+  cst[0] = done
+  return done
+}
+
+fn rpo_at(i: i64) -> i64 {
+  return order[i & BM]
+}
+
+fn rpo_of(k: i64) -> i64 {
+  return get(k, RPO)
+}
+
+# ---- dominators
+
+fn common_dom(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  var steps = 0
+  while x != y && steps < 1000000 {
+    if get(x, RPO) > get(y, RPO) {
+      x = get(x, IDOM)
+    } else {
+      y = get(y, IDOM)
+    }
+    steps = wrapping_add(steps, 1)
+  }
+  return x
+}
+
+# the dominator of the reachable predecessors of block b that have one
+fn idom_of_preds(fi: i64, b: i64) -> i64 {
+  let bi = ir::fn_block(fi, b)
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var nd = 0 - 1
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NPREDS) {
+    let p = ir::pred_get(pb + j)
+    if 0 <= p && p < ir::fn_get(fi, ir::FN_NBLOCKS) && get(p, IDOM) >= 0 {
+      if nd < 0 {
+        nd = p
+      } else {
+        nd = common_dom(p, nd)
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return nd
+}
+
+# number the dominator tree: pre and post, the children of a block in reverse postorder
+fn number_tree(n: i64) -> i64 {
+  var t = 0
+  var top = 0
+  stkb[0] = rpo_at(0)
+  stkk[0] = 1
+  set(rpo_at(0), PRE, t)
+  t = 1
+  while top >= 0 {
+    let x = stkb[top & BM]
+    var i = stkk[top & BM]
+    while i < n && get(rpo_at(i), IDOM) != x {
+      i = wrapping_add(i, 1)
+    }
+    if i < n {
+      stkk[top & BM] = i + 1
+      let c = rpo_at(i)
+      set(c, PRE, t)
+      top = wrapping_add(top, 1)
+      stkb[top & BM] = c
+      stkk[top & BM] = get(c, RPO) + 1
+    } else {
+      set(x, POST, t)
+      top = wrapping_sub(top, 1)
+    }
+    t = wrapping_add(t, 1)
+  }
+  return 0
+}
+
+# FTLC's compute_dominators and number_dominators (calls rpo first)
+fn dominators(fi: i64) -> i64 {
+  let n = rpo(fi)
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    set(k, IDOM, 0 - 1)
+    set(k, PRE, 0 - 1)
+    set(k, POST, 0 - 1)
+    k = wrapping_add(k, 1)
+  }
+  if n <= 0 {
+    return 0
+  }
+  set(0, IDOM, 0)
+  var changed = 1
+  var rounds = 0
+  while changed == 1 && rounds < 32768 {
+    changed = 0
+    var i = 1
+    while i < n {
+      let b = rpo_at(i)
+      let nd = idom_of_preds(fi, b)
+      if nd >= 0 && nd != get(b, IDOM) {
+        set(b, IDOM, nd)
+        changed = 1
+      }
+      i = wrapping_add(i, 1)
+    }
+    rounds = wrapping_add(rounds, 1)
+  }
+  number_tree(n)
+  return 0
+}
+
+# the immediate dominator of block k (block 0 for block 0, -1 when unreachable)
+fn idom(k: i64) -> i64 {
+  return get(k, IDOM)
+}
+
+fn dom_pre(k: i64) -> i64 {
+  return get(k, PRE)
+}
+
+fn dom_post(k: i64) -> i64 {
+  return get(k, POST)
+}
+
+# 1 when block a dominates block b (after dominators)
+fn dominates(a: i64, b: i64) -> i64 {
+  return i64(get(a, PRE) >= 0 && get(a, PRE) <= get(b, PRE) && get(b, POST) <= get(a, POST))
+}
+
+# ---- loops (after dominators)
+
+# 1 when edge p -> h is a back edge of a natural loop
+fn back_edge(p: i64, h: i64) -> i64 {
+  return i64(get(p, RPO) >= get(h, RPO) && dominates(h, p) == 1)
+}
+
+fn work_push(n: i64, b: i64) -> i64 {
+  if n < 131072 {
+    work[n & 131071] = b
+    return n + 1
+  }
+  ir::fail(4)
+  return n
+}
+
+# mark the natural loop of header h (all its back edges); returns the number of its blocks, 0 when h heads none.
+# in_loop(k) then tells whether block k is in it.
+fn loop_mark(fi: i64, h: i64) -> i64 {
+  let s = cst[1] + 1
+  cst[1] = s
+  let bi = ir::fn_block(fi, h)
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var n = 0
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NPREDS) {
+    let p = ir::pred_get(pb + j)
+    if 0 <= p && back_edge(p, h) == 1 {
+      n = work_push(n, p)
+    }
+    j = wrapping_add(j, 1)
+  }
+  if n == 0 {
+    return 0
+  }
+  set(h, MARK, s)
+  var size = 1
+  while n > 0 {
+    n = wrapping_sub(n, 1)
+    let x = work[n & 131071]
+    if get(x, MARK) != s && get(x, RPO) >= 0 {
+      set(x, MARK, s)
+      size = wrapping_add(size, 1)
+      let xi = ir::fn_block(fi, x)
+      let xp = ir::blk_get(xi, ir::BK_PRED_BEGIN)
+      j = 0
+      while j < ir::blk_get(xi, ir::BK_NPREDS) {
+        let p = ir::pred_get(xp + j)
+        if 0 <= p && get(p, MARK) != s {
+          n = work_push(n, p)
+        }
+        j = wrapping_add(j, 1)
+      }
+    }
+  }
+  return size
+}
+
+fn in_loop(k: i64) -> i64 {
+  return i64(get(k, MARK) == cst[1])
+}
+
+# FTLC's compute_loop_depth (calls dominators first)
+fn loop_depths(fi: i64) -> i64 {
+  dominators(fi)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    set(k, DEPTH, 0)
+    k = wrapping_add(k, 1)
+  }
+  var h = 0
+  while h < nb {
+    if get(h, RPO) >= 0 && loop_mark(fi, h) > 0 {
+      k = 0
+      while k < nb {
+        if in_loop(k) == 1 {
+          set(k, DEPTH, get(k, DEPTH) + 1)
+        }
+        k = wrapping_add(k, 1)
+      }
+    }
+    h = wrapping_add(h, 1)
+  }
+  return 0
+}
+
+fn loop_depth(k: i64) -> i64 {
+  return get(k, DEPTH)
+}

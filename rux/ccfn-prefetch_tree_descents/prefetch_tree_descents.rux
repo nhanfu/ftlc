@@ -1,0 +1,1146 @@
+# rux/ccfn-prefetch_tree_descents/prefetch_tree_descents.rux: FTLC's pass prefetch_tree_descents(Function&)
+# (src/ir/ifconvert.cpp), on the IR that irlib.ir reads and prints. The program reads the module, runs the pass on
+# every function, and prints the module in the plain format.
+#
+#   prefetch_tree_descents < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-prefetch_tree_descents/prefetch_tree_descents.rux OUT
+#
+# Port of the pass: for each I64 phi p of a loop header h with one entry and one or more latches, whose latch operand
+# is geometric in p (p * c or p << c with c >= 2 and a step range), and a set of loads in blocks h dominates whose
+# address is linear in p with one base (dominating h), the pass inserts a prefetch (VMem [3]) of the address of the
+# first iteration's range. Each prefetch is made of: the index (Shl p, k or Mul p, m), the sum with the base, and an
+# offset add when the first offset is not 0; all in the header after its phis, in FTLC's order.
+#
+# Constants are printed as numbers (irlib does not print Const instructions); their ids are still taken from
+# new_id, so the value numbering matches FTLC's.
+#
+# Limits (exit 3): the block order is not reverse postorder with ids equal to positions (what the reference prints
+# with --before); a header has more than 64 phis; a load's address base is a constant (FTLC may accept a Const base
+# that has a block, which the plain format does not show); a constant overflows i64. A number that is not a decimal
+# integer (a float constant) is not a constant, as FTLC's FConst is not.
+#
+# Exit status: 0 the input was parsed and printed; 3 unsupported (see above, or the input is not IR in the supported
+# format); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays: value id -> instruction index, the immediate dominators, the RPO check, the switch lists,
+# the globals, the linear-analysis result (coef, lo, hi), and the leading phis of the header
+arena vmap: i64 slot 0 len 262144
+arena idomA: i64 slot 1 len 4096
+arena seenA: i64 slot 2 len 4096
+arena stk: i64 slot 3 len 4096
+arena sidx: i64 slot 4 len 4096
+arena po: i64 slot 5 len 4096
+arena swl: i64 slot 6 len 4096
+arena gs: i64 slot 7 len 64
+arena lr: i64 slot 8 len 8
+arena phs: i64 slot 9 len 64
+
+const NPOS = 4096
+const NVAL = 262144
+const MAXI = 9223372036854775807
+const MINI = 0 - 9223372036854775807 - 1
+const P_MUL = 11
+const P_SHL = 19
+const P_SEXT = 59
+const P_ZEXT = 60
+const P_SELECT = 73
+const P_EQ = 31
+const P_UGE = 40
+const G_FI = 0
+const G_NB = 1
+const G_H = 2
+const G_HBI = 3
+const G_PID = 4
+const G_PBLK = 5
+const G_CV = 6
+const G_BO = 7
+const G_AB = 8
+const G_AI = 9
+const G_AS = 10
+const G_AO = 11
+const G_BASE = 12
+const G_HAVE = 13
+const G_KS = 14
+const G_FIRST = 15
+const G_LAST = 16
+const G_SC = 17
+const G_SL = 18
+const G_SH = 19
+const G_NP = 20
+const G_PB = 21
+const G_NPH = 22
+
+fn is_num(v: i64) -> i64 {
+  return v - (v / 2) * 2
+}
+
+fn vx(v: i64) -> i64 {
+  return v / 2
+}
+
+fn enc_ref(id: i64) -> i64 {
+  return id * 2
+}
+
+fn op_enc(oi: i64) -> i64 {
+  let kd = ir::op_get(oi, ir::OP_KIND)
+  if kd == ir::K_REF {
+    return enc_ref(ir::op_get(oi, ir::OP_VAL))
+  }
+  if kd == ir::K_NUM {
+    return oi * 2 + 1
+  }
+  ir::fail(3)
+  return 0
+}
+
+# operand k of instruction ii, encoded
+fn ins_enc(ii: i64, k: i64) -> i64 {
+  return op_enc(ir::inst_get(ii, ir::IN_OP_BEGIN) + k)
+}
+
+# the instruction that defines the value v (-1 for a number)
+fn v_inst(v: i64) -> i64 {
+  if is_num(v) == 1 {
+    return -1
+  }
+  let id = vx(v)
+  if id < 0 || id >= NVAL {
+    ir::fail(4)
+  }
+  let ii = vmap[(id) & 262143]
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+# ---- the function: value map, dominators, RPO check
+
+# the value map of the current function: every value id -> its instruction index
+fn build_vmap(fi: i64, nb: i64) -> i64 {
+  var p = 0
+  while p < nb {
+    let bi = ir::fn_block(fi, p)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var j = 0
+    while j < n {
+      let id = ir::inst_get(b0 + j, ir::IN_ID)
+      if ir::inst_get(b0 + j, ir::IN_TY) >= 0 {
+        if id >= NVAL {
+          ir::fail(4)
+        }
+        vmap[(id) & 262143] = 0 - 1
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  p = 0
+  while p < nb {
+    let bi = ir::fn_block(fi, p)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var j = 0
+    while j < n {
+      let id = ir::inst_get(b0 + j, ir::IN_ID)
+      if ir::inst_get(b0 + j, ir::IN_TY) >= 0 {
+        vmap[(id) & 262143] = b0 + j
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+# the successors of the switch terminator t: the default, then each case target not yet listed (into swl)
+fn switch_fill(t: i64) -> i64 {
+  let dflt = ir::inst_get(t, ir::IN_SW_DEFAULT)
+  swl[(0) & 4095] = dflt
+  var cnt = 1
+  let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(t, ir::IN_NCASE)
+  var j = 0
+  while j < nc {
+    let tg = ir::case_get(cb + j, ir::CS_SUCC)
+    var dup = 0
+    if tg == dflt {
+      dup = 1
+    }
+    var q = 0
+    while q < j {
+      if ir::case_get(cb + q, ir::CS_SUCC) == tg {
+        dup = 1
+      }
+      q = q + 1
+    }
+    if dup == 0 {
+      swl[(cnt) & 4095] = tg
+      cnt = cnt + 1
+    }
+    j = j + 1
+  }
+  return cnt
+}
+
+# the terminator of block position x
+fn term_of(x: i64) -> i64 {
+  let bi = ir::fn_block(gs[G_FI], x)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n < 1 {
+    ir::fail(3)
+  }
+  return ir::blk_inst(bi, n - 1)
+}
+
+fn succ_count(x: i64) -> i64 {
+  let t = term_of(x)
+  let op = ir::inst_get(t, ir::IN_OP)
+  if op == ir::O_BR {
+    return 1
+  }
+  if op == ir::O_CONDBR {
+    return 2
+  }
+  if op == ir::O_SWITCH {
+    return switch_fill(t)
+  }
+  return 0
+}
+
+fn succ_get(x: i64, s: i64) -> i64 {
+  let t = term_of(x)
+  let op = ir::inst_get(t, ir::IN_OP)
+  var y = 0
+  if op == ir::O_BR {
+    y = ir::inst_get(t, ir::IN_TARGET0)
+  } else if op == ir::O_CONDBR {
+    if s == 0 {
+      y = ir::inst_get(t, ir::IN_TARGET0)
+    } else {
+      y = ir::inst_get(t, ir::IN_TARGET1)
+    }
+  } else {
+    switch_fill(t)
+    y = swl[(s) & 4095]
+  }
+  if y < 0 || y >= gs[G_NB] {
+    ir::fail(3)
+  }
+  return y
+}
+
+# the block order must be reverse postorder with ids equal to positions (FTLC's compute_rpo would not move it)
+fn check_rpo(fi: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    if ir::blk_get(bi, ir::BK_ID) != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    seenA[(k) & 4095] = 0
+    k = k + 1
+  }
+  stk[(0) & 4095] = 0
+  sidx[(0) & 4095] = 0
+  seenA[(0) & 4095] = 1
+  var sp = 1
+  var pc = 0
+  while sp > 0 {
+    let x = stk[(sp - 1) & 4095]
+    let s = sidx[(sp - 1) & 4095]
+    if s < succ_count(x) {
+      sidx[(sp - 1) & 4095] = s + 1
+      let y = succ_get(x, s)
+      if seenA[(y) & 4095] == 0 {
+        seenA[(y) & 4095] = 1
+        if sp >= NPOS {
+          ir::fail(4)
+        }
+        stk[(sp) & 4095] = y
+        sidx[(sp) & 4095] = 0
+        sp = sp + 1
+      }
+    } else {
+      po[(pc) & 4095] = x
+      pc = pc + 1
+      sp = sp - 1
+    }
+  }
+  if pc != nb {
+    ir::fail(3)
+  }
+  k = 0
+  while k < nb {
+    if po[(nb - 1 - k) & 4095] != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the common dominator of a and b on the current immediate dominators (positions are reverse postorder numbers)
+fn intersect(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  var n = 0
+  while x != y {
+    while x > y {
+      x = idomA[(x) & 4095]
+      if x < 0 {
+        ir::fail(3)
+      }
+      n = n + 1
+      if n > 4 * NPOS {
+        ir::fail(3)
+      }
+    }
+    while y > x {
+      y = idomA[(y) & 4095]
+      if y < 0 {
+        ir::fail(3)
+      }
+      n = n + 1
+      if n > 4 * NPOS {
+        ir::fail(3)
+      }
+    }
+  }
+  return x
+}
+
+# immediate dominators (iterative, on the positions in reverse postorder)
+fn compute_idom(nb: i64) -> i64 {
+  var p = 0
+  while p < nb {
+    idomA[(p) & 4095] = 0 - 1
+    p = p + 1
+  }
+  idomA[(0) & 4095] = 0
+  var changed = 1
+  var rounds = 0
+  while changed == 1 {
+    changed = 0
+    rounds = rounds + 1
+    if rounds > 2 * NPOS {
+      ir::fail(3)
+    }
+    p = 1
+    while p < nb {
+      let bi = ir::fn_block(gs[G_FI], p)
+      let np = ir::blk_get(bi, ir::BK_NPREDS)
+      let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+      var nd = 0 - 1
+      var k = 0
+      while k < np {
+        let q = ir::pred_get(pb + k)
+        if q < 0 || q >= nb {
+          ir::fail(3)
+        }
+        if idomA[(q) & 4095] >= 0 {
+          if nd < 0 {
+            nd = q
+          } else {
+            nd = intersect(q, nd)
+          }
+        }
+        k = k + 1
+      }
+      if nd != idomA[(p) & 4095] {
+        idomA[(p) & 4095] = nd
+        changed = 1
+      }
+      p = p + 1
+    }
+  }
+  p = 1
+  while p < nb {
+    if idomA[(p) & 4095] < 0 {
+      ir::fail(3)
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+# dominates(a, b): a is on the idom chain of b
+fn dom(a: i64, b: i64) -> i64 {
+  var x = b
+  var n = 0
+  while x != a {
+    let d = idomA[(x) & 4095]
+    if d < 0 || d == x {
+      return 0
+    }
+    x = d
+    n = n + 1
+    if n > NPOS {
+      ir::fail(3)
+    }
+  }
+  return 1
+}
+
+# is_back_edge(h, p) of FTLC's cfg.cpp (the positions are the reverse postorder numbers)
+fn is_back_edge(h: i64, p: i64) -> i64 {
+  if p == h || p > h {
+    return dom(h, p)
+  }
+  return 0
+}
+
+
+# ---- the pass
+
+fn small(v: i64) -> i64 {
+  if v >= 0 - 65536 && v <= 65536 {
+    return 1
+  }
+  return 0
+}
+
+fn mn(a: i64, b: i64) -> i64 {
+  if a < b {
+    return a
+  }
+  return b
+}
+
+fn mx(a: i64, b: i64) -> i64 {
+  if a > b {
+    return a
+  }
+  return b
+}
+
+fn add_ok(a: i64, b: i64) -> i64 {
+  if b > 0 {
+    if a > MAXI - b {
+      return 0
+    }
+  }
+  if b < 0 {
+    if a < MINI - b {
+      return 0
+    }
+  }
+  return 1
+}
+
+fn shl1(k: i64) -> i64 {
+  var r = 1
+  var i = 0
+  while i < k {
+    r = r * 2
+    i = i + 1
+  }
+  return r
+}
+
+# the index k with 2^k = m (m a power of two)
+fn log2p(m: i64) -> i64 {
+  var t = 1
+  var s = 0
+  while t < m {
+    t = t * 2
+    s = s + 1
+  }
+  return s
+}
+
+fn tysize(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 {
+    return 4
+  }
+  if t == 4 {
+    return 8
+  }
+  if t == 5 {
+    return 8
+  }
+  if t == 6 {
+    return 16
+  }
+  if t == 7 {
+    return 4
+  }
+  if t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+# the position (the reverse postorder number) of the block of instruction ii
+fn blockpos(ii: i64) -> i64 {
+  return ir::blk_get(ir::inst_get(ii, ir::IN_BLK), ir::BK_ID)
+}
+
+# the decimal text of v (with a sign), as the printer writes a constant operand
+fn put_num(v: i64) -> i64 {
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  if x == 0 {
+    ir::text_put(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while p > 0 {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      ir::text_put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# add the number operand v to instruction ii (right after it was made)
+fn add_num_op(ii: i64, v: i64) -> i64 {
+  let off = ir::text_begin()
+  put_num(v)
+  return ir::op_add_num(ii, off, ir::text_len(off))
+}
+
+# the constant value of the operand oi (a number operand): 1 with the value in gs[G_CV] when it is an integer
+# constant (a Const instruction by id, or a decimal text), 0 otherwise (a float constant, for one)
+fn num_const(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_CST) == 1 {
+    let cid = ir::op_get(oi, ir::OP_VAL)
+    if cid < 0 || cid >= NVAL {
+      ir::fail(4)
+    }
+    let ci = vmap[(cid) & 262143]
+    if ci < 0 {
+      ir::fail(3)
+    }
+    if ir::inst_get(ci, ir::IN_OP) == ir::O_CONST {
+      gs[G_CV] = ir::inst_get(ci, ir::IN_IMM)
+      return 1
+    }
+    return 0
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  if n < 1 {
+    return 0
+  }
+  var k = 0
+  var neg = 0
+  if ir::inb(off) == 45 {
+    neg = 1
+    k = 1
+  }
+  if k >= n {
+    return 0
+  }
+  var acc = 0
+  while k < n {
+    let ch = ir::inb(off + k)
+    if ch < 48 || ch > 57 {
+      return 0
+    }
+    let d = ch - 48
+    if acc > (MAXI - d) / 10 {
+      ir::fail(3)
+    }
+    acc = acc * 10 + d
+    k = k + 1
+  }
+  if neg == 1 {
+    acc = 0 - acc
+  }
+  gs[G_CV] = acc
+  return 1
+}
+
+# is the encoded value v an integer constant (gs[G_CV] is its value when 1)
+fn const_of(v: i64) -> i64 {
+  if is_num(v) == 1 {
+    return num_const(vx(v))
+  }
+  let ii = v_inst(v)
+  if ir::inst_get(ii, ir::IN_OP) == ir::O_CONST {
+    gs[G_CV] = ir::inst_get(ii, ir::IN_IMM)
+    return 1
+  }
+  return 0
+}
+
+# lr := lr * c for a coefficient in 1..64 (the coefficient of lr is at most 64); 0 when it does not apply
+fn scale_lr(c: i64) -> i64 {
+  if c <= 0 || c > 64 || lr[0] > 64 {
+    return 0
+  }
+  if lr[1] > MAXI / c || lr[1] < MINI / c || lr[2] > MAXI / c || lr[2] < MINI / c {
+    return 0
+  }
+  lr[0] = lr[0] * c
+  lr[1] = lr[1] * c
+  lr[2] = lr[2] * c
+  return 1
+}
+
+# linear_in(v, p, depth) of FTLC with p = gs[G_PID]: v = coef * p + t, t in [lo, hi]; the result is in lr (coef, lo,
+# hi); 1 when v is linear, 0 when not (FTLC's nullopt)
+fn lin_in(v: i64, depth: i64) -> i64 {
+  let pid = gs[G_PID]
+  if is_num(v) == 1 {
+    if const_of(v) == 1 {
+      lr[0] = 0
+      lr[1] = gs[G_CV]
+      lr[2] = gs[G_CV]
+      return 1
+    }
+    return 0
+  }
+  let ii = v_inst(v)
+  if ir::inst_get(ii, ir::IN_ID) == pid {
+    lr[0] = 1
+    lr[1] = 0
+    lr[2] = 0
+    return 1
+  }
+  if const_of(v) == 1 {
+    lr[0] = 0
+    lr[1] = gs[G_CV]
+    lr[2] = gs[G_CV]
+    return 1
+  }
+  if depth == 0 {
+    return 0
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if ty != ir::TY_I64 && ty != ir::TY_I32 {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == ir::O_ADD {
+    if lin_in(ins_enc(ii, 0), depth - 1) == 0 {
+      return 0
+    }
+    let ca = lr[0]
+    let la = lr[1]
+    let ha = lr[2]
+    if lin_in(ins_enc(ii, 1), depth - 1) == 0 {
+      return 0
+    }
+    if add_ok(ca, lr[0]) == 0 || add_ok(la, lr[1]) == 0 || add_ok(ha, lr[2]) == 0 {
+      return 0
+    }
+    lr[0] = ca + lr[0]
+    lr[1] = la + lr[1]
+    lr[2] = ha + lr[2]
+    return 1
+  }
+  if op == P_SHL {
+    if const_of(ins_enc(ii, 1)) == 0 {
+      return 0
+    }
+    let sv = gs[G_CV]
+    if sv < 0 || sv > 6 {
+      return 0
+    }
+    if lin_in(ins_enc(ii, 0), depth - 1) == 0 {
+      return 0
+    }
+    return scale_lr(shl1(sv))
+  }
+  if op == P_MUL {
+    if const_of(ins_enc(ii, 1)) == 0 {
+      return 0
+    }
+    let c = gs[G_CV]
+    if lin_in(ins_enc(ii, 0), depth - 1) == 0 {
+      return 0
+    }
+    return scale_lr(c)
+  }
+  if op == P_ZEXT || op == P_SEXT {
+    let o0 = ins_enc(ii, 0)
+    if is_num(o0) == 1 {
+      return 0
+    }
+    let c0 = v_inst(o0)
+    let cop = ir::inst_get(c0, ir::IN_OP)
+    if cop >= P_EQ && cop <= P_UGE {
+      lr[0] = 0
+      lr[1] = 0
+      lr[2] = 1
+      return 1
+    }
+    return 0
+  }
+  if op == P_SELECT || op == ir::O_PHI {
+    if op == ir::O_PHI {
+      if blockpos(ii) == gs[G_PBLK] {
+        return 0
+      }
+    }
+    var k = 0
+    if op == P_SELECT {
+      k = 1
+    }
+    let nops = ir::inst_get(ii, ir::IN_NOPS)
+    var have = 0
+    var rc = 0
+    var rl = 0
+    var rh = 0
+    while k < nops {
+      if lin_in(ins_enc(ii, k), depth - 1) == 0 {
+        return 0
+      }
+      if have == 0 {
+        rc = lr[0]
+        rl = lr[1]
+        rh = lr[2]
+        have = 1
+      } else {
+        if lr[0] != rc {
+          return 0
+        }
+        rl = mn(rl, lr[1])
+        rh = mx(rh, lr[2])
+      }
+      k = k + 1
+    }
+    if have == 0 {
+      return 0
+    }
+    lr[0] = rc
+    lr[1] = rl
+    lr[2] = rh
+    return 1
+  }
+  return 0
+}
+
+# geometric(p, v) of FTLC: lin_in(v, p, 8) with coef >= 2, a step range, and small bounds; the result is in lr
+fn geom_ok(v: i64) -> i64 {
+  if lin_in(v, 8) == 0 {
+    return 0
+  }
+  let c = lr[0]
+  let l = lr[1]
+  let hh = lr[2]
+  if c < 2 || small(c) == 0 {
+    return 0
+  }
+  if hh <= l {
+    return 0
+  }
+  if small(l) == 0 || small(hh) == 0 {
+    return 0
+  }
+  return 1
+}
+
+# base_offset of FTLC: the root of v after the constant adds (I64 only); the offset is in gs[G_BO]
+fn base_offset(v: i64) -> i64 {
+  var cur = v
+  var off = 0
+  var go = 1
+  while go == 1 {
+    go = 0
+    if is_num(cur) == 0 {
+      let ii = v_inst(cur)
+      if ir::inst_get(ii, ir::IN_OP) == ir::O_ADD && ir::inst_get(ii, ir::IN_TY) == ir::TY_I64 {
+        if const_of(ins_enc(ii, 1)) == 1 {
+          let cv = gs[G_CV]
+          if add_ok(off, cv) == 1 {
+            off = off + cv
+            cur = ins_enc(ii, 0)
+            go = 1
+          }
+        }
+      }
+    }
+  }
+  gs[G_BO] = off
+  return cur
+}
+
+# address_form(a) of FTLC: base (G_AB), index (G_AI, -1 when none), scale (G_AS), offset (G_AO)
+fn addr_form(a: i64) -> i64 {
+  let root = base_offset(a)
+  let off0 = gs[G_BO]
+  gs[G_AB] = root
+  gs[G_AI] = 0 - 1
+  gs[G_AS] = 0
+  gs[G_AO] = off0
+  if is_num(root) == 1 {
+    return 0
+  }
+  let ri = v_inst(root)
+  if ir::inst_get(ri, ir::IN_OP) != ir::O_ADD || ir::inst_get(ri, ir::IN_TY) != ir::TY_I64 {
+    return 0
+  }
+  var s = 0
+  while s < 2 {
+    let m = ins_enc(ri, s)
+    if is_num(m) == 0 {
+      let mi = v_inst(m)
+      let mop = ir::inst_get(mi, ir::IN_OP)
+      if mop == P_MUL || mop == P_SHL {
+        if const_of(ins_enc(mi, 1)) == 1 {
+          let c = gs[G_CV]
+          var sc = 0
+          if mop == P_MUL {
+            if c > 0 {
+              sc = c
+            }
+          } else {
+            if c > 0 && c < 32 {
+              sc = shl1(c)
+            }
+          }
+          if sc != 0 {
+            let p2 = base_offset(ins_enc(ri, 1 - s))
+            gs[G_AB] = p2
+            gs[G_AO] = off0 + gs[G_BO]
+            gs[G_AI] = ins_enc(mi, 0)
+            gs[G_AS] = sc
+            return 1
+          }
+        }
+      }
+    }
+    s = s + 1
+  }
+  return 0
+}
+
+# one load ld in a block dominated by the header: the first and last byte of the prefetched range (the step of the
+# phi gives the iteration range), keeping one base for all loads
+fn load_step(ld: i64) -> i64 {
+  let h = gs[G_H]
+  addr_form(ins_enc(ld, 0))
+  if gs[G_AI] < 0 {
+    return 0
+  }
+  if lin_in(gs[G_AI], 4) == 0 {
+    return 0
+  }
+  let coef = lr[0]
+  let lo = lr[1]
+  let hi = lr[2]
+  if coef < 1 || small(coef) == 0 || lo != hi || small(lo) == 0 {
+    return 0
+  }
+  let sc = gs[G_AS]
+  let off = gs[G_AO]
+  if small(sc) == 0 || small(off) == 0 {
+    return 0
+  }
+  let ab = gs[G_AB]
+  if is_num(ab) == 1 {
+    ir::fail(3)
+  }
+  let bp = blockpos(v_inst(ab))
+  if bp == h {
+    return 0
+  }
+  if dom(bp, h) == 0 {
+    return 0
+  }
+  if gs[G_HAVE] == 1 {
+    if ab != gs[G_BASE] {
+      return 0
+    }
+    if coef * sc != gs[G_KS] {
+      return 0
+    }
+  }
+  let at = (coef * gs[G_SL] + lo) * sc + off
+  if gs[G_HAVE] == 0 {
+    gs[G_HAVE] = 1
+    gs[G_BASE] = ab
+    gs[G_KS] = coef * sc
+    gs[G_FIRST] = at
+    gs[G_LAST] = at
+  }
+  gs[G_FIRST] = mn(gs[G_FIRST], at)
+  gs[G_LAST] = mx(gs[G_LAST], at + (gs[G_SH] - gs[G_SL]) * gs[G_KS] + tysize(ir::inst_get(ld, ir::IN_MEM_TY)))
+  return 1
+}
+
+# the prefetch of the header gs[G_HBI]: made after the nph leading phis (FTLC's after_phis), in the order of the
+# IRBuilder calls: the index (Shl or Mul), the sum with the base, the offset add when the first offset is not 0,
+# then the VMem. Constants are numbers; each takes an id from new_id as FTLC's constants do
+fn emit_prefetch(fi: i64, nb: i64, pid: i64) -> i64 {
+  let hbi = gs[G_HBI]
+  var c = gs[G_NPH]
+  let m = gs[G_SC] * gs[G_KS]
+  var idx = 0
+  if (m & (m - 1)) == 0 {
+    ir::new_id(fi)
+    let si = ir::insert_inst(fi, hbi, c, P_SHL)
+    ir::inst_set(si, ir::IN_TY, ir::TY_I64)
+    ir::op_add_ref(si, pid)
+    add_num_op(si, log2p(m))
+    idx = ir::inst_get(si, ir::IN_ID)
+  } else {
+    ir::new_id(fi)
+    let mi = ir::insert_inst(fi, hbi, c, P_MUL)
+    ir::inst_set(mi, ir::IN_TY, ir::TY_I64)
+    ir::op_add_ref(mi, pid)
+    add_num_op(mi, m)
+    idx = ir::inst_get(mi, ir::IN_ID)
+  }
+  c = c + 1
+  let a1 = ir::insert_inst(fi, hbi, c, ir::O_ADD)
+  ir::inst_set(a1, ir::IN_TY, ir::TY_I64)
+  ir::op_add_ref(a1, vx(gs[G_BASE]))
+  ir::op_add_ref(a1, idx)
+  c = c + 1
+  var ptr = ir::inst_get(a1, ir::IN_ID)
+  if gs[G_FIRST] != 0 {
+    ir::new_id(fi)
+    let a2 = ir::insert_inst(fi, hbi, c, ir::O_ADD)
+    ir::inst_set(a2, ir::IN_TY, ir::TY_I64)
+    ir::op_add_ref(a2, ptr)
+    add_num_op(a2, gs[G_FIRST])
+    ptr = ir::inst_get(a2, ir::IN_ID)
+    c = c + 1
+  }
+  let vm = ir::insert_inst(fi, hbi, c, ir::O_VMEM)
+  ir::op_add_ref(vm, ptr)
+  ir::inst_set(vm, ir::IN_HEXIMM, 3)
+  ir::inst_set(vm, ir::IN_HAS_HEX, 1)
+  build_vmap(fi, nb)
+  return 0
+}
+
+# the phi pid of the header gs[G_H]: its step (the first latch operand that is geometric in pid) and the loads of the
+# dominated blocks give the prefetch; 1 when one was made
+fn phi_step(fi: i64, nb: i64, pid: i64) -> i64 {
+  let h = gs[G_H]
+  let pb = gs[G_PB]
+  let np = gs[G_NP]
+  let pi = vmap[(pid) & 262143]
+  if pi < 0 {
+    ir::fail(3)
+  }
+  if ir::inst_get(pi, ir::IN_TY) != ir::TY_I64 {
+    return 0
+  }
+  gs[G_PID] = pid
+  gs[G_PBLK] = blockpos(pi)
+  let nops = ir::inst_get(pi, ir::IN_NOPS)
+  var have = 0
+  var k = 0
+  while k < np {
+    let q = ir::pred_get(pb + k)
+    if is_back_edge(h, q) == 1 && have == 0 {
+      var kq = 0
+      while ir::pred_get(pb + kq) != q {
+        kq = kq + 1
+      }
+      if kq >= nops {
+        ir::fail(3)
+      }
+      if geom_ok(ins_enc(pi, kq)) == 1 {
+        gs[G_SC] = lr[0]
+        gs[G_SL] = lr[1]
+        gs[G_SH] = lr[2]
+        have = 1
+      }
+    }
+    k = k + 1
+  }
+  if have == 0 {
+    return 0
+  }
+  gs[G_HAVE] = 0
+  var x = 0
+  while x < nb {
+    if dom(h, x) == 1 {
+      let bx = ir::fn_block(fi, x)
+      let nin = ir::blk_get(bx, ir::BK_NINSTS)
+      var j = 0
+      while j < nin {
+        let ld = ir::blk_inst(bx, j)
+        if ir::inst_get(ld, ir::IN_OP) == ir::O_LOAD {
+          load_step(ld)
+        }
+        j = j + 1
+      }
+    }
+    x = x + 1
+  }
+  if gs[G_HAVE] == 0 {
+    return 0
+  }
+  if gs[G_LAST] - gs[G_FIRST] > 64 {
+    return 0
+  }
+  emit_prefetch(fi, nb, pid)
+  return 1
+}
+
+# the header h (position): its leading phis, each one tried in order
+fn header_pass(fi: i64, h: i64, nb: i64) -> i64 {
+  let hbi = ir::fn_block(fi, h)
+  gs[G_H] = h
+  gs[G_HBI] = hbi
+  let np = ir::blk_get(hbi, ir::BK_NPREDS)
+  let pb = ir::blk_get(hbi, ir::BK_PRED_BEGIN)
+  var nl = 0
+  var no = 0
+  var k = 0
+  while k < np {
+    if is_back_edge(h, ir::pred_get(pb + k)) == 1 {
+      nl = nl + 1
+    } else {
+      no = no + 1
+    }
+    k = k + 1
+  }
+  if nl == 0 || no != 1 {
+    return 0
+  }
+  gs[G_NP] = np
+  gs[G_PB] = pb
+  let n = ir::blk_get(hbi, ir::BK_NINSTS)
+  var nph = 0
+  var go = 1
+  while go == 1 {
+    if nph >= n {
+      go = 0
+    } else {
+      let ii = ir::blk_inst(hbi, nph)
+      if ir::inst_get(ii, ir::IN_OP) != ir::O_PHI {
+        go = 0
+      } else {
+        if nph >= 64 {
+          ir::fail(3)
+        }
+        phs[(nph) & 63] = ir::inst_get(ii, ir::IN_ID)
+        nph = nph + 1
+      }
+    }
+  }
+  gs[G_NPH] = nph
+  var changed = 0
+  var j = 0
+  while j < nph {
+    if phi_step(fi, nb, phs[(j) & 63]) == 1 {
+      changed = 1
+    }
+    j = j + 1
+  }
+  return changed
+}
+
+# does the leading phi i of a block have an operand that is geometric in i (FTLC's any_geometric check)
+fn phi_has_geom(i: i64) -> i64 {
+  let pid = ir::inst_get(i, ir::IN_ID)
+  gs[G_PID] = pid
+  gs[G_PBLK] = blockpos(i)
+  let nops = ir::inst_get(i, ir::IN_NOPS)
+  var r = 0
+  var k = 0
+  while k < nops {
+    let o = ins_enc(i, k)
+    if o != enc_ref(pid) {
+      if geom_ok(o) == 1 {
+        r = 1
+      }
+    }
+    k = k + 1
+  }
+  return r
+}
+
+fn process_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb > NPOS {
+    ir::fail(4)
+  }
+  if nb < 1 {
+    return 0
+  }
+  gs[G_FI] = fi
+  gs[G_NB] = nb
+  build_vmap(fi, nb)
+  var any = 0
+  var x = 0
+  while x < nb {
+    let bi = ir::fn_block(fi, x)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    var go = 1
+    while go == 1 {
+      if j >= n {
+        go = 0
+      } else {
+        let i = ir::blk_inst(bi, j)
+        if ir::inst_get(i, ir::IN_OP) != ir::O_PHI {
+          go = 0
+        } else {
+          if ir::inst_get(i, ir::IN_TY) == ir::TY_I64 {
+            if phi_has_geom(i) == 1 {
+              any = 1
+            }
+          }
+          j = j + 1
+        }
+      }
+    }
+    x = x + 1
+  }
+  if any == 0 {
+    return 0
+  }
+  check_rpo(fi, nb)
+  compute_idom(nb)
+  var changed = 0
+  var h = 0
+  while h < nb {
+    if header_pass(fi, h, nb) == 1 {
+      changed = 1
+    }
+    h = h + 1
+  }
+  return changed
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    process_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

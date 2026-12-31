@@ -1,0 +1,217 @@
+# rux/irlib/calls.rux: the module irlib.calls. Callee lookup and the function, call and ABI facts that only the full
+# format carries (rux/ccir-ref/README.md, "Full format"). With plain input every fact reads as its default.
+
+use irlib.ir
+
+data names {
+  N_ATTRS = "attrs"
+  N_REG_RET = "reg_ret"
+  N_BYVAL = "byval_plan"
+  N_SRET = "sret_size"
+  N_RET_PIECES = "ret_pieces"
+  N_ARG_PIECES = "arg_pieces"
+  N_KEEPS = "keeps_exc_flag"
+  N_ALWAYS = "exc_always"
+  N_RUNTIME = "is_runtime"
+  N_WRITES = "writes_other"
+  N_CW = "callee_writes_other"
+  N_CP = "callee_written_params"
+}
+
+# 1 when the n bytes of the input at off are the n bytes of this module's data at lo
+fn same_word(off: i64, n: i64, lo: i64) -> i64 {
+  var i = 0
+  while i < n {
+    var c = 0
+    if 0 <= lo + i && lo + i < len(names) {
+      c = i64(names[lo + i])
+    }
+    if ir::inb(off + i) != c {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# the key record named (lo, ll) among begin .. begin+cnt-1, or -1
+fn find(range: i64, lo: i64, ll: i64) -> i64 {
+  let begin = range / 1048576
+  let cnt = range % 1048576
+  var j = 0
+  while j < cnt {
+    let k = begin + j
+    if ir::key_get(k, ir::KY_KLEN) == ll && same_word(ir::key_get(k, ir::KY_KOFF), ll, lo) == 1 {
+      return k
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0 - 1
+}
+
+fn fn_range(fi: i64) -> i64 {
+  return wrapping_mul(ir::fn_get(fi, ir::FN_KEY_BEGIN), 1048576) + (ir::fn_get(fi, ir::FN_NKEYS) & 1048575)
+}
+
+fn inst_range(ii: i64) -> i64 {
+  return wrapping_mul(ir::inst_get(ii, ir::IN_KEY_BEGIN), 1048576) + (ir::inst_get(ii, ir::IN_NKEYS) & 1048575)
+}
+
+fn num_or(ki: i64, dflt: i64) -> i64 {
+  if ki < 0 {
+    return dflt
+  }
+  return ir::span_int(ir::key_get(ki, ir::KY_VOFF), ir::key_get(ki, ir::KY_VLEN))
+}
+
+# ---- lookup
+
+# the function named by the n bytes at off of the input or text area, or -1
+fn find_fn(off: i64, n: i64) -> i64 {
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    if ir::fn_get(fi, ir::FN_NAME_LEN) == n {
+      let at = ir::fn_get(fi, ir::FN_NAME_OFF)
+      var i = 0
+      while i < n && ir::inb(at + i) == ir::inb(off + i) {
+        i = wrapping_add(i, 1)
+      }
+      if i >= n {
+        return fi
+      }
+    }
+    fi = wrapping_add(fi, 1)
+  }
+  return 0 - 1
+}
+
+# the function a Call instruction names, or -1
+fn callee(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != ir::O_CALL {
+    return 0 - 1
+  }
+  return find_fn(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN))
+}
+
+# ---- function facts
+
+fn attrs(fi: i64) -> i64 {
+  return ir::fn_get(fi, ir::FN_ATTRS)
+}
+
+fn reg_ret(fi: i64) -> i64 {
+  return num_or(find(fn_range(fi), "N_REG_RET.off", "N_REG_RET.len"), 0)
+}
+
+fn byval_plan(fi: i64) -> i64 {
+  return num_or(find(fn_range(fi), "N_BYVAL.off", "N_BYVAL.len"), 0 - 1)
+}
+
+fn sret_size(fi: i64) -> i64 {
+  return num_or(find(fn_range(fi), "N_SRET.off", "N_SRET.len"), 0)
+}
+
+fn keeps_exc_flag(fi: i64) -> i64 {
+  return num_or(find(fn_range(fi), "N_KEEPS.off", "N_KEEPS.len"), 0)
+}
+
+fn exc_always(fi: i64) -> i64 {
+  return num_or(find(fn_range(fi), "N_ALWAYS.off", "N_ALWAYS.len"), 0)
+}
+
+fn is_runtime(fi: i64) -> i64 {
+  return num_or(find(fn_range(fi), "N_RUNTIME.off", "N_RUNTIME.len"), 0)
+}
+
+# ---- call facts
+
+# 1 unless the Call says its callee writes no other memory
+fn callee_writes_other(ii: i64) -> i64 {
+  return i64(num_or(find(inst_range(ii), "N_CW.off", "N_CW.len"), 1) != 0)
+}
+
+# 1 unless the Call says its callee writes no parameter (callee_written_params is 0x0)
+fn callee_writes_params(ii: i64) -> i64 {
+  let k = find(inst_range(ii), "N_CP.off", "N_CP.len")
+  if k < 0 {
+    return 1
+  }
+  let off = ir::key_get(k, ir::KY_VOFF)
+  let n = ir::key_get(k, ir::KY_VLEN)
+  var i = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    if c != 48 && c != 120 {
+      return 1
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# ---- ABI piece lists: [a:b:c,...]. kind 0 is ret_pieces (offset:mem:sign), kind 1 arg_pieces
+# (param:align:offset:mem:sign); mem is a type number (ir::TY_*, the order of Ty)
+
+fn list_key(fi: i64, kind: i64) -> i64 {
+  if kind == 0 {
+    return find(fn_range(fi), "N_RET_PIECES.off", "N_RET_PIECES.len")
+  }
+  return find(fn_range(fi), "N_ARG_PIECES.off", "N_ARG_PIECES.len")
+}
+
+# the number of pieces of function fi (0 when the key is absent)
+fn npieces(fi: i64, kind: i64) -> i64 {
+  let k = list_key(fi, kind)
+  if k < 0 {
+    return 0
+  }
+  let off = ir::key_get(k, ir::KY_VOFF)
+  let n = ir::key_get(k, ir::KY_VLEN)
+  if n <= 2 {
+    return 0
+  }
+  var i = 0
+  var count = 1
+  while i < n {
+    if ir::inb(off + i) == 44 {
+      count = wrapping_add(count, 1)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return count
+}
+
+# field `field` of piece p of function fi, or -1 when there is none; which = kind * 65536 + p
+fn piece(fi: i64, which: i64, field: i64) -> i64 {
+  let k = list_key(fi, which / 65536)
+  if k < 0 {
+    return 0 - 1
+  }
+  let off = ir::key_get(k, ir::KY_VOFF)
+  let n = ir::key_get(k, ir::KY_VLEN)
+  let p = which % 65536
+  var i = 1
+  var at_p = 0
+  var at_f = 0
+  var v = 0
+  var any = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    if 48 <= c && c <= 57 {
+      if at_p == p && at_f == field && v < 1000000000000 {
+        v = v * 10 + (c - 48)
+        any = 1
+      }
+    } else if c == 58 {
+      at_f = wrapping_add(at_f, 1)
+    } else if c == 44 {
+      at_p = wrapping_add(at_p, 1)
+      at_f = 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  if any == 1 {
+    return v
+  }
+  return 0 - 1
+}
