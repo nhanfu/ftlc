@@ -235,6 +235,14 @@ chặn khoảng, không đổi hành vi: ruxc không chứng minh được chỉ
 0 <= index" ở chỗ vô lý thì là giới hạn này). Còn thiếu: template thành viên, alias template, đa kế thừa, chuyên biệt
 một phần, variadic, exception, thư viện chuẩn/iostream, NRVO (g++ bỏ một lần copy khi `return` biến cục bộ).
 
+**Agent C++, 01/01 (tiếp):** `rux-port` dc303f8, `rux/ccxx/check.sh` 61/61 (so với g++), đã gộp với bản của agent tối ưu.
+Thêm: constructor chuyển kiểu ngầm định, `Base::f`, khai báo trong `if`, alias template, toán tử chuyển kiểu, khởi tạo
+`m{v}` và constructor ủy quyền, namespace không tên và `a::b`, enum và struct khai báo trong class/hàm, struct không tên,
+chuyên biệt một phần, hàm cùng tên ở class/namespace khác nhau, `T ns::f(){}`, suy diễn con trỏ hàm cho template.
+File chung đã sửa: thêm một chặn khoảng trong `irlib/ir.rux` (`print_number`). Module mới: `ccsema/cxx_local.rux`.
+Còn thiếu: lambda có capture truyền vào template, template thành viên, variadic, đa kế thừa, exception, CRTP,
+thư viện chuẩn/iostream.
+
 ## 9. Agent tối ưu: báo cho agent C++ (01/01 ~04:30 giờ VN)
 
 - **Id hàm giờ bắt đầu từ `tok::FID_BASE` (0x7F5A0000), không còn từ 16.** Trước đó hằng số 16, 17, 18… trong
