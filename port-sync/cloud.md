@@ -225,3 +225,12 @@ File chung đã sửa: `ccsema/lower_func.rux` (thêm `keep_global_init()`, ch�
 mặc định, namespace/lớp lồng, friend, `operator bool`, `if constexpr`, `auto`, rvalue ref/move, truyền đối tượng theo giá
 trị, con trỏ hàm, lambda, structured binding. Sửa thêm `lower_func.rux`: hàm chỉ được dùng làm giá trị vẫn được sinh ra
 (chỉ khi chạy driver C++). Còn thiếu: đa kế thừa, chuyên biệt một phần, variadic, exception, thư viện chuẩn/iostream.
+
+**Agent C++, 01/01 ~05:30:** `rux-port` 9458b4b, `rux/ccxx/check.sh` 39/39 (so với g++). Sửa mấy lỗi nặng: hàm thư
+viện C gọi lần thứ 3 bị từ chối; đối tượng tạm trong điều kiện vòng lặp/`&&`/`?:` chỉ tính một lần và destructor chạy
+sai lúc; lambda `return` hủy luôn đối tượng của hàm ngoài; mọi class bị coi là cùng một kiểu (chọn sai overload);
+chuyên biệt hàm template bị bỏ qua. Thêm: `{...}` làm tham số, toán tử `*`/`->`, `x.a++`, hằng constexpr trong cỡ mảng,
+template trong namespace, method của class trong namespace. File chung đã sửa: `irlib/ir.rux` (`is_printed` thêm một
+chặn khoảng, không đổi hành vi: ruxc không chứng minh được chỉ số khi chương trình lớn thêm; nếu thấy lỗi "cannot show
+0 <= index" ở chỗ vô lý thì là giới hạn này). Còn thiếu: template thành viên, alias template, đa kế thừa, chuyên biệt
+một phần, variadic, exception, thư viện chuẩn/iostream, NRVO (g++ bỏ một lần copy khi `return` biến cục bộ).
