@@ -1,0 +1,313 @@
+# rux/ccplugin/loadfile.rux: the file reads of FTLC's load.cpp that need no directory listing.
+#
+#   read_load_file   the file at a path, read into out (FTLC's read_load_file): 0 or more bytes read, -1 with the reason
+#                    in em (the message of the C++ code, for a directory, a device, a missing path, ...), or -2 when the
+#                    file cannot be read here: another error, or a file larger than out. -2 is a refusal.
+#   glob_literal     the one path that a pattern with no wildcard names under base (FTLC's glob_pattern and glob_files
+#                    over literal components): its length in res, -1 when there is none, -2 for a pattern with * or ?,
+#                    which needs the directory listing (getdents) that this runtime does not have. That is a refusal.
+#
+# The stat, fstat, open and read calls are the ones the C++ code makes. A stat of a path that is not a regular file is
+# not opened, as in load.cpp.
+
+use ccplugin.docdump
+use ccplugin.docload
+
+const LF_MAX = 131072
+const LF_ABSMAX = 2147483648
+const LF_IFMT = 61440
+const LF_IFIFO = 4096
+const LF_IFCHR = 8192
+const LF_IFDIR = 16384
+const LF_IFBLK = 24576
+const LF_IFREG = 32768
+const LF_IFSOCK = 49152
+const LF_NONBLOCK = 2048
+const LF_CLOEXEC = 524288
+
+# the segments of the messages (docload's dmsg, numbered after its own)
+const LFM_DIR = 76
+const LFM_FIFO = 77
+const LFM_SOCK = 78
+const LFM_DEV = 79
+const LFM_NOTREG = 80
+const LFM_LARGE = 81
+const LFM_LOOP = 82
+const LFM_ACCES = 83
+const LFM_NOENT = 84
+const LFM_NOTDIR = 85
+const LFM_NAMELONG = 86
+
+# the byte at i of a, or -1 outside it
+fn byte_at(a: arena u8, i: i64) -> i64 {
+  if 0 <= i && i < len(a) {
+    return i64(a[i])
+  }
+  return 0 - 1
+}
+
+# writes v at i of a (nothing outside it)
+fn put_at(a: arena u8, i: i64, v: i64) -> i64 {
+  if 0 <= i && i < len(a) {
+    a[i] = truncate_u8(v)
+  }
+  return 0
+}
+
+# copies n bytes of src from so to dst at dofs; returns dofs + n (the copy stops at the end of dst)
+fn copy_bytes(dst: arena u8, dofs: i64, src: arena u8, so: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n && i < 65536 @bound(65536) {
+    put_at(mut dst, dofs + i, byte_at(src, so + i))
+    i += 1
+  }
+  return dofs + n
+}
+
+# the message of a path that is not a regular file (0 for a regular file): the segment number
+fn kind_message(mode: i64) -> i64 {
+  let kind = mode & LF_IFMT
+  if kind == LF_IFREG {
+    return 0
+  }
+  if kind == LF_IFDIR {
+    return LFM_DIR
+  }
+  if kind == LF_IFIFO {
+    return LFM_FIFO
+  }
+  if kind == LF_IFSOCK {
+    return LFM_SOCK
+  }
+  if kind == LF_IFCHR || kind == LF_IFBLK {
+    return LFM_DEV
+  }
+  return LFM_NOTREG
+}
+
+# the message of an errno (the C++ load_errno for ELOOP, EACCES, ENOENT, and strerror's text for ENOTDIR and
+# ENAMETOOLONG): the segment number, or -1 for an errno that is refused
+fn errno_message(e: i64) -> i64 {
+  if e == 40 {
+    return LFM_LOOP
+  }
+  if e == 13 {
+    return LFM_ACCES
+  }
+  if e == 2 {
+    return LFM_NOENT
+  }
+  if e == 20 {
+    return LFM_NOTDIR
+  }
+  if e == 36 {
+    return LFM_NAMELONG
+  }
+  return 0 - 1
+}
+
+# records the message k in em (the reason of read_load_file); returns -1
+fn reason(dn: arena i64, em: arena u8, k: i64) -> i64 {
+  docload::em_reset(mut dn)
+  docload::em_seg(mut dn, mut em, k)
+  return 0 - 1
+}
+
+# the reason for a failed call with the errno e: -1 with the message, or -2 for an errno that is refused
+fn errno_reason(dn: arena i64, em: arena u8, e: i64) -> i64 {
+  let k = errno_message(e)
+  if k < 0 {
+    return 0 - 2
+  }
+  return reason(mut dn, mut em, k)
+}
+
+# read_load_file(dn, em, lst, out, path, pn): the file named by the first pn bytes of path, into out
+fn read_load_file(dn: arena i64, em: arena u8, lst: arena i64, out: arena u8, path: arena u8, pn: i64) -> i64 {
+  if pn < 0 {
+    return 0 - 2
+  }
+  if pn > len(path) {
+    return 0 - 2
+  }
+  let sr = sys_stat(AT_FDCWD, path, 0, pn, 0, lst, 0)
+  if sr < 0 {
+    return errno_reason(mut dn, mut em, 0 - sr)
+  }
+  let km = kind_message(lst[1])
+  if km != 0 {
+    return reason(mut dn, mut em, km)
+  }
+  if lst[0] > LF_ABSMAX {
+    return reason(mut dn, mut em, LFM_LARGE)
+  }
+  if lst[0] > LF_MAX {
+    return 0 - 2
+  }
+  let fd = sys_open_at(AT_FDCWD, path, 0, pn, LF_NONBLOCK + LF_CLOEXEC, 0)
+  if fd < 0 {
+    return errno_reason(mut dn, mut em, 0 - fd)
+  }
+  let sf = sys_fstat(fd, lst, 0)
+  if sf < 0 {
+    sys_close(fd)
+    return 0 - 2
+  }
+  let kf = kind_message(lst[1])
+  if kf != 0 {
+    sys_close(fd)
+    return reason(mut dn, mut em, kf)
+  }
+  if lst[0] > LF_ABSMAX {
+    sys_close(fd)
+    return reason(mut dn, mut em, LFM_LARGE)
+  }
+  if lst[0] > LF_MAX {
+    sys_close(fd)
+    return 0 - 2
+  }
+  var n = 0
+  var go = 1
+  var steps = 0
+  while go == 1 && steps < LF_MAX + 2 @bound(131074) {
+    steps += 1
+    if n < 0 || n >= LF_MAX {
+      go = 0
+    } else {
+      let got = sys_read(fd, out, n, LF_MAX - n)
+      if got < 0 {
+        sys_close(fd)
+        return 0 - 2
+      }
+      if got == 0 {
+        go = 0
+      } else {
+        n += got
+      }
+    }
+  }
+  sys_close(fd)
+  return n
+}
+
+# 1 when a byte other than a slash is at pos or after it, before pend (the component at pos is the last one)
+fn more_components(arg: arena u8, pos: i64, pend: i64) -> i64 {
+  var i = pos
+  var steps = 0
+  while i < pend && steps < 65536 @bound(65536) {
+    steps += 1
+    if byte_at(arg, i) != 47 {
+      return 1
+    }
+    i += 1
+  }
+  return 0
+}
+
+# glob_literal(lst, tmp, res, arg, ba, bn, pa, pn): the path of the pattern at pa..pa+pn under the base at ba..ba+bn
+# (in arg). tmp holds the directory being walked, res the path under test (and the result).
+fn glob_literal(lst: arena i64, tmp: arena u8, res: arena u8, arg: arena u8, ba: i64, bn: i64, pa: i64, pn: i64) -> i64 {
+  let pend = pa + pn
+  var k = pa
+  var steps = 0
+  while k < pend && steps < 65536 @bound(65536) {
+    steps += 1
+    let c = byte_at(arg, k)
+    if c == 42 || c == 63 {
+      return 0 - 2
+    }
+    k += 1
+  }
+  var dl = 0
+  if pn > 0 && byte_at(arg, pa) == 47 {
+    put_at(mut tmp, 0, 47)
+    dl = 1
+  } else {
+    if bn > 65000 {
+      return 0 - 2
+    }
+    dl = copy_bytes(mut tmp, 0, arg, ba, bn)
+  }
+  var pos = pa
+  var cs = 0 - 1
+  var result = 0 - 1
+  var go = 1
+  steps = 0
+  while go == 1 && pos <= pend && steps < 65537 @bound(65537) {
+    steps += 1
+    let c = byte_at(arg, pos)
+    if pos == pend || c == 47 {
+      if cs >= 0 {
+        let plen = copy_bytes(mut res, 0, tmp, 0, dl)
+        let clen = copy_bytes(mut res, plen, arg, cs, pos - cs)
+        var sr = 0 - 1
+        if 0 <= clen && clen <= len(res) {
+          sr = sys_stat(AT_FDCWD, res, 0, clen, 0, lst, 0)
+        }
+        let isreg = sr == 0 && kind_message(lst[1]) == 0
+        let isdir = sr == 0 && (lst[1] & LF_IFMT) == LF_IFDIR
+        if more_components(arg, pos, pend) == 0 {
+          if isreg {
+            result = clen
+          }
+          go = 0
+        } else {
+          if !isdir {
+            go = 0
+          } else {
+            var j = 0
+            while j < clen && j < 65536 @bound(65536) {
+              put_at(mut tmp, j, byte_at(res, j))
+              j += 1
+            }
+            put_at(mut tmp, clen, 47)
+            dl = clen + 1
+          }
+        }
+        cs = 0 - 1
+      }
+    } else if cs < 0 {
+      cs = pos
+    }
+    pos += 1
+  }
+  return result
+}
+
+# writes the n bytes of src from a to dmp
+fn put_bytes(dn: arena i64, src: arena u8, a: i64, n: i64, dmp: arena u8) -> i64 {
+  var i = 0
+  while i < n && i < 65536 @bound(65536) {
+    docdump::dput(mut dn, mut dmp, byte_at(src, a + i))
+    i += 1
+  }
+  return 0
+}
+
+# the report of read_load_file: "ERR " and the reason when rn is -1, else "OK " and the rn bytes of doc
+fn report_file(dn: arena i64, em: arena u8, doc: arena u8, rn: i64, dmp: arena u8) -> i64 {
+  if rn < 0 {
+    docdump::dput(mut dn, mut dmp, 69)
+    docdump::dput(mut dn, mut dmp, 82)
+    docdump::dput(mut dn, mut dmp, 82)
+    docdump::dput(mut dn, mut dmp, 32)
+    put_bytes(mut dn, em, 0, docload::hget(dn, docload::H_ERRL), mut dmp)
+    return 0
+  }
+  docdump::dput(mut dn, mut dmp, 79)
+  docdump::dput(mut dn, mut dmp, 75)
+  docdump::dput(mut dn, mut dmp, 32)
+  put_bytes(mut dn, doc, 0, rn, mut dmp)
+  return 0
+}
+
+# the report of glob_literal: "OK", then " " and the path when gn is not -1 (the path is the gn bytes of res)
+fn report_glob(dn: arena i64, res: arena u8, gn: i64, dmp: arena u8) -> i64 {
+  docdump::dput(mut dn, mut dmp, 79)
+  docdump::dput(mut dn, mut dmp, 75)
+  if gn >= 0 {
+    docdump::dput(mut dn, mut dmp, 32)
+    put_bytes(mut dn, res, 0, gn, mut dmp)
+  }
+  return 0
+}

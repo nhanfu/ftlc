@@ -142,6 +142,23 @@ int main() {
                 dump_node(doc, doc.root, out);
             }
             std::printf("%s\n", esc_out(out).c_str());
+        } else if (op == "lfile") {
+            // read_load_file of the path: OK with the bytes, or ERR with the reason
+            String bytes;
+            const char* why = read_load_file(arg, bytes);
+            std::string out = why ? std::string("ERR ") + why : std::string("OK ") + std::string(bytes);
+            std::printf("%s\n", esc_out(out).c_str());
+        } else if (op == "lglob") {
+            // glob_pattern of the pattern (after byte 0x1F) under the base (before it): OK and each path, after a space
+            usize sep = arg.find('\x1f');
+            if (sep == std::string::npos) continue;
+            String base = arg.substr(0, sep);
+            std::string pat = arg.substr(sep + 1);
+            Vec<String> dirs;
+            Vec<String> m = glob_pattern(base, StringView(pat), dirs);
+            std::string out = "OK";
+            for (const String& p : m) out += " " + std::string(p);
+            std::printf("%s\n", esc_out(out).c_str());
         } else if (op == "utf8") {
             const u8* b = reinterpret_cast<const u8*>(arg.data());
             std::printf("%zu\n", usize(Plugin::utf8_invalid(b, b + arg.size())));

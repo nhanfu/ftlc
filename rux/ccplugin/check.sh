@@ -15,6 +15,7 @@ trap 'rm -rf "$scratch"' EXIT
 timeout 900 "$root/rux/build/ruxc" --lib="$here/.." "$here/ccplugin.rux" "$scratch/ccplugin" || {
   echo "FAIL build ccplugin"; exit 1; }
 sh "$here/ref/build.sh" "$ftlc_src" "$ftlc" "$scratch/refhelpers" || { echo "FAIL build reference"; exit 1; }
+cd "$here" || exit 1  # the scenarios name files relative to this directory
 files="$*"
 [ -n "$files" ] || files=$(ls "$here"/tests/*.scn)
 pass=0; fail=0
