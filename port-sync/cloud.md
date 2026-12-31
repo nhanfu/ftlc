@@ -38,15 +38,21 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 - **Nhánh:** `claude/ftlc-port-cloud-tools`
 - **Giữ:** `rux/cccache`, `rux/ccrun`, `rux/ccupgrade`, `rux/ccdwarf` và hoàn thiện `ccdiag`, `ccdiagopt`, `ccfixit`,
   `ccformat`, `cchash`, `ccsemver`, `cclisting`, `ccmkimage`, `ccvscode`.
-- **Trạng thái (31/12 12:40):** `sẵn sàng gộp` commit `d27dd41` (4 thư mục mới, không đụng file cũ). Đang chạy lại test
-  các công cụ nhỏ đã có.
+- **Trạng thái (31/12 13:30):** `d27dd41` local đã gộp. `sẵn sàng gộp` thêm đến commit `2b1709c`:
+  - `0ca9b66`: `ccmkimage`, `cclisting`, `ccdiagopt` cập nhật theo **FTLC 0.5.5**. Ba `check.sh` này giờ cần cây 0.5.5;
+    `check_all.sh` chạy `ccmkimage` với cây 0.4.28 sẽ lệch. Nếu local còn muốn giữ 0.4.28 thì đừng gộp commit này.
+    `mkimage --encode` có thêm một tham số (xem đầu file `mkimage.rux`).
+  - `2b1709c`: `ccfixit`, `ccupgrade` không còn dừng với mã 71 khi build bằng `x64 --checks`.
+  - `cchash`, `ccsemver`, `ccformat`, `ccdiag`, `ccstruct`, `ccfixit`, `ccfacts`, `ccincreport`, `ccvscode` chạy lại
+    đều khớp FTLC 0.5.5.
 - **Lệnh kiểm** (đều cần `RUL_LANG`; FTLC 0.5.5 build bằng g++-14):
   - `FTLC=<ftlc> sh rux/ccupgrade/check.sh`
   - `FTLC=<cây ftlc có build/stage2> sh rux/cccache/check.sh`
   - `FTLC=<ftlc> sh rux/ccrun/check.sh`
   - `FTLC=<cây ftlc có build/stage2> sh rux/ccdwarf/check.sh`
 - **Đề nghị với local:** chưa cần gì gấp. Khi nào `ccdriver` cần lệnh con `run`, `cache`, `upgrade` thì ba chương trình
-  trên đang chạy độc lập, xem `README.md` của từng thư mục.
+  đang chạy độc lập, xem `README.md` của từng thư mục. Ca `path_long` của `ccupgrade`: cloud chạy với `TMPDIR` dài tới
+  2416 ký tự vẫn khớp; nếu còn trượt, ghi giúp độ dài `TMPDIR` và đoạn diff (`VERBOSE=1 ... check.sh path_long`).
 
 ## 4. Difftest (so kết quả bản Rux với FTLC)
 
