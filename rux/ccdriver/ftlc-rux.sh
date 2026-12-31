@@ -475,6 +475,7 @@ ccfn-end_noreturn_blocks
 ccfn-lower_builtin_calls
 ccfn-fold_unreachable
 ccfn-simplify_cfg
+ccfn-order_blocks
 ccir-mem2reg
 ccfn-fold_ranged_checks
 ccfn-fold_known_compares
@@ -490,6 +491,7 @@ ccfn-register_args
 ccfn-return_in_registers
 ccfn-expand_small_mem_copies
 ccfn-sroa
+ccfn-order_blocks
 ccir-mem2reg
 ccfn-eliminate_dead_code
 ccfn-fold_unwritten_loads
@@ -685,7 +687,7 @@ compile_to_asm() {
       run=1
       case $p in
         ccir-mem2reg)
-          if [ "$alloca" -eq 0 ] || [ "$unreach" -eq 1 ]; then run=0; fi ;;
+          if [ "$alloca" -eq 0 ]; then run=0; fi ;;
         ccfn-widen_counted_extensions)
           if [ "$hasphi" -eq 0 ] || { [ "$hassext" -eq 0 ] && [ "$haszext" -eq 0 ]; }; then run=0; fi ;;
         ccfn-combine_byte_loads)
