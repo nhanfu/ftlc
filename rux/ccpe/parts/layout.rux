@@ -1,0 +1,120 @@
+# rux/ccpe/parts/layout.rux: the .idata section and the placement of the sections in the file, as write_pe
+# (src/os/windows/pe.h) builds them: the import descriptors, the names (after an even offset), the lookup tables, and
+# the file offsets of the sections (512-byte aligned, the first after the headers).
+
+# the RVA of the next byte of the .idata section
+fn here_rva() -> i64 {
+  return st_get(S_TBLRVA) + st_get(S_TBLLEN)
+}
+
+# the bytes of src[off, off+n) as a zero-ended string in .idata; returns its RVA
+fn idata_string(src: arena u8, off: i64, n: i64) -> i64 {
+  let at = here_rva()
+  let p = st_get(S_TBLLEN)
+  copy_bytes(mut tbl, p, src, off, n)
+  put8(mut tbl, p + n, 0)
+  st_set(S_TBLLEN, p + n + 1)
+  return at
+}
+
+# a zero-filled 8-byte field of the descriptor table at 20k+at
+fn idata_put32(at: i64, v: i64) -> i64 {
+  put_le(mut tbl, at, v, 4)
+  return 0
+}
+
+# the lookup table of library k: each name at an even offset, as its hint (two zero bytes) and then its text; an entry
+# with the RVA of each hint; a zero entry; then the table itself, placed after the names at an 8-byte boundary
+fn idata_library(k: i64) -> i64 {
+  let nn = get_arr(imp, 6 * k + L_NN)
+  let nstart = get_arr(imp, 6 * k + L_NSTART)
+  let first = st_get(S_NILT)
+  var j = 0
+  while j < nn {
+    if st_get(S_TBLLEN) % 2 == 1 {
+      st_set(S_TBLLEN, st_get(S_TBLLEN) + 1)
+    }
+    let hint = here_rva()
+    st_set(S_TBLLEN, st_get(S_TBLLEN) + 2)
+    idata_string(inb, get_arr(impn, 2 * (nstart + j)), get_arr(impn, 2 * (nstart + j) + 1))
+    set_arr(mut ilt, st_get(S_NILT), hint)
+    st_set(S_NILT, st_get(S_NILT) + 1)
+    j += 1
+  }
+  set_arr(mut ilt, st_get(S_NILT), 0)
+  st_set(S_NILT, st_get(S_NILT) + 1)
+  while st_get(S_TBLLEN) % 8 != 0 {
+    st_set(S_TBLLEN, st_get(S_TBLLEN) + 1)
+  }
+  set_arr(mut imp, 6 * k + L_ILT, st_get(S_TBLLEN))
+  idata_put32(20 * k, here_rva())
+  var m = 0
+  while m <= nn {
+    put_le(mut tbl, st_get(S_TBLLEN), get_arr(ilt, first + m), 8)
+    st_set(S_TBLLEN, st_get(S_TBLLEN) + 8)
+    m += 1
+  }
+  return 0
+}
+
+# the .idata section: the descriptors (zeros for the terminator), the libraries, and the IAT range
+fn build_idata() -> i64 {
+  let nimp = st_get(S_NIMP)
+  let nsec = st_get(S_NSEC)
+  let base = st_get(S_BASE)
+  let last = 8 * (nsec - 1)
+  let next = align_to(get_arr(sct, last + F_ADDR) + get_arr(sct, last + F_VSIZE), SECTALIGN)
+  st_set(S_TBLVA, next)
+  st_set(S_TBLRVA, next - base)
+  st_set(S_TBLLEN, 20 * (nimp + 1))
+  st_set(S_IATLO, 0)
+  st_set(S_IATHI, 0)
+  var k = 0
+  while k < nimp {
+    let dll = idata_string(inb, get_arr(imp, 6 * k + L_DOFF), get_arr(imp, 6 * k + L_DLEN))
+    idata_put32(20 * k + 12, dll)
+    idata_put32(20 * k + 16, get_arr(imp, 6 * k + L_TABLE) - base)
+    idata_library(k)
+    let at = get_arr(imp, 6 * k + L_TABLE)
+    let hi = at + 8 * (get_arr(imp, 6 * k + L_NN) + 1)
+    if st_get(S_IATHI) == 0 || at < st_get(S_IATLO) {
+      st_set(S_IATLO, at)
+    }
+    if hi > st_get(S_IATHI) {
+      st_set(S_IATHI, hi)
+    }
+    k += 1
+  }
+  build_exports()
+  return 0
+}
+
+# the section list: the input sections, then .idata; each gets its file offset
+fn place_sections() -> i64 {
+  let nsec = st_get(S_NSEC)
+  let nsect = nsec + 1
+  st_set(S_NSECT, nsect)
+  let headers = align_to(128 + 24 + 240 + 40 * nsect, FILEALIGN)
+  st_set(S_HEAD, headers)
+  set_arr(mut sct, 8 * nsec + F_NOFF, 0 - 1)
+  set_arr(mut sct, 8 * nsec + F_NLEN, 6)
+  set_arr(mut sct, 8 * nsec + F_ADDR, st_get(S_TBLVA))
+  set_arr(mut sct, 8 * nsec + F_VSIZE, st_get(S_TBLLEN))
+  set_arr(mut sct, 8 * nsec + F_FLAGS, 1073741888)
+  set_arr(mut sct, 8 * nsec + F_BOFF, 0 - 1)
+  set_arr(mut sct, 8 * nsec + F_BLEN, st_get(S_TBLLEN))
+  var end = headers
+  var k = 0
+  while k < nsect {
+    let blen = get_arr(sct, 8 * k + F_BLEN)
+    var at = 0
+    if blen > 0 {
+      at = end
+    }
+    set_arr(mut sct, 8 * k + F_AT, at)
+    end = align_to(end + blen, FILEALIGN)
+    k += 1
+  }
+  st_set(S_END, end)
+  return end
+}
