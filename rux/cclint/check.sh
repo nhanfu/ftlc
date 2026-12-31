@@ -14,7 +14,7 @@ mkdir -p "$scratch" || exit 2
 trap 'rm -rf "$scratch"' EXIT
 timeout 900 "$root/rux/build/ruxc" --lib="$rux" "$here/cclint.rux" "$scratch/cclint" || { echo "FAIL build cclint"; exit 2; }
 timeout 900 "$root/rux/build/ruxc" "$rux/ccdiag/ccdiag.rux" "$scratch/ccdiag" || { echo "FAIL build ccdiag"; exit 2; }
-flags='unused-variable|unused-parameter|return-type|parentheses|self-assign|redundant-expr|duplicated-cond|duplicated-branches|unreachable-code|implicit-fallthrough|sign-compare|type-limits'
+flags='unused-variable|unused-parameter|return-type|parentheses|self-assign|redundant-expr|duplicated-cond|duplicated-branches|unreachable-code|implicit-fallthrough|sign-compare|type-limits|shift-count-overflow|shift-count-negative|array-compare|infinite-recursion|switch|return-local-addr|sizeof-pointer'
 # the diagnostic blocks of the flags above, one blank line after each
 keep() {
   awk -v re="\\\\[-W($flags)\\\\]\$" '

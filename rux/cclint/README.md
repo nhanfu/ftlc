@@ -14,11 +14,13 @@ The output is what `ftlc --all-warnings -Wall -Wextra` reports for the checks be
 ## Checks
 
 parentheses (assignment as a condition), self-assign, redundant-expr, duplicated-cond, duplicated-branches,
-unreachable-code, unused-variable, unused-parameter, return-type, implicit-fallthrough, sign-compare, type-limits.
+unreachable-code, unused-variable, unused-parameter, return-type, implicit-fallthrough, sign-compare, type-limits,
+switch (on an enum), infinite-recursion, shift-count-overflow, shift-count-negative, array-compare, return-local-addr
+(a returned address of a local), sizeof-pointer.
 
 Not ported: the other warnings of `src/front` (unused-function needs the whole-program reachability of the lowering;
-switch, format, uninitialized, shift counts, array bounds, int-division, infinite-recursion and the C++ checks are not
-started), `lifetime.cpp`, `-W` options, pragmas, the fix preview under a help line and the closing count.
+format, uninitialized, array-bounds, int-division, enum-compare, discarded-qualifiers, incompatible-pointer-types and
+the C++ checks are not started), `lifetime.cpp`, `-W` options, pragmas, the fix preview under a help line and the closing count.
 
 ## Modules
 
