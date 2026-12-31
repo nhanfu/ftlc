@@ -1,0 +1,217 @@
+# rux/ccwasm/parts/vec.rux: the vector operations of FTLC src/arch/wasm/codegen.cpp (FuncGen::vector and the
+# vector load/store path). FTLC's wasm back end emits only the simd128 forms below; every other vector operation,
+# and every vector value in an operation outside them, is refused with exit 3 (FTLC fatals on those too).
+#
+# Accepted: V128/V2F64 loads and stores (any vector memory type), V128 constants read from the global data (a
+# VConst names a global), zero splats, F32/F64 lane splats, vector Copy/Bitcast, FAdd FSub FMul FDiv FSqrt on
+# lanes, and prefetch VMem (no code, as FTLC).
+#
+# The text carries no Splat lane type or vector-arithmetic lane type: a V128 result is f32 lanes and a V2F64
+# result is f64 lanes, and a splat's lane type is its operand's type, as FTLC requires (mem == operand type).
+
+const OP_V128LOAD = 256
+const OP_V128STORE = 267
+const OP_V128CONST = 268
+const OP_F32X4SPLAT = 275
+const OP_F64X2SPLAT = 276
+const OP_F32X4SQRT = 483
+const OP_F32X4ADD = 484
+const OP_F32X4SUB = 485
+const OP_F32X4MUL = 486
+const OP_F32X4DIV = 487
+const OP_F64X2SQRT = 495
+const OP_F64X2ADD = 496
+const OP_F64X2SUB = 497
+const OP_F64X2MUL = 498
+const OP_F64X2DIV = 499
+
+# 1 for a vector IR type (V128 or V2F64, both 16 bytes)
+fn vec_ty(t: i64) -> i64 {
+  if t == TY_V128 || t == TY_V2F64 {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the operand reference is a vector value (a numeric literal never is)
+fn ref_is_vec(ref: i64) -> i64 {
+  if ref < 0 {
+    return 0
+  }
+  return vec_ty(e_ty(ref_inst(ref)))
+}
+
+# 1 when the instruction has a vector result or a vector value operand. Reads the operand kinds without failing,
+# so an operand of another kind is left to the caller.
+fn inst_has_vec(ii: i64) -> i64 {
+  if vec_ty(e_ty(ii)) == 1 {
+    return 1
+  }
+  let np = e_nops(ii)
+  let at0 = e_opb(ii)
+  var k = 0
+  while k < np {
+    let at = at0 + k
+    if at >= 0 && at < 262144 {
+      if ir::op_get(at, ir::OP_KIND) == 0 {
+        if vec_ty(e_ty(ref_inst(ir::op_get(at, ir::OP_VAL)))) == 1 {
+          return 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn zero16() -> i64 {
+  var k = 0
+  while k < 16 {
+    cb_put(0)
+    k = k + 1
+  }
+  return 0
+}
+
+# 1 when the operand is the integer constant 0
+fn is_zero_ref(ref: i64) -> i64 {
+  if ref < 0 {
+    if const_of_ref(ref) == 0 {
+      return 1
+    }
+    return 0
+  }
+  let ii = ref_inst(ref)
+  if e_op(ii) == O_CONST && e_imm(ii) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn emit_vconst(ii: i64) -> i64 {
+  if e_nops(ii) != 0 {
+    fail(3)
+  }
+  let gi = e_imm(ii)
+  if gi < 0 {
+    fail(3)
+  }
+  if gi >= ir::gl_get(ir::G_NGLOB) {
+    fail(3)
+  }
+  let hex = ir::glob_get(gi, ir::GB_DATA_HEX_OFF)
+  let hn = ir::glob_get(gi, ir::GB_DATA_HEX_LEN)
+  if hn < 32 {
+    fail(3)
+  }
+  opc(OP_V128CONST)
+  var k = 0
+  while k < 16 {
+    cb_put(hex_byte(hex + 2 * k))
+    k = k + 1
+  }
+  finish_inst(ii, WT_V128)
+  return 0
+}
+
+fn emit_splat(ii: i64) -> i64 {
+  if e_nops(ii) != 1 {
+    fail(3)
+  }
+  let v = op_ref(ii, 0)
+  if is_zero_ref(v) == 1 {
+    opc(OP_V128CONST)
+    zero16()
+    finish_inst(ii, WT_V128)
+    return 0
+  }
+  if e_imm(ii) != 0 {
+    fail(3)
+  }
+  if v < 0 {
+    fail(3)
+  }
+  let lt = e_ty(ref_inst(v))
+  let rt = e_ty(ii)
+  if rt == TY_V128 && lt == TY_F32 {
+    emit_get(v, WT_F32)
+    opc(OP_F32X4SPLAT)
+  } else if rt == TY_V2F64 && lt == TY_F64 {
+    emit_get(v, WT_F64)
+    opc(OP_F64X2SPLAT)
+  } else {
+    fail(3)
+  }
+  finish_inst(ii, WT_V128)
+  return 0
+}
+
+fn emit_vec_copy(ii: i64) -> i64 {
+  if e_nops(ii) != 1 {
+    fail(3)
+  }
+  let a = op_ref(ii, 0)
+  if ref_is_vec(a) == 0 {
+    fail(3)
+  }
+  emit_get(a, WT_V128)
+  finish_inst(ii, WT_V128)
+  return 0
+}
+
+# FAdd FSub FMul FDiv (in that order) and FSqrt on vector lanes; a V128 result is f32 lanes, a V2F64 result f64
+fn emit_vec_arith(ii: i64) -> i64 {
+  let op = e_op(ii)
+  let single = i64(e_ty(ii) == TY_V128)
+  if op == O_FSQRT {
+    if e_nops(ii) != 1 {
+      fail(3)
+    }
+    emit_get(op_ref(ii, 0), WT_V128)
+    if single == 1 {
+      opc(OP_F32X4SQRT)
+    } else {
+      opc(OP_F64X2SQRT)
+    }
+  } else {
+    if e_nops(ii) != 2 {
+      fail(3)
+    }
+    let form = op - O_FADD
+    emit_get(op_ref(ii, 0), WT_V128)
+    emit_get(op_ref(ii, 1), WT_V128)
+    if single == 1 {
+      opc(OP_F32X4ADD + form)
+    } else {
+      opc(OP_F64X2ADD + form)
+    }
+  }
+  finish_inst(ii, WT_V128)
+  return 0
+}
+
+# Every instruction that has a vector result or a vector operand, other than the loads, stores and phis that
+# emit_one routes itself. Only the simd128 forms are emitted; anything else is refused.
+fn emit_vec_one(ii: i64) -> i64 {
+  let op = e_op(ii)
+  if vec_ty(e_ty(ii)) == 0 {
+    fail(3)
+  }
+  if op == O_VCONST {
+    return emit_vconst(ii)
+  }
+  if op == O_SPLAT {
+    return emit_splat(ii)
+  }
+  if op == O_COPY || op == O_BITCAST {
+    return emit_vec_copy(ii)
+  }
+  if op >= O_FADD && op <= O_FDIV {
+    return emit_vec_arith(ii)
+  }
+  if op == O_FSQRT {
+    return emit_vec_arith(ii)
+  }
+  fail(3)
+  return 0
+}

@@ -52,6 +52,30 @@ run_case fnptr_lower rux/ccwasm/tests/fnptr_lower.ir 9
 run_case volatile rux/ccwasm/tests/volatile.ir 15
 run_case switch_span rux/ccwasm/tests/switch_span.ir 10
 run_case global_zero_meta rux/ccwasm/tests/global_zero_meta.ir 42
+run_case vector rux/ccwasm/tests/vector.ir 33
+# unsupported vector forms are refused with exit 3 (control_ok.ir is the accepted form of the same shapes)
+for f in rux/ccwasm/tests/vector_refuse/*.ir; do
+  name=$(basename "$f" .ir)
+  if [ "$name" = control_ok ]; then
+    if "$WORK/ccwasm" < "$f" > "$WORK/$name.wasm"; then
+      echo "ok   vector_refuse/$name (accepted)"
+      pass=$((pass + 1))
+    else
+      echo "FAIL vector_refuse/$name"
+      fail=$((fail + 1))
+    fi
+    continue
+  fi
+  "$WORK/ccwasm" < "$f" > "$WORK/$name.wasm" 2>/dev/null
+  status=$?
+  if [ "$status" -eq 3 ]; then
+    echo "ok   vector_refuse/$name (exit 3)"
+    pass=$((pass + 1))
+  else
+    echo "FAIL vector_refuse/$name (exit $status, wanted 3)"
+    fail=$((fail + 1))
+  fi
+done
 # -o FILE and --wasm32
 "$WORK/ccwasm" --wasm32 -o "$WORK/o.wasm" < rux/ccwasm/tests/arith.ir || {
   echo "FAIL args"; fail=$((fail + 1));

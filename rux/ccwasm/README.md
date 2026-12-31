@@ -34,6 +34,13 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
   functions and imports, `memcpy`/`memmove`/`memset` bulk-call lowering
   (inline moves up to 64 bytes, then `memory.copy`/`memory.fill`), and the
   handwritten runtime bulk functions.
+- SIMD (`parts/vec.rux`, FTLC's `FuncGen::vector` and the vector load/store
+  path): `V128`/`V2F64` loads and stores, `VConst` 16-byte constants read
+  from the global data, zero splats, `F32`/`F64` lane splats, vector
+  `Copy`/`Bitcast`, `FAdd FSub FMul FDiv FSqrt` on lanes, prefetch `VMem`
+  (no code). A vector value in any other operation is refused. The text has
+  no `Splat` lane type: the lane type is the operand's type (FTLC requires
+  it to match `mem`), and a `V128` arithmetic result is f32 lanes.
 - Structs and arrays: fixed frames, aggregate `Alloca`/`MemCopy`, small
   struct return through the hidden sret pointer, and rep/aggregate moves.
 - Function pointers: the `fnptr_table` dispatcher metadata, `call_indirect`
@@ -82,8 +89,11 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
 
 ## What is not ported (exit 3)
 
-- SIMD/vector operations (`V128`, `V2F64`, `Splat`, `VOp`, `VMem`,
-  `VConst`, ...), 256- and 512-bit types.
+- Vector operations outside FTLC's simd128 forms: `VOp`, `VLane`, `VPack`,
+  `VSad`, `VToInt`, `GOp`, non-prefetch `VMem`, vector arithmetic other than
+  the ones listed above, vector calls, selects and compares, and 256- and
+  512-bit types. Each is refused with exit 3 (FTLC's wasm back end has no
+  form for them either).
 - A real system-call `Syscall` asm op, and asm operations FTLC's wasm
   backend itself rejects.
 - setjmp/longjmp exception handling.
@@ -195,4 +205,7 @@ The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 - `parts/fnum.rux`: exact fixed-limb floating literal parser.
 - `parts/module.rux`: metadata scan, entry, imports/types, function tables,
   data layout, sections, argument handling and output.
-- `tests/`: IR inputs, `run.mjs` and the check scripts.
+- `parts/vec.rux`: the simd128 subset (vector operations).
+- `tests/`: IR inputs, `run.mjs` and the check scripts. `tests/vector.ir`
+  covers every accepted vector form; `tests/vector_refuse/*.ir` are refused
+  with exit 3 (`control_ok.ir` is the accepted shape).
