@@ -564,7 +564,11 @@ compile_to_asm() {
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     fi
   fi
-  cat "$U/unit.ftypes" >> "$asm_out" || return 2
+  if [ -s "$U/unit.ftypes" ]; then
+    while IFS= read -r l; do
+      printf '%s\n' "$l"
+    done < "$U/unit.ftypes" >> "$asm_out" || return 2
+  fi
   return 0
 }
 
