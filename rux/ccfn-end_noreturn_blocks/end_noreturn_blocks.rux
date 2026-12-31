@@ -10,10 +10,12 @@
 # to a non-returning callee (NoReturn attribute, or a runtime exit/abort family name) ends the block: the block is
 # truncated after the marker (after the noreturn call itself) and an Unreachable terminator is appended.  A block
 # that already is `Call; Unreachable` is left alone.  The function flags come from the full-format function header
-# (`is_runtime=1`, `never_entered=1`) and FN_ATTRS (NoReturn = 256).
+# (`is_runtime=1`, `never_entered=1`) and FN_ATTRS (NoReturn = 256).  A call to a declaration-only function has no
+# function record; its NoReturn bit is read from the call's `callee_attrs` (IN_CALLEE_ATTRS).
 #
-# Not ported (exit 3, no output): a block whose original terminator has CFG successors (a branch after the call
-# would need predecessor edits and unreachable-block removal); a plain input has no runtime/NoReturn flags.
+# A block whose terminator has CFG successors (Br, CondBr, Switch) loses them, as in FTLC: remove_pred on each
+# successor, then the Unreachable terminator.  When any block of the function changed, remove_unreachable drops the
+# blocks block 0 can no longer reach (irlib.edit).  A plain input has no runtime/NoReturn flags.
 #
 # Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a case the port
 # does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
@@ -21,6 +23,8 @@
 cap STDIO|DIVERGE
 
 use irlib.ir
+use irlib.cfg
+use irlib.edit
 
 # flags of each function from the full-format header, state words
 arena f_rt: i64 slot 0 len 4096
@@ -209,6 +213,16 @@ fn iop(ii: i64) -> i64 {
   return ir::inst_get(ii, ir::IN_OP)
 }
 
+# 1 when the call ii (callee record callee, or -1 when the module has no record for it) never returns: the NoReturn
+# bit of its callee_attrs (kept for a declaration-only callee), or never_returns of the callee record
+fn noret_site(ii: i64, callee: i64) -> i64 {
+  let ca = ir::inst_get(ii, ir::IN_CALLEE_ATTRS)
+  if ca >= 0 && (ca & ATTR_NORETURN) != 0 {
+    return 1
+  }
+  return never_returns(callee)
+}
+
 # process one function: returns 1 if a block changed
 fn pass_fn(fi: i64) -> i64 {
   var changed = 0
@@ -230,9 +244,10 @@ fn pass_fn(fi: i64) -> i64 {
           if f_ne[callee] == 1 || (f_rt[callee] == 1 && name_is(co, cn, "N_UNREACH.off", 21) == 1) {
             ub = 1
             found = 1
-          } else if never_returns(callee) == 1 {
-            found = 1
           }
+        }
+        if found == 0 && noret_site(ii, callee) == 1 {
+          found = 1
         }
       }
       k = k + 1
@@ -245,13 +260,16 @@ fn pass_fn(fi: i64) -> i64 {
         skip = 1
       }
       if skip == 0 && n > 0 {
-        let last = iop(ib + n - 1)
-        if last == O_BR || last == O_CONDBR || last == O_SWITCH {
-          fail(3)
-        }
         var keep = at
         if ub == 0 {
           keep = at + 1
+        }
+        # FTLC: remove_pred(s, b) for each successor s of b (before b's terminator changes), then b ends in Unreachable
+        let ns = cfg::succs(fi, b)
+        var si = 0
+        while si < ns {
+          edit::remove_pred(fi, cfg::succ_at(si), b)
+          si = si + 1
         }
         # shrink the block to the kept prefix, then append Unreachable
         ir::blk_set(bi, ir::BK_NINSTS, keep)
@@ -270,7 +288,10 @@ entry fn main() -> i64 {
   scan_flags()
   var f = 0
   while f < ir::gl_get(ir::G_NFUNC) {
-    pass_fn(f)
+    # FTLC: if (any) remove_unreachable(f)
+    if pass_fn(f) == 1 {
+      edit::remove_unreachable(f)
+    }
     f = f + 1
   }
   ir::print_all()
