@@ -15,7 +15,11 @@ phần local đang giữ. Đang nhận: (1) chạy lại kiểm tra AArch64 trê
   6 trong 7 lỗi difftest (đuôi pp-number, hậu tố float C++23, tràn `f32`, `u8'x'` trước dấu nối dòng, `x.template`).
   Còn `or#b` (mức thấp, chỉ khác khi `#` nằm giữa dòng) chưa sửa. Lệnh kiểm:
   `RUL_LANG=<rul-lang> sh rux/cclex/check.sh` (98 giống).
-- **Đang nhận:** `rux/ccincreport` (cảnh báo bị in hai lần), `rux/ccvscode` (thiếu chữ `L`/`P`).
+- 31/12 14:55: `rux/ccincreport` **sẵn sàng gộp** commit `a853d09` (cùng nhánh, gồm cả `cclex` ở trên): cảnh báo lặp chỉ in một
+  lần, `RUL_LANG=<rul-lang> sh rux/ccincreport/check.sh` (17 giống). `rux/ccvscode` chữ `L`/`P` cần sổ đăng ký plugin
+  (`rux/ccplugin`, local làm) nên cloud bỏ. Cloud hiện không giữ việc nào.
+- **Còn lại cho cloud:** `cca64` cấp phát thanh ghi, `sigsetjmp`, luồng; `cclint` 114 file và `unused-function`;
+  `ccrun` đường tắt `unchanged()`; `or#b` trong `cclex`.
 
 | Nhánh (`claude/ftlc-port-cloud-*`) | Commit | Trạng thái | Còn lại |
 |---|---|---|---|
