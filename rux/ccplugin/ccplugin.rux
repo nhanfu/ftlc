@@ -1,0 +1,339 @@
+# rux/ccplugin/ccplugin.rux: the plugin helpers of FTLC (src/plugin/plugin.cpp, src/plugin/load.cpp) as a program.
+#
+#   ccplugin < SCENARIO > RESULTS
+#
+# SCENARIO is one case per line: OP, a TAB, then the argument. The argument is raw bytes, with two escapes:
+# \\ is a backslash and \xHH a byte. RESULTS has one line per case, the result escaped the same way (a backslash as
+# \\, a byte that is not printable ASCII as \xHH).
+#
+# Operations (the reference is ref/harness.cpp, which calls FTLC's own functions):
+#   cxx      cxxstr::cxx_string(arg)           the C string literal, as a string (escaped as above)
+#   utf8     cxxstr::utf8_invalid(arg)         a decimal number: the offset of the first invalid byte, or the length
+#   iequal   cxxstr::iequal(a, b)              0 or 1; the argument is a, then byte 0x1F, then b
+#   trim     trim(arg)                 the argument without its leading and trailing blanks
+#   keyword  is_c_cxx_keyword(arg)     0 or 1
+#   project  Plugin::project(arg)      the argument as a C identifier, as a string
+#   field    Plugin::field_name(arg)   the argument itself when it is a plain identifier, else project(arg)
+#   isglob   is_load_pattern(arg)      0 or 1
+#   cmatch   component_matches(pattern, name)   0 or 1; the argument is the pattern, then byte 0x1F, then the name
+#
+# A line without a TAB is skipped. An operation that is not ported yet ends the program with status 3 and a message on
+# stderr. Memory is in fixed arenas; the helpers are in cxxstr.rux.
+#
+# Exit status: 0 done; 1 write error; 2 a scenario line that is too long; 3 an operation not ported yet.
+
+cap STDIO
+
+use ccplugin.cxxstr
+use ccplugin.names
+use ccplugin.patmatch
+
+arena inp: u8 slot 0 len 65536
+arena arg: u8 slot 1 len 65536
+arena res: u8 slot 2 len 65536
+arena outb: u8 slot 3 len 1048576
+arena tmp: u8 slot 5 len 65536
+arena gl: i64 slot 4 len 8
+
+const INMAX = 65536
+const CHUNK = 4096
+const ARGMAX = 65536
+const OUTMAX = 1048576
+
+# the global state: gl[G_N] is the input length, gl[G_OUT] the output length
+const G_N = 0
+const G_OUT = 1
+
+# the operation names, packed little endian (one byte per letter, the first letter lowest)
+const OP_CXX = 7895139
+const OP_UTF8 = 946238581
+const OP_IEQUAL = 119165837993321
+const OP_TRIM = 1835627124
+const OP_KEYWORD = 28273320742446443
+const OP_PROJECT = 32760384526971504
+const OP_FIELD = 431315315046
+const OP_ISGLOB = 108230699610985
+const OP_CMATCH = 114776363593059
+
+# the input byte at i, or -1 outside the input read so far
+fn inb(i: i64) -> i64 {
+  if 0 <= i && i < gl[G_N] && i < len(inp) {
+    return i64(inp[i])
+  }
+  return 0 - 1
+}
+
+fn out_byte(c: i64) -> i64 {
+  let o = gl[G_OUT]
+  if 0 <= o && o < len(outb) {
+    outb[o] = truncate_u8(c)
+    gl[G_OUT] = o + 1
+    return 0
+  }
+  sys_exit(1)
+  return 0
+}
+
+# writes c at o of arg (nothing when o is outside it)
+fn arg_set(o: i64, c: i64) -> i64 {
+  if 0 <= o && o < len(arg) {
+    arg[o] = truncate_u8(c)
+  }
+  return 0
+}
+
+# the hex digit of v (0..15), lower case
+fn hex_digit(v: i64) -> i64 {
+  if v < 10 {
+    return 48 + v
+  }
+  return 87 + v
+}
+
+# writes the bytes of src[from..from+n) escaped, and the newline
+fn emit_escaped(src: arena u8, from: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n && i < 65536 @bound(65536) {
+    let c = byte_of(src, from + i)
+    if c == 92 {
+      out_byte(92)
+      out_byte(92)
+    } else if c < 32 || c > 126 {
+      out_byte(92)
+      out_byte(120)
+      out_byte(hex_digit(c / 16))
+      out_byte(hex_digit(c % 16))
+    } else {
+      out_byte(c)
+    }
+    i += 1
+  }
+  out_byte(10)
+  return 0
+}
+
+# writes a decimal number and the newline
+fn emit_number(v: i64) -> i64 {
+  var div = 1
+  var k = 0
+  while div * 10 <= v && k < 18 @bound(18) {
+    div = div * 10
+    k += 1
+  }
+  var r = v
+  var j = 0
+  while div > 0 && j < 19 @bound(19) {
+    if div > 0 {
+      out_byte(48 + (r / div) % 10)
+    }
+    div = div / 10
+    j += 1
+  }
+  out_byte(10)
+  return 0
+}
+
+# the byte of src at i, or -1 outside it
+fn byte_of(src: arena u8, i: i64) -> i64 {
+  if 0 <= i && i < len(src) {
+    return i64(src[i])
+  }
+  return 0 - 1
+}
+
+# the value of one hex digit, or -1
+fn hex_value(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 0 - 1
+}
+
+# decodes the argument, the n bytes of the input from a, into arg; returns its length
+fn decode_arg(a: i64, n: i64) -> i64 {
+  var i = 0
+  var o = 0
+  var steps = 0
+  while i < n && steps < 65536 @bound(65536) {
+    steps += 1
+    let c = inb(a + i)
+    if c == 92 && i + 1 < n && inb(a + i + 1) == 92 {
+      arg_set(o, 92)
+      o += 1
+      i += 2
+    } else if c == 92 && i + 3 < n && inb(a + i + 1) == 120 {
+      let h = hex_value(inb(a + i + 2))
+      let l = hex_value(inb(a + i + 3))
+      if h < 0 || l < 0 {
+        sys_exit(2)
+      }
+      arg_set(o, h * 16 + l)
+      o += 1
+      i += 4
+    } else {
+      arg_set(o, c)
+      o += 1
+      i += 1
+    }
+  }
+  return o
+}
+
+# runs the case of one line: the operation is the n bytes of the input from a, the argument the m bytes from b
+fn run_case(a: i64, n: i64, b: i64, m: i64) -> i64 {
+  var op = 0
+  var k = 0
+  while k < n && k < 8 @bound(8) {
+    op = op + inb(a + k) * pow256(k)
+    k += 1
+  }
+  if n > 7 {
+    flush_out()
+    sys_exit(3)
+  }
+  let al = decode_arg(b, m)
+  if op == OP_CXX {
+    let rl = cxxstr::cxx_string(arg, 0, al, mut res, 0)
+    if rl < 0 {
+      sys_exit(2)
+    }
+    emit_escaped(res, 0, rl)
+    return 0
+  }
+  if op == OP_UTF8 {
+    emit_number(cxxstr::utf8_invalid(arg, 0, al))
+    return 0
+  }
+  if op == OP_TRIM {
+    let f = cxxstr::trim_front(arg, 0, al)
+    let e = cxxstr::trim_back(arg, f, al)
+    emit_escaped(arg, f, e - f)
+    return 0
+  }
+  if op == OP_IEQUAL {
+    var sep = 0
+    while sep < al && sep < 65536 && byte_of(arg, sep) != 31 @bound(65536) {
+      sep += 1
+    }
+    var lb = 0
+    if sep < al {
+      lb = al - sep - 1
+    }
+    let same = cxxstr::iequal(arg, 0, sep, sep + 1, lb)
+    emit_number(same)
+    return 0
+  }
+  if op == OP_KEYWORD {
+    emit_number(names::is_keyword(arg, 0, al))
+    return 0
+  }
+  if op == OP_PROJECT {
+    let pl = names::project(arg, 0, al, mut tmp, mut res, 0)
+    emit_escaped(res, 0, pl)
+    return 0
+  }
+  if op == OP_FIELD {
+    let fl = names::field_name(arg, 0, al, mut tmp, mut res, 0)
+    emit_escaped(res, 0, fl)
+    return 0
+  }
+  if op == OP_ISGLOB {
+    emit_number(patmatch::is_load_pattern(arg, 0, al))
+    return 0
+  }
+  if op == OP_CMATCH {
+    var sep = 0
+    while sep < al && sep < 65536 && cxxstr::byte_at(arg, sep) != 31 @bound(65536) {
+      sep += 1
+    }
+    var lb = 0
+    if sep < al {
+      lb = al - sep - 1
+    }
+    emit_number(patmatch::component_matches(arg, 0, sep, sep + 1, lb))
+    return 0
+  }
+  flush_out()
+  sys_exit(3)
+  return 0
+}
+
+fn pow256(k: i64) -> i64 {
+  var r = 1
+  var i = 0
+  while i < k && i < 8 @bound(8) {
+    r = r * 256
+    i += 1
+  }
+  return r
+}
+
+fn flush_out() -> i64 {
+  let n = gl[G_OUT]
+  var off = 0
+  var tries = 0
+  while 0 <= off && off < n && n <= OUTMAX && tries < 65536 @bound(65536) {
+    tries += 1
+    let w = sys_write(1, outb, off, n - off)
+    if w <= 0 || n - off < w {
+      sys_exit(1)
+    }
+    off += w
+  }
+  gl[G_OUT] = 0
+  return 0
+}
+
+entry fn main() -> i64 {
+  gl[G_N] = 0
+  gl[G_OUT] = 0
+  var more = 1
+  var reads = 0
+  while more == 1 && reads < 65536 @bound(65536) {
+    reads += 1
+    let n = gl[G_N]
+    if 0 <= n && n <= INMAX - CHUNK {
+      let got = sys_read(0, inp, n, CHUNK)
+      if got < 0 {
+        sys_exit(1)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[G_N] = n + got
+      }
+    } else {
+      sys_exit(2)
+    }
+  }
+  var pos = 0
+  var lines = 0
+  while pos < gl[G_N] && lines < INMAX @bound(65536) {
+    var e = pos
+    var es = 0
+    while e < gl[G_N] && es < 65536 && inb(e) != 10 @bound(65536) {
+      e += 1
+      es += 1
+    }
+    var t = pos
+    var ts = 0
+    while t < e && ts < 65536 && inb(t) != 9 @bound(65536) {
+      t += 1
+      ts += 1
+    }
+    if t < e {
+      run_case(pos, t - pos, t + 1, e - t - 1)
+    }
+    pos = e + 1
+    lines += 1
+  }
+  flush_out()
+  sys_exit(0)
+  return 0
+}
