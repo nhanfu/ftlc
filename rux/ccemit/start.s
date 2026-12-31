@@ -107,4 +107,13 @@ __rux_cas8:
 __rux_atomic_fence:
   .byte 0x0f, 0xae, 0xf0
   ret
+# alloca(n): move the stack pointer down by n rounded up to 16 and return it (the caller keeps its frame in rbp)
+.globl alloca
+alloca:
+  .byte 0x5a
+  .byte 0x48, 0x83, 0xc7, 0x0f
+  .byte 0x48, 0x83, 0xe7, 0xf0
+  .byte 0x48, 0x29, 0xfc
+  .byte 0x48, 0x89, 0xe0
+  .byte 0xff, 0xe2
 .section .note.GNU-stack,"",@progbits
