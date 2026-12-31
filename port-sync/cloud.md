@@ -21,6 +21,11 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 `__func__`, `case lo ... hi` (hằng số, qua `minify`); ba bước `thread_phi_branches`, `split_branch_compares`,
 `split_branch_conjunctions`.
 
+Gộp thêm: `evaluate_constant_loops`, `remove_empty_counted_loops`, `fold_counting_loops`, `count_up_loops` (chạy thêm ở
+đúng vị trí của FTLC; `ccir-constants` đã chạy chúng sớm hơn), `local_value_numbering` (một phần, chưa có lớp alias).
+
+**Chưa port (phát hiện thêm):** `simplify` (simplify.cpp ~3100 dòng) chưa có; `local_value_numbering` mới một phần.
+
 **Chặn:** chương trình `ccsema/lower` (gồm cả `ccast`) đã chạm giới hạn chứng minh của `ruxc` ("the proof slice ran out of
 space"): thêm vài dòng là không build được. `({...})`, `sizeof` struct vô danh / VLA, `packed` cần tách chương trình
 hoặc nâng giới hạn trong rul-lang trước.
