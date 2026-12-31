@@ -1,0 +1,836 @@
+# rux/ccfn-unroll_loops: the counted-loop unrolling of FTLC's unroll_loops (Unroller::try_counted, src/ir/unroll.cpp)
+# on irlib.ir.
+#   unroll_loops < IR.txt > IR.txt
+# A counted loop of one block runs 2, 4 or 8 bodies per test while enough trips remain; the old loop finishes.
+# Not ported: full unrolling, loops of several blocks.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+use irlib.loops
+
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_SHR = 21
+const O_SAR = 20
+const O_ROTL = 24
+const O_NE = 32
+const O_SLT = 33
+const O_SGE = 36
+const O_ULT = 37
+const O_UGE = 40
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_CONDBR = 90
+
+# A value is an operand record index (>= 0) or -(id + 1) for the value id.
+# the loop block's live instructions, its phis, and the value each id of the block currently has
+arena inst: i64 slot 0 len 256
+arena phis: i64 slot 1 len 64
+arena vphi: i64 slot 2 len 64
+arena carry: i64 slot 3 len 64
+arena pre_op: i64 slot 4 len 64
+arena mid: i64 slot 5 len 256
+arena mval: i64 slot 6 len 256
+# the values read after the loop: id, value out of the unrolled loop, read by more than exit phis, the merge phi
+arena lv: i64 slot 7 len 64
+arena lfin: i64 slot 8 len 64
+arena lother: i64 slot 9 len 64
+arena lmerge: i64 slot 10 len 64
+arena old: i64 slot 11 len 4096
+arena g: i64 slot 12 len 16
+
+const G_N = 0
+const G_NPHI = 1
+const G_NMAP = 2
+const G_NOUT = 3
+const G_F = 4
+
+fn ref_of(id: i64) -> i64 {
+  return 0 - 1 - id
+}
+
+# add value v as the next operand of instruction i
+fn put(i: i64, v: i64) -> i64 {
+  if v >= 0 {
+    edit::op_add_copy(i, v)
+  } else {
+    ir::op_add_ref(i, 0 - 1 - v)
+  }
+  return 0
+}
+
+fn num(i: i64, v: i64) -> i64 {
+  values::op_add_int(i, v)
+  return 0
+}
+
+# a new instruction of the run; void ones take an id too, as FTLC's do
+fn make(op_ty: i64) -> i64 {
+  let ty = (op_ty >> 8) - 1
+  if ty < 0 {
+    ir::new_id(g[G_F])
+  }
+  return edit::run_new(g[G_F], op_ty & 255, ty)
+}
+
+fn kind(op: i64, ty: i64) -> i64 {
+  return ((ty + 1) << 8) | op
+}
+
+fn val(i: i64) -> i64 {
+  return ref_of(ir::inst_get(i, ir::IN_ID))
+}
+
+# the index in mid of value id, or -1
+fn mapped(id: i64) -> i64 {
+  var k = 0
+  while k < g[G_NMAP] {
+    if mid[k & 255] == id {
+      return k
+    }
+    k += 1
+  }
+  return 0 - 1
+}
+
+fn map_set(id: i64, v: i64) -> i64 {
+  var k = mapped(id)
+  if k < 0 {
+    k = g[G_NMAP]
+    if k >= 256 {
+      sys_exit(4)
+    }
+    g[G_NMAP] = k + 1
+    mid[k & 255] = id
+  }
+  mval[k & 255] = v
+  return 0
+}
+
+# the current value of operand oi of the loop block
+fn get(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    let k = mapped(ir::op_get(oi, ir::OP_VAL))
+    if k >= 0 {
+      return mval[k & 255]
+    }
+  }
+  return oi
+}
+
+fn is_num(oi: i64) -> i64 {
+  return i64(ir::op_get(oi, ir::OP_KIND) == ir::K_NUM && values::is_small(oi) == 1)
+}
+
+fn def_of(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0 - 1
+  }
+  return values::def(ir::op_get(oi, ir::OP_VAL))
+}
+
+# 1 when operand oi is known to fit 32 bits
+fn i32_range(oi: i64) -> i64 {
+  if is_num(oi) == 1 {
+    let v = values::int_of(oi)
+    return i64(v >= 0 - 2147483648 && v < 2147483648)
+  }
+  let d = def_of(oi)
+  if d < 0 {
+    return 0
+  }
+  let op = ir::inst_get(d, ir::IN_OP)
+  if op != O_SEXT && op != O_ZEXT {
+    return 0
+  }
+  let s = def_of(ir::inst_get(d, ir::IN_OP_BEGIN))
+  return i64(s >= 0 && ir::inst_get(s, ir::IN_TY) == ir::TY_I32)
+}
+
+# 1 when the phi of another block that start comes from counts up by a positive constant
+fn outer_counter(bi: i64, oi: i64) -> i64 {
+  var s = oi
+  var d = def_of(s)
+  if d >= 0 && ir::inst_get(d, ir::IN_OP) == O_ADD && is_num(ir::inst_get(d, ir::IN_OP_BEGIN) + 1) == 1 {
+    s = ir::inst_get(d, ir::IN_OP_BEGIN)
+    d = def_of(s)
+  }
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_PHI || ir::inst_get(d, ir::IN_BLK) == bi {
+    return 0
+  }
+  let id = ir::inst_get(d, ir::IN_ID)
+  let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+  var m = 0
+  while m < ir::inst_get(d, ir::IN_NOPS) {
+    let a = def_of(ob + m)
+    if a >= 0 && ir::inst_get(a, ir::IN_OP) == O_ADD {
+      let ab = ir::inst_get(a, ir::IN_OP_BEGIN)
+      if ir::op_get(ab, ir::OP_KIND) == ir::K_REF && ir::op_get(ab, ir::OP_VAL) == id && is_num(ab + 1) == 1 && loops::int_or(ab + 1, 0) > 0 {
+        return 1
+      }
+    }
+    m += 1
+  }
+  return 0
+}
+
+fn set_preds(f: i64, k: i64, n: i64) -> i64 {
+  edit::preds_begin(f, k)
+  var j = 0
+  while j < n {
+    edit::pred_push(f, k, old[j & 4095])
+    j += 1
+  }
+  return 0
+}
+
+# the values of block k read elsewhere; -1 when more than 60
+fn live_outs(f: i64, k: i64, exit: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  var n = 0
+  var o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    if o != k {
+      let ob = ir::fn_block(f, o)
+      var r = 0
+      while r < ir::blk_get(ob, ir::BK_NINSTS) {
+        let i = ir::blk_inst(ob, r)
+        r += 1
+        if ir::inst_get(i, ir::IN_DEAD) != 0 {
+          continue
+        }
+        let other = i64(o != exit || ir::inst_get(i, ir::IN_OP) != O_PHI)
+        let b = ir::inst_get(i, ir::IN_OP_BEGIN)
+        var m = 0
+        while m < ir::inst_get(i, ir::IN_NOPS) {
+          if loops::def_in(bi, b + m) >= 0 {
+            let id = ir::op_get(b + m, ir::OP_VAL)
+            var q = 0
+            var at = 0 - 1
+            while q < n {
+              if lv[q & 63] == id {
+                at = q
+              }
+              q += 1
+            }
+            if at < 0 {
+              if n >= 60 {
+                return 0 - 1
+              }
+              at = n
+              lv[at & 63] = id
+              lother[at & 63] = 0
+              n += 1
+            }
+            if other == 1 {
+              lother[at & 63] = 1
+            }
+          }
+          m += 1
+        }
+      }
+    }
+    o += 1
+  }
+  return n
+}
+
+fn clone(src: i64) -> i64 {
+  let op = ir::inst_get(src, ir::IN_OP)
+  let ty = ir::inst_get(src, ir::IN_TY)
+  let c = make(kind(op, ty))
+  var x = 3
+  while x <= 11 {
+    ir::inst_set(c, x, ir::inst_get(src, x))
+    x += 1
+  }
+  x = 23
+  while x <= 27 {
+    ir::inst_set(c, x, ir::inst_get(src, x))
+    x += 1
+  }
+  let b = ir::inst_get(src, ir::IN_OP_BEGIN)
+  var m = 0
+  while m < ir::inst_get(src, ir::IN_NOPS) {
+    put(c, get(b + m))
+    m += 1
+  }
+  if ty >= 0 {
+    map_set(ir::inst_get(src, ir::IN_ID), val(c))
+  }
+  return 0
+}
+
+# the next phi operand of instruction i, coming from block p
+fn put_from(i: i64, v: i64, p: i64) -> i64 {
+  put(i, v)
+  let at = ir::inst_get(i, ir::IN_OP_BEGIN) + ir::inst_get(i, ir::IN_NOPS) - 1
+  ir::op_set(at, ir::OP_PRED, p)
+  return 0
+}
+
+# rewrite phi i of a block with one more operand v from block p
+fn extend_phi(i: i64, v: i64, p: i64) -> i64 {
+  let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+  let no = ir::inst_get(i, ir::IN_NOPS)
+  edit::ops_begin(i)
+  var k = 0
+  while k < no {
+    edit::op_add_copy(i, ob + k)
+    k += 1
+  }
+  return put_from(i, v, p)
+}
+
+fn append_pred(f: i64, s: i64, p: i64) -> i64 {
+  let bi = ir::fn_block(f, s)
+  let n = ir::blk_get(bi, ir::BK_NPREDS)
+  if n > 4094 {
+    sys_exit(3)
+  }
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < n {
+    old[j & 4095] = ir::pred_get(pb + j)
+    j += 1
+  }
+  old[n & 4095] = p
+  return set_preds(f, s, n + 1)
+}
+
+fn unroll(f: i64, k: i64) -> i64 {
+  let back = loops::self_loop(f, k)
+  if back < 0 {
+    return 0
+  }
+  values::build_defs(f)
+  var bi = ir::fn_block(f, k)
+  let total = ir::blk_get(bi, ir::BK_NINSTS)
+  let term = ir::blk_inst(bi, total - 1)
+  var pk = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + 1 - back)
+  let pi = ir::fn_block(f, pk)
+  let pn = ir::blk_get(pi, ir::BK_NINSTS)
+  if pn == 0 {
+    return 0
+  }
+  let pop = ir::inst_get(ir::blk_inst(pi, pn - 1), ir::IN_OP)
+  if pop != 89 && pop != O_CONDBR {
+    return 0
+  }
+  let exit = ir::inst_get(term, ir::IN_TARGET1)
+  let cmp = loops::def_in(bi, ir::inst_get(term, ir::IN_OP_BEGIN))
+  if cmp < 0 {
+    return 0
+  }
+  let cop = ir::inst_get(cmp, ir::IN_OP)
+  if cop != O_SLT && cop != O_ULT && cop != O_NE {
+    return 0
+  }
+  let cb = ir::inst_get(cmp, ir::IN_OP_BEGIN)
+  let next = loops::def_in(bi, cb)
+  if next < 0 || ir::inst_get(next, ir::IN_OP) != O_ADD || loops::def_in(bi, cb + 1) >= 0 {
+    return 0
+  }
+  let nb = ir::inst_get(next, ir::IN_OP_BEGIN)
+  let ty = ir::inst_get(next, ir::IN_TY)
+  if is_num(nb + 1) == 0 || (ty != ir::TY_I32 && ty != ir::TY_I64) {
+    return 0
+  }
+  let step = values::int_of(nb + 1)
+  let iv = loops::def_in(bi, nb)
+  if iv < 0 || ir::inst_get(iv, ir::IN_OP) != O_PHI {
+    return 0
+  }
+  let ib = ir::inst_get(iv, ir::IN_OP_BEGIN)
+  if ir::op_get(ib + back, ir::OP_KIND) != ir::K_REF || ir::op_get(ib + back, ir::OP_VAL) != ir::inst_get(next, ir::IN_ID) {
+    return 0
+  }
+  let ne = i64(cop == O_NE)
+  let down = i64(ne == 1 && step == 0 - 1)
+  if ne == 1 {
+    if down == 0 && (ty != ir::TY_I64 || step < 1 || step > 4) {
+      return 0
+    }
+  } else if step != 1 {
+    return 0
+  }
+  var n = 0
+  var nphi = 0
+  var rotated = 0
+  var cnt = 0
+  var j = 0
+  while j < total {
+    let i = ir::blk_inst(bi, j)
+    j += 1
+    if ir::inst_get(i, ir::IN_DEAD) != 0 {
+      continue
+    }
+    let op = ir::inst_get(i, ir::IN_OP)
+    if op == O_PHI {
+      if nphi >= 60 || ir::inst_get(i, ir::IN_NOPS) != 2 {
+        return 0
+      }
+      phis[nphi & 63] = i
+      nphi += 1
+      let s = loops::def_in(bi, ir::inst_get(i, ir::IN_OP_BEGIN) + back)
+      if s >= 0 && ir::inst_get(s, ir::IN_OP) == O_PHI {
+        rotated += 1
+      }
+      continue
+    }
+    if op == O_CALL || op == O_SYSCALL || (op >= 78 && op <= 85) || cnt >= 255 {
+      return 0
+    }
+    inst[cnt & 255] = i
+    cnt += 1
+    n += 1
+  }
+  let rotation = i64(rotated >= 3 && n <= 51)
+  if n > 27 && rotation == 0 {
+    return 0
+  }
+  let start = ib + 1 - back
+  let bound = cb + 1
+  let uns = i64(cop == O_ULT)
+  if uns == 1 && ir::op_get(start, ir::OP_KIND) != ir::K_NUM && outer_counter(bi, start) == 0 {
+    return 0
+  }
+  var count = bound
+  var cd = def_of(count)
+  if cd >= 0 && (ir::inst_get(cd, ir::IN_OP) == O_ZEXT || ir::inst_get(cd, ir::IN_OP) == O_SEXT) {
+    count = ir::inst_get(cd, ir::IN_OP_BEGIN)
+    cd = def_of(count)
+  }
+  if cd >= 0 && (ir::inst_get(cd, ir::IN_OP) == O_SHR || ir::inst_get(cd, ir::IN_OP) == O_SAR) {
+    let sb = ir::inst_get(cd, ir::IN_OP_BEGIN)
+    if is_num(sb + 1) == 1 && loops::int_or(sb + 1, 0) >= 4 {
+      return 0
+    }
+  }
+  let nout = live_outs(f, k, exit)
+  if nout < 0 {
+    return 0
+  }
+  var cmp_only = 1
+  j = 0
+  while j < nout {
+    if lv[j & 63] == ir::inst_get(cmp, ir::IN_ID) {
+      cmp_only = 0
+    }
+    j += 1
+  }
+  j = 0
+  while j < cnt {
+    let i = inst[j & 255]
+    j += 1
+    if i != term {
+      let b = ir::inst_get(i, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(i, ir::IN_NOPS) {
+        if loops::def_in(bi, b + m) == cmp {
+          cmp_only = 0
+        }
+        m += 1
+      }
+    }
+  }
+  var factor = 2
+  if n <= 5 {
+    factor = 8
+  } else if n <= 8 || rotation == 1 {
+    factor = 4
+  }
+  # ids and indices used after new blocks exist
+  let cmp_id = ir::inst_get(cmp, ir::IN_ID)
+  let iv_id = ir::inst_get(iv, ir::IN_ID)
+  let i32start = i32_range(start)
+  let i32bound = i32_range(bound)
+  # a preheader of the loop's own, which FTLC's earlier passes make
+  if pop == O_CONDBR {
+    var side = 0
+    if ir::inst_get(ir::blk_inst(pi, pn - 1), ir::IN_TARGET0) != k {
+      side = 1
+    }
+    pk = edit::split_edge(f, pk, side)
+  }
+  let gk = edit::new_block(f)
+  let vk = edit::new_block(f)
+  let mk = edit::new_block(f)
+  # the guard
+  edit::retarget(f, pk, edit::pair(k, gk))
+  edit::preds_begin(f, gk)
+  edit::pred_push(f, gk, pk)
+  edit::run_begin()
+  var b64 = bound
+  var s64 = start
+  if ty != ir::TY_I64 && uns == 0 && down == 0 {
+    let a = make(kind(O_SEXT, ir::TY_I64))
+    put(a, bound)
+    b64 = val(a)
+    let c = make(kind(O_SEXT, ir::TY_I64))
+    put(c, start)
+    s64 = val(c)
+  }
+  var trip = 0
+  if down == 1 {
+    let t = make(kind(O_SUB, ty))
+    put(t, start)
+    put(t, bound)
+    trip = val(t)
+  } else {
+    var tt = ir::TY_I64
+    if uns == 1 {
+      tt = ty
+    }
+    let t = make(kind(O_SUB, tt))
+    put(t, b64)
+    put(t, s64)
+    trip = val(t)
+  }
+  var enough = 0
+  if down == 1 {
+    let e = make(kind(O_UGE, ir::TY_I32))
+    put(e, trip)
+    num(e, factor)
+    enough = val(e)
+  } else if ne == 1 {
+    var shift = 0
+    while ((step >> (shift & 63)) & 1) == 0 {
+      shift += 1
+    }
+    let odd = step >> (shift & 63)
+    var inv = odd
+    var it = 0
+    while it < 6 {
+      inv = wrapping_mul(inv, wrapping_sub(2, wrapping_mul(odd, inv)))
+      it += 1
+    }
+    var x = trip
+    if shift != 0 {
+      let r = make(kind(O_ROTL, ir::TY_I64))
+      put(r, x)
+      num(r, 64 - shift)
+      x = val(r)
+    }
+    if odd > 1 {
+      let r = make(kind(O_MUL, ir::TY_I64))
+      put(r, x)
+      num(r, inv)
+      x = val(r)
+    }
+    let s = make(kind(O_SUB, ir::TY_I64))
+    put(s, x)
+    num(s, factor)
+    let sv = val(s)
+    let u = make(kind(O_ULT, ir::TY_I32))
+    put(u, sv)
+    # step is 1 to 4 here
+    var quot = 9223372036854775807
+    if step == 2 {
+      quot = 4611686018427387903
+    } else if step == 3 {
+      quot = 3074457345618258602
+    } else if step == 4 {
+      quot = 2305843009213693951
+    }
+    num(u, quot - factor + 1)
+    let uv = val(u)
+    let l = make(kind(O_SLT, ir::TY_I32))
+    put(l, start)
+    put(l, bound)
+    let lval = val(l)
+    let a = make(kind(O_AND, ir::TY_I32))
+    put(a, uv)
+    put(a, lval)
+    enough = val(a)
+  } else {
+    var tt = ir::TY_I64
+    var c = factor
+    var op = O_SGE
+    if uns == 1 {
+      op = O_UGE
+      tt = ty
+    }
+    let e = make(kind(op, ir::TY_I32))
+    put(e, trip)
+    num(e, c)
+    enough = val(e)
+    var need = 0
+    if uns == 1 {
+      need = i64(!(is_num(start) == 1 && loops::int_or(start, 1) == 0))
+    } else {
+      need = i64(!((i32bound == 1 && i32start == 1) || (is_num(start) == 1 && loops::int_or(start, 1) <= 0) || (is_num(bound) == 1 && loops::int_or(bound, 0 - 2) >= 0 - 1)))
+    }
+    if need == 1 {
+      var lt = O_SLT
+      var a0 = s64
+      var a1 = b64
+      if uns == 1 {
+        lt = O_ULT
+        a0 = start
+        a1 = bound
+      }
+      let l = make(kind(lt, ir::TY_I32))
+      put(l, a0)
+      put(l, a1)
+      let lval = val(l)
+      let a = make(kind(O_AND, ir::TY_I32))
+      put(a, enough)
+      put(a, lval)
+      enough = val(a)
+    }
+  }
+  var last = 0
+  if down == 0 {
+    let s = make(kind(O_SUB, ty))
+    put(s, bound)
+    num(s, (factor - 1) * step)
+    last = val(s)
+  }
+  let gbr = make(kind(O_CONDBR, 0 - 1))
+  put(gbr, enough)
+  ir::inst_set(gbr, ir::IN_TARGET0, vk)
+  ir::inst_set(gbr, ir::IN_TARGET1, k)
+  edit::run_end(f, gk)
+  # the unrolled loop
+  g[G_NMAP] = 0
+  edit::preds_begin(f, vk)
+  edit::pred_push(f, vk, gk)
+  edit::pred_push(f, vk, vk)
+  edit::run_begin()
+  j = 0
+  while j < nphi {
+    let p = phis[j & 63]
+    pre_op[j & 63] = ir::inst_get(p, ir::IN_OP_BEGIN) + 1 - back
+    let c = make(kind(O_PHI, ir::inst_get(p, ir::IN_TY)))
+    put_from(c, pre_op[j & 63], gk)
+    put_from(c, pre_op[j & 63], vk)
+    vphi[j & 63] = c
+    map_set(ir::inst_get(p, ir::IN_ID), val(c))
+    j += 1
+  }
+  var u = 0
+  while u < factor {
+    if u > 0 {
+      j = 0
+      while j < nphi {
+        carry[j & 63] = get(ir::inst_get(phis[j & 63], ir::IN_OP_BEGIN) + back)
+        j += 1
+      }
+      j = 0
+      while j < nphi {
+        map_set(ir::inst_get(phis[j & 63], ir::IN_ID), carry[j & 63])
+        j += 1
+      }
+    }
+    j = 0
+    while j < cnt {
+      let i = inst[j & 255]
+      j += 1
+      if i != term && !(i == cmp && cmp_only == 1) {
+        clone(i)
+      }
+    }
+    u += 1
+  }
+  var j_end = 0
+  j = 0
+  while j < nphi {
+    carry[j & 63] = get(ir::inst_get(phis[j & 63], ir::IN_OP_BEGIN) + back)
+    if ir::inst_get(phis[j & 63], ir::IN_ID) == iv_id {
+      j_end = carry[j & 63]
+    }
+    j += 1
+  }
+  j = 0
+  while j < nout {
+    let q = mapped(lv[j & 63])
+    if q >= 0 {
+      lfin[j & 63] = mval[q & 255]
+    } else {
+      lfin[j & 63] = ref_of(lv[j & 63])
+    }
+    j += 1
+  }
+  var more = 0
+  if down == 1 {
+    let s = make(kind(O_SUB, ty))
+    put(s, j_end)
+    put(s, bound)
+    let sv = val(s)
+    let c = make(kind(O_UGE, ir::TY_I32))
+    put(c, sv)
+    num(c, factor)
+    more = val(c)
+  } else {
+    var op = O_SLT
+    if uns == 1 {
+      op = O_ULT
+    }
+    let c = make(kind(op, ir::TY_I32))
+    put(c, j_end)
+    put(c, last)
+    more = val(c)
+  }
+  let vbr = make(kind(O_CONDBR, 0 - 1))
+  put(vbr, more)
+  ir::inst_set(vbr, ir::IN_TARGET0, vk)
+  ir::inst_set(vbr, ir::IN_TARGET1, mk)
+  edit::run_end(f, vk)
+  # the second operand of each new phi comes round the loop
+  j = 0
+  while j < nphi {
+    let at = ir::inst_get(ir::blk_inst(ir::fn_block(f, vk), j), ir::IN_OP_BEGIN) + 1
+    let v = carry[j & 63]
+    if v >= 0 {
+      values::op_assign(at, v)
+    } else {
+      ir::op_set(at, ir::OP_KIND, ir::K_REF)
+      ir::op_set(at, ir::OP_VAL, 0 - 1 - v)
+      ir::op_set(at, ir::OP_DEF, 0 - 1)
+    }
+    j += 1
+  }
+  # any trips left go back to the old loop
+  edit::preds_begin(f, mk)
+  edit::pred_push(f, mk, vk)
+  edit::run_begin()
+  var rop = O_SLT
+  if ne == 1 {
+    rop = O_NE
+  } else if uns == 1 {
+    rop = O_ULT
+  }
+  let rest = make(kind(rop, ir::TY_I32))
+  put(rest, j_end)
+  put(rest, bound)
+  let restv = val(rest)
+  let mbr = make(kind(O_CONDBR, 0 - 1))
+  put(mbr, restv)
+  ir::inst_set(mbr, ir::IN_TARGET0, k)
+  ir::inst_set(mbr, ir::IN_TARGET1, exit)
+  edit::run_end(f, mk)
+  # the old loop is entered from the guard and from the middle block
+  bi = ir::fn_block(f, k)
+  edit::replace_pred(f, k, edit::pair(pk, gk))
+  append_pred(f, k, mk)
+  bi = ir::fn_block(f, k)
+  j = 0
+  while j < nphi {
+    extend_phi(ir::blk_inst(bi, j), carry[j & 63], mk)
+    j += 1
+  }
+  let ei = edit::pred_index(f, exit, k)
+  append_pred(f, exit, mk)
+  let xb = ir::fn_block(f, exit)
+  j = 0
+  while j < ir::blk_get(xb, ir::BK_NINSTS) {
+    let p = ir::blk_inst(xb, j)
+    j += 1
+    if ir::inst_get(p, ir::IN_OP) != O_PHI || ir::inst_get(p, ir::IN_DEAD) != 0 {
+      continue
+    }
+    var v = ir::inst_get(p, ir::IN_OP_BEGIN) + ei
+    if ir::op_get(v, ir::OP_KIND) == ir::K_REF {
+      var q = 0
+      var at = 0 - 1
+      while q < nout {
+        if lv[q & 63] == ir::op_get(v, ir::OP_VAL) {
+          at = q
+        }
+        q += 1
+      }
+      if at >= 0 {
+        v = lfin[at & 63]
+      }
+    }
+    extend_phi(p, v, mk)
+  }
+  # values read elsewhere join the two ways out
+  j = 0
+  while j < nout {
+    lmerge[j & 63] = 0 - 1
+    if lother[j & 63] == 1 {
+      values::build_defs(f)
+      let d = values::def(lv[j & 63])
+      let ety = ir::inst_get(d, ir::IN_TY)
+      let p = ir::insert_inst(f, ir::fn_block(f, exit), 0, O_PHI)
+      ir::inst_set(p, ir::IN_TY, ety)
+      let eb = ir::fn_block(f, exit)
+      let pb = ir::blk_get(eb, ir::BK_PRED_BEGIN)
+      var q = 0
+      while q < ir::blk_get(eb, ir::BK_NPREDS) {
+        let from = ir::pred_get(pb + q)
+        if from == mk {
+          put_from(p, lfin[j & 63], from)
+        } else {
+          put_from(p, ref_of(lv[j & 63]), from)
+        }
+        q += 1
+      }
+      lmerge[j & 63] = ir::inst_get(p, ir::IN_ID)
+    }
+    j += 1
+  }
+  var o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let at = o
+    o += 1
+    # not the loop, its copy, or the guard and middle blocks
+    if at == k || at == vk || at == gk || at == mk {
+      continue
+    }
+    let ob = ir::fn_block(f, at)
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let i = ir::blk_inst(ob, r)
+      r += 1
+      if ir::inst_get(i, ir::IN_DEAD) != 0 || (at == exit && ir::inst_get(i, ir::IN_OP) == O_PHI) {
+        continue
+      }
+      let b = ir::inst_get(i, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(i, ir::IN_NOPS) {
+        if ir::op_get(b + m, ir::OP_KIND) == ir::K_REF {
+          var q = 0
+          while q < nout {
+            if lmerge[q & 63] >= 0 && lv[q & 63] == ir::op_get(b + m, ir::OP_VAL) {
+              ir::op_set(b + m, ir::OP_VAL, lmerge[q & 63])
+              ir::op_set(b + m, ir::OP_DEF, 0 - 1)
+              q = nout
+            }
+            q += 1
+          }
+        }
+        m += 1
+      }
+    }
+  }
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    g[G_F] = f
+    let n = ir::fn_get(f, ir::FN_NBLOCKS)
+    var k = 0
+    while k < n {
+      unroll(f, k)
+      k += 1
+    }
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

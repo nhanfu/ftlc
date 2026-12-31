@@ -535,6 +535,9 @@ ccfn-count_up_loops
 ccfn-eliminate_dead_code
 ccfn-fill_loops_as_memset
 ccfn-remove_empty_counted_loops
+ccfn-unroll_loops
+ccfn-simplify
+ccfn-eliminate_dead_code
 ccfn-eliminate_dead_stores
 ccfn-drop_stores_of_loaded_values
 ccfn-reassociate_by_height
