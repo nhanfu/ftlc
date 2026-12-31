@@ -69,6 +69,13 @@ int main() {
             usize sep = arg.find('\x1f');
             std::string p = arg.substr(0, sep), n = sep == std::string::npos ? "" : arg.substr(sep + 1);
             std::printf("%d\n", int(component_matches(p, n)));
+        } else if (op == "number") {
+            bool neg = false, isf = false;
+            u64 mag = 0;
+            int r = Plugin::parse_number(arg, &neg, &mag, &isf);
+            std::printf("%d %d %d", r, int(neg), int(isf));
+            if (r == 1 && !isf) std::printf(" %llu", static_cast<unsigned long long>(mag));
+            std::printf("\n");
         } else if (op == "trim") {
             std::printf("%s\n", esc_out(std::string(Plugin::trim(arg))).c_str());
         }

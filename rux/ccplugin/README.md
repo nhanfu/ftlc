@@ -23,6 +23,7 @@ built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPD
 | `is_c_cxx_keyword`, `project`, `plain_identifier`, `field_name` | `load.cpp` | `names.rux` (keyword table generated from `load.cpp`) | `keyword.scn`, `project.scn`, `field.scn` |
 | `is_load_pattern`, `component_matches` | `load.cpp` | `patmatch.rux` | `glob.scn` |
 | `json_string` | `plugin.cpp`, `diag_render.cpp` (`json_str`) | `jsonstr.rux` | `json.scn` |
+| `scan_number`, `parse_number` (integer side) | `load.h`, `load.cpp` | `numbers.rux` | `number.scn` |
 
 `ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
 with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
@@ -34,8 +35,9 @@ program with status 3 after flushing the output of the earlier cases.
 The rest of `src/plugin` depends on FTLC's own C++ front end (tokens, AST, sema) or on data structures that have no
 Rux form yet. In order of what is needed next:
 
-- **Number parsing** (`load.h` `scan_number`, `load.cpp` `Plugin::parse_number`, `parse_double`, `parse_float`):
-  the decimal and hex scanner is small, but the float conversion must round exactly like `strtod`.
+- **Float values** (`load.cpp` `parse_floating`, `Plugin::parse_double`, `parse_float`): the value must round exactly
+  like `strtod`, which needs a big integer. `rux/ccwasm/parts/fnum.rux` has one, but it is outside this folder. The
+  syntax and the sign are already in `numbers.rux`; `parse_number` does not need the value.
 - **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), `bind_field`, the
   JSON, CSV and TOML readers that fill a `Doc`, and `Parser::load_variable`, which needs the compiler's types.
 - **Registry** (`plugin.cpp`): `find`, `find_literal`, `find_loader`, `find_provider`, `find_collect`, `add_uses`,
@@ -60,3 +62,5 @@ hooks above.
   the prover does not track the starting value of a variable. The verifier accepts bounds up to 1000000.
 - A function takes at most four non-region parameters, so two ranges of one region are passed as offsets into it,
   with the operations' arguments split at a 0x1F byte.
+- The `data` blocks of a program share one region: `name[k]` reads the region from its start, so an item is read at its
+  own offset (`name["ITEM.off" + k]`). `names.rux` reads its keyword table at offset 0, where it happens to be.

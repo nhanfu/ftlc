@@ -1,0 +1,210 @@
+# rux/ccplugin/numbers.rux: FTLC's number scanner for the loaders, as functions: scan_number (src/plugin/load.h) and
+# Plugin::parse_number (src/plugin/load.cpp), with the rules parse_number uses: an optional sign (- or +), decimal
+# digits, an optional fraction and an optional exponent. No underscores, no radix, no inf or nan, leading zeros allowed.
+#
+#   scan_number    writes the result to r: r[NR_ERR] (E_NONE, E_SYNTAX, E_FRACTION or E_EXPONENT), r[NR_LEN] (the
+#                  bytes read), r[NR_NEG], r[NR_FLOAT], r[NR_DS] and r[NR_DE] (the integer digits are s[DS..DE)),
+#                  r[NR_OVER] (1 when the integer digits are above 2^64-1). Returns NR_ERR.
+#   parse_number   Plugin::parse_number: 0 when the text is not a number (or has bytes left over), 1 when it is a float
+#                  or an integer in range, 2 when the integer does not fit (above 2^64-1, or below -2^63). It writes
+#                  the same fields into r. The magnitude is not returned: the caller prints the digits s[DS..DE) with
+#                  their leading zeros dropped, since it may not fit in an i64.
+#
+# Byte ranges are offsets into a region of u8 and r is an i64 region; every index is guarded.
+
+const NR_ERR = 0
+const NR_LEN = 1
+const NR_NEG = 2
+const NR_FLOAT = 3
+const NR_DS = 4
+const NR_DE = 5
+const NR_OVER = 6
+
+const E_NONE = 0
+const E_SYNTAX = 1
+const E_FRACTION = 2
+const E_EXPONENT = 3
+
+# the decimal digits 2^64-1 and 2^63 (the limits of parse_number). The data blocks share one region, so an item is
+# read at its own offset ("ULIM.off" + k), not at k.
+data ulim {
+  ULIM = "18446744073709551615"
+}
+
+data ilim {
+  ILIM = "9223372036854775808"
+}
+
+# the byte of s at i when i < n, or -1
+fn nb(s: arena u8, i: i64, n: i64) -> i64 {
+  if 0 <= i && i < n && i < len(s) {
+    return i64(s[i])
+  }
+  return 0 - 1
+}
+
+# writes v at r[k] (nothing when k is outside r)
+fn set_r(r: arena i64, k: i64, v: i64) -> i64 {
+  if 0 <= k && k < len(r) {
+    r[k] = v
+  }
+  return 0
+}
+
+# the value of r[k], or -1 when k is outside r
+fn get_r(r: arena i64, k: i64) -> i64 {
+  if 0 <= k && k < len(r) {
+    return r[k]
+  }
+  return 0 - 1
+}
+
+fn is_dig(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+# the end of the decimal digits that begin at i, below n (i itself when there are none)
+fn digits_end(s: arena u8, i: i64, n: i64) -> i64 {
+  var p = i
+  var steps = 0
+  while p < n && steps < 65536 @bound(65536) {
+    if is_dig(nb(s, p, n)) == 0 {
+      return p
+    }
+    p += 1
+    steps += 1
+  }
+  return p
+}
+
+# the first byte of s[a..b) after its leading zeros; a zero keeps one digit
+fn sig_start(s: arena u8, a: i64, b: i64) -> i64 {
+  var p = a
+  var steps = 0
+  while p < b - 1 && steps < 65536 @bound(65536) {
+    if nb(s, p, b) != 48 {
+      return p
+    }
+    p += 1
+    steps += 1
+  }
+  return p
+}
+
+fn ulim_at(k: i64) -> i64 {
+  if 0 <= k && k < "ULIM.len" {
+    return i64(ulim["ULIM.off" + k])
+  }
+  return 0 - 1
+}
+
+fn ilim_at(k: i64) -> i64 {
+  if 0 <= k && k < "ILIM.len" {
+    return i64(ilim["ILIM.off" + k])
+  }
+  return 0 - 1
+}
+
+# 1 when the digits s[a..b) (leading zeros aside) are above the limit: w = 0 for 2^64-1, w = 1 for 2^63
+fn above_lim(s: arena u8, a: i64, b: i64, w: i64) -> i64 {
+  let p = sig_start(s, a, b)
+  let m = b - p
+  var ll = 19
+  if w == 0 {
+    ll = 20
+  }
+  if m > ll {
+    return 1
+  }
+  if m < ll {
+    return 0
+  }
+  var k = 0
+  while k < ll && k < 20 @bound(20) {
+    let c = nb(s, p + k, b)
+    var d = ilim_at(k)
+    if w == 0 {
+      d = ulim_at(k)
+    }
+    if c > d {
+      return 1
+    }
+    if c < d {
+      return 0
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn scan_number(s: arena u8, n: i64, r: arena i64) -> i64 {
+  var i = 0
+  var neg = 0
+  var isf = 0
+  var err = E_NONE
+  let c0 = nb(s, 0, n)
+  if c0 == 45 || c0 == 43 {
+    if c0 == 45 {
+      neg = 1
+    }
+    i = 1
+  }
+  let ds = i
+  let de = digits_end(s, i, n)
+  var over = 0
+  if de == i {
+    err = E_SYNTAX
+  } else {
+    over = above_lim(s, ds, de, 0)
+    i = de
+    if nb(s, i, n) == 46 {
+      i += 1
+      isf = 1
+      let f = digits_end(s, i, n)
+      if f == i {
+        err = E_FRACTION
+      }
+      i = f
+    }
+    if err == E_NONE && (nb(s, i, n) == 101 || nb(s, i, n) == 69) {
+      i += 1
+      if nb(s, i, n) == 43 || nb(s, i, n) == 45 {
+        i += 1
+      }
+      isf = 1
+      let x = digits_end(s, i, n)
+      if x == i {
+        err = E_EXPONENT
+      }
+      i = x
+    }
+  }
+  set_r(mut r, NR_ERR, err)
+  set_r(mut r, NR_LEN, i)
+  set_r(mut r, NR_NEG, neg)
+  set_r(mut r, NR_FLOAT, isf)
+  set_r(mut r, NR_DS, ds)
+  set_r(mut r, NR_DE, de)
+  set_r(mut r, NR_OVER, over)
+  return err
+}
+
+fn parse_number(s: arena u8, n: i64, r: arena i64) -> i64 {
+  scan_number(s, n, mut r)
+  if get_r(r, NR_ERR) != E_NONE || get_r(r, NR_LEN) != n {
+    return 0
+  }
+  if get_r(r, NR_FLOAT) == 1 {
+    return 1
+  }
+  if get_r(r, NR_OVER) == 1 {
+    return 2
+  }
+  if get_r(r, NR_NEG) == 1 && above_lim(s, get_r(r, NR_DS), get_r(r, NR_DE), 1) == 1 {
+    return 2
+  }
+  return 1
+}
