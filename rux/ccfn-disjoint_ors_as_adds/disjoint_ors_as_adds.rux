@@ -1,0 +1,472 @@
+# rux/ccfn-disjoint_ors_as_adds/disjoint_ors_as_adds.rux: FTLC's pass disjoint_ors_as_adds(Function&)
+# (src/ir/prepare_codegen.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format. Only this pass is ported.
+#
+#   disjoint_ors_as_adds < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-disjoint_ors_as_adds/disjoint_ors_as_adds.rux OUT
+#
+# The pass: an Or of two i32/i64 values, one of them a Shl by a constant 1..3, becomes an Add when the other operand's
+# largest possible value (packed_umax) is below 1 << shift: the two bit ranges are then disjoint.
+#
+# known_umax (FTLC src/ir/simplify.cpp) is ported here with the rules of its switch.  Not ported (exit 3, no output):
+# known_umax of MulHU and VToInt, and of UDiv when the dividend may be negative as a signed i64 or the divisor is
+# negative.  A number operand without a type (plain format, not under an operation that gives one) exits 3 as well.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or needs a rule that
+# is not ported (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_LOAD = 6
+const O_ADD = 9
+const O_UDIV = 13
+const O_UREM = 15
+const O_AND = 16
+const O_OR = 17
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_MULHU = 23
+const O_POPCNT = 28
+const O_EQ = 31
+const O_UGE = 40
+const O_FEQ = 53
+const O_FGE = 58
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_ZEXT8 = 63
+const O_ZEXT16 = 65
+const O_SELECT = 73
+const O_VTOINT = 83
+const T_I8 = 1
+const T_I16 = 2
+const T_I32 = 3
+const T_I64 = 4
+
+# ---- FTLC's known_umax (src/ir/simplify.cpp) on the irlib records
+
+# all ones of an integer type (known_umax's mask)
+fn kx_all(t: i64) -> i64 {
+  if t == T_I64 {
+    return 0 - 1
+  }
+  if t == T_I32 {
+    return 4294967295
+  }
+  if t == T_I16 {
+    return 65535
+  }
+  return 255
+}
+
+# unsigned a < b
+fn kx_ult(a: i64, b: i64) -> i64 {
+  let sa = (a >> 63) & 1
+  let sb = (b >> 63) & 1
+  if sa != sb {
+    if sa == 0 {
+      return 1
+    }
+    return 0
+  }
+  if a < b {
+    return 1
+  }
+  return 0
+}
+
+fn kx_ule(a: i64, b: i64) -> i64 {
+  if kx_ult(b, a) == 1 {
+    return 0
+  }
+  return 1
+}
+
+fn kx_umin(a: i64, b: i64) -> i64 {
+  if kx_ult(b, a) == 1 {
+    return b
+  }
+  return a
+}
+
+fn kx_umax(a: i64, b: i64) -> i64 {
+  if kx_ult(a, b) == 1 {
+    return b
+  }
+  return a
+}
+
+# logical shift right of a 64 bit pattern
+fn kx_lshr(x: i64, s: i64) -> i64 {
+  if s <= 0 {
+    return x
+  }
+  if s >= 64 {
+    return 0
+  }
+  let m = (1 << (64 - s)) - 1
+  return (x >> s) & m
+}
+
+# all ones from the highest set bit down (m is not 0)
+fn kx_smear(m: i64) -> i64 {
+  var x = m
+  x = x | kx_lshr(x, 1)
+  x = x | kx_lshr(x, 2)
+  x = x | kx_lshr(x, 4)
+  x = x | kx_lshr(x, 8)
+  x = x | kx_lshr(x, 16)
+  x = x | kx_lshr(x, 32)
+  return x
+}
+
+# the number of bits of m (m is not 0): 64 - clz(m)
+fn kx_bitlen(m: i64) -> i64 {
+  var t = m
+  var n = 0
+  while t != 0 {
+    t = kx_lshr(t, 1)
+    n = n + 1
+  }
+  return n
+}
+
+# 1 for a compare (FTLC is_compare: integer or float)
+fn kx_is_cmp(op: i64) -> i64 {
+  if O_EQ <= op && op <= O_UGE {
+    return 1
+  }
+  if O_FEQ <= op && op <= O_FGE {
+    return 1
+  }
+  return 0
+}
+
+# 1 when operand oi is a constant (FTLC is_const: a Const). A null operand exits 3: its width is not in the text.
+fn kx_isconst(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_NUM {
+    return 1
+  }
+  if k == K_REF {
+    let di = values::op_def_inst(oi)
+    if di >= 0 && ir::inst_get(di, ir::IN_OP) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the value of a constant operand (kx_isconst is 1): the number of the text, or the Const's immediate
+fn kx_val(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+    if values::is_small(oi) == 0 {
+      ir::fail(3)
+    }
+    return values::int_of(oi)
+  }
+  let di = values::op_def_inst(oi)
+  if di < 0 {
+    ir::fail(3)
+  }
+  return ir::inst_get(di, ir::IN_IMM)
+}
+
+# the type of a constant operand: the Const's own type when the text carries it (full format), else ctx
+fn kx_cty(oi: i64, ctx: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    let ci = values::def(ir::op_get(oi, ir::OP_VAL))
+    if ci >= 0 {
+      return ir::inst_get(ci, ir::IN_TY)
+    }
+  }
+  return ctx
+}
+
+# known_umax of operand oi at depth; ctx is the type of a number operand without one of its own (-1 when none)
+fn kx_umax_op(oi: i64, depth: i64, ctx: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_REF {
+    let di = values::op_def_inst(oi)
+    if di < 0 {
+      ir::fail(3)
+    }
+    return kx_umax_inst(di, depth)
+  }
+  if k == K_NUM {
+    let ty = kx_cty(oi, ctx)
+    if ty < 0 {
+      ir::fail(3)
+    }
+    return kx_val(oi) & kx_all(ty)
+  }
+  ir::fail(3)
+  return 0
+}
+
+# known_umax of instruction ii at depth
+fn kx_umax_inst(ii: i64, depth: i64) -> i64 {
+  let t = ir::inst_get(ii, ir::IN_TY)
+  let all = kx_all(t)
+  if depth > 6 {
+    return all
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if kx_is_cmp(op) == 1 {
+    return 1
+  }
+  let a = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if op == O_ZEXT {
+    return kx_umax_op(a, depth + 1, 0 - 1) & 4294967295
+  }
+  if op == O_ZEXT8 {
+    return 255
+  }
+  if op == O_ZEXT16 {
+    return 65535
+  }
+  if op == O_TRUNC {
+    return kx_umin(kx_umax_op(a, depth + 1, 0 - 1), all)
+  }
+  if op == O_AND {
+    let m0 = kx_umax_op(a, depth + 1, t)
+    let m1 = kx_umax_op(a + 1, depth + 1, t)
+    return kx_umin(m0, m1)
+  }
+  if op == O_SELECT {
+    let m1 = kx_umax_op(a + 1, depth + 1, t)
+    let m2 = kx_umax_op(a + 2, depth + 1, t)
+    return kx_umax(m1, m2)
+  }
+  if op == O_SAR {
+    let x = kx_umax_op(a, depth + 1, t)
+    if kx_isconst(a + 1) == 1 {
+      var sh = 63
+      if t == T_I32 {
+        sh = 31
+      }
+      if kx_ule(x, kx_lshr(all, 1)) == 1 {
+        return kx_lshr(x, kx_val(a + 1) & sh)
+      }
+    }
+    return all
+  }
+  if op == O_LOAD {
+    if ir::inst_get(ii, ir::IN_MEM_SIGNED) == 1 {
+      return all
+    }
+    if ir::inst_get(ii, ir::IN_MEM_TY) == T_I8 {
+      return 255
+    }
+    if ir::inst_get(ii, ir::IN_MEM_TY) == T_I16 {
+      return 65535
+    }
+    return all
+  }
+  if op == O_SHR {
+    if kx_isconst(a + 1) == 1 {
+      var sh = 63
+      if t == T_I32 {
+        sh = 31
+      }
+      return kx_lshr(kx_umax_op(a, depth + 1, t), kx_val(a + 1) & sh)
+    }
+    return all
+  }
+  if op == O_SHL {
+    let m = kx_umax_op(a, depth + 1, t)
+    if kx_isconst(a + 1) == 1 {
+      var sh = 63
+      if t == T_I32 {
+        sh = 31
+      }
+      let c = kx_val(a + 1) & sh
+      if kx_ule(m, kx_lshr(all, c)) == 1 {
+        return m << c
+      }
+    }
+    return all
+  }
+  if op == O_OR {
+    let m = kx_umax(kx_umax_op(a, depth + 1, t), kx_umax_op(a + 1, depth + 1, t))
+    if m == 0 {
+      return 0
+    }
+    return kx_smear(m) & all
+  }
+  if op == O_POPCNT {
+    let m = kx_umax_op(a, depth + 1, t)
+    if m == 0 {
+      return 0
+    }
+    return kx_bitlen(m)
+  }
+  if op == O_UREM {
+    if kx_isconst(a + 1) == 1 {
+      let d = kx_val(a + 1) & all
+      if d != 0 {
+        return kx_umin(kx_umax_op(a, depth + 1, t), d - 1)
+      }
+    }
+    return all
+  }
+  if op == O_UDIV {
+    if kx_isconst(a + 1) == 1 {
+      let d = kx_val(a + 1) & all
+      if d != 0 {
+        let x = kx_umax_op(a, depth + 1, t)
+        # signed division is unsigned division when both operands are below 2^63
+        if x >= 0 {
+          if d > 0 {
+            return x / d
+          }
+        }
+        ir::fail(3)
+      }
+    }
+    return all
+  }
+  if op == O_MULHU || op == O_VTOINT {
+    ir::fail(3)
+  }
+  return all
+}
+
+# ---- packed_umax (FTLC src/ir/prepare_codegen.cpp): known_umax through Or, Add and Shl
+
+# packed_umax of operand oi (a constant or an instruction)
+fn pk_umax_op(oi: i64, depth: i64, ctx: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF {
+    let di = values::op_def_inst(oi)
+    if di < 0 {
+      ir::fail(3)
+    }
+    return pk_umax_inst(di, depth)
+  }
+  return kx_umax_op(oi, 0, ctx)
+}
+
+# packed_umax of instruction ii at depth
+fn pk_umax_inst(ii: i64, depth: i64) -> i64 {
+  let t = ir::inst_get(ii, ir::IN_TY)
+  var all = 4294967295
+  if t == T_I64 {
+    all = 0 - 1
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if depth > 4 || (op != O_OR && op != O_ADD && op != O_SHL) {
+    return kx_umax_inst(ii, 0)
+  }
+  let a = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if op == O_SHL {
+    if kx_isconst(a + 1) == 0 {
+      return all
+    }
+    var sh = 63
+    if t == T_I32 {
+      sh = 31
+    }
+    let k = kx_val(a + 1) & sh
+    let x = pk_umax_op(a, depth + 1, t)
+    if kx_ule(x, kx_lshr(all, k)) == 1 {
+      return x << k
+    }
+    return all
+  }
+  let x = pk_umax_op(a, depth + 1, t)
+  let y = pk_umax_op(a + 1, depth + 1, t)
+  if op == O_ADD {
+    if kx_ule(x, all - y) == 1 {
+      return x + y
+    }
+    return all
+  }
+  let m = kx_umax(x, y)
+  if m == 0 {
+    return 0
+  }
+  return kx_smear(m) & all
+}
+
+# 1 when operands a and b are both value references to the same value
+fn dis_same_ref(a: i64, b: i64) -> i64 {
+  if ir::op_get(a, ir::OP_KIND) == K_REF && ir::op_get(b, ir::OP_KIND) == K_REF {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+  }
+  return 0
+}
+
+# one Or instruction ii: the first operand s that is a Shl by 1..3 whose other operand fits below it decides
+fn dis_inst(ii: i64) -> i64 {
+  let t = ir::inst_get(ii, ir::IN_TY)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if dis_same_ref(ob, ob + 1) == 1 {
+    return 0
+  }
+  var s = 0
+  while s < 2 {
+    let yo = ob + s
+    let other = ob + 1 - s
+    let yi = values::op_def_inst(yo)
+    if yi >= 0 && ir::inst_get(yi, ir::IN_OP) == O_SHL {
+      let yb = ir::inst_get(yi, ir::IN_OP_BEGIN)
+      if kx_isconst(yb + 1) == 1 {
+        let c = kx_val(yb + 1)
+        if 1 <= c && c <= 3 {
+          let x = pk_umax_op(other, 0, t)
+          if kx_ult(x, 1 << c) == 1 {
+            ir::inst_set(ii, ir::IN_OP, O_ADD)
+            return 1
+          }
+        }
+      }
+    }
+    s = s + 1
+  }
+  return 0
+}
+
+fn dis_fn(fi: i64) -> i64 {
+  values::build_defs(fi)
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_OP) == O_OR {
+        let ty = ir::inst_get(ii, ir::IN_TY)
+        if ty == T_I32 || ty == T_I64 {
+          dis_inst(ii)
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    dis_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
