@@ -21,9 +21,11 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 
 - **Nhánh:** `claude/ftlc-port-cloud-lint`
 - **Giữ:** `rux/cclint/` (cảnh báo C và lint của front end FTLC). Chỉ đọc parser/sema.
-- **Trạng thái (31/12 12:51):** `sẵn sàng gộp` commit `4205e0e` (chỉ thêm `rux/cclint/`). 21 phép kiểm tra cho C, gồm cả
-  `-Wformat` cho họ printf/scanf; 16/16 test giống FTLC. Đang làm tiếp `array-bounds` và các cảnh báo C còn lại.
-  File có dòng tiền xử lý ngoài `#include` thì chương trình thoát mã 3 (chưa phủ).
+- **Trạng thái (31/12 12:58):** `sẵn sàng gộp` commit `d1cbb03` (chỉ thêm `rux/cclint/`). 25 phép kiểm tra cho C, thêm
+  `-Wformat` (printf/scanf), `array-bounds`, `int-division`, `discarded-qualifiers`, `read-only-assignment`.
+  21/21 test giống FTLC, chạy được trên `rux-port` `0308341`. 698 file `.c` trong repo bị từ chối (mã 3), chủ yếu vì
+  dòng tiền xử lý.
+- **Còn lại:** `unused-function`, cảnh báo C++, `lifetime.cpp`, đầu vào có tiền xử lý.
 - **Lệnh kiểm:** `RUL_LANG=<rul-lang> FTLC=<ftlc> sh rux/cclint/check.sh` (không có `FTLC` thì so với file `.expected`).
 - **Đề nghị với local:** chưa cần gì.
 
