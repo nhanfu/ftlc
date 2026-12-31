@@ -1,0 +1,1308 @@
+# rux/ccplugin/tomlload.rux: the TOML reader of FTLC's plugins/data/toml.cpp (Reader and parse), which fills a Doc.
+#
+#   parse   parse(dn, doc, em, tn, nr): reads the input at doc[0..N) (docload.rux; seg_init must have run). The first
+#           error is recorded (H_ERRAT, the message in em). Else the root is in H_ROOT. A float is read as its text (no
+#           underscores, no plus sign); an integer is read as 64-bit bits, and one outside the signed 64-bit range is an
+#           error (FTLC's rule for TOML). Dates and times are strings of their text.
+#
+# The tables are a tree of TNodes in tn: the fields of a Doc node (docload.rux's F_* at 0..9), then the links (first and
+# last child, next sibling, parent, count), the flags (header, dotted, frozen, array of tables) and the depth. The keys
+# of a header or of a key/value line are records in tn after the TNodes (start, length, position), on a stack: a line's
+# keys are popped when the line is read. A child is found by a linear search of its table's children. The C++ reader
+# indexes big tables by hash; the answer is the same, since the keys of one table are unique. emit writes the tree to
+# the Doc children first, as the C++ reader does, so each list of kids is in the same order.
+#
+# The functions return 1 (or a node id) on success; on an error they record it and return 0 (or NONE), and the callers
+# stop, as the C++ ones return false.
+
+use ccplugin.cxxstr
+use ccplugin.docload
+use ccplugin.docnum
+
+const TST = 20
+const T_FIRST = 10
+const T_LAST = 11
+const T_NEXT = 12
+const T_COUNT = 13
+const T_PARENT = 14
+const T_HDR = 15
+const T_DOT = 16
+const T_FROZEN = 17
+const T_AOT = 18
+const T_DEPTH = 19
+const TNMAX = 65600
+const TKB = 1312000
+const KMAX = 65536
+const TNLEN = 1508608
+const NONE = 0 - 1
+
+# the fields of a key record (at TKB + 3 * index)
+const KY_A = 0
+const KY_N = 1
+const KY_POS = 2
+
+# the rules of a TOML number: plus sign, underscores, radix integers, inf and nan
+const TOML_RULES = 29
+
+# ---- the position and the bytes
+
+# the byte at the position, or -1 at the end
+fn cb(dn: arena i64, doc: arena u8) -> i64 {
+  return docload::db(doc, docload::hget(dn, docload::H_P), docload::hget(dn, docload::H_N))
+}
+
+# the byte at the position plus k, or -1
+fn cbk(dn: arena i64, doc: arena u8, k: i64) -> i64 {
+  return docload::db(doc, docload::hget(dn, docload::H_P) + k, docload::hget(dn, docload::H_N))
+}
+
+fn pset(dn: arena i64, p: i64) -> i64 {
+  docload::hset(mut dn, docload::H_P, p)
+  return 0
+}
+
+# 1 when a newline (LF or CRLF) starts at q
+fn newline_at(doc: arena u8, q: i64, n: i64) -> i64 {
+  if q >= n {
+    return 0
+  }
+  let c = docload::db(doc, q, n)
+  if c == 10 {
+    return 1
+  }
+  if c == 13 && docload::db(doc, q + 1, n) == 10 {
+    return 1
+  }
+  return 0
+}
+
+# skips the newline at the position (its CR and LF)
+fn skip_newline(dn: arena i64, doc: arena u8) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  var p = docload::hget(dn, docload::H_P)
+  if docload::db(doc, p, n) == 13 {
+    p += 1
+  }
+  if docload::db(doc, p, n) == 10 {
+    p += 1
+  }
+  pset(mut dn, p)
+  return 0
+}
+
+# the spaces and tabs at the position
+fn ws(dn: arena i64, doc: arena u8) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  var p = docload::hget(dn, docload::H_P)
+  var go = 1
+  var steps = 0
+  while go == 1 && p < n && steps < 65536 @bound(65536) {
+    steps += 1
+    let c = docload::db(doc, p, n)
+    if c == 32 || c == 9 {
+      p += 1
+    } else {
+      go = 0
+    }
+  }
+  pset(mut dn, p)
+  return 0
+}
+
+# 1 for a byte that a bare key may have
+fn bare(c: i64) -> i64 {
+  if (97 <= c && c <= 122) || (65 <= c && c <= 90) || (48 <= c && c <= 57) || c == 95 || c == 45 {
+    return 1
+  }
+  return 0
+}
+
+# the byte c as a message shows it: itself when it is printable ASCII, else ?
+fn shown_byte(c: i64) -> i64 {
+  if c >= 32 && c < 127 {
+    return c
+  }
+  return 63
+}
+
+# the spaces, tabs and comment at the position (FTLC's skip_ws_comment): 0 with an error for a control byte in a comment
+fn skip_ws_comment(dn: arena i64, doc: arena u8, em: arena u8) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  ws(mut dn, doc)
+  if cb(dn, doc) != 35 {
+    return 1
+  }
+  var p = docload::hget(dn, docload::H_P)
+  var steps = 0
+  while p < n && newline_at(doc, p, n) == 0 && steps < 65536 @bound(65536) {
+    steps += 1
+    let ch = docload::db(doc, p, n)
+    if (ch < 32 && ch != 9) || ch == 127 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_CTRL_COMMENT)
+      docload::fail(mut dn, p)
+      pset(mut dn, p)
+      return 0
+    }
+    p += 1
+  }
+  pset(mut dn, p)
+  return 1
+}
+
+# skips the blank lines and the comments and the spaces around them (FTLC's skip_blank)
+fn skip_blank(dn: arena i64, doc: arena u8, em: arena u8) -> i64 {
+  var steps = 0
+  while steps < 65536 @bound(65536) {
+    steps += 1
+    if skip_ws_comment(mut dn, doc, mut em) == 0 {
+      return 0
+    }
+    if newline_at(doc, docload::hget(dn, docload::H_P), docload::hget(dn, docload::H_N)) == 0 {
+      return 1
+    }
+    skip_newline(mut dn, doc)
+  }
+  return 1
+}
+
+# the end of a line after what (a message segment): spaces, a comment, then a newline or the end of the input
+fn end_of_line(dn: arena i64, doc: arena u8, em: arena u8, what: i64) -> i64 {
+  if skip_ws_comment(mut dn, doc, mut em) == 0 {
+    return 0
+  }
+  let n = docload::hget(dn, docload::H_N)
+  let p = docload::hget(dn, docload::H_P)
+  if p >= n {
+    return 1
+  }
+  if newline_at(doc, p, n) == 0 {
+    let ch = docload::db(doc, p, n)
+    docload::em_reset(mut dn)
+    if ch < 32 || ch == 127 {
+      docload::em_seg(mut dn, mut em, docload::M_BYTE_HEX)
+      docload::em_hex(mut dn, mut em, ch, 2)
+      docload::em_seg(mut dn, mut em, docload::M_AFTER)
+      docload::em_seg(mut dn, mut em, what)
+      docload::em_seg(mut dn, mut em, docload::M_NEWLINE_END)
+    } else {
+      docload::em_seg(mut dn, mut em, docload::M_UNEXPECTED_AFTER)
+      docload::em_seg(mut dn, mut em, what)
+      docload::em_seg(mut dn, mut em, docload::M_NEWLINE_END)
+    }
+    docload::fail(mut dn, p)
+    return 0
+  }
+  skip_newline(mut dn, doc)
+  return 1
+}
+
+# ---- the TNode table and the key records
+
+fn tget(tn: arena i64, id: i64, f: i64) -> i64 {
+  let idx = id * TST + f
+  if 0 <= idx && idx < TKB {
+    return tn[idx]
+  }
+  return 0
+}
+
+fn tset(tn: arena i64, id: i64, f: i64, v: i64) -> i64 {
+  let idx = id * TST + f
+  if 0 <= idx && idx < TKB {
+    tn[idx] = v
+  }
+  return 0
+}
+
+fn kyget(tn: arena i64, k: i64, f: i64) -> i64 {
+  let idx = TKB + 3 * k + f
+  if TKB <= idx && idx < TNLEN {
+    return tn[idx]
+  }
+  return 0
+}
+
+fn kyset(tn: arena i64, k: i64, f: i64, v: i64) -> i64 {
+  let idx = TKB + 3 * k + f
+  if TKB <= idx && idx < TNLEN {
+    tn[idx] = v
+  }
+  return 0
+}
+
+# appends a TNode of kind k at pos, depth depth, with no links; returns its id
+fn tadd(dn: arena i64, tn: arena i64, k: i64, pos: i64, depth: i64) -> i64 {
+  let id = docload::hget(dn, docload::H_TN)
+  if id < 0 || id >= TNMAX {
+    sys_exit(2)
+    return 0
+  }
+  var f = 0
+  while f < TST @bound(20) {
+    tset(mut tn, id, f, 0)
+    f += 1
+  }
+  tset(mut tn, id, docload::F_K, k)
+  tset(mut tn, id, docload::F_POS, pos)
+  tset(mut tn, id, T_FIRST, NONE)
+  tset(mut tn, id, T_LAST, NONE)
+  tset(mut tn, id, T_NEXT, NONE)
+  tset(mut tn, id, T_PARENT, NONE)
+  tset(mut tn, id, T_DEPTH, depth)
+  docload::hset(mut dn, docload::H_TN, id + 1)
+  return id
+}
+
+# appends child id to the children of parent
+fn link(tn: arena i64, parent: i64, id: i64) -> i64 {
+  let last = tget(tn, parent, T_LAST)
+  if last == NONE {
+    tset(mut tn, parent, T_FIRST, id)
+  } else {
+    tset(mut tn, last, T_NEXT, id)
+  }
+  tset(mut tn, parent, T_LAST, id)
+  tset(mut tn, parent, T_COUNT, tget(tn, parent, T_COUNT) + 1)
+  tset(mut tn, id, T_PARENT, parent)
+  return 0
+}
+
+# 1 when the n bytes at a and the m bytes at b are equal
+fn same(doc: arena u8, a: i64, n: i64, b: i64, m: i64) -> i64 {
+  if n != m {
+    return 0
+  }
+  var i = 0
+  while i < n && i < 65536 @bound(65536) {
+    if docload::db(doc, a + i, docload::DOCLEN) != docload::db(doc, b + i, docload::DOCLEN) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# the child of table whose key is the n bytes at a, or NONE
+fn child(tn: arena i64, doc: arena u8, table: i64, a: i64, n: i64) -> i64 {
+  var k = tget(tn, table, T_FIRST)
+  var steps = 0
+  while k != NONE && steps < TNMAX @bound(65600) {
+    steps += 1
+    if same(doc, tget(tn, k, docload::F_KA), tget(tn, k, docload::F_KN), a, n) == 1 {
+      return k
+    }
+    k = tget(tn, k, T_NEXT)
+  }
+  return NONE
+}
+
+# appends a child of kind k, with the key (a, n, kpos), to table; returns it
+fn add_child(dn: arena i64, tn: arena i64, table: i64, k: i64, pos: i64) -> i64 {
+  let depth = tget(tn, table, T_DEPTH) + 1
+  let id = tadd(mut dn, mut tn, k, pos, depth)
+  link(mut tn, table, id)
+  return id
+}
+
+# sets the key of a child: its bytes a..a+n and the position kpos
+fn set_key(tn: arena i64, id: i64, a: i64, n: i64, kpos: i64) -> i64 {
+  tset(mut tn, id, docload::F_KA, a)
+  tset(mut tn, id, docload::F_KN, n)
+  tset(mut tn, id, docload::F_KPOS, kpos)
+  return 0
+}
+
+# writes the keys kb..kb+cnt of the key stack, each shown (80 bytes) and joined with dots (FTLC's shown(keys))
+fn em_keys(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, kb: i64, cnt: i64) -> i64 {
+  var j = 0
+  while j < cnt && j < KMAX @bound(65536) {
+    if j > 0 {
+      docload::em_put(mut dn, mut em, 46)
+    }
+    docload::em_bytes(mut dn, doc, mut em, kyget(tn, kb + j, KY_A), kyget(tn, kb + j, KY_N), 1)
+    j += 1
+  }
+  return 0
+}
+
+# ---- strings
+
+# a string at the position (FTLC's Reader::string); multi is 1 for a value, 0 for a key. Sets H_SA and H_SN to its bytes
+# (a slice of the input, or its copy in the text). Returns 1, or 0 with an error recorded.
+fn tstring(dn: arena i64, doc: arena u8, em: arena u8, multi: i64) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  let start = docload::hget(dn, docload::H_P)
+  let q = docload::db(doc, start, n)
+  var ml = 0
+  if multi == 1 && start + 3 <= n {
+    if docload::db(doc, start + 1, n) == q && docload::db(doc, start + 2, n) == q {
+      ml = 1
+    }
+  }
+  var p = start + 1
+  if ml == 1 {
+    p = start + 3
+    if newline_at(doc, p, n) == 1 {
+      if docload::db(doc, p, n) == 13 {
+        p += 1
+      }
+      if docload::db(doc, p, n) == 10 {
+        p += 1
+      }
+    }
+  }
+  let s = p
+  var copied = 0
+  var a = s
+  var go = 1
+  var steps = 0
+  while go == 1 && steps < 65536 @bound(65536) {
+    steps += 1
+    if p >= n {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_UNTERM)
+      docload::fail(mut dn, start)
+      return 0
+    }
+    let ch = docload::db(doc, p, n)
+    if ch == q {
+      if ml == 0 {
+        if copied == 0 {
+          docload::hset(mut dn, docload::H_SA, s)
+          docload::hset(mut dn, docload::H_SN, p - s)
+        } else {
+          docload::hset(mut dn, docload::H_SA, a)
+          docload::hset(mut dn, docload::H_SN, docload::DOCT + docload::hget(dn, docload::H_TL) - a)
+        }
+        pset(mut dn, p + 1)
+        return 1
+      }
+      var k = p
+      var run = 0
+      while k < n && docload::db(doc, k, n) == q && run < 6 @bound(6) {
+        k += 1
+        run += 1
+      }
+      run = k - p
+      if run >= 3 {
+        if run > 5 {
+          docload::em_reset(mut dn)
+          docload::em_seg(mut dn, mut em, docload::M_MULTI_QUOTES)
+          docload::fail(mut dn, p)
+          return 0
+        }
+        let content_end = k - 3
+        if copied == 1 {
+          docload::text_copy(mut dn, mut doc, p, content_end)
+        }
+        if copied == 0 {
+          docload::hset(mut dn, docload::H_SA, s)
+          docload::hset(mut dn, docload::H_SN, content_end - s)
+        } else {
+          docload::hset(mut dn, docload::H_SA, a)
+          docload::hset(mut dn, docload::H_SN, docload::DOCT + docload::hget(dn, docload::H_TL) - a)
+        }
+        pset(mut dn, k)
+        return 1
+      }
+      if copied == 1 {
+        docload::text_copy(mut dn, mut doc, p, k)
+      }
+      p = k
+    } else if newline_at(doc, p, n) == 1 {
+      if ml == 0 {
+        docload::em_reset(mut dn)
+        docload::em_seg(mut dn, mut em, docload::M_NEWLINE_SINGLE)
+        docload::fail(mut dn, p)
+        return 0
+      }
+      let e = p
+      if docload::db(doc, p, n) == 13 {
+        p += 1
+      }
+      if docload::db(doc, p, n) == 10 {
+        p += 1
+      }
+      if copied == 1 {
+        docload::text_copy(mut dn, mut doc, e, p)
+      }
+    } else if (ch < 32 && ch != 9) || ch == 127 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_CTRL_STR)
+      docload::fail(mut dn, p)
+      return 0
+    } else if ch == 92 && q == 34 {
+      if copied == 0 {
+        copied = 1
+        a = docload::DOCT + docload::hget(dn, docload::H_TL)
+        docload::text_copy(mut dn, mut doc, s, p)
+      }
+      let esc = p
+      p += 1
+      if p >= n {
+        docload::em_reset(mut dn)
+        docload::em_seg(mut dn, mut em, docload::M_UNTERM)
+        docload::fail(mut dn, start)
+        return 0
+      }
+      let e = docload::db(doc, p, n)
+      p += 1
+      if e == 98 {
+        docload::text_put(mut dn, mut doc, 8)
+      } else if e == 116 {
+        docload::text_put(mut dn, mut doc, 9)
+      } else if e == 110 {
+        docload::text_put(mut dn, mut doc, 10)
+      } else if e == 102 {
+        docload::text_put(mut dn, mut doc, 12)
+      } else if e == 114 {
+        docload::text_put(mut dn, mut doc, 13)
+      } else if e == 34 || e == 92 {
+        docload::text_put(mut dn, mut doc, e)
+      } else if e == 117 || e == 85 {
+        var digits = 4
+        if e == 85 {
+          digits = 8
+        }
+        var cp = 0
+        var j = 0
+        while j < 8 && j < digits @bound(8) {
+          let h = docnum::digit_value(docload::db(doc, p, n), 16)
+          if h < 0 {
+            docload::em_reset(mut dn)
+            docload::em_seg(mut dn, mut em, docload::M_T_ESCAPE)
+            docload::em_put(mut dn, mut em, e)
+            docload::em_seg(mut dn, mut em, docload::M_ESC_PAREN)
+            docload::em_dec(mut dn, mut em, digits)
+            docload::em_seg(mut dn, mut em, docload::M_HEX_DIGITS)
+            docload::fail(mut dn, esc)
+            return 0
+          }
+          cp = cp * 16 + h
+          p += 1
+          j += 1
+        }
+        if (55296 <= cp && cp <= 57343) || cp > 1114111 {
+          docload::em_reset(mut dn)
+          docload::em_seg(mut dn, mut em, docload::M_SCALAR_ESC)
+          docload::em_put(mut dn, mut em, e)
+          docload::em_seg(mut dn, mut em, docload::M_NOT_SCALAR)
+          docload::fail(mut dn, esc)
+          return 0
+        }
+        docload::put_cp(mut dn, mut doc, cp)
+      } else {
+        if ml == 0 {
+          docload::em_reset(mut dn)
+          docload::em_seg(mut dn, mut em, docload::M_ESCAPE)
+          docload::fail(mut dn, esc)
+          return 0
+        }
+        # a line ending backslash in a multi-line string: the spaces and the newlines after it are skipped
+        var k = esc + 1
+        var sp = 0
+        while sp < 65536 && (docload::db(doc, k, n) == 32 || docload::db(doc, k, n) == 9) @bound(65536) {
+          k += 1
+          sp += 1
+        }
+        if newline_at(doc, k, n) == 0 {
+          docload::em_reset(mut dn)
+          docload::em_seg(mut dn, mut em, docload::M_ESCAPE)
+          docload::fail(mut dn, esc)
+          return 0
+        }
+        p = k
+        var sk = 0
+        var more = 1
+        while more == 1 && sk < 65536 @bound(65536) {
+          sk += 1
+          let c2 = docload::db(doc, p, n)
+          if c2 == 32 || c2 == 9 {
+            p += 1
+          } else if newline_at(doc, p, n) == 1 {
+            if c2 == 13 {
+              p += 1
+            }
+            p += 1
+          } else {
+            more = 0
+          }
+        }
+      }
+    } else {
+      if copied == 1 {
+        docload::text_put(mut dn, mut doc, ch)
+      }
+      p += 1
+    }
+  }
+  return 0
+}
+
+# ---- dates and numbers (FTLC's is_date, is_time, datetime and the check of a scalar)
+
+# the byte at offset i of the n bytes at a, or -1
+fn tb(doc: arena u8, a: i64, n: i64, i: i64) -> i64 {
+  if 0 <= i && i < n {
+    return docload::db(doc, a + i, a + n)
+  }
+  return 0 - 1
+}
+
+# 1 for a digit
+fn dig(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the bytes at i, i+1 are digits with a value from lo to hi
+fn two(doc: arena u8, a: i64, n: i64, i: i64, r: i64) -> i64 {
+  let lo = r / 100
+  let hi = r % 100
+  if i + 2 > n {
+    return 0
+  }
+  let c0 = tb(doc, a, n, i)
+  let c1 = tb(doc, a, n, i + 1)
+  if dig(c0) == 0 || dig(c1) == 0 {
+    return 0
+  }
+  let v = (c0 - 48) * 10 + (c1 - 48)
+  if v >= lo && v <= hi {
+    return 1
+  }
+  return 0
+}
+
+# 1 for a date at the start of the n bytes: dddd-
+fn is_date(doc: arena u8, a: i64, n: i64) -> i64 {
+  if n < 10 {
+    return 0
+  }
+  if dig(tb(doc, a, n, 0)) == 1 && dig(tb(doc, a, n, 1)) == 1 && dig(tb(doc, a, n, 2)) == 1
+      && dig(tb(doc, a, n, 3)) == 1 && tb(doc, a, n, 4) == 45 {
+    return 1
+  }
+  return 0
+}
+
+# 1 for a time at the start of the n bytes: dd:
+fn is_time(doc: arena u8, a: i64, n: i64) -> i64 {
+  if n < 8 {
+    return 0
+  }
+  if dig(tb(doc, a, n, 0)) == 1 && dig(tb(doc, a, n, 1)) == 1 && tb(doc, a, n, 2) == 58 {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the n bytes at a are a valid date, time or date-time (FTLC's datetime)
+fn datetime(doc: arena u8, a: i64, n: i64) -> i64 {
+  var i = 0
+  let date = is_date(doc, a, n)
+  if date == 1 {
+    if two(doc, a, n, 5, 112) == 0 || tb(doc, a, n, 7) != 45 || two(doc, a, n, 8, 131) == 0 {
+      return 0
+    }
+    let y = (tb(doc, a, n, 0) - 48) * 1000 + (tb(doc, a, n, 1) - 48) * 100 + (tb(doc, a, n, 2) - 48) * 10
+      + (tb(doc, a, n, 3) - 48)
+    let m = (tb(doc, a, n, 5) - 48) * 10 + (tb(doc, a, n, 6) - 48)
+    let day = (tb(doc, a, n, 8) - 48) * 10 + (tb(doc, a, n, 9) - 48)
+    var leap = 0
+    if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) {
+      leap = 1
+    }
+    var days = 31
+    if m == 2 {
+      days = 28
+      if leap == 1 {
+        days = 29
+      }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+      days = 30
+    }
+    if day > days {
+      return 0
+    }
+    if n == 10 {
+      return 1
+    }
+    let sep = tb(doc, a, n, 10)
+    if sep != 84 && sep != 116 && sep != 32 {
+      return 0
+    }
+    i = 11
+  }
+  if two(doc, a, n, i, 23) == 0 || i + 8 > n || tb(doc, a, n, i + 2) != 58 || two(doc, a, n, i + 3, 59) == 0
+      || tb(doc, a, n, i + 5) != 58 || two(doc, a, n, i + 6, 60) == 0 {
+    return 0
+  }
+  i += 8
+  if i < n && tb(doc, a, n, i) == 46 {
+    i += 1
+    let f = i
+    var steps = 0
+    while i < n && dig(tb(doc, a, n, i)) == 1 && steps < 65536 @bound(65536) {
+      i += 1
+      steps += 1
+    }
+    if i == f {
+      return 0
+    }
+  }
+  if i == n {
+    return 1
+  }
+  if date == 0 {
+    return 0
+  }
+  let c = tb(doc, a, n, i)
+  if c == 90 || c == 122 {
+    if i + 1 == n {
+      return 1
+    }
+    return 0
+  }
+  if (c == 43 || c == 45) && n == i + 6 && two(doc, a, n, i + 1, 23) == 1 && tb(doc, a, n, i + 3) == 58
+      && two(doc, a, n, i + 4, 59) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# 1 for a byte that ends a bare scalar: blank, comma, ] or }, comment, or a control byte
+fn ends_scalar(c: i64) -> i64 {
+  if c == 32 || c == 9 || c == 44 || c == 93 || c == 125 || c == 35 {
+    return 1
+  }
+  if c < 0 || (c < 32) || c == 127 {
+    return 1
+  }
+  return 0
+}
+
+# a scalar value (FTLC's Parser scalar for TOML): the node id is the one made by value; its fields are set here
+fn scalar(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, nr: arena i64, id: i64) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  let s = docload::hget(dn, docload::H_P)
+  var p = s
+  var steps = 0
+  while p < n && ends_scalar(docload::db(doc, p, n)) == 0 && steps < 65536 @bound(65536) {
+    p += 1
+    steps += 1
+  }
+  if p - s == 10 && is_date(doc, s, 10) == 1 && p + 3 < n && docload::db(doc, p, n) == 32
+      && dig(docload::db(doc, p + 1, n)) == 1 && dig(docload::db(doc, p + 2, n)) == 1
+      && docload::db(doc, p + 3, n) == 58 {
+    p += 1
+    var st2 = 0
+    while p < n && ends_scalar(docload::db(doc, p, n)) == 0 && st2 < 65536 @bound(65536) {
+      p += 1
+      st2 += 1
+    }
+  }
+  let len = p - s
+  tset(mut tn, id, docload::F_POS, s)
+  tset(mut tn, id, docload::F_LEN, len)
+  pset(mut dn, p)
+  if len == 0 {
+    docload::em_reset(mut dn)
+    if s >= n || newline_at(doc, s, n) == 1 {
+      docload::em_seg(mut dn, mut em, docload::M_VALUE_EXPECTED)
+    } else {
+      docload::em_seg(mut dn, mut em, docload::M_CHAR)
+      docload::em_put(mut dn, mut em, shown_byte(docload::db(doc, s, n)))
+      docload::em_seg(mut dn, mut em, docload::M_VALUE_EXPECTED_END)
+    }
+    docload::fail(mut dn, s)
+    return 0
+  }
+  if len == 4 && tb(doc, s, len, 0) == 116 && tb(doc, s, len, 1) == 114 && tb(doc, s, len, 2) == 117
+      && tb(doc, s, len, 3) == 101 {
+    tset(mut tn, id, docload::F_K, docload::K_BOOL)
+    tset(mut tn, id, docload::F_B, 1)
+    return 1
+  }
+  if len == 5 && tb(doc, s, len, 0) == 102 && tb(doc, s, len, 1) == 97 && tb(doc, s, len, 2) == 108
+      && tb(doc, s, len, 3) == 115 && tb(doc, s, len, 4) == 101 {
+    tset(mut tn, id, docload::F_K, docload::K_BOOL)
+    return 1
+  }
+  if is_date(doc, s, len) == 1 || is_time(doc, s, len) == 1 {
+    if datetime(doc, s, len) == 0 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_DATE_OPEN)
+      docload::em_bytes(mut dn, doc, mut em, s, len, 0)
+      docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+      docload::fail(mut dn, s)
+      return 0
+    }
+    tset(mut tn, id, docload::F_K, docload::K_STR)
+    tset(mut tn, id, docload::F_A, s)
+    tset(mut tn, id, docload::F_N, len)
+    return 1
+  }
+  let err = docnum::scan(doc, s, p, TOML_RULES, mut nr)
+  let radix = len > 2 && tb(doc, s, len, 0) == 48 && (tb(doc, s, len, 1) == 120 || tb(doc, s, len, 1) == 111
+      || tb(doc, s, len, 1) == 98)
+  if err == docnum::E_SIGNEDRADIX {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_SIGN_RADIX)
+    docload::fail(mut dn, s)
+    return 0
+  }
+  if err != docnum::E_NONE || docnum::get_r(nr, docnum::NR_LEN) != len {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_INVALID)
+    if radix {
+      docload::em_seg(mut dn, mut em, docload::M_INTEGER)
+    } else {
+      docload::em_seg(mut dn, mut em, docload::M_NUMBER_WORD)
+    }
+    docload::em_seg(mut dn, mut em, docload::M_SPACE_QUOTE)
+    docload::em_bytes(mut dn, doc, mut em, s, len, 0)
+    docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+    docload::fail(mut dn, s)
+    return 0
+  }
+  if docnum::get_r(nr, docnum::NR_FLOAT) == 0 {
+    let neg = docnum::get_r(nr, docnum::NR_NEG)
+    let mag = docnum::get_r(nr, docnum::NR_MAG)
+    let minb = 0 - 9223372036854775807 - 1
+    var bad = docnum::get_r(nr, docnum::NR_OVER)
+    if neg == 1 {
+      if mag < 0 && mag != minb {
+        bad = 1
+      }
+    } else if mag < 0 {
+      bad = 1
+    }
+    if bad == 1 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_INT_RANGE)
+      docload::fail(mut dn, s)
+      return 0
+    }
+    tset(mut tn, id, docload::F_K, docload::K_INT)
+    if neg == 1 {
+      tset(mut tn, id, docload::F_I, 0 - mag)
+    } else {
+      tset(mut tn, id, docload::F_I, mag)
+    }
+    return 1
+  }
+  # a float: its text without the underscores and the plus sign
+  tset(mut tn, id, docload::F_K, docload::K_FLOAT)
+  let a = docload::DOCT + docload::hget(dn, docload::H_TL)
+  tset(mut tn, id, docload::F_A, a)
+  var i = 0
+  while i < len && i < 65536 @bound(65536) {
+    let ch = tb(doc, s, len, i)
+    if ch != 95 && ch != 43 {
+      docload::text_put(mut dn, mut doc, ch)
+    }
+    i += 1
+  }
+  tset(mut tn, id, docload::F_N, docload::DOCT + docload::hget(dn, docload::H_TL) - a)
+  return 1
+}
+
+# ---- values, keys and tables
+
+# marks the table and all the inline tables in it as frozen
+fn freeze(tn: arena i64, id: i64) -> i64 {
+  tset(mut tn, id, T_FROZEN, 1)
+  var k = tget(tn, id, T_FIRST)
+  var steps = 0
+  while k != NONE && steps < TNMAX @bound(65600) {
+    steps += 1
+    if tget(tn, k, docload::F_K) == docload::K_OBJ {
+      freeze(mut tn, k)
+    }
+    k = tget(tn, k, T_NEXT)
+  }
+  return 0
+}
+
+# the value at the position, at the depth (FTLC's Reader::value); returns its node id, or NONE with an error
+fn value(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, nr: arena i64, depth: i64) -> i64 {
+  if depth > 256 {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_DEEP)
+    docload::fail(mut dn, docload::hget(dn, docload::H_P))
+    return NONE
+  }
+  let n = docload::hget(dn, docload::H_N)
+  let pos = docload::hget(dn, docload::H_P)
+  let c = cb(dn, doc)
+  if c == 34 || c == 39 {
+    if tstring(mut dn, mut doc, mut em, 1) == 0 {
+      return NONE
+    }
+    let id = tadd(mut dn, mut tn, docload::K_STR, pos, 0)
+    tset(mut tn, id, docload::F_A, docload::hget(dn, docload::H_SA))
+    tset(mut tn, id, docload::F_N, docload::hget(dn, docload::H_SN))
+    tset(mut tn, id, docload::F_LEN, docload::hget(dn, docload::H_P) - pos)
+    return id
+  }
+  if c == 91 {
+    pset(mut dn, pos + 1)
+    let id = tadd(mut dn, mut tn, docload::K_ARR, pos, 0)
+    tset(mut tn, id, T_FROZEN, 1)
+    var go = 1
+    var steps = 0
+    while go == 1 && steps < 65536 @bound(65536) {
+      steps += 1
+      if skip_blank(mut dn, doc, mut em) == 0 {
+        return NONE
+      }
+      if cb(dn, doc) == 93 {
+        pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+        go = 0
+      } else {
+        let el = value(mut dn, mut doc, mut em, mut tn, mut nr, depth + 1)
+        if el == NONE {
+          return NONE
+        }
+        link(mut tn, id, el)
+        if skip_blank(mut dn, doc, mut em) == 0 {
+          return NONE
+        }
+        let q = cb(dn, doc)
+        if q == 44 {
+          pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+        } else if q == 93 {
+          pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+          go = 0
+        } else {
+          docload::em_reset(mut dn)
+          docload::em_seg(mut dn, mut em, docload::M_SEP_TOML_ARR)
+          docload::fail(mut dn, docload::hget(dn, docload::H_P))
+          return NONE
+        }
+      }
+    }
+    tset(mut tn, id, docload::F_LEN, docload::hget(dn, docload::H_P) - pos)
+    return id
+  }
+  if c == 123 {
+    pset(mut dn, pos + 1)
+    let id = tadd(mut dn, mut tn, docload::K_OBJ, pos, depth + 1)
+    ws(mut dn, doc)
+    if cb(dn, doc) == 125 {
+      pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+    } else {
+      var go = 1
+      var steps = 0
+      while go == 1 && steps < 65536 @bound(65536) {
+        steps += 1
+        ws(mut dn, doc)
+        if key_value(mut dn, mut doc, mut em, mut tn, mut nr, id) == 0 {
+          return NONE
+        }
+        ws(mut dn, doc)
+        let q = cb(dn, doc)
+        if q == 44 {
+          let comma = docload::hget(dn, docload::H_P)
+          pset(mut dn, comma + 1)
+          ws(mut dn, doc)
+          if cb(dn, doc) == 125 {
+            docload::em_reset(mut dn)
+            docload::em_seg(mut dn, mut em, docload::M_TRAIL_INLINE)
+            docload::fail(mut dn, comma)
+            return NONE
+          }
+        } else if q == 125 {
+          pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+          go = 0
+        } else {
+          docload::em_reset(mut dn)
+          docload::em_seg(mut dn, mut em, docload::M_INLINE_CLOSE)
+          docload::fail(mut dn, docload::hget(dn, docload::H_P))
+          return NONE
+        }
+      }
+    }
+    freeze(mut tn, id)
+    tset(mut tn, id, docload::F_LEN, docload::hget(dn, docload::H_P) - pos)
+    return id
+  }
+  let id = tadd(mut dn, mut tn, docload::K_NULL, pos, 0)
+  if scalar(mut dn, mut doc, mut em, mut tn, mut nr, id) == 0 {
+    return NONE
+  }
+  return id
+}
+
+# one key of a dotted key at the top of the key stack (FTLC's simple_key): writes its record there
+fn simple_key(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  let top = docload::hget(dn, docload::H_TK)
+  if top < 0 || top >= KMAX {
+    sys_exit(2)
+    return 0
+  }
+  kyset(mut tn, top, KY_POS, docload::hget(dn, docload::H_P))
+  let c = cb(dn, doc)
+  if c == 34 || c == 39 {
+    if tstring(mut dn, mut doc, mut em, 0) == 0 {
+      return 0
+    }
+    kyset(mut tn, top, KY_A, docload::hget(dn, docload::H_SA))
+    kyset(mut tn, top, KY_N, docload::hget(dn, docload::H_SN))
+    return 1
+  }
+  let s = docload::hget(dn, docload::H_P)
+  var p = s
+  var steps = 0
+  while p < n && bare(docload::db(doc, p, n)) == 1 && steps < 65536 @bound(65536) {
+    p += 1
+    steps += 1
+  }
+  if p == s {
+    docload::em_reset(mut dn)
+    if s >= n || newline_at(doc, s, n) == 1 {
+      docload::em_seg(mut dn, mut em, docload::M_KEY_EXPECTED)
+    } else {
+      docload::em_seg(mut dn, mut em, docload::M_CHAR)
+      docload::em_put(mut dn, mut em, shown_byte(docload::db(doc, s, n)))
+      docload::em_seg(mut dn, mut em, docload::M_IN_KEY)
+    }
+    docload::fail(mut dn, s)
+    return 0
+  }
+  pset(mut dn, p)
+  kyset(mut tn, top, KY_A, s)
+  kyset(mut tn, top, KY_N, p - s)
+  return 1
+}
+
+# the keys of a dotted key, pushed on the key stack; returns how many, or -1 with an error
+fn dotted_key(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64) -> i64 {
+  let kb = docload::hget(dn, docload::H_TK)
+  var go = 1
+  var steps = 0
+  while go == 1 && steps < KMAX @bound(65536) {
+    steps += 1
+    if simple_key(mut dn, mut doc, mut em, mut tn) == 0 {
+      return 0 - 1
+    }
+    docload::hset(mut dn, docload::H_TK, docload::hget(dn, docload::H_TK) + 1)
+    ws(mut dn, doc)
+    if cb(dn, doc) != 46 {
+      go = 0
+    } else {
+      pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+      ws(mut dn, doc)
+    }
+  }
+  return docload::hget(dn, docload::H_TK) - kb
+}
+
+# walks the first upto keys of the stack from kb, from table (FTLC's descend); returns the table reached, or NONE
+fn descend(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, table: i64, kb: i64, upto: i64, dotted: i64) -> i64 {
+  var t = table
+  var i = 0
+  while i < upto && i < KMAX @bound(65536) {
+    let ka = kyget(tn, kb + i, KY_A)
+    let kn = kyget(tn, kb + i, KY_N)
+    let kpos = kyget(tn, kb + i, KY_POS)
+    var ch = child(tn, doc, t, ka, kn)
+    if ch == NONE {
+      ch = add_child(mut dn, mut tn, t, docload::K_OBJ, kpos)
+      set_key(mut tn, ch, ka, kn, kpos)
+    } else if tget(tn, ch, docload::F_K) == docload::K_ARR && tget(tn, ch, T_AOT) == 1 && dotted == 0 {
+      ch = tget(tn, ch, T_LAST)
+    } else if tget(tn, ch, docload::F_K) != docload::K_OBJ {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+      em_keys(mut dn, doc, mut em, tn, kb + i, 1)
+      docload::em_seg(mut dn, mut em, docload::M_NOT_VALUE)
+      docload::fail(mut dn, kpos)
+      return NONE
+    } else if tget(tn, ch, T_FROZEN) == 1 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+      em_keys(mut dn, doc, mut em, tn, kb + i, 1)
+      docload::em_seg(mut dn, mut em, docload::M_INLINE_EXT)
+      docload::fail(mut dn, kpos)
+      return NONE
+    } else if dotted == 1 && tget(tn, ch, T_HDR) == 1 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_TABLE_OPEN)
+      em_keys(mut dn, doc, mut em, tn, kb + i, 1)
+      docload::em_seg(mut dn, mut em, docload::M_DOTTED_END)
+      docload::fail(mut dn, kpos)
+      return NONE
+    }
+    if dotted == 1 {
+      tset(mut tn, ch, T_DOT, 1)
+    }
+    t = ch
+    i += 1
+  }
+  return t
+}
+
+# a key/value line in table (FTLC's Reader::key_value)
+fn key_value(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, nr: arena i64, table: i64) -> i64 {
+  let kb = docload::hget(dn, docload::H_TK)
+  let cnt = dotted_key(mut dn, mut doc, mut em, mut tn)
+  if cnt < 1 {
+    return 0
+  }
+  let t = descend(mut dn, doc, mut em, mut tn, table, kb, cnt - 1, 1)
+  if t == NONE {
+    return 0
+  }
+  let last = kb + cnt - 1
+  let la = kyget(tn, last, KY_A)
+  let ln = kyget(tn, last, KY_N)
+  let lpos = kyget(tn, last, KY_POS)
+  if child(tn, doc, t, la, ln) != NONE {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_DUP_KEY)
+    docload::em_bytes(mut dn, doc, mut em, la, ln, 1)
+    docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+    docload::fail(mut dn, lpos)
+    return 0
+  }
+  ws(mut dn, doc)
+  if cb(dn, doc) != 61 {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_EQ_AFTER)
+    docload::fail(mut dn, docload::hget(dn, docload::H_P))
+    return 0
+  }
+  pset(mut dn, docload::hget(dn, docload::H_P) + 1)
+  ws(mut dn, doc)
+  let v = value(mut dn, mut doc, mut em, mut tn, mut nr, tget(tn, t, T_DEPTH))
+  if v == NONE {
+    return 0
+  }
+  tset(mut tn, v, docload::F_KA, la)
+  tset(mut tn, v, docload::F_KN, ln)
+  tset(mut tn, v, docload::F_KPOS, lpos)
+  link(mut tn, t, v)
+  docload::hset(mut dn, docload::H_TK, kb)
+  return 1
+}
+
+# a table header (FTLC's Reader::header): returns the table that the lines after it go into, or NONE with an error
+fn header(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  let start = docload::hget(dn, docload::H_P)
+  let aot = tb(doc, start, n - start, 0) == 91 && tb(doc, start, n - start, 1) == 91
+  pset(mut dn, start + 1)
+  if aot {
+    pset(mut dn, start + 2)
+  }
+  ws(mut dn, doc)
+  let kb = docload::hget(dn, docload::H_TK)
+  let cnt = dotted_key(mut dn, mut doc, mut em, mut tn)
+  if cnt < 1 {
+    return NONE
+  }
+  let p = docload::hget(dn, docload::H_P)
+  var closed = 0
+  if aot {
+    if docload::db(doc, p, n) == 93 && docload::db(doc, p + 1, n) == 93 {
+      closed = 1
+    }
+  } else if docload::db(doc, p, n) == 93 {
+    closed = 1
+  }
+  if closed == 0 {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_EXPECTED_OPEN)
+    if aot {
+      docload::em_put(mut dn, mut em, 93)
+      docload::em_put(mut dn, mut em, 93)
+    } else {
+      docload::em_put(mut dn, mut em, 93)
+    }
+    docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+    docload::fail(mut dn, p)
+    return NONE
+  }
+  if aot {
+    pset(mut dn, p + 2)
+  } else {
+    pset(mut dn, p + 1)
+  }
+  let t = descend(mut dn, doc, mut em, mut tn, 0, kb, cnt - 1, 0)
+  if t == NONE {
+    return NONE
+  }
+  let last = kb + cnt - 1
+  let la = kyget(tn, last, KY_A)
+  let ln = kyget(tn, last, KY_N)
+  let lpos = kyget(tn, last, KY_POS)
+  let ch = child(tn, doc, t, la, ln)
+  var current = NONE
+  if aot {
+    var arr = ch
+    if ch == NONE {
+      arr = add_child(mut dn, mut tn, t, docload::K_ARR, start)
+      set_key(mut tn, arr, la, ln, lpos)
+      tset(mut tn, arr, T_AOT, 1)
+    } else if tget(tn, ch, docload::F_K) != docload::K_ARR || tget(tn, ch, T_AOT) != 1 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+      em_keys(mut dn, doc, mut em, tn, kb, cnt)
+      docload::em_seg(mut dn, mut em, docload::M_NOT_AOT)
+      docload::fail(mut dn, lpos)
+      return NONE
+    }
+    let el = tadd(mut dn, mut tn, docload::K_OBJ, start, tget(tn, arr, T_DEPTH) + 1)
+    tset(mut tn, el, T_HDR, 1)
+    link(mut tn, arr, el)
+    current = el
+  } else {
+    var tab = ch
+    if ch == NONE {
+      tab = add_child(mut dn, mut tn, t, docload::K_OBJ, start)
+      set_key(mut tn, tab, la, ln, lpos)
+    } else if tget(tn, ch, docload::F_K) != docload::K_OBJ {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_QUOTE)
+      em_keys(mut dn, doc, mut em, tn, kb, cnt)
+      docload::em_seg(mut dn, mut em, docload::M_NOT_TABLE)
+      docload::fail(mut dn, lpos)
+      return NONE
+    } else if tget(tn, ch, T_HDR) == 1 || tget(tn, ch, T_DOT) == 1 || tget(tn, ch, T_FROZEN) == 1 {
+      docload::em_reset(mut dn)
+      docload::em_seg(mut dn, mut em, docload::M_TABLE_OPEN)
+      em_keys(mut dn, doc, mut em, tn, kb, cnt)
+      docload::em_seg(mut dn, mut em, docload::M_TWICE)
+      docload::fail(mut dn, lpos)
+      return NONE
+    } else {
+      tset(mut tn, ch, docload::F_POS, start)
+    }
+    tset(mut tn, tab, T_HDR, 1)
+    current = tab
+  }
+  if tget(tn, current, T_DEPTH) > 256 {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_DEEP)
+    docload::fail(mut dn, start)
+    return NONE
+  }
+  if end_of_line(mut dn, doc, mut em, docload::M_TABLE_HEADER) == 0 {
+    return NONE
+  }
+  docload::hset(mut dn, docload::H_TK, kb)
+  return current
+}
+
+# the document (FTLC's Reader::document): the root is TNode 0
+fn document(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, nr: arena i64) -> i64 {
+  let root = tadd(mut dn, mut tn, docload::K_OBJ, 0, 0)
+  var current = root
+  var steps = 0
+  while steps < 131200 @bound(131200) {
+    steps += 1
+    if skip_blank(mut dn, doc, mut em) == 0 {
+      return 0
+    }
+    if at_end_of(dn) == 1 {
+      return 1
+    }
+    if cb(dn, doc) == 91 {
+      current = header(mut dn, mut doc, mut em, mut tn)
+      if current == NONE {
+        return 0
+      }
+    } else {
+      if key_value(mut dn, mut doc, mut em, mut tn, mut nr, current) == 0 {
+        return 0
+      }
+      if end_of_line(mut dn, doc, mut em, docload::M_VALUE) == 0 {
+        return 0
+      }
+    }
+  }
+  return 1
+}
+
+# 1 when the position is at the end of the input
+fn at_end_of(dn: arena i64) -> i64 {
+  if docload::hget(dn, docload::H_P) >= docload::hget(dn, docload::H_N) {
+    return 1
+  }
+  return 0
+}
+
+# writes the tree at node id to the Doc: the children first, then the node (FTLC's Reader::emit)
+fn emit(dn: arena i64, tn: arena i64, id: i64) -> i64 {
+  let k = tget(tn, id, docload::F_K)
+  if k == docload::K_OBJ || k == docload::K_ARR {
+    let sb = docload::hget(dn, docload::H_KT)
+    var c = tget(tn, id, T_FIRST)
+    var steps = 0
+    while c != NONE && steps < TNMAX @bound(65600) {
+      steps += 1
+      let e = emit(mut dn, tn, c)
+      let top = docload::hget(dn, docload::H_KT)
+      docload::sset(mut dn, top, e)
+      docload::hset(mut dn, docload::H_KT, top + 1)
+      c = tget(tn, c, T_NEXT)
+    }
+    let count = docload::hget(dn, docload::H_KT) - sb
+    let nid = docload::new_node(mut dn, k)
+    var f = 0
+    while f < 10 @bound(10) {
+      docload::nset(mut dn, nid, f, tget(tn, id, f))
+      f += 1
+    }
+    let nk = docload::hget(dn, docload::H_NK)
+    if nk + count > docload::NMAX {
+      sys_exit(2)
+      return 0
+    }
+    docload::nset(mut dn, nid, docload::F_A, nk)
+    docload::nset(mut dn, nid, docload::F_N, count)
+    var j = 0
+    while j < count && j < TNMAX @bound(65600) {
+      docload::kset(mut dn, nk + j, docload::sget(dn, sb + j))
+      j += 1
+    }
+    docload::hset(mut dn, docload::H_NK, nk + count)
+    docload::hset(mut dn, docload::H_KT, sb)
+    return nid
+  }
+  let nid = docload::new_node(mut dn, k)
+  var f = 0
+  while f < 10 @bound(10) {
+    docload::nset(mut dn, nid, f, tget(tn, id, f))
+    f += 1
+  }
+  return nid
+}
+
+# parses the input (Reader and parse): the root in H_ROOT, the first error in H_ERRAT and em
+fn parse(dn: arena i64, doc: arena u8, em: arena u8, tn: arena i64, nr: arena i64) -> i64 {
+  let n = docload::hget(dn, docload::H_N)
+  let bad = cxxstr::utf8_invalid(doc, 0, n)
+  if bad < n {
+    docload::em_reset(mut dn)
+    docload::em_seg(mut dn, mut em, docload::M_UTF8)
+    docload::fail(mut dn, bad)
+    return 0
+  }
+  pset(mut dn, 0)
+  if n >= 3 && docload::db(doc, 0, n) == 239 && docload::db(doc, 1, n) == 187 && docload::db(doc, 2, n) == 191 {
+    pset(mut dn, 3)
+  }
+  if document(mut dn, mut doc, mut em, mut tn, mut nr) == 0 {
+    return 0
+  }
+  let r = emit(mut dn, tn, 0)
+  docload::hset(mut dn, docload::H_ROOT, r)
+  return 0
+}
