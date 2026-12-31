@@ -107,6 +107,58 @@ Limits and what is not kept up to date
 - The arenas of the module are its own. A pass that needs more arrays declares them in its program with explicit slots
   (the module's slots are given by the compiler, from the top down).
 
+- `key_get(ki, f)`: field `f` (`KY_*`) of key record `ki` (the full format's `key=value` pairs).
+- `pred_set(k, v)`, `case_set(ci, f, v)`: write a predecessor entry, a switch case.
+
+`id_inst` answers -1 after `read_all` (the reader clears its table after each function). Use `values::build_defs` and
+`values::def`.
+
+## irlib.values: definitions, uses, numbers, replacement, addresses
+
+`use irlib.values`. One function at a time.
+
+- `build_defs(fi)`, then `def(id) -> ii`, `op_def_inst(oi) -> ii` (-1 none). Call again after instructions move.
+- `count_uses(fi)`, then `uses(id)`: uses by live instructions.
+- Number operands: `is_int(oi)`, `is_small(oi)` (at most 15 digits), `int_of(oi)`, `op_add_int(ii, v)` (the operand of
+  the newest instruction), `num_text(v)`, `op_assign(dst, src)` (copy an operand record, keeping the phi predecessor).
+- FTLC's `Replacer`: `rep_reset()`, `rep_set(id, oi)` (uses of `id` will read what `oi` reads), `rep_resolve(oi)`,
+  `rep_apply(fi)`.
+- `base_offset(oi) -> oi` and `base_off()`: FTLC's `base_offset` (i64 `Add` by constants).
+- `writes_unknown_memory(ii)`: FTLC's; with plain input every `Call` answers 1. `tbaa_disjoint(a, b)`.
+
+## irlib.cfg: successors, reverse postorder, dominators, loops
+
+`use irlib.cfg`. Blocks are named by position `k` (= `BK_ID`). Results are for the function asked last and are not
+updated by edits.
+
+- `terminator(fi, k) -> ii`; `succs(fi, k) -> n` and `succ_at(i)` (CondBr: true, false; Switch: default, then each
+  other target once).
+- `rpo(fi) -> n`, `rpo_at(i)`, `rpo_of(k)` (-1 unreachable): FTLC's order without profile weights.
+- `dominators(fi)`, `idom(k)`, `dom_pre(k)`, `dom_post(k)`, `dominates(a, b)`.
+- `loop_depths(fi)`, `loop_depth(k)`; `back_edge(p, h)`, `loop_mark(fi, h) -> size` then `in_loop(k)`.
+
+## irlib.edit: blocks, instruction runs, predecessors and phis
+
+`use irlib.edit`. Positions stay valid across `new_block`; absolute block indices do not.
+
+- Rewrite a block: `run_begin()`, then `run_copy(ii)` or `run_new(fi, op, ty)` (+ operands) for each instruction in
+  order, then `run_end(fi, k)`. Covers insert, erase, move and split. `compact(fi, k)` drops killed instructions.
+- Operands: `ops_begin(ii)`, then `ir::op_add_ref`, `ir::op_add_num`, `values::op_add_int` or `op_add_copy(ii, oi)`.
+- `pred_index(fi, k, p)`, `preds_begin(fi, k)`, `pred_push(fi, k, p)`, `erase_operand(ii, m)`,
+  `remove_pred(fi, k, p)` (with phi operands), `replace_pred(fi, k, pair(old, nw))`, `retarget(fi, k, pair(old, nw))`.
+- `new_block(fi) -> k`, `add_br(fi, k, t)`, `split_edge(fi, b, i)` (the i-th successor).
+- `order_begin(fi)`, `order_put(k)`..., `order_end(fi)`: reorder and drop blocks. `remove_unreachable(fi)`.
+
+## irlib.calls: callees and ABI facts
+
+`use irlib.calls`. The facts need full-format input.
+
+- `find_fn(off, len) -> fi`, `callee(ii) -> fi`.
+- `attrs`, `reg_ret`, `byval_plan`, `sret_size`, `keeps_exc_flag`, `exc_always`, `is_runtime` (of `fi`).
+- `callee_writes_other(ii)`, `callee_writes_params(ii)`.
+- `npieces(fi, kind)`, `piece(fi, kind * 65536 + p, field)`: `ret_pieces` (kind 0; fields offset, mem type, sign) and
+  `arg_pieces` (kind 1; fields param, align, offset, mem type, sign).
+
 ## Build a module (builder)
 
 A program can make a module instead of reading one (rux/ccsema/min/min.rux does it). The functions, in order:
@@ -131,7 +183,8 @@ More builder calls (added for the ccsema lowering):
 ## Files
 
 - `ir.rux`: the module (reader, data layout, printer, accessors, editing functions).
-- `irprint.rux`: read then print; the module's own test program.
+- `values.rux`, `cfg.rux`, `edit.rux`, `calls.rux`: the modules above.
+- `irprint.rux`: read then print; the module's own test program. `cfgdump.rux`, `editcheck.rux`: tests of the others.
 - `check.sh`: compares `irprint` with `irpass-ref` on the corpus (`rux/ccir/tests`, `rux/ccir-ref/tests`,
   `rux/ccfull/tests`), in the full and the plain format.
 - Converted passes that use the module: `rux/ccfn-eliminate_dead_code/eliminate_dead_code.rux`,
