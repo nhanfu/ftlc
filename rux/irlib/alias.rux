@@ -1,8 +1,8 @@
 # rux/irlib/alias.rux: the module irlib.alias. FTLC's AliasInfo (src/ir/alias.cpp, alias.h), ported in pieces.
-# This piece is AliasInfo's first pass: the class of each address value, the escape flag of each class, the constant
-# offset and the stride of each address, and the queries class_of_id, escapes, addressable, is_local, offset_of_id and
-# stride_of_id. Not ported yet (README.md, "irlib.alias"): the roots and the argument-based addresses, the no-capture
-# facts, the write summaries, MemoryWrites, shared_index_form and buffer_owner.
+# Ported: AliasInfo's first pass (the class of each address value, the escape flag of each class, the constant offset and
+# the stride of each address) and its roots and argument-based addresses (piece 2, at the end). Not ported yet
+# (README.md, "irlib.alias"): buffer_owner, the no-capture computation, the write summaries, MemoryWrites and
+# shared_index_form.
 #
 # Input: the full format (IRREF_FULL=1), so a constant operand carries its value@%id and names its Const instruction.
 # Call analyze(fi) once per function; the queries then answer for that function until the next analyze.
@@ -20,6 +20,7 @@ data akeys {
   K_ALLOC = "allocator"
   K_SETJMP = "calls_setjmp"
   K_MEMSET = "memset"
+  K_STACKVEC = "stack_vectors"
 }
 
 # operations that the reader's O_ constants do not name (the order of Op)
@@ -736,6 +737,8 @@ fn analyze(fi: i64) -> i64 {
     id = wrapping_add(id, 1)
   }
   asc[S_PDIFF] = 0
+  asc[S_ROOTS] = 0
+  asc[S_ARGS] = 0
   var sweeps = 0
   var more = 1
   while more == 1 {
@@ -804,4 +807,339 @@ fn stride_of_id(id: i64) -> i64 {
 # the base of a strided value id: its decoded offset (AliasInfo::stride_of's c)
 fn stride_base_id(id: i64) -> i64 {
   return aoff[id & VID] ^ MINV
+}
+
+# ---- piece 2: roots and argument-based addresses (AliasInfo::compute_roots, compute_arg_based)
+#
+# roots: per value id, a mask of the roots an integer value may derive from: a class bit for an address of a class, 1
+# for an unknown root, vec_buffer_bit for a load of a vector buffer, 0 for an index (a constant, an extension, a count).
+# arg_based: per value id, 1 when the value is an argument or derived from one without a local address.
+
+# more operation numbers (the order of Op: see ir.rux OPS)
+const O_COPY = 8
+const O_SAR = 20
+const O_SHR = 21
+const O_MULHS = 22
+const O_MULHU = 23
+const O_SDIV = 12
+const O_UDIV = 13
+const O_SREM = 14
+const O_UREM = 15
+const O_OR = 17
+const O_XOR = 18
+const O_ROTL = 24
+const O_BSWAP = 25
+const O_CLZ = 26
+const O_CTZ = 27
+const O_POPCNT = 28
+const O_NEG = 29
+const O_NOT = 30
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_SELECT = 73
+const O_GOP = 86
+const TBAA_HDR = 7
+const VEC_BIT = MINV
+
+arena aroots: i64 len 262144
+arena aargb: i64 len 262144
+# the instructions of the roots pass that the fixpoint may change (open), and the first phi of them
+arena acombo: i64 len 262144
+const S_NCOMBO = 9
+const S_ROOTS = 10
+const S_ARGS = 11
+const S_VARY = 12
+
+# the class bit of class c (AliasInfo::class_bit)
+fn class_bit(c: i64) -> i64 {
+  return 1 << (1 + (c - 1) % 62)
+}
+
+# 1 for an operation whose result is an index (a constant, an extension, a bit count)
+fn index_op(op: i64) -> i64 {
+  return i64(op == ir::O_CONST || op == O_SEXT || op == O_ZEXT || op == O_CLZ || op == O_CTZ || op == O_POPCNT)
+}
+
+# 1 for an operation whose result mixes its operands' roots (FTL_MIXED)
+fn mixed_op(op: i64) -> i64 {
+  if op == O_MUL || op == O_SHL || op == O_SHR || op == O_SAR || op == O_MULHS || op == O_MULHU {
+    return 1
+  }
+  if op == O_SDIV || op == O_UDIV || op == O_SREM || op == O_UREM || op == O_NEG || op == O_NOT {
+    return 1
+  }
+  if op == O_ROTL || op == O_BSWAP || op == ir::O_ADD || op == O_SUB || op == O_AND || op == O_OR {
+    return 1
+  }
+  return i64(op == O_XOR || op == ir::O_PHI || op == O_COPY || op == O_GOP)
+}
+
+# the roots mask of operand oi (a plain number is a Const: 0)
+fn root_of_op(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id < 0 {
+    return 0
+  }
+  return aroots[(id) & VID]
+}
+
+# rebases (AliasInfo's): a two-operand operation that may turn a root into an address
+fn rebases(ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if nops(ii) != 2 || op == ir::O_PHI || op == O_COPY || op == O_GOP {
+    return 0
+  }
+  if is_int_addr(ii) == 0 && (op == ir::O_ADD || op == O_SUB) {
+    return 0
+  }
+  return i64(is_const_op(opnd(ii, 1)) == 0)
+}
+
+# the roots mask of instruction ii (mask_of); sets S_VARY to 1 when the mask depends on the operands
+fn mask_of(ii: i64) -> i64 {
+  asc[S_VARY] = 0
+  let id = ir::inst_get(ii, ir::IN_ID) & VID
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if acls[id & VID] != 0 {
+    return class_bit(acls[id & VID])
+  }
+  if ir::inst_get(ii, ir::IN_TY) != ir::TY_I64 || index_op(op) == 1 {
+    return 0
+  }
+  if mixed_op(op) == 1 {
+    asc[S_VARY] = 1
+    var m = 0
+    var k = 0
+    while k < nops(ii) {
+      m = m | root_of_op(opnd(ii, k))
+      k = k + 1
+    }
+    if m != 0 && (m & 1) == 0 && rebases(ii) == 1 {
+      m = m | 1
+    }
+    return m
+  }
+  if op == O_SELECT {
+    asc[S_VARY] = 1
+    return root_of_op(opnd(ii, 1)) | root_of_op(opnd(ii, 2))
+  }
+  if op == ir::O_LOAD {
+    let sv = num_of(fkey(asc[S_FN], "K_STACKVEC.off", "K_STACKVEC.len"), 0)
+    if ir::inst_get(ii, ir::IN_TBAA) == TBAA_HDR && sv != 1 {
+      return VEC_BIT
+    }
+    return 1
+  }
+  return 1
+}
+
+# the roots of every live value of the function, then the argument-based addresses
+fn compute_roots() -> i64 {
+  let fi = asc[S_FN]
+  let n = asc[S_N]
+  var id = 0
+  while id < n {
+    aroots[(id) & VID] = 0
+    id = wrapping_add(id, 1)
+  }
+  var changed = 0
+  var nopen = 0
+  var first_phi = 1099511627776
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::is_live(ii) == 1 {
+        let m = mask_of(ii)
+        let vary = asc[S_VARY]
+        let id = ir::inst_get(ii, ir::IN_ID) & VID
+        if vary == 1 || (m != 0 && acls[id & VID] == 0 && ir::inst_get(ii, ir::IN_TY) == ir::TY_I64) {
+          if vary == 1 && ir::inst_get(ii, ir::IN_OP) == ir::O_PHI && first_phi > nopen {
+            first_phi = nopen
+          }
+          acombo[nopen & VID] = ii
+          nopen = nopen + 1
+        }
+        if m != aroots[(id) & VID] {
+          aroots[(id) & VID] = m
+          changed = 1
+        }
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  var iter = 1
+  while iter < 9 && changed == 1 {
+    changed = 0
+    var q = first_phi
+    while q < nopen {
+      let i = acombo[q & VID]
+      let m = mask_of(i)
+      let id = ir::inst_get(i, ir::IN_ID) & VID
+      if m != aroots[(id) & VID] {
+        aroots[(id) & VID] = m
+        changed = 1
+      }
+      q = q + 1
+    }
+    iter = iter + 1
+  }
+  if changed == 1 {
+    var q = first_phi
+    while q < nopen {
+      let id = ir::inst_get(acombo[q & VID], ir::IN_ID) & VID
+      aroots[(id) & VID] = aroots[(id) & VID] | 1
+      q = q + 1
+    }
+  }
+  asc[S_NCOMBO] = nopen
+  asc[S_ROOTS] = 1
+  compute_arg_based()
+  return 0
+}
+
+# 1 when operand oi is not a local address for the argument-based rule
+fn not_local(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id < 0 {
+    return 1
+  }
+  if acls[id & VID] != 0 {
+    return 0
+  }
+  let di = values::def(id)
+  if di >= 0 && ir::inst_get(di, ir::IN_TY) != ir::TY_I64 {
+    return 1
+  }
+  if aroots[(id) & VID] == 0 {
+    return 1
+  }
+  return aargb[(id) & VID]
+}
+
+# the argument-based value of instruction ii (eval in AliasInfo's compute_arg_based)
+fn eval_arg(ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == ir::O_ARG {
+    return 1
+  }
+  if op == ir::O_ADD || op == O_SUB || op == O_AND || op == O_OR || op == O_XOR || op == ir::O_PHI || op == O_COPY {
+    var k = 0
+    while k < nops(ii) {
+      if not_local(opnd(ii, k)) == 0 {
+        return 0
+      }
+      k = k + 1
+    }
+    return 1
+  }
+  if op == O_SELECT {
+    return i64(not_local(opnd(ii, 1)) == 1 && not_local(opnd(ii, 2)) == 1)
+  }
+  return 0
+}
+
+# the argument-based values over the open instructions (after compute_roots)
+fn compute_arg_based() -> i64 {
+  asc[S_ARGS] = 1
+  let n = asc[S_N]
+  var w = 0
+  var k = 0
+  while k < asc[S_NCOMBO] {
+    let ii = acombo[k & VID]
+    if aroots[(ir::inst_get(ii, ir::IN_ID)) & VID] != 0 {
+      acombo[w & VID] = ii
+      w = w + 1
+    }
+    k = k + 1
+  }
+  asc[S_NCOMBO] = w
+  var id = 0
+  while id < n {
+    aargb[(id) & VID] = 0
+    id = wrapping_add(id, 1)
+  }
+  k = 0
+  while k < asc[S_NCOMBO] {
+    aargb[(ir::inst_get(acombo[k & VID], ir::IN_ID)) & VID] = 1
+    k = k + 1
+  }
+  var first_phi = asc[S_NCOMBO]
+  k = 0
+  while k < asc[S_NCOMBO] {
+    if ir::inst_get(acombo[k & VID], ir::IN_OP) == ir::O_PHI && first_phi == asc[S_NCOMBO] {
+      first_phi = k
+    }
+    k = k + 1
+  }
+  var from = 0
+  while from < asc[S_NCOMBO] {
+    var again = 0
+    var q = from
+    while q < asc[S_NCOMBO] {
+      let i = acombo[q & VID]
+      let idd = ir::inst_get(i, ir::IN_ID) & VID
+      let v = eval_arg(i)
+      if v != aargb[(idd) & VID] {
+        aargb[(idd) & VID] = v
+        again = 1
+      }
+      q = q + 1
+    }
+    if again == 1 {
+      from = first_phi
+    } else {
+      from = asc[S_NCOMBO]
+    }
+  }
+  return 0
+}
+
+# the roots of value id (computed on first use); a value the function does not define has roots 1
+fn ensure_roots() -> i64 {
+  if asc[S_ROOTS] == 0 {
+    compute_roots()
+  }
+  return 0
+}
+
+fn roots_of_id(id: i64) -> i64 {
+  ensure_roots()
+  if id < 0 || id >= asc[S_N] {
+    return 1
+  }
+  let m = aroots[(id) & VID]
+  if m != 0 {
+    return m
+  }
+  return 1
+}
+
+# 1 when the roots of ids a and b cannot be the same memory (AliasInfo::disjoint_roots)
+fn disjoint_roots_id(a: i64, b: i64) -> i64 {
+  let ma = roots_of_id(a)
+  let mb = roots_of_id(b)
+  return i64(((ma | mb) & 1) == 0 && (ma & mb) == 0)
+}
+
+# 1 when two addresses are disjoint: different classes when both have one, else their roots (AliasInfo::disjoint)
+fn disjoint_id(a: i64, b: i64) -> i64 {
+  let ca = class_of_id(a)
+  let cb = class_of_id(b)
+  if ca != 0 && cb != 0 {
+    return i64(ca != cb)
+  }
+  return disjoint_roots_id(a, b)
+}
+
+# 1 when value id is argument-based (AliasInfo::arg_based)
+fn arg_based_id(id: i64) -> i64 {
+  ensure_roots()
+  if id < 0 || id >= asc[S_N] {
+    return 0
+  }
+  return aargb[(id) & VID]
 }
