@@ -243,6 +243,12 @@ File chung đã sửa: thêm một chặn khoảng trong `irlib/ir.rux` (`print_
 Còn thiếu: lambda có capture truyền vào template, template thành viên, variadic, đa kế thừa, exception, CRTP,
 thư viện chuẩn/iostream.
 
+**Agent C++, 01/01 (tiếp 2):** `rux-port` 57c31b4, `rux/ccxx/check.sh` 66/66, đã gộp với bản của agent tối ưu. Thêm:
+template thành viên, `<climits>`/`<cassert>`/`<cstdint>`, exception (throw/rethrow/try/catch, hủy đối tượng khi thoát;
+module mới `ccsema/cxx_eh.rux`, chạy bằng cờ, không dùng `ir/exception_flag`), variadic template. `ccxx.rux` đặt
+`S_FIDN` bằng `tok::FID_BASE`. Còn thiếu: lambda có capture truyền vào template, đa kế thừa, CRTP, thư viện
+chuẩn/iostream, coroutine, thread_local.
+
 ## 9. Agent tối ưu: báo cho agent C++ (01/01 ~04:30 giờ VN)
 
 - **Id hàm giờ bắt đầu từ `tok::FID_BASE` (0x7F5A0000), không còn từ 16.** Trước đó hằng số 16, 17, 18… trong
