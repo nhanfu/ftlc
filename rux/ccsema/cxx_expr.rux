@@ -1,0 +1,1486 @@
+# rux/ccsema/cxx_expr.rux: C++ expressions, overload resolution and calls.
+
+use ccast.tok
+use ccast.fnum
+use ccsema.model
+use ccsema.cxx_ast as ast
+use ccsema.cxx_state as state
+use ccsema.cxx_type as typ
+
+arena pfa: i64 len 256
+
+fn pfa_get(i: i64) -> i64 {
+  return pfa[i & 255]
+}
+
+fn pfa_set(i: i64, v: i64) -> i64 {
+  pfa[i & 255] = v
+  return 0
+}
+
+# scratch words
+const SH_ARGN = state::W_SH0
+const SH_ARGT = state::W_SH1
+const SH_ERR = state::W_SH2
+
+fn mk_int(v: i64, ty: i64) -> i64 {
+  let n = ast::new(model::NK_INT, ty)
+  ast::sval(n, v)
+  return n
+}
+
+fn mk_float(bits: i64, ty: i64) -> i64 {
+  let n = ast::new(model::NK_FLOAT, ty)
+  ast::sval(n, bits)
+  return n
+}
+
+fn is_unsigned_ty(t: i64) -> i64 {
+  let k = model::ty_kind(t)
+  if k == model::TK_UCHAR || k == model::TK_USHORT || k == model::TK_UINT || k == model::TK_ULONG {
+    return 1
+  }
+  return 0
+}
+
+fn ty_bits(t: i64) -> i64 {
+  return model::ty_size(t) * 8
+}
+
+fn promote(t: i64) -> i64 {
+  if state::is_int(t) == 0 {
+    return t
+  }
+  let k = model::ty_kind(t)
+  if k == model::TK_BOOL {
+    return model::TK_INT
+  }
+  if model::ty_size(t) < 4 {
+    return model::TK_INT
+  }
+  return t
+}
+
+# the usual arithmetic type of two arithmetic types
+fn common_type(a: i64, b: i64) -> i64 {
+  if model::ty_kind(a) == model::TK_DOUBLE || model::ty_kind(b) == model::TK_DOUBLE {
+    return model::TK_DOUBLE
+  }
+  if model::ty_kind(a) == model::TK_FLOAT || model::ty_kind(b) == model::TK_FLOAT {
+    return model::TK_FLOAT
+  }
+  let pa = promote(a)
+  let pb = promote(b)
+  if pa == pb {
+    return pa
+  }
+  let ua = is_unsigned_ty(pa)
+  let ub = is_unsigned_ty(pb)
+  if ua == ub {
+    if model::ty_size(pa) > model::ty_size(pb) {
+      return pa
+    }
+    return pb
+  }
+  var u = pa
+  var s = pb
+  if ua == 0 {
+    u = pb
+    s = pa
+  }
+  if model::ty_size(u) >= model::ty_size(s) {
+    return u
+  }
+  return s
+}
+
+fn cast_to(e: i64, t: i64) -> i64 {
+  let from = ast::ty(e)
+  if state::same_type(from, t) == 1 {
+    return e
+  }
+  let k = ast::kind(e)
+  if state::is_int(t) == 1 && k == model::NK_INT {
+    let n = mk_int(ast::val(e), t)
+    return n
+  }
+  if state::is_float(t) == 1 && k == model::NK_INT {
+    let v = ast::val(e)
+    let uns = is_unsigned_ty(from)
+    var f32 = 0
+    if model::ty_kind(t) == model::TK_FLOAT {
+      f32 = 1
+    }
+    let bits = fnum::int_to_bits(v, uns, f32)
+    return mk_float(bits, t)
+  }
+  if state::is_int(t) == 1 && k == model::NK_FLOAT {
+    let bits = ast::val(e)
+    let nb = ty_bits(t)
+    let v = fnum::fp_to_int(bits, nb, is_unsigned_ty(t))
+    return mk_int(v, t)
+  }
+  if state::is_float(t) == 1 && state::is_float(from) == 1 {
+    var bits = ast::val(e)
+    if model::ty_kind(t) == model::TK_FLOAT && model::ty_kind(from) != model::TK_FLOAT {
+      bits = fnum::round_f32(bits)
+    }
+    return mk_float(bits, t)
+  }
+  return ast::un(model::NK_CAST, t, e)
+}
+
+fn decay(e: i64) -> i64 {
+  if state::is_array(ast::ty(e)) == 1 {
+    let ty0 = ast::ty(e)
+    let p = ast::un(model::NK_ADDROF, state::ty_ptr(model::ty_base(ty0)), e)
+    return p
+  }
+  return e
+}
+
+fn var_node(msym: i64, ty: i64) -> i64 {
+  let n = ast::new(model::NK_VAR, ty)
+  ast::set_sym(n, msym)
+  return n
+}
+
+# an expression for an own-symbol; references are dereferenced lvalues
+fn var_expr(si: i64) -> i64 {
+  let ms = state::syg(si, state::S_MSYM)
+  let t = state::syg(si, state::S_TY)
+  if state::is_ref(t) == 1 {
+    let base = model::ty_base(t)
+    let p = ast::new(model::NK_VAR, state::ty_ptr(base))
+    ast::set_sym(p, ms)
+    let d = ast::un(model::NK_DEREF, base, p)
+    return d
+  }
+  return var_node(ms, t)
+}
+
+# a raw pointer load of a reference symbol
+fn ref_ptr_expr(ms: i64, base: i64) -> i64 {
+  return var_node(ms, state::ty_ptr(base))
+}
+
+fn addr_of(e: i64) -> i64 {
+  let k = ast::kind(e)
+  if k == model::NK_DEREF {
+    return ast::a(e)
+  }
+  if k == model::NK_COMMA {
+    let l = ast::a(e)
+    let r = addr_of(ast::b(e))
+    let m = ast::bin(model::NK_COMMA, ast::ty(r), l, r)
+    return m
+  }
+  return ast::un(model::NK_ADDROF, state::ty_ptr(ast::ty(e)), e)
+}
+
+fn deref(e: i64) -> i64 {
+  let p = decay(e)
+  let t = ast::ty(p)
+  if state::is_ptr(t) == 1 {
+    return ast::un(model::NK_DEREF, model::ty_base(t), p)
+  }
+  if state::is_ref(t) == 1 {
+    return ast::un(model::NK_DEREF, model::ty_base(t), p)
+  }
+  state::fail()
+  return -1
+}
+
+# bind an expression to a reference type: the stored address value
+fn bind_ref(e: i64, rty: i64) -> i64 {
+  let base = model::ty_base(rty)
+  let k = ast::kind(e)
+  if k == model::NK_DEREF {
+    return ast::a(e)
+  }
+  if k == model::NK_VAR || k == model::NK_MEMBER || k == model::NK_ADDROF {
+    if k == model::NK_ADDROF {
+      return e
+    }
+    return ast::un(model::NK_ADDROF, state::ty_ptr(ast::ty(e)), e)
+  }
+  state::fail()
+  return -1
+}
+
+fn is_lvalue(e: i64) -> i64 {
+  let k = ast::kind(e)
+  if k == model::NK_VAR || k == model::NK_DEREF || k == model::NK_MEMBER {
+    return 1
+  }
+  return 0
+}
+
+# ---- field lookup
+
+fn field_find_tok(ty: i64, toff: i64, tlen: i64) -> i64 {
+  if model::ty_is_struct(ty) == 0 {
+    return -1
+  }
+  let cnt = model::ty_field_count(ty)
+  var i = 0
+  while i < cnt {
+    let fl = model::ty_field_name_len(ty, i)
+    if fl == tlen && state::name_tok_eq(toff, tlen, model::ty_field_name_off(ty, i), fl) == 1 {
+      return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn member_raw(base: i64, ty: i64, fi: i64) -> i64 {
+  let m = ast::un(model::NK_MEMBER, model::ty_field_type(ty, fi), base)
+  ast::set_field(m, fi)
+  ast::set_txt(m, model::ty_field_name_off(ty, fi), model::ty_field_name_len(ty, fi))
+  return m
+}
+
+# a member access as an expression: reference fields are dereferenced lvalues
+fn member_expr(base: i64, ty: i64, fi: i64) -> i64 {
+  let m = member_raw(base, ty, fi)
+  let ft = model::ty_field_type(ty, fi)
+  if state::is_ref(ft) == 1 {
+    return ast::un(model::NK_DEREF, model::ty_base(ft), m)
+  }
+  return m
+}
+
+fn this_var() -> i64 {
+  let cls = state::g(state::W_CURCLS)
+  return var_node(state::g(state::W_THISMSYM), state::ty_ptr(cls))
+}
+
+# ---- function/overload lookup
+
+fn rank_arg(arg_ty0: i64, param_ty: i64) -> i64 {
+  let at = decay_ty(arg_ty0)
+  if state::same_type(at, param_ty) == 1 {
+    return 0
+  }
+  if state::is_ref(param_ty) == 1 {
+    let base = model::ty_base(param_ty)
+    if state::same_type(at, base) == 1 {
+      return 0
+    }
+    if state::is_ref(at) == 1 && state::same_type(model::ty_base(at), base) == 1 {
+      return 0
+    }
+    return -1
+  }
+  if state::is_ptr(param_ty) == 1 && state::is_ptr(at) == 1 {
+    if state::is_void(model::ty_base(param_ty)) == 1 {
+      return 1
+    }
+    if state::same_type(model::ty_base(param_ty), model::ty_base(at)) == 1 {
+      return 0
+    }
+    return 1
+  }
+  if state::is_arith(at) == 1 && state::is_arith(param_ty) == 1 {
+    if at == param_ty {
+      return 0
+    }
+    return 1
+  }
+  if state::is_ptr(param_ty) == 1 && state::is_int(at) == 1 {
+    return 1
+  }
+  if state::is_struct(at) == 1 && state::is_struct(param_ty) == 1 {
+    if state::same_type(at, param_ty) == 1 {
+      return 0
+    }
+  }
+  return -1
+}
+
+fn decay_ty(t: i64) -> i64 {
+  if state::is_array(t) == 1 {
+    return state::ty_ptr(model::ty_base(t))
+  }
+  return t
+}
+
+# score of a candidate: -1 when not viable.  args is a linked list of AST expression nodes.
+fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
+  var argc = 0
+  var p = args
+  while p >= 0 {
+    argc = wrapping_add(argc, 1)
+    p = ast::next(p)
+  }
+  let np = state::fng(fd, state::F_PN) - hidden
+  let variadic = state::fng(fd, state::F_AUX) % 2
+  if variadic == 0 && argc != np {
+    return -1
+  }
+  if variadic == 1 && argc < np {
+    return -1
+  }
+  var score = 0
+  var k = 0
+  p = args
+  while p >= 0 {
+    if k < np {
+      let pt = state::fn_param_ty(fd, hidden + k)
+      let r = rank_arg(ast::ty(p), pt)
+      if r < 0 {
+        return -1
+      }
+      score = score + r
+    } else {
+      score = score + 1
+    }
+    k = wrapping_add(k, 1)
+    p = ast::next(p)
+  }
+  return score
+}
+
+# pick an overload from the selection in the state scratch words; returns fd or -1
+fn pick_go(args: i64) -> i64 {
+  let cls = state::g(state::W_PKCLS)
+  let ns = state::g(state::W_PKNS)
+  let kind = state::g(state::W_PKKIND)
+  let toff = state::g(state::W_PKOFF)
+  let tlen = state::g(state::W_PKLEN)
+  let n = state::g(state::W_NFN)
+  var best = -1
+  var best_score = 1000000
+  var count = 0
+  var i = 0
+  while i < n {
+    var ok = 0
+    if state::fng(i, state::F_KIND) == kind && state::fng(i, state::F_CLS) == cls {
+      if ns < 0 {
+        if state::ns_visible(state::g(state::W_CURNS), state::fng(i, state::F_NS), 0) == 1 {
+          ok = 1
+        }
+      } else if state::fng(i, state::F_NS) == ns {
+        ok = 1
+      }
+      var name_ok = 1
+      if kind != state::FK_CTOR {
+        name_ok = state::name_tok_eq(toff, tlen, state::fng(i, state::F_ALIAS_OFF),
+            state::fng(i, state::F_ALIAS_LEN))
+      }
+      if ok == 1 && name_ok == 1 {
+        var hidden = 0
+        if kind != state::FK_FREE {
+          hidden = 1
+        }
+        let sc = rank_fd(i, args, hidden)
+        if sc >= 0 {
+          if sc < best_score {
+            best_score = sc
+            best = i
+            count = 1
+          } else if sc == best_score && i != best {
+            count = count + 1
+          }
+        }
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  if count > 1 {
+    state::fail()
+  }
+  return best
+}
+
+fn pick_fn_ns(ns: i64, toff: i64, tlen: i64, args: i64) -> i64 {
+  state::s(state::W_PKCLS, -1)
+  state::s(state::W_PKNS, ns)
+  state::s(state::W_PKKIND, state::FK_FREE)
+  state::s(state::W_PKOFF, toff)
+  state::s(state::W_PKLEN, tlen)
+  return pick_go(args)
+}
+
+fn pick_fn_name(toff: i64, tlen: i64, args: i64) -> i64 {
+  return pick_fn_ns(-1, toff, tlen, args)
+}
+
+# pick a method of class type cls for a token name
+fn pick_method(cls: i64, toff: i64, tlen: i64, args: i64) -> i64 {
+  state::s(state::W_PKCLS, cls)
+  state::s(state::W_PKNS, -1)
+  state::s(state::W_PKKIND, state::FK_METHOD)
+  state::s(state::W_PKOFF, toff)
+  state::s(state::W_PKLEN, tlen)
+  return pick_go(args)
+}
+
+# pick a constructor of class type cls
+fn pick_ctor(cls: i64, args: i64) -> i64 {
+  state::s(state::W_PKCLS, cls)
+  state::s(state::W_PKNS, -1)
+  state::s(state::W_PKKIND, state::FK_CTOR)
+  state::s(state::W_PKOFF, 0)
+  state::s(state::W_PKLEN, 0)
+  return pick_go(args)
+}
+
+# collect a linked list head/count via scratch; parse arguments after '('
+fn parse_args() -> i64 {
+  if tok::peek_kind() != tok::K_LP {
+    state::fail()
+  }
+  tok::advance()
+  var head = -1
+  var last = -1
+  var cnt = 0
+  if tok::peek_kind() != tok::K_RP {
+    var more = 1
+    while more == 1 {
+      let e = parse_assign()
+      ast::set_next(e, -1)
+      if head < 0 {
+        head = e
+      } else {
+        ast::set_next(last, e)
+      }
+      last = e
+      cnt = wrapping_add(cnt, 1)
+      if tok::peek_kind() == tok::K_COMMA {
+        tok::advance()
+      } else {
+        more = 0
+      }
+    }
+  }
+  if tok::peek_kind() != tok::K_RP {
+    state::fail()
+  }
+  tok::advance()
+  state::s(SH_ARGN, cnt)
+  return head
+}
+
+# build the call node to fd with args converted; obj is -1 for a free call or the object address expression
+fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
+  state::fn_make_msyms(fd)
+  let kind = state::fng(fd, state::F_KIND)
+  var hidden = 0
+  if kind != state::FK_FREE {
+    hidden = 1
+  }
+  var head = -1
+  var last = -1
+  if obj >= 0 {
+    ast::set_next(obj, -1)
+    head = obj
+    last = obj
+  }
+  var k = 0
+  var p = args
+  while p >= 0 {
+    let nxt = ast::next(p)
+    var arg = p
+    if k < state::fng(fd, state::F_PN) - hidden {
+      let pt = state::fn_param_ty(fd, hidden + k)
+      if state::is_ref(pt) == 1 {
+        arg = bind_ref(p, pt)
+      } else {
+        arg = cast_to(decay(p), pt)
+      }
+    }
+    ast::set_next(arg, -1)
+    if head < 0 {
+      head = arg
+    } else {
+      ast::set_next(last, arg)
+    }
+    last = arg
+    k = wrapping_add(k, 1)
+    p = nxt
+  }
+  let rty = state::fng(fd, state::F_RTY)
+  let c = ast::new(model::NK_CALL, rty)
+  ast::set_a(c, head)
+  ast::set_fn(c, fd)
+  if state::is_ref(rty) == 1 {
+    return ast::un(model::NK_DEREF, model::ty_base(rty), c)
+  }
+  return c
+}
+
+# ---- qualified names
+
+fn parse_qname(global: i64) -> i64 {
+  var ns = state::g(state::W_CURNS)
+  if global == 1 {
+    ns = 0
+  }
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  var p = tok::st_get(tok::S_POS)
+  var off = tok::tv_get(p)
+  var len = tok::tl_get(p)
+  tok::advance()
+  if tok::peek_kind() != tok::K_DCOLON {
+    # single name in global namespace from a leading ::
+    # lookup as global variable or function call or class name
+    if tok::peek_kind() == tok::K_LP {
+      let args = parse_args()
+      let fd = pick_fn_ns(0, off, len, args)
+      if fd < 0 {
+        state::fail()
+      }
+      return call_fd(fd, args, -1)
+    }
+    let gv = find_var_qualified(0, off, len)
+    if gv >= 0 {
+      return var_expr(gv)
+    }
+    state::fail()
+  }
+  tok::advance()
+  var cur = state::ns_find_child(ns, off, len)
+  if cur < 0 {
+    # class qualified method/static? try class
+    let c = state::cls_find_name(ns, off, len, 0)
+    if c < 0 {
+      state::fail()
+    }
+    state::fail()
+  }
+  var more = 1
+  while more == 1 {
+    if tok::peek_kind() != tok::K_ID {
+      state::fail()
+    }
+    let p2 = tok::st_get(tok::S_POS)
+    let o2 = tok::tv_get(p2)
+    let l2 = tok::tl_get(p2)
+    tok::advance()
+    if tok::peek_kind() == tok::K_DCOLON {
+      tok::advance()
+      let nx = state::ns_find_child(cur, o2, l2)
+      if nx < 0 {
+        state::fail()
+      }
+      cur = nx
+    } else {
+      more = 0
+      if tok::peek_kind() == tok::K_LP {
+        let args = parse_args()
+        let fd = pick_fn_ns(cur, o2, l2, args)
+        if fd < 0 {
+          state::fail()
+        }
+        return call_fd(fd, args, -1)
+      }
+      let gv = find_var_qualified(cur, o2, l2)
+      if gv >= 0 {
+        return var_expr(gv)
+      }
+      state::fail()
+    }
+  }
+  state::fail()
+  return -1
+}
+
+fn find_var_qualified(ns: i64, toff: i64, tlen: i64) -> i64 {
+  var i = state::g(state::W_NSYM) - 1
+  while i >= 0 {
+    if state::syg(i, state::S_SCOPE) == 0 && state::syg(i, state::S_KIND) == state::SK_VAR
+        && state::syg(i, state::S_NS) == ns
+        && state::name_tok_eq(toff, tlen, state::syg(i, state::S_NAME_OFF), state::syg(i, state::S_NAME_LEN)) == 1 {
+      return i
+    }
+    i = wrapping_sub(i, 1)
+  }
+  return -1
+}
+
+# ---- primary expressions
+
+fn parse_primary() -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  let k = tok::tk_get(p)
+  if k == tok::K_NUM {
+    tok::advance()
+    let v = tok::tv_get(p)
+    let sfx = tok::tsf_get(p)
+    let uns = sfx % 2
+    let lng = (sfx / 2) % 2
+    let ll = (sfx / 8) % 2
+    var ty = model::TK_INT
+    if ll == 1 {
+      ty = model::TK_LONG
+      if uns == 1 {
+        ty = model::TK_ULONG
+      }
+    } else if lng == 1 {
+      ty = model::TK_LONG
+      if uns == 1 {
+        ty = model::TK_ULONG
+      }
+    } else if uns == 1 {
+      if v <= 4294967295 {
+        ty = model::TK_UINT
+      } else {
+        ty = model::TK_ULONG
+      }
+    } else if v > 2147483647 {
+      ty = model::TK_LONG
+    }
+    return mk_int(v, ty)
+  }
+  if k == tok::K_FNUM {
+    tok::advance()
+    let off = tok::tv_get(p)
+    let len = tok::tl_get(p)
+    fnum::src_begin()
+    var i = 0
+    while i < len {
+      fnum::src_put(tok::src_get(off + i))
+      i = wrapping_add(i, 1)
+    }
+    let bits = fnum::parse()
+    var ft = model::TK_DOUBLE
+    if fnum::is_f32() == 1 {
+      ft = model::TK_FLOAT
+    }
+    return mk_float(bits, ft)
+  }
+  if k == tok::K_STR {
+    tok::advance()
+    let off = tok::tv_get(p)
+    let len = tok::tl_get(p)
+    let ord = tok::tsf_get(p)
+    let t = state::ty_array(model::TK_CHAR, len + 1)
+    let n = ast::new(model::NK_STR, t)
+    ast::set_txt(n, off, len)
+    ast::set_aux(n, ord)
+    return n
+  }
+  if k == tok::K_KW && (tok::tv_get(p) == 31 || tok::tv_get(p) == 32) {
+    let w = tok::tv_get(p)
+    tok::advance()
+    var v = 0
+    if w == 31 {
+      v = 1
+    }
+    return mk_int(v, model::TK_BOOL)
+  }
+  if k == tok::K_ID {
+    let cw = state::word_at(p)
+    if cw == state::CW_THIS {
+      tok::advance()
+      if state::g(state::W_CURCLS) < 0 {
+        state::fail()
+      }
+      return var_node(state::g(state::W_THISMSYM), state::ty_ptr(state::g(state::W_CURCLS)))
+    }
+    if cw == state::CW_NEW || cw == state::CW_DELETE || cw == state::CW_TRY || cw == state::CW_THROW
+        || cw == state::CW_OPERATOR || cw == state::CW_DECLTYPE || cw == state::CW_NULLPTR {
+      state::fail()
+    }
+    if cw >= 0 {
+      state::fail()
+    }
+    let toff = tok::tv_get(p)
+    let tlen = tok::tl_get(p)
+    # qualified name?
+    if tok::tk_get(p + 1) == tok::K_DCOLON {
+      return parse_qname(0)
+    }
+    tok::advance()
+    if tok::peek_kind() == tok::K_LP {
+      let args = parse_args()
+      # method in the current class first, then free function
+      if state::g(state::W_CURCLS) >= 0 {
+        let m = pick_method(state::g(state::W_CURCLS), toff, tlen, args)
+        if m >= 0 {
+          let obj = addr_of(ast::un(model::NK_DEREF, state::g(state::W_CURCLS), this_var()))
+          return call_fd(m, args, obj)
+        }
+      }
+      let fd = pick_fn_name(toff, tlen, args)
+      if fd < 0 {
+        state::fail()
+      }
+      if fd == state::g(state::W_FD_PRINTF) {
+        let pv = printf_call(args, state::g(SH_ARGN))
+        if pv >= 0 {
+          return pv
+        }
+      }
+      return call_fd(fd, args, -1)
+    }
+    # variable lookup: local, class field (this), then global
+    let ls = state::find_local(toff, tlen)
+    if ls >= 0 {
+      return var_expr(ls)
+    }
+    if state::g(state::W_CURCLS) >= 0 {
+      let cls = state::g(state::W_CURCLS)
+      let fi = field_find_tok(cls, toff, tlen)
+      if fi >= 0 {
+        let base = ast::un(model::NK_DEREF, cls, this_var())
+        return member_expr(base, cls, fi)
+      }
+    }
+    let gv = state::find_global_var(toff, tlen)
+    if gv >= 0 {
+      return var_expr(gv)
+    }
+    state::fail()
+  }
+  if k == tok::K_DCOLON {
+    tok::advance()
+    return parse_qname(1)
+  }
+  if k == tok::K_LP {
+    tok::advance()
+    let e = parse_expr()
+    if tok::peek_kind() != tok::K_RP {
+      state::fail()
+    }
+    tok::advance()
+    return e
+  }
+  state::fail()
+  return -1
+}
+
+# ---- postfix: member access, method calls, ++/--
+
+fn postfix(e0: i64) -> i64 {
+  var e = e0
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_DOT || k == tok::K_ARROW {
+      var arrow = 0
+      if k == tok::K_ARROW {
+        arrow = 1
+      }
+      tok::advance()
+      if tok::peek_kind() != tok::K_ID {
+        state::fail()
+      }
+      let p = tok::st_get(tok::S_POS)
+      let noff = tok::tv_get(p)
+      let nlen = tok::tl_get(p)
+      tok::advance()
+      var base = e
+      if arrow == 1 {
+        base = deref(e)
+      }
+      let cls = ast::ty(base)
+      if state::is_struct(cls) == 0 {
+        state::fail()
+      }
+      if tok::peek_kind() == tok::K_LP {
+        let args = parse_args()
+        let fd = pick_method(cls, noff, nlen, args)
+        if fd < 0 {
+          state::fail()
+        }
+        let obj = addr_of(base)
+        e = call_fd(fd, args, obj)
+      } else {
+        let fi = field_find_tok(cls, noff, nlen)
+        if fi < 0 {
+          state::fail()
+        }
+        e = member_expr(base, cls, fi)
+      }
+    } else if k == tok::K_INC || k == tok::K_DEC {
+      state::fail()
+    } else if k == tok::K_LBRACKET {
+      tok::advance()
+      let idx = parse_expr()
+      if tok::peek_kind() != tok::K_RBRACKET {
+        state::fail()
+      }
+      tok::advance()
+      let p = decay(e)
+      let pt = ast::ty(p)
+      if state::is_ptr(pt) == 0 && state::is_array(pt) == 0 {
+        state::fail()
+      }
+      let et = model::ty_base(pt)
+      let sz = model::ty_size(et)
+      var off = cast_to(idx, model::TK_LONG)
+      if sz != 1 {
+        let lit = mk_int(sz, model::TK_LONG)
+        off = ast::bin(model::NK_MUL, model::TK_LONG, off, lit)
+      }
+      let a = ast::bin(model::NK_ADD, pt, p, off)
+      e = ast::un(model::NK_DEREF, et, a)
+    } else {
+      more = 0
+    }
+  }
+  return e
+}
+
+# ---- unary and binary
+
+fn parse_unary() -> i64 {
+  let k = tok::peek_kind()
+  if k == tok::K_MINUS {
+    tok::advance()
+    let e = parse_unary()
+    let t = promote(ast::ty(e))
+    let x = cast_to(e, t)
+    if ast::kind(x) == model::NK_INT {
+      return mk_int(0 - ast::val(x), t)
+    }
+    if ast::kind(x) == model::NK_FLOAT {
+      return mk_float(fnum::neg_bits(ast::val(x)), t)
+    }
+    return ast::un(model::NK_NEG, t, x)
+  }
+  if k == tok::K_PLUS {
+    tok::advance()
+    return parse_unary()
+  }
+  if k == tok::K_NOT {
+    tok::advance()
+    let e = parse_unary()
+    return ast::un(model::NK_LOGNOT, model::TK_INT, e)
+  }
+  if k == tok::K_TILDE {
+    tok::advance()
+    let e = parse_unary()
+    let t = promote(ast::ty(e))
+    let x = cast_to(e, t)
+    if ast::kind(x) == model::NK_INT {
+      return mk_int(0 - ast::val(x) - 1, t)
+    }
+    return ast::un(model::NK_BITNOT, t, x)
+  }
+  if k == tok::K_STAR {
+    tok::advance()
+    let e = parse_unary()
+    return deref(e)
+  }
+  if k == tok::K_AMP {
+    tok::advance()
+    let e = parse_unary()
+    return addr_of(e)
+  }
+  if k == tok::K_INC || k == tok::K_DEC {
+    let dec = i64(k == tok::K_DEC)
+    tok::advance()
+    let e = parse_unary()
+    if is_lvalue(e) == 0 {
+      state::fail()
+    }
+    var step = 1
+    if dec == 1 {
+      step = -1
+    }
+    let t = ast::ty(e)
+    if state::is_ptr(t) == 1 {
+      step = step * model::ty_size(model::ty_base(t))
+    }
+    let n = ast::un(model::NK_PREINC, t, e)
+    ast::sval(n, step)
+    return n
+  }
+  let e0 = parse_primary()
+  if tok::peek_kind() == tok::K_INC || tok::peek_kind() == tok::K_DEC {
+    let dec = i64(tok::peek_kind() == tok::K_DEC)
+    tok::advance()
+    if is_lvalue(e0) == 0 {
+      state::fail()
+    }
+    var step = 1
+    if dec == 1 {
+      step = -1
+    }
+    let t = ast::ty(e0)
+    if state::is_ptr(t) == 1 {
+      step = step * model::ty_size(model::ty_base(t))
+    }
+    let n = ast::un(model::NK_POSTINC, t, e0)
+    ast::sval(n, step)
+    return n
+  }
+  return postfix(e0)
+}
+
+fn bin_prec(k: i64) -> i64 {
+  if k == tok::K_OROR {
+    return 4
+  }
+  if k == tok::K_ANDAND {
+    return 5
+  }
+  if k == tok::K_PIPE {
+    return 6
+  }
+  if k == tok::K_CARET {
+    return 7
+  }
+  if k == tok::K_AMP {
+    return 8
+  }
+  if k == tok::K_EQ || k == tok::K_NE {
+    return 9
+  }
+  if k == tok::K_LT || k == tok::K_LE || k == tok::K_GT || k == tok::K_GE {
+    return 10
+  }
+  if k == tok::K_SHL || k == tok::K_SHR {
+    return 11
+  }
+  if k == tok::K_PLUS || k == tok::K_MINUS {
+    return 12
+  }
+  if k == tok::K_STAR || k == tok::K_SLASH || k == tok::K_PERCENT {
+    return 13
+  }
+  return 0
+}
+
+fn bin_kind(k: i64) -> i64 {
+  if k == tok::K_OROR {
+    return model::NK_LOGOR
+  }
+  if k == tok::K_ANDAND {
+    return model::NK_LOGAND
+  }
+  if k == tok::K_PIPE {
+    return model::NK_BITOR
+  }
+  if k == tok::K_CARET {
+    return model::NK_BITXOR
+  }
+  if k == tok::K_AMP {
+    return model::NK_BITAND
+  }
+  if k == tok::K_EQ {
+    return model::NK_EQ
+  }
+  if k == tok::K_NE {
+    return model::NK_NE
+  }
+  if k == tok::K_LT {
+    return model::NK_LT
+  }
+  if k == tok::K_LE {
+    return model::NK_LE
+  }
+  if k == tok::K_GT {
+    return model::NK_GT
+  }
+  if k == tok::K_GE {
+    return model::NK_GE
+  }
+  if k == tok::K_SHL {
+    return model::NK_SHL
+  }
+  if k == tok::K_SHR {
+    return model::NK_SHR
+  }
+  if k == tok::K_PLUS {
+    return model::NK_ADD
+  }
+  if k == tok::K_MINUS {
+    return model::NK_SUB
+  }
+  if k == tok::K_STAR {
+    return model::NK_MUL
+  }
+  if k == tok::K_SLASH {
+    return model::NK_DIV
+  }
+  if k == tok::K_PERCENT {
+    return model::NK_REM
+  }
+  return -1
+}
+
+fn is_cmp(k: i64) -> i64 {
+  if model::NK_EQ <= k && k <= model::NK_GE {
+    return 1
+  }
+  return 0
+}
+
+fn ptr_offset(k: i64, p: i64, idx: i64) -> i64 {
+  let pt = ast::ty(p)
+  var sz = model::ty_size(model::ty_base(pt))
+  if sz == 0 {
+    sz = 1
+  }
+  var off = cast_to(idx, model::TK_LONG)
+  if sz != 1 {
+    let lit = mk_int(sz, model::TK_LONG)
+    off = ast::bin(model::NK_MUL, model::TK_LONG, off, lit)
+  }
+  return ast::bin(k, pt, p, off)
+}
+
+fn make_bin(k: i64, a0: i64, b0: i64) -> i64 {
+  if k == model::NK_LOGAND || k == model::NK_LOGOR {
+    return ast::bin(k, model::TK_INT, a0, b0)
+  }
+  let a = decay(a0)
+  let b = decay(b0)
+  let ta = ast::ty(a)
+  let tb = ast::ty(b)
+  if k == model::NK_ADD || k == model::NK_SUB {
+    let pa = state::is_ptr(ta)
+    let pb = state::is_ptr(tb)
+    if pa == 1 || pb == 1 {
+      if k == model::NK_ADD {
+        if pa == 1 && state::is_int(tb) == 1 {
+          return ptr_offset(model::NK_ADD, a, b)
+        }
+        if pb == 1 && state::is_int(ta) == 1 {
+          return ptr_offset(model::NK_ADD, b, a)
+        }
+      } else {
+        if pa == 1 && state::is_int(tb) == 1 {
+          return ptr_offset(model::NK_SUB, a, b)
+        }
+      }
+      state::fail()
+    }
+  }
+  if is_cmp(k) == 1 && (state::is_ptr(ta) == 1 || state::is_ptr(tb) == 1) {
+    let l = cast_to(a, model::TK_ULONG)
+    let r = cast_to(b, model::TK_ULONG)
+    return ast::bin(k, model::TK_INT, l, r)
+  }
+  if state::is_arith(ta) == 0 || state::is_arith(tb) == 0 {
+    state::fail()
+  }
+  if k == model::NK_SHL || k == model::NK_SHR {
+    let t = promote(ta)
+    let l = cast_to(a, t)
+    let r = cast_to(b, model::TK_INT)
+    return ast::bin(k, t, l, r)
+  }
+  let t = common_type(ta, tb)
+  let l = cast_to(a, t)
+  let r = cast_to(b, t)
+  if is_cmp(k) == 1 {
+    return ast::bin(k, model::TK_INT, l, r)
+  }
+  return ast::bin(k, t, l, r)
+}
+
+fn parse_bin(minp: i64) -> i64 {
+  var lhs = parse_unary()
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    let p = bin_prec(k)
+    if p < minp || p == 0 {
+      more = 0
+    } else {
+      let bk = bin_kind(k)
+      tok::advance()
+      let rhs = parse_bin(p + 1)
+      lhs = make_bin(bk, lhs, rhs)
+    }
+  }
+  return lhs
+}
+
+fn parse_cond() -> i64 {
+  let c = parse_bin(4)
+  if tok::peek_kind() != tok::K_QUEST {
+    return c
+  }
+  tok::advance()
+  let t = parse_expr()
+  if tok::peek_kind() != tok::K_COLON {
+    state::fail()
+  }
+  tok::advance()
+  let f = parse_cond()
+  var rt = ast::ty(t)
+  if state::is_arith(rt) == 1 && state::is_arith(ast::ty(f)) == 1 {
+    rt = common_type(rt, ast::ty(f))
+  } else if state::is_void(rt) == 1 || state::is_void(ast::ty(f)) == 1 {
+    rt = model::TK_VOID
+  } else if state::is_ptr(rt) == 0 && state::is_ptr(ast::ty(f)) == 1 {
+    rt = ast::ty(f)
+  }
+  var bt = t
+  var bf = f
+  if state::is_void(rt) == 0 && state::is_struct(rt) == 0 && state::is_ptr(rt) == 0 && state::is_ref(rt) == 0 {
+    bt = cast_to(t, rt)
+    bf = cast_to(f, rt)
+  }
+  let n = ast::new(model::NK_COND, rt)
+  ast::set_a(n, c)
+  ast::set_b(n, bt)
+  ast::set_c(n, bf)
+  return n
+}
+
+fn assign_node(k: i64, lhs: i64, rhs: i64) -> i64 {
+  if is_lvalue(lhs) == 0 {
+    state::fail()
+  }
+  let lt = ast::ty(lhs)
+  if k == model::NK_ASSIGN {
+    var r = rhs
+    if state::is_ref(lt) == 1 {
+      r = bind_ref(rhs, lt)
+    } else if state::is_struct(lt) == 1 {
+      if state::same_type(ast::ty(rhs), lt) == 0 {
+        state::fail()
+      }
+    } else {
+      r = cast_to(decay(rhs), lt)
+    }
+    return ast::bin(model::NK_ASSIGN, lt, lhs, r)
+  }
+  var op = model::NK_ADD
+  if k == model::NK_SUB {
+    op = model::NK_SUB
+  } else if k == model::NK_MUL {
+    op = model::NK_MUL
+  } else if k == model::NK_DIV {
+    op = model::NK_DIV
+  } else if k == model::NK_REM {
+    op = model::NK_REM
+  } else if k == model::NK_SHL {
+    op = model::NK_SHL
+  } else if k == model::NK_SHR {
+    op = model::NK_SHR
+  } else if k == model::NK_BITAND {
+    op = model::NK_BITAND
+  } else if k == model::NK_BITOR {
+    op = model::NK_BITOR
+  } else if k == model::NK_BITXOR {
+    op = model::NK_BITXOR
+  }
+  let comb = make_bin(op, lhs, rhs)
+  let r = cast_to(comb, lt)
+  return ast::bin(model::NK_ASSIGN, lt, lhs, r)
+}
+
+fn parse_assign() -> i64 {
+  let lhs = parse_cond()
+  let k = tok::peek_kind()
+  if k == tok::K_ASSIGN {
+    tok::advance()
+    let rhs = parse_assign()
+    return assign_node(model::NK_ASSIGN, lhs, rhs)
+  }
+  var op = -1
+  if k == tok::K_PLUSEQ {
+    op = model::NK_ADD
+  } else if k == tok::K_MINUSEQ {
+    op = model::NK_SUB
+  } else if k == tok::K_STAREQ {
+    op = model::NK_MUL
+  } else if k == tok::K_SLASHEQ {
+    op = model::NK_DIV
+  } else if k == tok::K_PERCENTEQ {
+    op = model::NK_REM
+  } else if k == tok::K_SHLEQ {
+    op = model::NK_SHL
+  } else if k == tok::K_SHREQ {
+    op = model::NK_SHR
+  } else if k == tok::K_AMPEQ {
+    op = model::NK_BITAND
+  } else if k == tok::K_PIPEEQ {
+    op = model::NK_BITOR
+  } else if k == tok::K_CARETEQ {
+    op = model::NK_BITXOR
+  }
+  if op >= 0 {
+    tok::advance()
+    let rhs = parse_assign()
+    return assign_node(op, lhs, rhs)
+  }
+  return lhs
+}
+
+fn parse_expr() -> i64 {
+  var e = parse_assign()
+  while tok::peek_kind() == tok::K_COMMA {
+    tok::advance()
+    let r = parse_assign()
+    e = ast::bin(model::NK_COMMA, ast::ty(r), e, r)
+  }
+  return e
+}
+
+# ---- printf literal-format expansion (FTLC's sema_library printf_call)
+
+fn pending_temp_decl(ty: i64) -> i64 {
+  let ms = state::msym_new(0, 0, model::SYK_VAR, ty)
+  model::sy_set(ms, model::SY_GLOBAL, 0)
+  let d = ast::new(model::NK_DECL, model::TK_VOID)
+  ast::set_sym(d, ms)
+  ast::set_a(d, -1)
+  ast::set_next(d, -1)
+  if state::g(state::W_PHEAD) < 0 {
+    state::s(state::W_PHEAD, d)
+  } else {
+    ast::set_next(state::g(state::W_PTAIL), d)
+  }
+  state::s(state::W_PTAIL, d)
+  return ms
+}
+
+fn is_pure_expr(e: i64) -> i64 {
+  let k = ast::kind(e)
+  if k == model::NK_CALL || k == model::NK_ASSIGN || k == model::NK_PREINC || k == model::NK_POSTINC {
+    return 0
+  }
+  if k == model::NK_COMMA || k == model::NK_COND {
+    if ast::a(e) >= 0 && is_pure_expr(ast::a(e)) == 0 {
+      return 0
+    }
+    if k == model::NK_COMMA && ast::b(e) >= 0 && is_pure_expr(ast::b(e)) == 0 {
+      return 0
+    }
+    if k == model::NK_COND {
+      if ast::b(e) >= 0 && is_pure_expr(ast::b(e)) == 0 {
+        return 0
+      }
+      if ast::c(e) >= 0 && is_pure_expr(ast::c(e)) == 0 {
+        return 0
+      }
+    }
+  }
+  return 1
+}
+
+fn pos_expr() -> i64 {
+  let g2 = var_node(state::g(state::W_G2), model::TK_LONG)
+  let g1 = var_node(state::g(state::W_G1), model::TK_LONG)
+  return ast::bin(model::NK_ADD, model::TK_LONG, g2, g1)
+}
+
+fn printf_scan(off: i64, len: i64) -> i64 {
+  var i = 0
+  var n = 0
+  var ok = 1
+  while i < len && ok == 1 {
+    if tok::src_get(off + i) != 37 {
+      i = wrapping_add(i, 1)
+    } else {
+      i = wrapping_add(i, 1)
+      if i >= len {
+        ok = 0
+      } else {
+        let c = tok::src_get(off + i)
+        if c == 37 {
+          i = wrapping_add(i, 1)
+        } else if c == 100 || c == 105 || c == 99 || c == 115 || c == 117 || c == 120 || c == 88 || c == 111 || c == 112 {
+          n = wrapping_add(n, 1)
+          i = wrapping_add(i, 1)
+        } else {
+          ok = 0
+        }
+      }
+    }
+  }
+  if ok == 0 {
+    return -1
+  }
+  return n
+}
+
+fn gen_str_node(off: i64, len: i64) -> i64 {
+  let id = 980 + state::g(state::W_STRN) + state::g(state::W_GENSTR)
+  state::s(state::W_GENSTR, state::g(state::W_GENSTR) + 1)
+  let t = state::ty_array(model::TK_CHAR, len + 1)
+  let n = ast::new(model::NK_STR, t)
+  ast::set_txt(n, off, len)
+  ast::set_aux(n, 1000000 + id)
+  return n
+}
+
+fn call_put_char(c: i64) -> i64 {
+  let a = mk_int(c, model::TK_INT)
+  ast::set_next(a, -1)
+  return call_fd(state::g(state::W_FD_PUTCHAR), a, -1)
+}
+
+fn call_put_str(off: i64, len: i64) -> i64 {
+  let s = gen_str_node(off, len)
+  let p = decay(s)
+  let l = mk_int(len, model::TK_LONG)
+  ast::set_next(l, -1)
+  ast::set_next(p, l)
+  return call_fd(state::g(state::W_FD_PUTSTR), p, -1)
+}
+
+fn printf_put_lit(seq: i64, off: i64, len: i64) -> i64 {
+  if len <= 0 {
+    return seq
+  }
+  var c = -1
+  if len == 1 {
+    c = call_put_char(tok::src_get(off))
+  } else {
+    c = call_put_str(off, len)
+  }
+  if seq < 0 {
+    return c
+  }
+  return ast::bin(model::NK_COMMA, model::TK_VOID, seq, c)
+}
+
+fn printf_call(args: i64, nargs: i64) -> i64 {
+  if nargs <= 0 || args < 0 {
+    return -1
+  }
+  let fmt = args
+  if ast::kind(fmt) != model::NK_STR {
+    return -1
+  }
+  let foff = ast::txt_off(fmt)
+  let flen = ast::txt_len(fmt)
+  let nconv = printf_scan(foff, flen)
+  if nconv != nargs - 1 {
+    return -1
+  }
+  # collect the argument nodes (source order) into tda
+  var k = 0
+  var p = args
+  while p >= 0 && k < 64 {
+    pfa_set(k, p)
+    pfa_set(128 + k, -2)
+    k = wrapping_add(k, 1)
+    p = ast::next(p)
+  }
+  if k != nargs {
+    return -1
+  }
+  # find the first argument with side effects
+  var first_effect = k
+  var i = 1
+  while i < k {
+    if is_pure_expr(pfa_get(i)) == 0 && first_effect == k {
+      first_effect = i
+    }
+    i = wrapping_add(i, 1)
+  }
+  # value temporaries, right to left (FTLC's target_args_right_to_left printf path)
+  var pre = -1
+  var j = 0
+  while j < k {
+    let idx = k - 1 - j
+    if idx > 0 {
+      let a = pfa_get(idx)
+      let pure = is_pure_expr(a)
+      let ak = ast::kind(a)
+      var constant = 0
+      if ak == model::NK_INT || ak == model::NK_FLOAT || ak == model::NK_STR {
+        constant = 1
+      }
+      var late = 0
+      if idx < first_effect {
+        late = 1
+      }
+      var skip = 0
+      if pure == 1 && (constant == 1 || late == 1) {
+        skip = 1
+      }
+      let at = ast::ty(a)
+      if state::is_void(at) == 1 || state::is_struct(at) == 1 || state::is_ref(at) == 1 {
+        skip = 1
+      }
+      if skip == 0 {
+        let ms = pending_temp_decl(at)
+        let lhs = var_node(ms, at)
+        let asg = ast::bin(model::NK_ASSIGN, at, lhs, a)
+        let tv = var_node(ms, at)
+        pfa_set(idx, tv)
+        if pre < 0 {
+          pre = asg
+        } else {
+          pre = ast::bin(model::NK_COMMA, model::TK_VOID, pre, asg)
+        }
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  # start position temp and the unused output-result temp of FTLC's printf_call
+  let sms = pending_temp_decl(model::TK_LONG)
+  let svar = var_node(sms, model::TK_LONG)
+  pending_temp_decl(model::TK_INT)
+  let osb = call_fd(state::g(state::W_FD_OSB), -1, -1)
+  let setstart = ast::bin(model::NK_ASSIGN, model::TK_LONG, var_node(sms, model::TK_LONG), pos_expr())
+  var seq = ast::bin(model::NK_COMMA, model::TK_LONG, osb, setstart)
+  # format pieces
+  var ai = 1
+  var lit_start = 0
+  var lit_on = 0
+  i = 0
+  while i < flen {
+    if tok::src_get(foff + i) != 37 {
+      if lit_on == 0 {
+        lit_start = i
+        lit_on = 1
+      }
+      i = wrapping_add(i, 1)
+    } else {
+      if lit_on == 1 {
+        seq = printf_put_lit(seq, foff + lit_start, i - lit_start)
+        lit_on = 0
+      }
+      i = wrapping_add(i, 1)
+      let c = tok::src_get(foff + i)
+      if c == 37 {
+        seq = printf_put_lit(seq, foff + i, 1)
+        i = wrapping_add(i, 1)
+      } else {
+        var a = pfa_get(ai)
+        ai = wrapping_add(ai, 1)
+        var ce = -1
+        if c == 99 {
+          let ca = ast::un(model::NK_CAST, model::TK_INT, decay(a))
+          ast::set_next(ca, -1)
+          ce = call_fd(state::g(state::W_FD_PUTCHAR), ca, -1)
+        } else if c == 100 || c == 105 {
+          let ca = cast_to(decay(a), model::TK_INT)
+          ast::set_next(ca, -1)
+          ce = call_fd(state::g(state::W_FD_PUTI32), ca, -1)
+        } else if c == 117 || c == 120 || c == 88 || c == 111 || c == 112 {
+          let ca = cast_to(decay(a), model::TK_ULONG)
+          let ca2 = cast_to(ca, model::TK_LONG)
+          ast::set_next(ca2, -1)
+          ce = call_fd(state::g(state::W_FD_PUTI64), ca2, -1)
+        } else if c == 115 {
+          let ca = decay(a)
+          let l = mk_int(0, model::TK_LONG)
+          ast::set_next(l, -1)
+          ast::set_next(ca, l)
+          ce = call_fd(state::g(state::W_FD_PUTSTR), ca, -1)
+        } else {
+          return -1
+        }
+        seq = ast::bin(model::NK_COMMA, model::TK_VOID, seq, ce)
+        i = wrapping_add(i, 1)
+      }
+    }
+  }
+  if lit_on == 1 {
+    seq = printf_put_lit(seq, foff + lit_start, flen - lit_start)
+  }
+  let n = ast::bin(model::NK_SUB, model::TK_LONG, pos_expr(), var_node(sms, model::TK_LONG))
+  let r = cast_to(n, model::TK_INT)
+  let body = ast::bin(model::NK_COMMA, model::TK_INT, seq, r)
+  if pre >= 0 {
+    return ast::bin(model::NK_COMMA, model::TK_INT, pre, body)
+  }
+  return body
+}

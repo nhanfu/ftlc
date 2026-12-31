@@ -1,0 +1,430 @@
+# rux/ccsema/cxx_type.rux: C++ declaration specifiers, declarators and parameter lists.
+
+use ccast.tok
+use ccsema.model
+use ccsema.cxx_state as state
+
+arena tpr: i64 len 4096
+const TP_TY = 0
+const TP_OFF = 64
+const TP_LEN = 128
+const TP_N = 192
+
+fn tpg(k: i64, f: i64) -> i64 {
+  return tpr[(f + k) & 1023]
+}
+
+fn tpset(k: i64, f: i64, v: i64) -> i64 {
+  tpr[(f + k) & 1023] = v
+  return 0
+}
+
+fn tparams_clear() -> i64 {
+  tpr[TP_N] = 0
+  return 0
+}
+
+fn tparams_n() -> i64 {
+  return tpr[TP_N]
+}
+
+fn tparams_ty(k: i64) -> i64 {
+  return tpg(k, TP_TY)
+}
+
+fn tparams_off(k: i64) -> i64 {
+  return tpg(k, TP_OFF)
+}
+
+fn tparams_len(k: i64) -> i64 {
+  return tpg(k, TP_LEN)
+}
+
+fn tparams_add(ty: i64, noff: i64, nlen: i64) -> i64 {
+  let n = tpr[TP_N]
+  if n < 0 || n >= 64 {
+    state::fail()
+  }
+  tpset(n, TP_TY, ty)
+  tpset(n, TP_OFF, noff)
+  tpset(n, TP_LEN, nlen)
+  tpr[TP_N] = n + 1
+  return 0
+}
+
+fn at_kw(w: i64) -> i64 {
+  return tok::at_kw(w)
+}
+
+fn at_adv() -> i64 {
+  tok::advance()
+  return 0
+}
+
+# skip one default argument up to ',' or ')' at depth 0
+fn skip_default() -> i64 {
+  var depth = 0
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_EOF {
+      state::fail()
+    }
+    if depth == 0 && (k == tok::K_COMMA || k == tok::K_RP) {
+      more = 0
+    } else {
+      if k == tok::K_LP || k == tok::K_LBRACKET || k == tok::K_LBRACE {
+        depth = wrapping_add(depth, 1)
+      } else if k == tok::K_RP || k == tok::K_RBRACKET || k == tok::K_RBRACE {
+        depth = wrapping_sub(depth, 1)
+      }
+      tok::advance()
+    }
+  }
+  return 0
+}
+
+# parse one parameter list "(...)" into the temporary parameter table; has_this adds the hidden this first
+fn params_parse(has_this: i64, this_cls: i64) -> i64 {
+  tparams_clear()
+  if has_this == 1 {
+    tparams_add(state::ty_ptr(this_cls), 0, 0)
+  }
+  if tok::peek_kind() != tok::K_LP {
+    state::fail()
+  }
+  tok::advance()
+  if tok::peek_kind() == tok::K_RP {
+    tok::advance()
+    return 0
+  }
+  if at_kw(tok::KW_VOID) == 1 {
+    tok::advance()
+    if tok::peek_kind() != tok::K_RP {
+      state::fail()
+    }
+    tok::advance()
+    return 0
+  }
+  var more = 1
+  while more == 1 {
+    if tok::peek_kind() == tok::K_ELLIPSIS {
+      state::fail()
+    }
+    let base = spec_parse()
+    let ty0 = declarator(base, 1)
+    var ty = ty0
+    if state::is_array(ty) == 1 {
+      ty = state::ty_ptr(model::ty_base(ty))
+    }
+    let noff = state::g(state::W_DNAME_OFF)
+    let nlen = state::g(state::W_DNAME_LEN)
+    var mo = 0
+    var ml = 0
+    if nlen > 0 {
+      mo = state::mcopy_tok(noff, nlen)
+      ml = nlen
+    }
+    tparams_add(ty, mo, ml)
+    if tok::peek_kind() == tok::K_ASSIGN {
+      tok::advance()
+      skip_default()
+    }
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else {
+      more = 0
+    }
+  }
+  if tok::peek_kind() != tok::K_RP {
+    state::fail()
+  }
+  tok::advance()
+  return 0
+}
+
+# add the temporary params from index k to the function record fd
+fn tparams_attach(fd: i64, k0: i64) -> i64 {
+  var k = k0
+  let n = tparams_n()
+  while k < n {
+    state::fn_param_add(fd, tparams_ty(k), tparams_off(k), tparams_len(k))
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# compare the temporary params (from k0) with fd's parameters
+fn tparams_match(fd: i64, k0: i64) -> i64 {
+  let n = tparams_n() - k0
+  if n != state::fng(fd, state::F_PN) {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if state::same_type(tparams_ty(k0 + k), state::fn_param_ty(fd, k)) == 0 {
+      return 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 1
+}
+
+# update fd's parameter names from the temporary params (definition names)
+fn tparams_rename(fd: i64, k0: i64) -> i64 {
+  let first = state::fng(fd, state::F_PFIRST)
+  var k = 0
+  let n = state::fng(fd, state::F_PN)
+  while k < n {
+    state::parset(first + k, state::P_NAME_OFF, tparams_off(k0 + k))
+    state::parset(first + k, state::P_NAME_LEN, tparams_len(k0 + k))
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# one declaration specifier list; returns the model type index
+fn spec_parse() -> i64 {
+  var saw_int = 0
+  var saw_char = 0
+  var saw_short = 0
+  var saw_long = 0
+  var saw_unsigned = 0
+  var saw_signed = 0
+  var saw_float = 0
+  var saw_double = 0
+  var saw_void = 0
+  var saw_bool = 0
+  var base = -1
+  state::s(state::W_SPEC_STATIC, 0)
+  state::s(state::W_SPEC_EXTERN, 0)
+  state::s(state::W_SPEC_CONST, 0)
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_KW {
+      let p = tok::st_get(tok::S_POS)
+      let w = tok::tv_get(p)
+      if w == tok::KW_INT {
+        saw_int = saw_int + 1
+        tok::advance()
+      } else if w == tok::KW_CHAR {
+        saw_char = saw_char + 1
+        tok::advance()
+      } else if w == tok::KW_SHORT {
+        saw_short = saw_short + 1
+        tok::advance()
+      } else if w == tok::KW_LONG {
+        saw_long = saw_long + 1
+        tok::advance()
+      } else if w == tok::KW_UNSIGNED {
+        saw_unsigned = saw_unsigned + 1
+        tok::advance()
+      } else if w == tok::KW_SIGNED {
+        saw_signed = saw_signed + 1
+        tok::advance()
+      } else if w == tok::KW_FLOAT {
+        saw_float = saw_float + 1
+        tok::advance()
+      } else if w == tok::KW_DOUBLE {
+        saw_double = saw_double + 1
+        tok::advance()
+      } else if w == tok::KW_VOID {
+        saw_void = saw_void + 1
+        tok::advance()
+      } else if w == 11 || w == 10 {
+        saw_bool = saw_bool + 1
+        tok::advance()
+      } else if w == tok::KW_CONST {
+        state::s(state::W_SPEC_CONST, 1)
+        tok::advance()
+      } else if w == 29 || w == 37 {
+        tok::advance()
+      } else if w == 26 {
+        state::s(state::W_SPEC_STATIC, 1)
+        tok::advance()
+      } else if w == 27 {
+        state::s(state::W_SPEC_EXTERN, 1)
+        tok::advance()
+      } else if w == 28 || w == 30 {
+        tok::advance()
+      } else if w == 24 || w == 36 {
+        tok::advance()
+        if tok::peek_kind() != tok::K_ID {
+          state::fail()
+        }
+        let p2 = tok::st_get(tok::S_POS)
+        let c = state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p2), tok::tl_get(p2), 0)
+        if c < 0 {
+          state::fail()
+        }
+        base = state::clg(c, state::C_TY)
+        tok::advance()
+      } else if w == 33 {
+        state::fail()
+      } else if w == 35 {
+        # enum is not covered
+        state::fail()
+      } else {
+        more = 0
+      }
+    } else if k == tok::K_ID {
+      let p = tok::st_get(tok::S_POS)
+      let cw = state::word_at(p)
+      if cw == state::CW_CLASS {
+        tok::advance()
+        if tok::peek_kind() != tok::K_ID {
+          state::fail()
+        }
+        let p2 = tok::st_get(tok::S_POS)
+        let c = state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p2), tok::tl_get(p2), 0)
+        if c < 0 {
+          state::fail()
+        }
+        base = state::clg(c, state::C_TY)
+        tok::advance()
+      } else if cw == state::CW_TYPENAME {
+        tok::advance()
+      } else if cw == state::CW_CONSTEXPR {
+        tok::advance()
+      } else {
+        let seen = saw_int + saw_char + saw_short + saw_long + saw_unsigned + saw_signed + saw_float
+            + saw_double + saw_void + saw_bool
+        if seen > 0 || base >= 0 || tok::tk_get(p + 1) == tok::K_DCOLON {
+          more = 0
+        } else {
+          let c = state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p), tok::tl_get(p), 0)
+          if c >= 0 {
+            base = state::clg(c, state::C_TY)
+            tok::advance()
+          } else {
+            more = 0
+          }
+        }
+      }
+    } else {
+      more = 0
+    }
+  }
+  if base >= 0 {
+    return base
+  }
+  if saw_void > 0 {
+    if saw_void > 1 || saw_int + saw_char + saw_short + saw_long + saw_unsigned + saw_signed + saw_float + saw_double > 0 {
+      state::fail()
+    }
+    return model::TK_VOID
+  }
+  if saw_bool > 0 {
+    return model::TK_BOOL
+  }
+  if saw_float > 0 || saw_double > 0 {
+    if saw_float > 1 || saw_double > 1 || saw_int + saw_char + saw_short + saw_long + saw_unsigned + saw_signed > 0 {
+      state::fail()
+    }
+    if saw_double > 0 {
+      return model::TK_DOUBLE
+    }
+    return model::TK_FLOAT
+  }
+  if saw_char > 0 {
+    if saw_char > 1 || saw_short + saw_int + saw_long + saw_float + saw_double > 0 {
+      state::fail()
+    }
+    if saw_unsigned > 0 {
+      return model::TK_UCHAR
+    }
+    return model::TK_CHAR
+  }
+  if saw_short > 0 {
+    if saw_short > 1 || saw_int > 1 || saw_long > 0 || saw_char > 0 {
+      state::fail()
+    }
+    if saw_unsigned > 0 {
+      return model::TK_USHORT
+    }
+    return model::TK_SHORT
+  }
+  if saw_long > 0 {
+    if saw_long > 2 || saw_int > 1 {
+      state::fail()
+    }
+    if saw_unsigned > 0 {
+      return model::TK_ULONG
+    }
+    return model::TK_LONG
+  }
+  if saw_int > 0 || saw_unsigned > 0 || saw_signed > 0 {
+    if saw_int > 1 {
+      state::fail()
+    }
+    if saw_unsigned > 0 {
+      return model::TK_UINT
+    }
+    return model::TK_INT
+  }
+  state::fail()
+  return model::TK_INT
+}
+
+# declarator: pointers/references, optional name and array suffixes; sets S_DNAME_OFF/LEN
+fn declarator(base0: i64, allow_abstract: i64) -> i64 {
+  var t = base0
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_STAR {
+      tok::advance()
+      t = state::ty_ptr(t)
+      var qmore = 1
+      while qmore == 1 && tok::peek_kind() == tok::K_KW {
+        let p = tok::st_get(tok::S_POS)
+        let w = tok::tv_get(p)
+        if w == 25 || w == 29 || w == 37 {
+          tok::advance()
+        } else {
+          qmore = 0
+        }
+      }
+    } else if k == tok::K_AMP {
+      tok::advance()
+      if tok::peek_kind() == tok::K_AMP {
+        state::fail()
+      }
+      t = state::ty_ref(t)
+    } else {
+      more = 0
+    }
+
+  }
+  var noff = 0
+  var nlen = 0
+  if tok::peek_kind() == tok::K_ID {
+    let p = tok::st_get(tok::S_POS)
+    if state::word_at(p) < 0 {
+      noff = tok::tv_get(p)
+      nlen = tok::tl_get(p)
+      tok::advance()
+    }
+  }
+  if nlen == 0 && allow_abstract == 0 {
+    state::fail()
+  }
+  while tok::peek_kind() == tok::K_LBRACKET {
+    tok::advance()
+    var cnt = -1
+    if tok::peek_kind() == tok::K_NUM {
+      let p = tok::st_get(tok::S_POS)
+      cnt = tok::tv_get(p)
+      tok::advance()
+    }
+    if tok::peek_kind() != tok::K_RBRACKET {
+      state::fail()
+    }
+    tok::advance()
+    t = state::ty_array(t, cnt)
+  }
+  state::s(state::W_DNAME_OFF, noff)
+  state::s(state::W_DNAME_LEN, nlen)
+  return t
+}
