@@ -1,0 +1,635 @@
+# rux/ccfn-fold_unwritten_loads/fold_unwritten_loads.rux: FTLC's pass fold_unwritten_loads(const Module&, Function&)
+# (src/ir/constants.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   fold_unwritten_loads < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-fold_unwritten_loads/fold_unwritten_loads.rux OUT
+#
+# The pass folds a Load whose address is a constant pool entry at a known offset: in the standalone harness the
+# written-globals table is empty, so global loads are not folded here; a load from a string literal (StrAddr + a
+# constant offset) is replaced by the constant bytes of the string (NUL past its end).  A scalar i32/i64 load becomes
+# a hidden Const whose uses print the number; signed loads sign-extend and an i32 result wraps.
+#
+# Not ported (exit 3, no output): a floating-point load that would fold (the printed double needs %.17g), a vector
+# load (VConst needs a pooled global constant), a local-constant address (its bytes are not in the text), and a
+# bit-scan load shape (Add of a GlobalAddr with a non-constant index).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a case the port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# string table of the full format: length and the offset of its hex bytes in the input text; value map of a function
+arena str_len: i64 slot 0 len 65536
+arena str_hex: i64 slot 1 len 65536
+arena vmap: i64 slot 2 len 262144
+arena vstamp: i64 slot 3 len 262144
+arena st: i64 slot 4 len 64
+
+const NSTR = 65536
+const NVAL = 262144
+const NINST = 131072
+const NOPS = 262144
+const NFUNC = 4096
+const NBLK = 32768
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_FCONST = 1
+const O_GLOBALADDR = 4
+const O_STRADDR = 5
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const TY_V128 = 8
+
+# state words
+const S_GEN = 0
+const S_OFF = 1
+const S_FOUND = 2
+const S_WRITTEN = 3
+
+
+data d0 {
+  L_STRING = "; string "
+  L_LEN = "len="
+  L_HEX = "hex="
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn at(off: i64, lo: i64, ll: i64) -> i64 {
+  if off < 0 || ll < 0 {
+    return 0
+  }
+  var k = 0
+  while k < ll {
+    if ir::inb(off + k) != dch(lo + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn hexd(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 0 - 1
+}
+
+# parse a decimal number in [s, e); returns it and advances st[S_OFF]
+fn parse_dec(s: i64, e: i64) -> i64 {
+  var p = s
+  var v = 0
+  while p < e {
+    let c = ir::inb(p)
+    if 48 <= c && c <= 57 {
+      v = v * 10 + (c - 48)
+      p = p + 1
+    } else {
+      p = e
+    }
+  }
+  st[S_OFF] = p
+  return v
+}
+
+# scan the full-format string lines: `; string N used=? len=L hex=H`
+fn scan_strings() -> i64 {
+  var i = 0
+  while i < NSTR {
+    str_len[i] = 0 - 1
+    str_hex[i] = 0 - 1
+    i = i + 1
+  }
+  let n = ir::gl_get(ir::G_N)
+  var p = 0
+  while p < n {
+    let s = p
+    var e = p
+    while e < n && ir::inb(e) != 10 {
+      e = e + 1
+    }
+    if at(s, "L_STRING.off", 9) == 1 {
+      var q = s + 9
+      while q < e && ir::inb(q) == 32 {
+        q = q + 1
+      }
+      let si = parse_dec(q, e)
+      # value is up to the next space
+      q = st[S_OFF]
+      while q < e && ir::inb(q) != 32 {
+        q = q + 1
+      }
+      var len = 0
+      var hex = 0 - 1
+      var k = s
+      while k + 4 <= e {
+        if at(k, "L_LEN.off", 4) == 1 {
+          len = parse_dec(k + 4, e)
+        }
+        if at(k, "L_HEX.off", 4) == 1 {
+          hex = k + 4
+        }
+        k = k + 1
+      }
+      if 0 <= si && si < NSTR {
+        str_len[si] = len
+        str_hex[si] = hex
+      }
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+# byte `index` of string `si`, 0 past its length (the NUL terminator)
+fn str_byte(si: i64, index: i64) -> i64 {
+  if 0 <= si && si < NSTR {
+    let len = str_len[si]
+    let hex = str_hex[si]
+    if len < 0 || hex < 0 {
+      fail(3)
+    }
+    if index < 0 || index >= len {
+      return 0
+    }
+    let hi = hexd(ir::inb(hex + index * 2))
+    let lo = hexd(ir::inb(hex + index * 2 + 1))
+    if hi < 0 || lo < 0 {
+      fail(3)
+    }
+    return hi * 16 + lo
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+# ---- instruction and operand helpers
+
+fn ity(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn iop(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP)
+}
+
+fn iob(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn inops(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+fn op_at(ii: i64, k: i64) -> i64 {
+  return iob(ii) + k
+}
+
+# the value id an operand names (a reference or a constant's @%id), or -1
+fn op_value(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  return 0 - 1
+}
+
+# the instruction that defines the operand's value, or -1
+fn op_def(oi: i64) -> i64 {
+  let v = op_value(oi)
+  if 0 <= v && v < NVAL {
+    if vstamp[v] == st[S_GEN] {
+      return vmap[v]
+    }
+  }
+  return 0 - 1
+}
+
+# 1 when the operand is a Const instruction (a numeric operand in the plain format too)
+fn op_is_const(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_NUM {
+    if ir::op_get(oi, ir::OP_KIND) == K_REF {
+      let d = op_def(oi)
+      if 0 <= d && iop(d) == O_CONST {
+        return 1
+      }
+    }
+    return 0
+  }
+  if ir::op_get(oi, ir::OP_CST) == 1 {
+    let d = op_def(oi)
+    if 0 <= d && iop(d) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  return 1
+}
+
+# the integer value of a constant operand
+fn op_const(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind != K_NUM {
+    fail(3)
+  }
+  if ir::op_get(oi, ir::OP_CST) == 1 {
+    let d = op_def(oi)
+    if 0 <= d && iop(d) == O_CONST {
+      return ir::inst_get(d, ir::IN_IMM)
+    }
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  if n <= 0 {
+    fail(3)
+  }
+  var p = 0
+  var neg = 0
+  if ir::inb(off) == 45 {
+    neg = 1
+    p = 1
+  }
+  var v = 0
+  while p < n {
+    let c = ir::inb(off + p)
+    if 48 <= c && c <= 57 {
+      v = v * 10 + (c - 48)
+      p = p + 1
+    } else {
+      fail(3)
+    }
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+# build the value id -> instruction index map of function fi (live and hidden instructions)
+fn build_map(fi: i64) -> i64 {
+  st[S_GEN] = st[S_GEN] + 1
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, b)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ity(ii) >= 0 {
+        let id = ir::inst_get(ii, ir::IN_ID)
+        if 0 <= id && id < NVAL {
+          vmap[id] = ii
+          vstamp[id] = st[S_GEN]
+        } else {
+          fail(4)
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+# ---- folding
+
+fn is_ivec(t: i64) -> i64 {
+  if t >= TY_V128 && t <= 10 {
+    return 1
+  }
+  return 0
+}
+
+fn ty_size(t: i64) -> i64 {
+  if t == TY_I8 {
+    return 1
+  }
+  if t == TY_I16 {
+    return 2
+  }
+  if t == TY_I32 {
+    return 4
+  }
+  if t == TY_I64 {
+    return 8
+  }
+  if t == TY_F64 {
+    return 8
+  }
+  if t == 6 {
+    return 16
+  }
+  if t == TY_F32 {
+    return 4
+  }
+  if t == TY_V128 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+# foldable_load_type: 0 no, 1 scalar int, 2 float, 3 vector
+fn fold_kind(ii: i64) -> i64 {
+  let ty = ity(ii)
+  let mem = ir::inst_get(ii, ir::IN_MEM_TY)
+  if is_ivec(ty) == 1 && mem == ty {
+    return 3
+  }
+  if (ty == TY_F32 || ty == TY_F64) && mem == ty {
+    return 2
+  }
+  if (ty == TY_I32 || ty == TY_I64) {
+    if mem == TY_I8 || mem == TY_I16 || mem == TY_I32 || mem == TY_I64 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# address_root(a, want): follow Add(base, const) from operand oi; returns the root instruction index and sets st[S_OFF]
+fn addr_root(oi: i64, want: i64) -> i64 {
+  st[S_OFF] = 0
+  var cur = oi
+  var more = 1
+  while more == 1 {
+    let d = op_def(cur)
+    if d < 0 {
+      return 0 - 1
+    }
+    if iop(d) == O_ADD && inops(d) == 2 {
+      let o1 = op_at(d, 1)
+      if op_is_const(o1) == 1 {
+        let k = op_const(o1)
+        let off = st[S_OFF] + k
+        # check wrap like __builtin_add_overflow: positive+positive or negative+negative sign flip
+        if (k > 0 && off < st[S_OFF]) || (k < 0 && off > st[S_OFF]) {
+          return 0 - 1
+        }
+        st[S_OFF] = off
+        cur = op_at(d, 0)
+        more = 1
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  let d = op_def(cur)
+  if d < 0 || iop(d) != want {
+    return 0 - 1
+  }
+  return d
+}
+
+# replace every use of value id old in function fi by the number text at off (length len)
+fn replace_with_num(fi: i64, old: i64, off: i64, len: i64) -> i64 {
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, b)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      var k = 0
+      while k < inops(ii) {
+        let oi = op_at(ii, k)
+        let v = op_value(oi)
+        if v == old {
+          let kind = ir::op_get(oi, ir::OP_KIND)
+          let cst = ir::op_get(oi, ir::OP_CST)
+          if kind == K_REF || (kind == K_NUM && cst == 1) {
+            ir::op_set(oi, ir::OP_KIND, K_NUM)
+            ir::op_set(oi, ir::OP_VAL, 0)
+            ir::op_set(oi, ir::OP_OFF, off)
+            ir::op_set(oi, ir::OP_LEN, len)
+            ir::op_set(oi, ir::OP_CST, 0)
+            ir::op_set(oi, ir::OP_DEF, 0 - 1)
+          }
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+fn put_pos(x0: i64) -> i64 {
+  var x = x0
+  if x == 0 {
+    ir::text_put(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while p > 0 {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      ir::text_put(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# write v in decimal to the text area; returns its offset (the length is in st[S_OFF])
+fn put_num(v: i64) -> i64 {
+  let off = ir::text_begin()
+  if v == (0 - 9223372036854775807 - 1) {
+    ir::text_put(45)
+    put_pos(9223372036854775807)
+    ir::text_put(56)
+  } else if v < 0 {
+    ir::text_put(45)
+    put_pos(0 - v)
+  } else {
+    put_pos(v)
+  }
+  st[S_OFF] = ir::text_len(off)
+  return off
+}
+
+# fold the Load at ii if possible; returns 1 when it changed
+fn fold_load(fi: i64, ii: i64) -> i64 {
+  let kind = fold_kind(ii)
+  if kind == 0 {
+    return 0
+  }
+  let root_oi = op_at(ii, 0)
+  # a non-constant Add of a GlobalAddr is the bitscan shape; not handled here
+  let d0 = op_def(root_oi)
+  if d0 < 0 {
+    fail(3)
+  }
+  if iop(d0) == O_ADD && inops(d0) == 2 && op_is_const(op_at(d0, 1)) == 0 {
+    var ga = 0 - 1
+    let a0 = op_def(op_at(d0, 0))
+    let a1 = op_def(op_at(d0, 1))
+    if a0 >= 0 && iop(a0) == O_GLOBALADDR {
+      ga = a0
+    }
+    if a1 >= 0 && iop(a1) == O_GLOBALADDR {
+      ga = a1
+    }
+    if ga >= 0 && kind != 2 {
+      # could be the bitscan load path on an unwritten global
+      fail(3)
+    }
+    return 0
+  }
+  let g = addr_root(root_oi, O_STRADDR)
+  if g < 0 {
+    # a GlobalAddr root: the harness's written table is empty, so no global load folds
+    let gg = addr_root(root_oi, O_GLOBALADDR)
+    if gg >= 0 {
+      let gi = ir::inst_get(gg, ir::IN_IMM)
+      if gi < 0 {
+        fail(3)
+      }
+      return 0
+    }
+    return 0
+  }
+  let si = ir::inst_get(g, ir::IN_IMM)
+  if 0 <= si && si < NSTR {
+    let slen = str_len[si]
+    if slen < 0 {
+      fail(3)
+    }
+    let off = st[S_OFF]
+    let mem = ir::inst_get(ii, ir::IN_MEM_TY)
+    let w = ty_size(mem)
+    if w <= 0 || off < 0 || off + w > slen + 1 {
+      return 0
+    }
+    if kind == 2 {
+      var bits = 0
+      var k = 0
+      while k < w {
+        bits = bits | (str_byte(si, off + k) << (8 * k))
+        k = k + 1
+      }
+      if w == 4 {
+        let exp = (bits >> 23) & 255
+        let mant = bits & 8388607
+        if exp == 255 && mant != 0 {
+          return 0
+        }
+      } else {
+        let exp = (bits >> 52) & 2047
+        let mant = bits & 4503599627370495
+        if exp == 2047 && mant != 0 {
+          return 0
+        }
+      }
+      fail(3)
+    }
+    if kind == 3 {
+      fail(3)
+    }
+    # scalar integer
+    var v = 0
+    var k = 0
+    while k < w {
+      v = v | (str_byte(si, off + k) << (8 * k))
+      k = k + 1
+    }
+    if w < 8 && ir::inst_get(ii, ir::IN_MEM_SIGNED) == 1 {
+      let bit = 8 * w - 1
+      if ((v >> bit) & 1) != 0 {
+        v = v - (1 << (8 * w))
+      }
+    }
+    if ity(ii) == TY_I32 {
+      let low = v & 4294967295
+      if low >= 2147483648 {
+        v = low - 4294967296
+      } else {
+        v = low
+      }
+    }
+    let old = ir::inst_get(ii, ir::IN_ID)
+    let toff = put_num(v)
+    let tlen = st[S_OFF]
+    replace_with_num(fi, old, toff, tlen)
+    ir::inst_set(ii, ir::IN_OP, O_CONST)
+    ir::inst_set(ii, ir::IN_MEM_TY, 0)
+    ir::inst_set(ii, ir::IN_MEM_SIGNED, 0)
+    ir::inst_set(ii, ir::IN_IMM, v)
+    ir::inst_set(ii, ir::IN_HAS_IMM, 1)
+    ir::inst_set(ii, ir::IN_CVAL_OFF, toff)
+    ir::inst_set(ii, ir::IN_CVAL_LEN, tlen)
+    return 1
+  } else {
+    fail(3)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  scan_strings()
+  st[S_GEN] = 0
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    build_map(fi)
+    var b = 0
+    while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+      let bi = ir::fn_block(fi, b)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, j)
+        if iop(ii) == O_LOAD {
+          fold_load(fi, ii)
+        }
+        j = j + 1
+      }
+      b = b + 1
+    }
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
