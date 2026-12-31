@@ -892,6 +892,7 @@ struct Module {
     u64 max_memory = 0;
     UnorderedMap<const Function*, Pair<String, String>> host_imports;
     Vec<Pair<Function*, String>> host_exports;
+    Vec<Pair<Function*, Function*>> callbacks;
     i64 fn_ids = 0;
     Vec<i32> const_pool;
     UnorderedMap<u64, Vec<i32>> const_pool_index;

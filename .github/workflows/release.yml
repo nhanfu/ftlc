@@ -1,5 +1,6 @@
 # Builds and publishes the pushed commit. The previous release's compiler builds FTLC from src/ (g++ when there is
-# none or it fails); FTLC must then build itself to the same bytes and match every SHA-256 in checksums.txt.
+# none or it fails); FTLC must then build itself to the same bytes, then the tools (FTL TS, ts/), and match every
+# SHA-256 in checksums.txt.
 name: release
 on:
   push:
@@ -61,6 +62,15 @@ jobs:
           version=$(sed -n 's/.*ftlc_public_version = "\([^"]*\)".*/\1/p' src/version.h)
           test -n "$version"
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      # The source: the repository's files but checksums.txt (which lists this archive), each as a plain file (no
+      # time, owner or git data) under ftlc-<version>/, so that every checkout gives the same bytes.
+      - name: Source archive
+        run: |
+          mkdir -p dist
+          git ls-files -z | grep -zvx checksums.txt | LC_ALL=C sort -z \
+            | tar --null --no-recursion -T - --mtime=@0 --owner=0 --group=0 --numeric-owner --mode=u+rw,go+r,go-w \
+                --format=ustar --transform="flags=r;s|^|ftlc-$VERSION/|" -cf - \
+            | gzip -9n > "dist/ftlc-$VERSION-src.tar.gz"
       - name: Seed (the previous release's compiler)
         id: seed
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -111,7 +121,9 @@ jobs:
         run: |
           mkdir -p dist
           while read -r sum name; do
-            name=${name#\*} target=${name#ftlc-} target=${target%.exe} target=${target%.wasm}
+            name=${name#\*}
+            case $name in *.tar.gz) continue ;; ftlc-*) ;; *) continue ;; esac  # (the source's, the tools': their own steps)
+            target=${name#ftlc-} target=${target%.exe} target=${target%.wasm}
             if [ "$target" = x64-linux ]; then cp build/stage2 "dist/$name"; continue; fi
             arch=${target%%-*} os=${target#*-} gen=build/gen/$target
             defines="-DFTL_ARCH_${arch^^} -DFTL_OS_${os^^}"
@@ -128,6 +140,30 @@ jobs:
             "build/cross-$target" $FLAGS $hosted $defines -Isrc -I"$gen" src/unity.cpp -o "build/$target/ftlc"
             cp "build/$target/ftlc" "dist/$name"
           done < checksums.txt
+      # The arm64 Linux FTL TS stores its lib files by running once, here under qemu (as the build of each: its memory).
+      - name: qemu
+        run: command -v qemu-aarch64-static > /dev/null || { sudo apt-get update -q && sudo apt-get install -y -q qemu-user-static; }
+      # FTL TS (ts/), as ts/docs/build.md says, by this release's compilers: stage 2 for x86-64 Linux (its code
+      # reordered, its lib files stored inside), the cross compilers above for the others (macOS, Windows and
+      # WebAssembly parse the lib files at each run).
+      - name: FTL TS
+        run: |
+          cd ts && mkdir -p build
+          ../build/stage2 -O3 src/tools/layout.cpp -o build/layout
+          while read -r sum name; do
+            name=${name#\*}
+            case $name in ftl-ts-*) ;; *) continue ;; esac
+            target=${name#ftl-ts-} target=${target%.wasm}
+            if [ "$target" = x64-linux ]; then cc=../build/stage2; else cc=../build/cross-$target; fi
+            "$cc" -w -O3 -Isrc src/cli/main.cpp -o "build/bare-$target"
+            case $target in
+              x64-linux)
+                build/layout apply "build/bare-$target" src/tools/order.bin build/moved
+                build/moved --embed-libs "../dist/$name" ;;
+              a64-linux) qemu-aarch64-static "build/bare-$target" --embed-libs "../dist/$name" ;;
+              *) cp "build/bare-$target" "../dist/$name" ;;
+            esac
+          done < ../checksums.txt
       # dist/ holds exactly the files checksums.txt names, each non-empty and with its SHA-256.
       - name: Checksums
         run: |
@@ -163,9 +199,11 @@ jobs:
               --jq '[.[] | select(.isPrerelease == false and .isDraft == false)] | length')
             if [ "$stable" -gt 0 ]; then pre=--prerelease; fi
           fi
+          # The notes are exactly this version's file, docs/changes/v<version>.md.
+          notes=docs/changes/v$VERSION.md
+          if [ ! -f "$notes" ]; then notes=notes.md; echo "FTLC $VERSION" > notes.md; fi
           gh release create "$VERSION" dist/* checksums.txt latest.txt LICENSE docs/apache-2.0.txt --target "$GITHUB_SHA" \
-            --title "FTLC $VERSION" $pre \
-            --notes "Install: \`curl -fsSL https://ftlc.sh | bash\`. News: https://rysana.com/ftlc/news. Licenses: LICENSE, apache-2.0.txt (third-party parts of the runtime)."
+            --title "FTLC $VERSION" $pre --notes-file "$notes"
       - name: Seed for the next release
         if: steps.seed.outputs.cache-hit != 'true'
         run: mkdir -p seed && cp build/stage2 seed/ftlc

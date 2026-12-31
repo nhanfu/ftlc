@@ -21,6 +21,7 @@ This release has binaries for x86-64 (2013+) Linux and, experimental, arm64 Linu
 ## More
 
 - Docs: [start here](docs/start-here.md)
+- Tools: [FTL TS](ts/readme.md), a fast TypeScript compiler built with FTLC: `ftlc install ts`
 - News: [rysana.com/ftlc/news](https://rysana.com/ftlc/news)
 - Issues: [rysana.com/ftlc/issues](https://rysana.com/ftlc/issues)
 

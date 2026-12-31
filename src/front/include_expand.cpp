@@ -230,7 +230,7 @@ struct IncludeFiles {
         bool done = false;
     };
     void chain(Vec<Probe>& probes, Vec<u32>& chains, StringView name, bool angle, const String& dir, int from) {
-        if (name.empty() || name.find('/') != StringView::npos) return;
+        if (name.empty() || name.find_first_of("/\\") != StringView::npos) return;
         chains.push_back(u32(probes.size()));
         if (!angle && from < 0) probes.push_back({dir + String(name), 0, String::npos});
         for (usize k = max(usize(max(from, 0)), angle ? quote_dirs : 0); k < dirs.size(); ++k)
@@ -793,6 +793,13 @@ struct IncludePlan : Ftl::ProgramFiles {
         if (share && !late_defs) blank_dead_groups();
         return named;
     }
+    bool guard_known = true, guard_used = false;
+    u8 compiler_guard(StringView rest) {
+        bool no = rest.starts_with("ifndef");
+        if (!guard_known || !(no || rest.starts_with("ifdef")) || IncludeText::word(rest, no ? 6 : 5) != "__FTLC__") return 0;
+        guard_used = true;
+        return no ? 2 : 1;
+    }
     u8 known_if(u32 f, StringView c) {
         c = c.substr(0, min(c.find("//"), c.find("/*")));
         while (!c.empty() && (c.back() == ' ' || c.back() == '\t' || c.back() == '\r')) c.remove_suffix(1);
@@ -1027,13 +1034,17 @@ struct IncludePlan : Ftl::ProgramFiles {
                 defines.push_back({at, m.size});
                 continue;
             }
+            if (m.kind == MarkUndef) {
+                guard_known = false, late_defs |= guard_used;
+                continue;
+            }
             if (m.kind == MarkOdd) {
                 odd_directive = true;
                 continue;
             }
             StringView rest(text.data() + at, m.size);
             if (m.kind <= MarkIfValue) {
-                groups.push_back(m.kind == MarkIfValue ? known_if(f, if_value(rest)) : 0);
+                groups.push_back(m.kind == MarkIfValue ? known_if(f, if_value(rest)) : compiler_guard(rest));
                 if ((dead = groups.back() == 2)) dead_text.push_back({last, file_end(f) + 3});
                 continue;
             }
@@ -1084,7 +1095,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         }
         return line + found.lines + 2;
     }
-    enum MarkKind : u8 { MarkIf, MarkIfValue, MarkElse, MarkEndif, MarkDefine, MarkInclude, MarkOdd };
+    enum MarkKind : u8 { MarkIf, MarkIfValue, MarkElse, MarkEndif, MarkDefine, MarkInclude, MarkOdd, MarkUndef };
     struct Mark {
         u32 at, size, line;
         MarkKind kind;
@@ -1170,7 +1181,7 @@ struct IncludePlan : Ftl::ProgramFiles {
             StringView rest(k, usize(Ftl::find_byte(k, e, '\n') - k));
             h = k + rest.size() - 1;
             const usize at = usize(k - b);
-            if (rest.empty() || !StringView("ied/\\").contains(rest[0])) continue;
+            if (rest.empty() || !StringView("iedu/\\").contains(rest[0])) continue;
             if (rest[0] == 'd') {
                 if (at >= quiet && rest.starts_with("define")) r.list.push_back(define_mark(t, at + 6));
                 continue;
@@ -1179,7 +1190,8 @@ struct IncludePlan : Ftl::ProgramFiles {
                 : rest.starts_with("el") ? MarkElse
                 : IncludeText::word(rest, 0) == "endif" ? MarkEndif
                 : rest.starts_with("include") ? MarkInclude
-                : rest[0] == '/' || rest[0] == '\\' ? MarkOdd : MarkDefine;
+                : rest[0] == '/' || rest[0] == '\\' ? MarkOdd
+                : IncludeText::word(rest, 0) == "undef" && IncludeText::word(rest, 5) == "__FTLC__" ? MarkUndef : MarkDefine;
             if (kind == MarkDefine) continue;
             if ((kind == MarkElse || kind == MarkEndif) && !r.list.empty() && r.list.back().kind == MarkIf) {
                 if (kind == MarkEndif) r.list.pop_back();
@@ -1356,7 +1368,7 @@ struct IncludePlan : Ftl::ProgramFiles {
         first_line.push_back(next_line);
         for (usize f = 1; f < first_line.size(); ++f)
             end_lines.push_back(first_line[f] - 2), end_lines.push_back(first_line[f] - 1);
-        return ok;
+        return ok && (guard_known || !guard_used);
     }
 };
 

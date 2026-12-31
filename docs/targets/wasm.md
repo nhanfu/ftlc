@@ -20,3 +20,4 @@ A compiler that runs on Linux and writes modules is [built from source](../build
 - `-Wl,--max-memory=N` sets the module's memory maximum (a multiple of 64 KiB; at most 4 GiB on wasm32): past it
   `malloc` returns NULL.
 - No `-S`, `ftlc run` or `--diff-opt`; `-g` writes no debug information.
+- No [shared libraries](../shared-libraries.md): `dlopen` returns null.

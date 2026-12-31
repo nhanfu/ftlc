@@ -140,7 +140,7 @@ struct Field {
     u8 bit_group = 0;
     bool variant : 1 = false, in_union : 1 = false, uses_this : 1 = false, is_mutable : 1 = false;
     bool is_volatile : 1 = false, is_const : 1 = false, zero_size : 1 = false, no_unique : 1 = false;
-    bool init_throws : 1 = false;
+    bool init_throws : 1 = false, intrinsic_base : 1 = false;
     u16 packed_align = 0;
     Type* ty = nullptr;
     Expr* init = nullptr;
@@ -463,7 +463,8 @@ struct Var {
     static constexpr u8 stolen = 2;
     bool in_return_slot = false;
     u8 header_static = 0;
-    bool header_code_use = false;
+    bool header_code_use : 1 = false;
+    bool own_name : 1 = false;
     bool spec_def = false;
     bool unused_cand = false;
     SrcLoc loc;
@@ -547,7 +548,8 @@ struct Expr {
         bool op_by_name;
     };
     bool moved = false;
-    bool vec_elem = false;
+    bool vec_elem : 1 = false;
+    bool eager_select : 1 = false;
     SrcLoc loc;
     Type* ty;
     union {
@@ -670,7 +672,7 @@ struct Func {
     u8 written_auto = 0;
     u8 default_cmp_fn = 0;
     u8 default_cmp_ok : 4 = 0, lib_nodiscard : 4 = 0;
-    bool address_used : 1 = false, fp_wide : 1 = false;
+    bool address_used : 1 = false, fp_wide : 1 = false, intrinsic_member : 1 = false;
     bool may_throw = false, exc_checks = false;
     bool runtime : 1 = false, user_def : 1 = false, c_runtime : 1 = false, hides_rt : 1 = false;
     bool referenced : 1 = false, extern_c : 1 = false, body_errors : 1 = false, own_entry : 1 = false;
@@ -683,6 +685,7 @@ struct Func {
     bool on_placeholders : 1 = false, spec_declared : 1 = false, ce_plain : 1 = false;
     bool is_noexcept : 1 = false, strict_noexcept : 1 = false, noexcept_false : 1 = false;
     bool queued : 1 = false, body_use : 1 = false, declared_inline : 1 = false, inline_out_of_class : 1 = false;
+    bool inline_friend : 1 = false;
     bool in_class : 1 = false, dispatcher : 1 = false, fp_thunk : 1 = false, vol_locals : 1 = false;
     bool uses_alloca : 1 = false, always_inline : 1 = false, conv_by_name : 1 = false, is_friend : 1 = false;
     bool has_packs : 1 = false, rt_vol : 1 = false, wrapper_dispatch : 1 = false, ce_memo_yes : 1 = false, ce_memo_no : 1 = false;
@@ -802,6 +805,7 @@ struct Program {
     Func* main = nullptr;
     Vec<Func*> roots;
     UnorderedMap<const Func*, Array<u32, 3>> host_names;
+    Vec<Pair<Func*, Func*>> callbacks;
 
     Var* exc_active = nullptr;
     Var* exc_parked = nullptr;
@@ -829,5 +833,6 @@ String ubsan_type_name(const Type* t, bool cxx);
 bool obj_vol(const Expr* e);
 bool points_to_vol(const Expr* p);
 bool trivially_copyable(Type* t);
+bool scalar_temporaries_only(const Expr* e);
 
 }

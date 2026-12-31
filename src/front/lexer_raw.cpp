@@ -1516,10 +1516,7 @@ struct RawLexer {
             sym = e.sym;
             return true;
         }
-        StringView name(s, n);
-        u64 h = Interner::hash(name);
-        sym = chunk ? chunk->local(s, n, h) : serial_sym(name, h);
-        e = {lo, hi, sym};
+        sym = short_miss(s, n, e, lo, hi);
         return true;
     }
     void ident(Token& t, int first = 1) {
@@ -1724,6 +1721,7 @@ struct RawLexer {
         }
         usize use_at = outer_use != ~usize{0} ? outer_use : first_tok - 1;
         Plugin::Out o;
+        o.plugin = pl;
         const Plugin::LiteralIn::Part* empty = nullptr;
         for (const Plugin::LiteralIn::Part& p : in.parts)
             if (!empty && p.hole && !pl->empty_holes && in.part(p).find_first_not_of(" \t\r\n") == StringView::npos)

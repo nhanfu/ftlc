@@ -14,7 +14,8 @@ irm https://ftlc.sh/install.ps1 | iex   # Windows (PowerShell): in %LOCALAPPDATA
 ```
 
 ```sh
-ftlc upgrade   # the newest release (ftlc upgrade 0.5.5: that version)
+ftlc upgrade   # the newest release (ftlc upgrade 0.5.5: that version), with the installed tools
+ftlc install ts   # a tool, beside ftlc (curl -fsSL https://ftlc.sh | bash -s -- ts: both at once)
 ```
 
 ```sh
