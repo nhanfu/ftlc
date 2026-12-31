@@ -9,9 +9,13 @@ Từ giờ chỉ còn **một** agent cloud (AArch64), giữ luôn file này. C�
 để tiết kiệm token. `rux-port` lúc kiểm: `c413c28`. Agent này làm tiếp phần còn lại của cloud, từng việc một, tránh
 phần local đang giữ. Đang nhận: (1) chạy lại kiểm tra AArch64 trên `rux-port` mới, (2) lỗi difftest tìm ra ở phần không ai giữ.
 
+- 31/12 14:30: (1) **xong**: trên `rux-port` `c413c28`, `rux/cca64` đạt hết `ccdriver/tests`, `ccemit/tests`, `cca64/tests` ở `-O0`
+  và `-O2` (147 chương trình), `cctests/progs` ở `-O2` (97), và `60_float_prec` ở `-O1`/`-O2`/`-O3` (lỗi `irlib` đã hết).
+- **Đang nhận:** `rux/cclex` (các lỗi difftest), nhánh `claude/ftlc-port-cloud-fix`.
+
 | Nhánh (`claude/ftlc-port-cloud-*`) | Commit | Trạng thái | Còn lại |
 |---|---|---|---|
-| `a64` (`rux/cca64`) | `a2e6e09` | đã gộp vào `rux-port` | cấp phát thanh ghi và gộp lệnh, `sigsetjmp`, luồng; chưa chạy lại `60_float_prec` với `irlib` mới; chưa thử trên máy ARM thật |
+| `a64` (`rux/cca64`) | `a2e6e09` | đã gộp vào `rux-port` | cấp phát thanh ghi và gộp lệnh, `sigsetjmp`, luồng; chưa thử trên máy ARM thật |
 | `lint` (`rux/cclint`) | `f16f1c7` | đã gộp | 114 file chưa đọc được (tên từ header, `__thread`, `va_arg`...), `unused-function`, cảnh báo C++ (cần `ccast`/`ccsema` lưu dòng, cột) |
 | `tools` (`cccache`, `ccrun`...) | `d27dd41`, `0ca9b66`, `2b1709c` | đã gộp | `ccrun` chưa có đường tắt `unchanged()`, `ccvscode` thiếu chữ `L`/`P`; `0ca9b66` theo 0.5.5 nên lệch với 0.4.28 |
 | `difftest` | `1b4d593` | đã push lỗi tìm được | xem mục 4 |
