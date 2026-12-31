@@ -1,0 +1,1279 @@
+# rux/ccfn-sroa/sroa/promote.rux: the module promote, FTLC's promote_allocas (src/ir/mem2reg.cpp) on the module irlib.ir.
+# It turns the scalar allocas of one function into SSA values: loads become the value that reaches them, stores
+# disappear, and phis are placed on the iterated dominance frontier of the stores. Everything of promote_allocas_impl is
+# here: the access scan, the narrow-load signedness check and the sign fix of narrow stores, the frontier, the phi
+# placement, the dominator-tree rename (loads, stores, lifetime stores, punned words), and the rebuild of each block
+# (phis first, then the conversions before their anchor, then the instructions that stay).
+#
+#   use sroa.promote    (this file: rux/ccfn-sroa/sroa/promote.rux)
+#   promote::run(fi)    # promote the allocas of function fi; returns 1 when the function changed
+#
+# Build with --lib=<worktree>/rux --lib=<worktree>/rux/ccfn-sroa (the module is found by its directory, sroa).
+#
+# Input: the full IR format (IRREF_FULL=1). A constant operand is only typed there (its Const line gives the type), and the
+# memory type of an Arg or a Call is a key. A plain-format input whose pass needs one of them exits 3 (not supported), with
+# no output; the plain format is refused on every corpus file.
+#
+# Limits: 8192 allocas, 65536 phis, stores, conversions and descriptors, 32768 blocks. Larger inputs exit 4.
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+use irlib.edit
+
+# the names of the keys and values read by ir::inst_key and ir::kv_is (the data group is read through the offsets)
+data pnames {
+  PN_LIFETIME = "lifetime"
+  PN_MEM = "mem"
+  PN_MSIGN = "mem_signed"
+  PN_I8 = "i8"
+  PN_I16 = "i16"
+  PN_ONE = "1"
+}
+
+# ---- the module's arrays
+
+# value id -> alloca slot + 1 (0: not an alloca of block 0); cleared for the allocas of each function
+arena pa_sid: i64 len 262144
+# alloca instruction indices of the function
+arena pa_al: i64 len 8192
+# slot records (16 words): SL_* below
+arena pa_sl: i64 len 131072
+# per slot: the last block (+1) that stored to it
+arena pa_lst: i64 len 8192
+# the stores (slot, block position) in instruction order, one per slot and block
+arena pa_sst: i64 len 131072
+# the loads and stores of narrow (I8, I16) memory: instruction indices
+arena pa_nar: i64 len 65536
+# dominance frontier: offsets (block) and the list of frontier blocks
+arena pa_dfa: i64 len 65536
+arena pa_dfl: i64 len 262144
+# per block: the last walk mark, the promotion slot that placed a phi (has_phi), the marker of the work list (in_work)
+arena pa_dfm: i64 len 32768
+arena pa_hp: i64 len 32768
+arena pa_iw: i64 len 32768
+# the work list of the phi placement
+arena pa_wk: i64 len 65536
+# phi records (8 words): PH_* below; the operands of phi q are pa_pv[PH_BASE + pred index] = descriptor + 1 (0: unset)
+arena pa_ph: i64 len 524288
+arena pa_pv: i64 len 262144
+# phis of each block, in creation order: pa_pst[k] .. pa_pst[k+1] of pa_plist; pa_cs is the fill cursor
+arena pa_pst: i64 len 65536
+arena pa_plist: i64 len 65536
+arena pa_cs: i64 len 65536
+# value descriptors (8 words): DS_* below
+arena pa_de: i64 len 524288
+# value id -> replacement descriptor + 1 (0: none); the replaced ids are listed in pa_rl so they can be cleared
+arena pa_rep: i64 len 262144
+arena pa_rl: i64 len 65536
+# the conversions (8 words): CV_* below; pa_fst[anchor] = first conversion + 1 (0: none)
+arena pa_cv: i64 len 524288
+arena pa_fst: i64 len 131072
+# the current definition of each promoted slot (a descriptor), the undef of each slot, the restore stack of the rename
+arena pa_cur: i64 len 8192
+arena pa_undef: i64 len 8192
+arena pa_ps: i64 len 131072
+# value id -> phi record + 1 (0: not one of the new phis); cleared with the phi records
+arena pa_phid: i64 len 262144
+# the dominator tree: children of each block (pa_chs offsets, pa_chc list, pa_cc fill cursor); the walk stack
+arena pa_chs: i64 len 65536
+arena pa_chc: i64 len 32768
+arena pa_cc: i64 len 32768
+arena pa_fb: i64 len 32768
+arena pa_fc: i64 len 32768
+arena pa_fm: i64 len 32768
+# the counters (PG_*)
+arena pa_g: i64 len 32
+
+const PIDM = 262143
+const PBM = 32767
+const PIM = 131071
+const PSM = 8191
+const PDM = 65535
+
+# slot fields (SL_*), 16 words per slot
+const SL_MEM = 0
+const SL_VAL = 1
+const SL_OK = 2
+const SL_PUN = 3
+const SL_W8 = 4
+const SL_LSIG = 5
+const SL_PROMO = 6
+const SL_ALLOCA = 7
+const SL_ID = 8
+
+# phi fields (PH_*), 8 words per phi
+const PH_BLK = 0
+const PH_PROMO = 1
+const PH_TY = 2
+const PH_ID = 3
+const PH_BASE = 4
+const PH_NP = 5
+
+# descriptor fields (DS_*), 8 words: a value as an operand record plus its type
+const DS_KIND = 0
+const DS_VAL = 1
+const DS_OFF = 2
+const DS_LEN = 3
+const DS_CST = 4
+const DS_TY = 5
+
+# conversion fields (CV_*), 8 words per new instruction
+const CV_ANCH = 0
+const CV_OP = 1
+const CV_TY = 2
+const CV_ID = 3
+const CV_A = 4
+const CV_B = 5
+
+# counters (PG_*)
+const PG_NPH = 1
+const PG_NPV = 2
+const PG_NDE = 3
+const PG_NRL = 4
+const PG_NCV = 5
+const PG_NPS = 6
+const PG_NST = 7
+const PG_NNAR = 8
+const PG_LIFE = 9
+const PG_FN = 10
+
+# Ty and Op numbers (the order of FTLC's enum class Ty and Op)
+const T_NONE = 0
+const T_I8 = 1
+const T_I16 = 2
+const T_I32 = 3
+const T_I64 = 4
+const T_F64 = 5
+const T_F32 = 7
+const O_LOAD = 6
+const O_STORE = 7
+const O_AND = 16
+const O_OR = 17
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_FEXT = 70
+const O_FTRUNC = 71
+const O_BITCAST = 72
+const O_PHI = 76
+const O_ARG = 2
+const O_MUL = 11
+const O_CALL = 74
+const O_SELECT = 73
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const PG_LO = 14
+const PG_HI = 15
+const O_ALLOCA = 3
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+
+# ---- small accessors (every index is masked, so the proof kernel sees it in range)
+
+fn g_get(k: i64) -> i64 {
+  return pa_g[k & 31]
+}
+
+fn g_set(k: i64, v: i64) -> i64 {
+  pa_g[k & 31] = v
+  return 0
+}
+
+fn sl_get(s: i64, f: i64) -> i64 {
+  return pa_sl[((s & PSM) * 16) + (f & 15)]
+}
+
+fn sl_set(s: i64, f: i64, v: i64) -> i64 {
+  pa_sl[((s & PSM) * 16) + (f & 15)] = v
+  return 0
+}
+
+fn ph_get(p: i64, f: i64) -> i64 {
+  return pa_ph[((p & PDM) * 8) + (f & 7)]
+}
+
+fn ph_set(p: i64, f: i64, v: i64) -> i64 {
+  pa_ph[((p & PDM) * 8) + (f & 7)] = v
+  return 0
+}
+
+fn de_get(d: i64, f: i64) -> i64 {
+  return pa_de[((d & PDM) * 8) + (f & 7)]
+}
+
+fn de_set(d: i64, f: i64, v: i64) -> i64 {
+  pa_de[((d & PDM) * 8) + (f & 7)] = v
+  return 0
+}
+
+fn cv_get(c: i64, f: i64) -> i64 {
+  return pa_cv[((c & PDM) * 8) + (f & 7)]
+}
+
+fn cv_set(c: i64, f: i64, v: i64) -> i64 {
+  pa_cv[((c & PDM) * 8) + (f & 7)] = v
+  return 0
+}
+
+fn fail_if(c: bool, code: i64) -> i64 {
+  if c {
+    ir::fail(code)
+  }
+  return 0
+}
+
+# the Ty size in bytes (FTLC's ty_size)
+fn tsize(t: i64) -> i64 {
+  if t == T_I8 {
+    return 1
+  }
+  if t == T_I16 {
+    return 2
+  }
+  if t == T_I32 || t == T_F32 {
+    return 4
+  }
+  if t == T_I64 || t == T_F64 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+# FTLC's pun_int: a float word is read as the integer of the same size
+fn pun_int(t: i64) -> i64 {
+  if t == T_F32 {
+    return T_I32
+  }
+  if t == T_F64 {
+    return T_I64
+  }
+  return t
+}
+
+fn punnable(mem: i64, t: i64) -> i64 {
+  if (mem == T_I32 || mem == T_I64) && t == mem {
+    return 1
+  }
+  if (mem == T_F32 || mem == T_F64) && t == T_F64 {
+    return 1
+  }
+  return 0
+}
+
+# ---- descriptors
+
+# a new descriptor with the given operand fields; cst 0, ty -1 (unknown)
+fn de_new(kind: i64, val: i64, off: i64, len: i64) -> i64 {
+  let d = g_get(PG_NDE)
+  fail_if(d < 0 || d >= PDM, 4)
+  g_set(PG_NDE, d + 1)
+  de_set(d, DS_KIND, kind)
+  de_set(d, DS_VAL, val)
+  de_set(d, DS_OFF, off)
+  de_set(d, DS_LEN, len)
+  de_set(d, DS_CST, 0)
+  de_set(d, DS_TY, 0 - 1)
+  return d
+}
+
+# a value of type ty that is a number (its text is made here; the operand is a plain number)
+fn de_num(v: i64, ty: i64) -> i64 {
+  let off = values::num_text(v)
+  let d = de_new(K_NUM, v, off, ir::text_len(off))
+  de_set(d, DS_TY, ty)
+  return d
+}
+
+# the descriptor of operand oi: its fields, and the type of the value it names (-1 for a plain number)
+fn de_of_op(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  fail_if(kind == K_NULL, 3)
+  let v = ir::op_get(oi, ir::OP_VAL)
+  let d = de_new(kind, v, ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+  de_set(d, DS_CST, ir::op_get(oi, ir::OP_CST))
+  if kind == K_REF || ir::op_get(oi, ir::OP_CST) == 1 {
+    let di = values::def(v)
+    fail_if(di < 0, 3)
+    de_set(d, DS_TY, ir::inst_get(di, ir::IN_TY))
+  }
+  return d
+}
+
+# the descriptor that operand oi reads after the replacements made so far
+fn de_resolve(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF {
+    let r = pa_rep[ir::op_get(oi, ir::OP_VAL) & PIDM]
+    if r > 0 {
+      return r - 1
+    }
+  }
+  return de_of_op(oi)
+}
+
+# write descriptor d into operand record at (the phi predecessor of that record is kept)
+fn set_op_desc(at: i64, d: i64) -> i64 {
+  ir::op_set(at, ir::OP_KIND, de_get(d, DS_KIND))
+  ir::op_set(at, ir::OP_VAL, de_get(d, DS_VAL))
+  ir::op_set(at, ir::OP_OFF, de_get(d, DS_OFF))
+  ir::op_set(at, ir::OP_LEN, de_get(d, DS_LEN))
+  ir::op_set(at, ir::OP_CST, de_get(d, DS_CST))
+  ir::op_set(at, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# add descriptor d as the newest operand of instruction ii
+fn add_desc(ii: i64, d: i64) -> i64 {
+  if de_get(d, DS_KIND) == K_REF {
+    return ir::op_add_ref(ii, de_get(d, DS_VAL))
+  }
+  let at = ir::op_add_num(ii, de_get(d, DS_OFF), de_get(d, DS_LEN))
+  ir::op_set(at, ir::OP_CST, de_get(d, DS_CST))
+  ir::op_set(at, ir::OP_VAL, de_get(d, DS_VAL))
+  return at
+}
+
+# a new conversion on the values a (and b when b >= 0), placed before instruction anch; ot is pk(operation, type).
+# Returns the descriptor of its value. The function is the one of the run.
+fn conv(anch: i64, ot: i64, a: i64, b: i64) -> i64 {
+  let op = ot / 16
+  let ty = ot % 16
+  let c = g_get(PG_NCV)
+  fail_if(c < 0 || c >= PDM, 4)
+  g_set(PG_NCV, c + 1)
+  let id = ir::new_id(g_get(PG_FN))
+  cv_set(c, CV_ANCH, anch)
+  cv_set(c, CV_OP, op)
+  cv_set(c, CV_TY, ty)
+  cv_set(c, CV_ID, id)
+  cv_set(c, CV_A, a)
+  cv_set(c, CV_B, b)
+  if pa_fst[anch & PIM] == 0 {
+    pa_fst[anch & PIM] = c + 1
+  }
+  let d = de_new(K_REF, id, 0, 0)
+  de_set(d, DS_TY, ty)
+  return d
+}
+
+# ---- analysis
+
+# the slot of value id (-1 when it is not an alloca of block 0)
+fn slot_of(id: i64) -> i64 {
+  return pa_sid[id & PIDM] - 1
+}
+
+# the type of the value that operand oi names (-1 for a plain number)
+fn ty_of_op(oi: i64) -> i64 {
+  return de_get(de_of_op(oi), DS_TY)
+}
+
+# the memory type of an Arg or a Call: the mem= key of the full format (I8, I16, or 0 for none of those)
+fn key_mem(x: i64) -> i64 {
+  let ki = ir::inst_key(x, "PN_MEM.off", "PN_MEM.len")
+  if ki < 0 {
+    return T_NONE
+  }
+  if ir::kv_is(ki, "PN_I8.off", "PN_I8.len") == 1 {
+    return T_I8
+  }
+  if ir::kv_is(ki, "PN_I16.off", "PN_I16.len") == 1 {
+    return T_I16
+  }
+  return T_NONE
+}
+
+# 1 when the mem_signed key of an Arg or a Call is 1
+fn key_signed(x: i64) -> i64 {
+  let ki = ir::inst_key(x, "PN_MSIGN.off", "PN_MSIGN.len")
+  if ki >= 0 && ir::kv_is(ki, "PN_ONE.off", "PN_ONE.len") == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn is_lifetime(ii: i64) -> i64 {
+  if ir::inst_key(ii, "PN_LIFETIME.off", "PN_LIFETIME.len") >= 0 {
+    return 1
+  }
+  return 0
+}
+
+# the access of operand k of instruction ii to slot s (FTLC's scan of one operand)
+fn note_access(ii: i64, s: i64, k: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let mem = ir::inst_get(ii, ir::IN_MEM_TY)
+  let sx = s & PSM
+  let blk = ir::blk_get(ir::inst_get(ii, ir::IN_BLK), ir::BK_ID)
+  var fine = 0
+  if (op == O_LOAD || op == O_STORE) && k == 0 {
+    if op == O_STORE && sl_get(sx, SL_NOTE_LAST) != blk + 1 {
+      sl_set(sx, SL_NOTE_LAST, blk + 1)
+      let n = g_get(PG_NST)
+      fail_if(n < 0 || n >= 65536, 4)
+      pa_sst[(n & 65535) * 2] = s
+      pa_sst[(n & 65535) * 2 + 1] = blk
+      g_set(PG_NST, n + 1)
+    }
+    if is_lifetime(ii) == 1 {
+      g_set(PG_LIFE, 1)
+    }
+    if mem == T_I8 || mem == T_I16 {
+      let n = g_get(PG_NNAR)
+      fail_if(n < 0 || n >= 65536, 4)
+      pa_nar[n & 65535] = ii
+      g_set(PG_NNAR, n + 1)
+    }
+    var vt = 0
+    if op == O_LOAD {
+      vt = ir::inst_get(ii, ir::IN_TY)
+    } else {
+      vt = ty_of_op(ir::inst_get(ii, ir::IN_OP_BEGIN) + 1)
+    }
+    fail_if(vt < 0, 3)
+    let smem = sl_get(sx, SL_MEM)
+    let sval = sl_get(sx, SL_VAL)
+    if (smem == T_NONE || smem == mem) && (sval == T_NONE || sval == vt) {
+      fine = 1
+    } else if punnable(mem, vt) == 1 && punnable(smem, sval) == 1 {
+      fine = 1
+      if pun_int(smem) == pun_int(mem) {
+        sl_set(sx, SL_PUN, sl_get(sx, SL_PUN) | 1)
+      } else {
+        sl_set(sx, SL_PUN, sl_get(sx, SL_PUN) | 2)
+      }
+    }
+    if tsize(mem) == 8 {
+      sl_set(sx, SL_W8, 1)
+    }
+    sl_set(sx, SL_MEM, mem)
+    sl_set(sx, SL_VAL, vt)
+  }
+  if fine == 0 {
+    sl_set(sx, SL_OK, 0)
+  }
+  return 0
+}
+
+# the slot record field of the block that last stored to the slot (a separate word, kept in SL_NOTE)
+const SL_NOTE_LAST = 9
+
+# scan the live instructions: every operand that is an alloca of block 0 names its slot
+fn scan_accesses(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::is_live(ii) == 1 {
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        var m = 0
+        while m < ir::inst_get(ii, ir::IN_NOPS) {
+          let oi = ob + m
+          if ir::op_get(oi, ir::OP_KIND) == K_REF {
+            let s = slot_of(ir::op_get(oi, ir::OP_VAL))
+            if s >= 0 {
+              note_access(ii, s, m)
+            }
+          }
+          m = wrapping_add(m, 1)
+        }
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# FTLC's narrow passes: pass 0 the signedness of the narrow loads, pass 1 the stores against it
+fn narrow_pass(pass: i64) -> i64 {
+  var q = 0
+  while q < g_get(PG_NNAR) {
+    let ii = pa_nar[q & 65535]
+    q = wrapping_add(q, 1)
+    let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+    let s = slot_of(ir::op_get(ob, ir::OP_VAL))
+    if s >= 0 && sl_get(s, SL_OK) == 1 {
+      let op = ir::inst_get(ii, ir::IN_OP)
+      var li = ii
+      if op == O_STORE {
+        fail_if(ir::op_get(ob + 1, ir::OP_KIND) != K_REF, 3)
+        li = values::def(ir::op_get(ob + 1, ir::OP_VAL))
+        fail_if(li < 0, 3)
+      }
+      if ir::inst_get(li, ir::IN_OP) == O_LOAD && (op != O_STORE || ir::inst_get(li, ir::IN_MEM_TY) == ir::inst_get(ii, ir::IN_MEM_TY)) {
+        let lsig = ir::inst_get(li, ir::IN_MEM_SIGNED)
+        if pass == 0 && op == O_LOAD {
+          if sl_get(s, SL_LSIG) < 0 {
+            sl_set(s, SL_LSIG, lsig)
+          } else if sl_get(s, SL_LSIG) != lsig {
+            sl_set(s, SL_OK, 0)
+          }
+        } else if pass == 1 && op == O_STORE && sl_get(s, SL_LSIG) >= 0 && sl_get(s, SL_LSIG) != lsig {
+          sl_set(s, SL_OK, 0)
+        }
+      }
+    }
+  }
+  return 0
+}
+
+# ---- phi placement
+
+# clear the block marks of the frontier walk and of the phi placement
+fn clear_marks(nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    pa_dfm[k & PBM] = 0
+    pa_hp[k & PBM] = 0 - 1
+    pa_iw[k & PBM] = 0 - 1
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# FTLC's frontier walk over the blocks from the last to the first (mode 0 counts, mode 1 fills from the end)
+fn frontier_walk(nb: i64, mode: i64) -> i64 {
+  var kk = nb - 1
+  while kk >= 0 {
+    let bi = ir::fn_block(g_get(PG_FN), kk)
+    let idk = cfg::idom(kk)
+    if ir::blk_get(bi, ir::BK_NPREDS) >= 2 {
+      let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NPREDS) {
+        var r = ir::pred_get(pb + j)
+        while r != idk {
+          if pa_dfm[r & PBM] == kk + 1 {
+            break
+          }
+          pa_dfm[r & PBM] = kk + 1
+          if mode == 0 {
+            pa_dfa[r & 65535] = pa_dfa[r & 65535] + 1
+          } else {
+            let at = pa_dfa[r & 65535] - 1
+            pa_dfa[r & 65535] = at
+            pa_dfl[at & PIDM] = kk
+          }
+          if cfg::idom(r) == r {
+            break
+          }
+          r = cfg::idom(r)
+        }
+        j = wrapping_add(j, 1)
+      }
+    }
+    kk = kk - 1
+  }
+  return 0
+}
+
+# the frontier lists: pa_dfa[b] .. pa_dfa[b+1] of pa_dfl (counts, then the prefix sums, then the fill)
+fn build_frontier(nb: i64) -> i64 {
+  var k = 0
+  while k <= nb {
+    pa_dfa[k & 65535] = 0
+    k = wrapping_add(k, 1)
+  }
+  clear_marks(nb)
+  frontier_walk(nb, 0)
+  k = 0
+  while k < nb {
+    pa_dfa[(k + 1) & 65535] = pa_dfa[(k + 1) & 65535] + pa_dfa[k & 65535]
+    k = wrapping_add(k, 1)
+  }
+  clear_marks(nb)
+  frontier_walk(nb, 1)
+  return 0
+}
+
+# place the phis of the slot s (its promotion index is in SL_PROMO): the iterated frontier of its store blocks
+fn place_slot(s: i64, nb: i64) -> i64 {
+  let p = sl_get(s, SL_PROMO)
+  var wn = 0
+  var q = 0
+  while q < g_get(PG_NST) {
+    if pa_sst[(q & 65535) * 2] == s {
+      let b = pa_sst[(q & 65535) * 2 + 1]
+      pa_iw[b & PBM] = p
+      pa_wk[wn & 65535] = b
+      wn = wn + 1
+    }
+    q = wrapping_add(q, 1)
+  }
+  while wn > 0 {
+    wn = wn - 1
+    let b = pa_wk[wn & 65535]
+    var e = pa_dfa[b & 65535]
+    while e < pa_dfa[(b + 1) & 65535] {
+      let d = pa_dfl[e & PIDM]
+      if pa_hp[d & PBM] != p {
+        pa_hp[d & PBM] = p
+        let n = g_get(PG_NPH)
+        fail_if(n < 0 || n >= PDM, 4)
+        g_set(PG_NPH, n + 1)
+        let base = g_get(PG_NPV)
+        let np = ir::blk_get(ir::fn_block(g_get(PG_FN), d), ir::BK_NPREDS)
+        fail_if(base < 0 || base + np > PIDM, 4)
+        g_set(PG_NPV, base + np)
+        ph_set(n, PH_BLK, d)
+        ph_set(n, PH_PROMO, p)
+        ph_set(n, PH_TY, sl_get(s, SL_VAL))
+        let pid = ir::new_id(g_get(PG_FN))
+        ph_set(n, PH_ID, pid)
+        pa_phid[pid & PIDM] = n + 1
+        ph_set(n, PH_BASE, base)
+        ph_set(n, PH_NP, np)
+        var z = 0
+        while z < np {
+          pa_pv[(base + z) & PIDM] = 0
+          z = wrapping_add(z, 1)
+        }
+        if pa_iw[d & PBM] != p {
+          pa_iw[d & PBM] = p
+          pa_wk[wn & 65535] = d
+          wn = wn + 1
+        }
+      }
+      e = e + 1
+    }
+  }
+  return 0
+}
+
+# the phis of each block in creation order (a counting sort on the block)
+fn index_phis(nb: i64) -> i64 {
+  var k = 0
+  while k <= nb {
+    pa_pst[k & 65535] = 0
+    k = wrapping_add(k, 1)
+  }
+  let n = g_get(PG_NPH)
+  var q = 0
+  while q < n {
+    let b = ph_get(q, PH_BLK)
+    pa_pst[(b + 1) & 65535] = pa_pst[(b + 1) & 65535] + 1
+    q = wrapping_add(q, 1)
+  }
+  k = 0
+  while k < nb {
+    pa_pst[(k + 1) & 65535] = pa_pst[(k + 1) & 65535] + pa_pst[k & 65535]
+    k = wrapping_add(k, 1)
+  }
+  k = 0
+  while k < nb {
+    pa_cc[k & PBM] = pa_pst[k & 65535]
+    k = wrapping_add(k, 1)
+  }
+  q = 0
+  while q < n {
+    let b = ph_get(q, PH_BLK)
+    pa_plist[pa_cc[b & PBM] & 65535] = q
+    pa_cc[b & PBM] = pa_cc[b & PBM] + 1
+    q = wrapping_add(q, 1)
+  }
+  return 0
+}
+
+# ---- the dominator tree
+
+fn build_children(nb: i64) -> i64 {
+  var k = 0
+  while k <= nb {
+    pa_chs[k & 65535] = 0
+    k = wrapping_add(k, 1)
+  }
+  k = 1
+  while k < nb {
+    if cfg::rpo_of(k) >= 0 {
+      let p = cfg::idom(k)
+      pa_chs[(p + 1) & 65535] = pa_chs[(p + 1) & 65535] + 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  k = 0
+  while k < nb {
+    pa_chs[(k + 1) & 65535] = pa_chs[(k + 1) & 65535] + pa_chs[k & 65535]
+    k = wrapping_add(k, 1)
+  }
+  k = 0
+  while k < nb {
+    pa_cc[k & PBM] = pa_chs[k & 65535]
+    k = wrapping_add(k, 1)
+  }
+  k = 1
+  while k < nb {
+    if cfg::rpo_of(k) >= 0 {
+      let p = cfg::idom(k)
+      pa_chc[pa_cc[p & PBM] & PBM] = k
+      pa_cc[p & PBM] = pa_cc[p & PBM] + 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# ---- rename
+
+# the promotion slot of operand oi (the address of a load or store), or -1
+fn promo_of_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_REF {
+    return 0 - 1
+  }
+  let s = slot_of(ir::op_get(oi, ir::OP_VAL))
+  if s < 0 {
+    return 0 - 1
+  }
+  return sl_get(s, SL_PROMO)
+}
+
+# the definition of promotion slot p now
+fn cur_get(p: i64) -> i64 {
+  return pa_cur[p & PSM]
+}
+
+# make d the definition of promotion slot p; the old one is kept on the restore stack
+fn def_push(p: i64, d: i64) -> i64 {
+  let n = g_get(PG_NPS)
+  fail_if(n < 0 || n >= 65536, 4)
+  pa_ps[(n & 65535) * 2] = p
+  pa_ps[(n & 65535) * 2 + 1] = pa_cur[p & PSM]
+  g_set(PG_NPS, n + 1)
+  pa_cur[p & PSM] = d
+  return 0
+}
+
+fn restore_to(mark: i64) -> i64 {
+  while g_get(PG_NPS) > mark {
+    let n = g_get(PG_NPS) - 1
+    g_set(PG_NPS, n)
+    pa_cur[pa_ps[(n & 65535) * 2] & PSM] = pa_ps[(n & 65535) * 2 + 1]
+  }
+  return 0
+}
+
+# a load of promotion slot p (instruction ii): its value is the current definition, converted to the load's type
+fn rename_load(ii: i64, p: i64) -> i64 {
+  let s = slot_of(ir::op_get(ir::inst_get(ii, ir::IN_OP_BEGIN), ir::OP_VAL))
+  var v = cur_get(p)
+  let mem = ir::inst_get(ii, ir::IN_MEM_TY)
+  if (sl_get(s, SL_PUN) & 2) != 0 && tsize(mem) < tsize(de_get(v, DS_TY)) {
+    v = conv(ii, pk(O_TRUNC, T_I32), v, 0 - 1)
+  }
+  if ir::inst_get(ii, ir::IN_TY) != de_get(v, DS_TY) {
+    v = conv(ii, pk(O_BITCAST, mem), v, 0 - 1)
+    if mem == T_F32 {
+      v = conv(ii, pk(O_FEXT, T_F64), v, 0 - 1)
+    }
+  }
+  let id = ir::inst_get(ii, ir::IN_ID)
+  let r = g_get(PG_NRL)
+  fail_if(r < 0 || r >= 65536, 4)
+  pa_rl[r & 65535] = id
+  g_set(PG_NRL, r + 1)
+  pa_rep[id & PIDM] = v + 1
+  return 0
+}
+
+# FTLC's leaves: the extension of width byte (1) or word (0), signed (1) or not, leaves [lo, hi]
+fn leaves(byte: i64, sgn: i64) -> i64 {
+  var m = 65535
+  if byte == 1 {
+    m = 255
+  }
+  let lo = g_get(PG_LO)
+  let hi = g_get(PG_HI)
+  if sgn == 1 {
+    if (0 - (m / 2) - 1) < lo || (m / 2) > hi {
+      return 1
+    }
+    return 0
+  }
+  if m > hi {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's other_way: 1 when the value d may lie outside [lo, hi] (phis and selects looked into `depth` levels down)
+fn other_way(d: i64, depth: i64) -> i64 {
+  let lo = g_get(PG_LO)
+  let hi = g_get(PG_HI)
+  if de_get(d, DS_KIND) == K_NUM {
+    var x = de_get(d, DS_VAL)
+    if de_get(d, DS_CST) == 1 {
+      x = ir::span_int(de_get(d, DS_OFF), de_get(d, DS_LEN))
+    }
+    if x < lo || x > hi {
+      return 1
+    }
+    return 0
+  }
+  let id = de_get(d, DS_VAL)
+  let pi = pa_phid[id & PIDM] - 1
+  if pi >= 0 {
+    if depth == 0 {
+      return 1
+    }
+    let base = ph_get(pi, PH_BASE)
+    var z = 0
+    while z < ph_get(pi, PH_NP) {
+      let pv = pa_pv[(base + z) & PIDM]
+      if pv != 0 && other_way(pv - 1, depth - 1) == 1 {
+        return 1
+      }
+      z = wrapping_add(z, 1)
+    }
+    return 0
+  }
+  let x = values::def(id)
+  if x < 0 {
+    return 0
+  }
+  let op = ir::inst_get(x, ir::IN_OP)
+  var mem = ir::inst_get(x, ir::IN_MEM_TY)
+  var sg = ir::inst_get(x, ir::IN_MEM_SIGNED)
+  if op == O_ARG || op == O_CALL {
+    mem = key_mem(x)
+    sg = key_signed(x)
+  }
+  let narrow = mem == T_I8 || mem == T_I16
+  if op >= O_SEXT8 && op <= O_ZEXT16 {
+    return leaves(i64(op <= O_ZEXT8), i64(op == O_SEXT8 || op == O_SEXT16))
+  }
+  if op == O_ARG || op == O_CALL {
+    if !narrow {
+      return 1
+    }
+    return leaves(i64(mem == T_I8), sg)
+  }
+  if op == O_LOAD {
+    if narrow {
+      return leaves(i64(mem == T_I8), sg)
+    }
+    return 0
+  }
+  if op == O_MUL {
+    return 1
+  }
+  if op != O_PHI && op != O_SELECT {
+    return 0
+  }
+  if depth == 0 {
+    return 1
+  }
+  var k = 0
+  if op == O_SELECT {
+    k = 1
+  }
+  let ob = ir::inst_get(x, ir::IN_OP_BEGIN)
+  while k < ir::inst_get(x, ir::IN_NOPS) {
+    if other_way(de_resolve(ob + k), depth - 1) == 1 {
+      return 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# a store to promotion slot p (instruction ii): the stored value, converted, becomes the definition
+fn rename_store(ii: i64, p: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let s = slot_of(ir::op_get(ob, ir::OP_VAL))
+  let mem = ir::inst_get(ii, ir::IN_MEM_TY)
+  let st = sl_get(s, SL_VAL)
+  let life = is_lifetime(ii)
+  var v = de_resolve(ob + 1)
+  if life == 0 && de_get(v, DS_TY) != st {
+    if mem == T_F32 {
+      v = conv(ii, pk(O_FTRUNC, T_F32), v, 0 - 1)
+    }
+    if de_get(v, DS_TY) != pun_int(mem) {
+      v = conv(ii, pk(O_BITCAST, pun_int(mem)), v, 0 - 1)
+    }
+    if (sl_get(s, SL_PUN) & 2) != 0 && tsize(mem) < tsize(st) {
+      let old = cur_get(p)
+      let mask = de_num(0 - 4294967296, T_I64)
+      let hi = conv(ii, pk(O_AND, T_I64), old, mask)
+      let lo = conv(ii, pk(O_ZEXT, T_I64), v, 0 - 1)
+      v = conv(ii, pk(O_OR, T_I64), hi, lo)
+    }
+  }
+  let sg = sl_get(s, SL_LSIG)
+  if sg >= 0 && life == 0 {
+    # FTLC's sign fix: a value that may leave the range of the signed (or unsigned) narrow loads is extended again
+    let wide = mem == T_I16
+    var same = O_ZEXT8
+    var lo = 0
+    var hi = 255
+    if sg == 1 {
+      same = O_SEXT8
+      lo = -128
+      hi = 127
+    }
+    if wide {
+      same = same + 2
+      hi = hi * 256 + 255
+      if sg == 1 {
+        lo = -32768
+        hi = 32767
+      }
+    }
+    g_set(PG_LO, lo)
+    g_set(PG_HI, hi)
+    if other_way(v, 3) == 1 {
+      v = conv(ii, pk(same, de_get(v, DS_TY)), v, 0 - 1)
+    }
+  }
+  if life == 1 {
+    def_push(p, pa_undef[p & PSM])
+  } else {
+    def_push(p, v)
+  }
+  return 0
+}
+
+# the phis of block k get their definitions, then the loads and stores of promoted slots in order
+fn enter_block(k: i64) -> i64 {
+  let bi = ir::fn_block(g_get(PG_FN), k)
+  var q = pa_pst[k & 65535]
+  while q < pa_pst[(k + 1) & 65535] {
+    let ph = pa_plist[q & 65535]
+    let pd = de_new(K_REF, ph_get(ph, PH_ID), 0, 0)
+    de_set(pd, DS_TY, ph_get(ph, PH_TY))
+    def_push(ph_get(ph, PH_PROMO), pd)
+    q = wrapping_add(q, 1)
+  }
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    if ir::is_live(ii) == 1 {
+      let op = ir::inst_get(ii, ir::IN_OP)
+      if op == O_LOAD {
+        let p = promo_of_op(ir::inst_get(ii, ir::IN_OP_BEGIN))
+        if p >= 0 {
+          rename_load(ii, p)
+          ir::kill_inst(ii)
+        }
+      } else if op == O_STORE {
+        let p = promo_of_op(ir::inst_get(ii, ir::IN_OP_BEGIN))
+        if p >= 0 {
+          rename_store(ii, p)
+          ir::kill_inst(ii)
+        }
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
+}
+
+# the phis of the successors of block k take their operand for the edge from k: the first unset entry of the block
+fn feed_successors(k: i64) -> i64 {
+  let n = cfg::succs(g_get(PG_FN), k)
+  var i = 0
+  while i < n {
+    let s = cfg::succ_at(i)
+    let q0 = pa_pst[s & 65535]
+    if q0 < pa_pst[(s + 1) & 65535] {
+      let first = pa_plist[q0 & 65535]
+      let base = ph_get(first, PH_BASE)
+      let np = ph_get(first, PH_NP)
+      let pb = ir::blk_get(ir::fn_block(g_get(PG_FN), s), ir::BK_PRED_BEGIN)
+      var pi = 0
+      while pi < np {
+        if ir::pred_get(pb + pi) == k && pa_pv[(base + pi) & PIDM] == 0 {
+          break
+        }
+        pi = wrapping_add(pi, 1)
+      }
+      fail_if(pi >= np, 4)
+      var q = q0
+      while q < pa_pst[(s + 1) & 65535] {
+        let ph = pa_plist[q & 65535]
+        pa_pv[(ph_get(ph, PH_BASE) + pi) & PIDM] = cur_get(ph_get(ph, PH_PROMO)) + 1
+        q = wrapping_add(q, 1)
+      }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# walk the dominator tree from block 0 (children in position order), with a restore mark per block
+fn rename_tree() -> i64 {
+  g_set(PG_NPS, 0)
+  pa_fb[0] = 0
+  pa_fc[0] = 0
+  pa_fm[0] = 0
+  var sp = 1
+  enter_block(0)
+  feed_successors(0)
+  while sp > 0 {
+    let top = sp - 1
+    let b = pa_fb[top & PBM]
+    let nch = pa_chs[(b + 1) & 65535] - pa_chs[b & 65535]
+    if pa_fc[top & PBM] < nch {
+      let c = pa_chc[(pa_chs[b & 65535] + pa_fc[top & PBM]) & PBM]
+      pa_fc[top & PBM] = pa_fc[top & PBM] + 1
+      pa_fb[sp & PBM] = c
+      pa_fc[sp & PBM] = 0
+      pa_fm[sp & PBM] = g_get(PG_NPS)
+      sp = sp + 1
+      enter_block(c)
+      feed_successors(c)
+    } else {
+      restore_to(pa_fm[top & PBM])
+      sp = sp - 1
+    }
+  }
+  return 0
+}
+
+# ---- rebuild of a block: its phis, then each instruction preceded by the conversions anchored at it
+
+fn emit_conv(c: i64) -> i64 {
+  let ii = edit::run_new(g_get(PG_FN), cv_get(c, CV_OP), -1)
+  ir::inst_set(ii, ir::IN_TY, cv_get(c, CV_TY))
+  ir::inst_set(ii, ir::IN_ID, cv_get(c, CV_ID))
+  add_desc(ii, cv_get(c, CV_A))
+  if cv_get(c, CV_B) >= 0 {
+    add_desc(ii, cv_get(c, CV_B))
+  }
+  return ii
+}
+
+# the operands of instruction ii that name a replaced load take the replacement
+fn fix_operands(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var m = 0
+  while m < ir::inst_get(ii, ir::IN_NOPS) {
+    let oi = ob + m
+    if ir::op_get(oi, ir::OP_KIND) == K_REF {
+      let r = pa_rep[ir::op_get(oi, ir::OP_VAL) & PIDM]
+      if r > 0 {
+        set_op_desc(oi, r - 1)
+      }
+    }
+    m = wrapping_add(m, 1)
+  }
+  return 0
+}
+
+fn rebuild_block(k: i64) -> i64 {
+  let fi = g_get(PG_FN)
+  let bi = ir::fn_block(fi, k)
+  edit::run_begin()
+  var q = pa_pst[k & 65535]
+  while q < pa_pst[(k + 1) & 65535] {
+    let ph = pa_plist[q & 65535]
+    let pi = edit::run_new(fi, O_PHI, -1)
+    ir::inst_set(pi, ir::IN_TY, ph_get(ph, PH_TY))
+    ir::inst_set(pi, ir::IN_ID, ph_get(ph, PH_ID))
+    let base = ph_get(ph, PH_BASE)
+    let np = ph_get(ph, PH_NP)
+    let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+    var z = 0
+    while z < np {
+      fail_if(pa_pv[(base + z) & PIDM] == 0, 3)
+      let at = add_desc(pi, pa_pv[(base + z) & PIDM] - 1)
+      ir::op_set(at, ir::OP_PRED, ir::pred_get(pb + z))
+      z = wrapping_add(z, 1)
+    }
+    q = wrapping_add(q, 1)
+  }
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    let fst = pa_fst[ii & PIM]
+    if fst > 0 {
+      var c = fst - 1
+      while c < g_get(PG_NCV) && cv_get(c, CV_ANCH) == ii {
+        emit_conv(c)
+        c = wrapping_add(c, 1)
+      }
+    }
+    if ir::is_live(ii) == 1 {
+      let nw = edit::run_copy(ii)
+      fix_operands(nw)
+    }
+    j = wrapping_add(j, 1)
+  }
+  edit::run_end(fi, k)
+  return 0
+}
+
+# ---- the pass
+
+# the lifetime stores of the function are erased (FTLC erases them after the pass)
+fn erase_lifetime(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::is_live(ii) == 1 && ir::inst_get(ii, ir::IN_OP) == O_STORE && is_lifetime(ii) == 1 {
+        ir::kill_inst(ii)
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# clear the per-function tables: the alloca ids, the replacements, the conversion anchors
+fn reset_tables(na: i64) -> i64 {
+  var s = 0
+  while s < na {
+    pa_sid[ir::inst_get(pa_al[s & PSM], ir::IN_ID) & PIDM] = 0
+    s = s + 1
+  }
+  var r = 0
+  while r < g_get(PG_NRL) {
+    pa_rep[pa_rl[r & 65535] & PIDM] = 0
+    r = r + 1
+  }
+  var c = 0
+  while c < g_get(PG_NCV) {
+    pa_fst[cv_get(c, CV_ANCH) & PIM] = 0
+    c = c + 1
+  }
+  var q = 0
+  while q < g_get(PG_NPH) {
+    pa_phid[ph_get(q, PH_ID) & PIDM] = 0
+    q = q + 1
+  }
+  return 0
+}
+
+# promote the allocas of function fi. Returns 1 when the function changed.
+fn run(fi: i64) -> i64 {
+  var k = 0
+  while k < 32 {
+    pa_g[k] = 0
+    k = k + 1
+  }
+  g_set(PG_FN, fi)
+  let bi0 = ir::fn_block(fi, 0)
+  var na = 0
+  var j = 0
+  while j < ir::blk_get(bi0, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi0, j)
+    if ir::is_live(ii) == 1 && ir::inst_get(ii, ir::IN_OP) == O_ALLOCA {
+      fail_if(na >= 8192, 4)
+      pa_al[na & PSM] = ii
+      let id = ir::inst_get(ii, ir::IN_ID)
+      pa_sid[id & PIDM] = na + 1
+      sl_set(na, SL_MEM, T_NONE)
+      sl_set(na, SL_VAL, T_NONE)
+      sl_set(na, SL_OK, 1)
+      sl_set(na, SL_PUN, 0)
+      sl_set(na, SL_W8, 0)
+      sl_set(na, SL_LSIG, 0 - 1)
+      sl_set(na, SL_PROMO, 0 - 1)
+      sl_set(na, SL_ALLOCA, ii)
+      sl_set(na, SL_ID, id)
+      sl_set(na, SL_NOTE_LAST, 0)
+      na = na + 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  if na == 0 {
+    return 0
+  }
+  values::build_defs(fi)
+  scan_accesses(fi)
+  var s = 0
+  while s < na {
+    let pun = sl_get(s, SL_PUN)
+    if pun != 0 {
+      var t = pun_int(sl_get(s, SL_MEM))
+      if (pun & 2) != 0 {
+        t = T_I32
+        if sl_get(s, SL_W8) == 1 {
+          t = T_I64
+        }
+      }
+      sl_set(s, SL_MEM, t)
+      sl_set(s, SL_VAL, t)
+    }
+    s = s + 1
+  }
+  narrow_pass(0)
+  if g_get(PG_NNAR) > 0 {
+    narrow_pass(1)
+  }
+  var np = 0
+  s = 0
+  while s < na {
+    if sl_get(s, SL_OK) == 1 && sl_get(s, SL_VAL) != T_NONE {
+      sl_set(s, SL_PROMO, np)
+      np = np + 1
+    }
+    s = s + 1
+  }
+  var changed = 0
+  if np > 0 {
+    let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+    cfg::dominators(fi)
+    build_frontier(nb)
+    s = 0
+    while s < na {
+      if sl_get(s, SL_PROMO) >= 0 {
+        place_slot(s, nb)
+      }
+      s = s + 1
+    }
+    index_phis(nb)
+    s = 0
+    while s < na {
+      let p = sl_get(s, SL_PROMO)
+      if p >= 0 {
+        pa_undef[p & PSM] = de_num(0, sl_get(s, SL_VAL))
+        pa_cur[p & PSM] = pa_undef[p & PSM]
+      }
+      s = s + 1
+    }
+    build_children(nb)
+    rename_tree()
+    s = 0
+    while s < na {
+      if sl_get(s, SL_PROMO) >= 0 {
+        ir::kill_inst(pa_al[s & PSM])
+      }
+      s = s + 1
+    }
+    k = 0
+    while k < nb {
+      rebuild_block(k)
+      k = wrapping_add(k, 1)
+    }
+    changed = 1
+  }
+  if g_get(PG_LIFE) == 1 {
+    erase_lifetime(fi)
+    changed = 1
+  }
+  reset_tables(na)
+  return changed
+}
+
+# the operation and the type of a conversion, packed for conv (the type is below 16)
+fn pk(op: i64, ty: i64) -> i64 {
+  return op * 16 + ty
+}

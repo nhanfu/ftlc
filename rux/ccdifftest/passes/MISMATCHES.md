@@ -1,0 +1,34 @@
+# IR pass mismatches against irpass-ref 0.4.28: NOT triaged
+
+Run stopped at 28000 of 37800 jobs; the counts are a lower bound and nobody has looked at them yet.
+`diff` = the port's output differs on the full-format input (likelier a real bug). `plaindiff` = differs on plain
+input after the full format was refused (may be only missing facts, not a bug). `arena` = exit 4.
+Phi ids are renumbered before comparing. `pd.py` reruns it (see its usage line).
+
+| pass | kind | count | smallest input | IRREF_PREP |
+|---|---|---|---|---|
+| ccfn-duplicate_small_joins | diff | 34 | `rux/ccfn-forward_stores_through_joins/tests/15_loop_header_back_store.c` | local_value_numbering,simplify,simplify_cfg |
+| ccfn-end_noreturn_blocks | diff | 4 | `rux/ccdriver/tests/13_putchar_exit.c` | - |
+| ccfn-fold_dominated_branches | diff | 4 | `rux/ccfn-fold_loop_bound_compares/tests/05_unsigned_guard.c` | - |
+| ccfn-forward_invariant_locals | diff | 48 | `rux/ccfn-propagate_equalities/tests/13_ptr.c` | - |
+| ccfn-hoist_loop_invariants | diff | 53 | `rux/ccdriver/tests/13_putchar_exit.c` | canonicalize_constants |
+| ccfn-if_convert | diff | 25 | `rux/ccfn-propagate_equalities/tests/04_loop.c` | - |
+| ccfn-lower_builtin_calls | diff | 24 | `rux/ccfn-lower_mem_builtins/tests/08_pow_used.c` | - |
+| ccfn-narrow_floats | diff | 16 | `rux/ccfn-lower_mem_builtins/tests/08_pow_used.c` | - |
+| ccfn-propagate_constant_arguments | diff | 12 | `rux/ccfn-hoist_loop_invariants/tests/l2.c` | - |
+| ccfn-reassociate_by_height | diff | 6 | `rux/ccfn-promote_loop_loads/tests/13_many_cells.c` | local_value_numbering,simplify,simplify_cfg |
+| ccfn-simplify_cfg | diff | 1 | `rux/ccdriver/tests/58_switch_programs.c` | local_value_numbering,simplify,simplify_cfg,form_switches,local_value_numbering,simplify,hoist_loop_invariants,eliminate_dead_code,simplify_cfg |
+| ccfn-thread_decided_branches | diff | 78 | `rux/ccfn-combine_sincos/tests/sin_only.c` | - |
+| ccfn-fold_constant_branches | plaindiff | 2 | `rux/ccfn-fold_constant_branches/tests/14_switch_same_succ.c` | canonicalize_constants |
+| ccfn-fold_unwritten_globals | plaindiff | 96 | `rux/ccfn-forward_stores_through_joins/tests/09_diamond_double.c` | - |
+| ccfn-hoist_loop_invariants | plaindiff | 17 | `rux/ccfn-reduce_counter_products/tests/02_shift_offset.c` | local_value_numbering,simplify,simplify_cfg |
+| ccfn-merge_zero_stores | plaindiff | 4 | `rux/ccfn-promote_loop_loads/tests/02_array_carried.c` | - |
+| ccfn-promote_loop_loads | arena | 4 | `rux/ccdriver/tests/91_printf_scan.c` | - |
+| ccfn-simplify_cfg | plaindiff | 2 | `rux/ccdriver/tests/91_printf_scan.c` | - |
+| ccfn-widen_sign_extensions | arena | 4 | `rux/ccdriver/tests/91_printf_scan.c` | - |
+| ccfn-widen_sign_extensions | plaindiff | 20 | `rux/ccfn-merge_zero_stores/tests/z3_bigfill.c` | - |
+| ccir-branches | plaindiff | 54 | `rux/ccfn-fold_dominated_branches/tests/03_shift_nonneg.c` | - |
+| ccir-constants | plaindiff | 26 | `rux/ccfn-combine_sincos/tests/sin_only.c` | local_value_numbering,simplify,simplify_cfg |
+| ccir-jumpthread | plaindiff | 126 | `rux/ccdriver/tests/13_putchar_exit.c` | local_value_numbering,simplify,simplify_cfg |
+| ccir-mem2reg | plaindiff | 40 | `rux/ccdriver/tests/70_math.c` | - |
+| ccir-switch | plaindiff | 1 | `rux/ccdriver/tests/91_printf_scan.c` | - |
