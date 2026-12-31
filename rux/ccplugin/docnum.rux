@@ -1,0 +1,248 @@
+# rux/ccplugin/docnum.rux: scan_number of FTLC's src/plugin/load.h with the rules the readers pass (the JSON and TOML
+# readers, src/plugins/data), as one function. The integer digits are accumulated as 64-bit bits (wrapping), with the
+# over flag for digits above 2^64-1, so an integer is read as the bits of its value.
+#
+#   scan   scan(s, a, e, rules, r): the number that starts at s[a] and ends before e. The rules are RL_* flags (below).
+#          It writes r[NR_ERR] (E_*), r[NR_LEN] (the bytes read, from a), r[NR_NEG], r[NR_FLOAT], r[NR_OVER] (1 when
+#          the integer digits are above 2^64-1) and r[NR_MAG] (the integer's bits; not meaningful when over is 1).
+#          It returns the error code.
+#
+# The rules: RL_PLUS (a leading +), RL_LEADZ (leading zeros), RL_US (underscores between digits), RL_RADIX (0x 0o 0b
+# integers), RL_INFNAN (inf and nan). A sign is not allowed on a radix integer. The caller checks the result against
+# its own rules (a float with a sign, a leading zero, or an integer out of range).
+#
+# Byte positions are offsets into a region of u8; the result is in an i64 region of at least 6 entries.
+
+const RL_PLUS = 1
+const RL_LEADZ = 2
+const RL_US = 4
+const RL_RADIX = 8
+const RL_INFNAN = 16
+
+const NR_ERR = 0
+const NR_LEN = 1
+const NR_NEG = 2
+const NR_FLOAT = 3
+const NR_OVER = 4
+const NR_MAG = 5
+
+const E_NONE = 0
+const E_SYNTAX = 1
+const E_FRACTION = 2
+const E_EXPONENT = 3
+const E_LEADZERO = 4
+const E_SIGNEDRADIX = 5
+const E_RADIXDIGITS = 6
+
+# the byte of s at i when i is below e, or -1
+fn nb(s: arena u8, i: i64, e: i64) -> i64 {
+  if 0 <= i && i < e && i < len(s) {
+    return i64(s[i])
+  }
+  return 0 - 1
+}
+
+# writes v at r[k] (nothing when k is outside r)
+fn set_r(r: arena i64, k: i64, v: i64) -> i64 {
+  if 0 <= k && k < len(r) {
+    r[k] = v
+  }
+  return 0
+}
+
+# the value of r[k], or 0 when k is outside r
+fn get_r(r: arena i64, k: i64) -> i64 {
+  if 0 <= k && k < len(r) {
+    return r[k]
+  }
+  return 0
+}
+
+# 1 when the flag bit is set in fl
+fn has(fl: i64, bit: i64) -> i64 {
+  if (fl & bit) != 0 {
+    return 1
+  }
+  return 0
+}
+
+# the value of the digit c in base (0..base-1), or -1 when it is not one
+fn digit_value(c: i64, base: i64) -> i64 {
+  var v = 0 - 1
+  if 48 <= c && c <= 57 {
+    v = c - 48
+  } else if 97 <= c && c <= 102 {
+    v = c - 87
+  } else if 65 <= c && c <= 70 {
+    v = c - 55
+  }
+  if v < 0 || v >= base {
+    return 0 - 1
+  }
+  return v
+}
+
+# adds the digit v to the integer in r[NR_MAG] (FTLC's scan_digits): base 10 keeps the value while it is at most
+# 2^64-1 and sets NR_OVER past that; a radix digit shifts it, and sets NR_OVER when a bit would be lost. Once NR_OVER is
+# set the value is no longer used. m is unsigned: a negative m is 2^63 or more.
+fn accumulate(r: arena i64, base: i64, v: i64) -> i64 {
+  let m = get_r(r, NR_MAG)
+  if base == 10 {
+    let big = m < 0 || m > 1844674407370955161 || (m == 1844674407370955161 && v > 5)
+    if big {
+      set_r(mut r, NR_OVER, 1)
+      return 0
+    }
+    set_r(mut r, NR_MAG, m * 10 + v)
+    return 0
+  }
+  var bits = 1
+  if base == 16 {
+    bits = 4
+  } else if base == 8 {
+    bits = 3
+  }
+  let top = m >> (64 - bits)
+  if top != 0 {
+    set_r(mut r, NR_OVER, 1)
+    return 0
+  }
+  set_r(mut r, NR_MAG, (m << bits) | v)
+  return 0
+}
+
+# the digits of a base that start at i (FTLC's scan_digits). mode packs the base, with underscores between the digits
+# when the bit 2 is set and the digits accumulated into NR_MAG when the bit 1 is set: mode = base * 4 + us * 2 + mag,
+# as the base is 10, 16, 8 or 2 (see MODE_* below). Returns the index after them, or -1 when there are none or an
+# underscore is misplaced.
+fn digits(s: arena u8, e: i64, i0: i64, mode: i64, r: arena i64) -> i64 {
+  let base = mode / 4
+  let us = (mode / 2) % 2
+  let mag = mode % 2
+  var i = i0
+  let start = i0
+  var go = 1
+  var outer = 0
+  while go == 1 && outer < 65536 @bound(65536) {
+    outer += 1
+    var inner = 0
+    var more = 1
+    while more == 1 && i < e && inner < 65536 @bound(65536) {
+      inner += 1
+      let v = digit_value(nb(s, i, e), base)
+      if v < 0 {
+        more = 0
+      } else {
+        if mag == 1 {
+          accumulate(mut r, base, v)
+        }
+        i += 1
+      }
+    }
+    if i == e || nb(s, i, e) != 95 || us == 0 {
+      go = 0
+    } else if i == start || i + 1 == e || digit_value(nb(s, i + 1, e), base) < 0 {
+      return 0 - 1
+    } else {
+      i += 1
+    }
+  }
+  if i > start {
+    return i
+  }
+  return 0 - 1
+}
+
+# 1 when the three bytes at i are the bytes of w (w = c0 + c1 * 256 + c2 * 65536; "inf" and "nan" here)
+fn word3(s: arena u8, i: i64, e: i64, w: i64) -> i64 {
+  if i + 3 > e {
+    return 0
+  }
+  if nb(s, i, e) == w % 256 && nb(s, i + 1, e) == (w / 256) % 256 && nb(s, i + 2, e) == w / 65536 {
+    return 1
+  }
+  return 0
+}
+
+fn scan(s: arena u8, a: i64, e: i64, fl: i64, r: arena i64) -> i64 {
+  set_r(mut r, NR_MAG, 0)
+  set_r(mut r, NR_OVER, 0)
+  set_r(mut r, NR_NEG, 0)
+  set_r(mut r, NR_FLOAT, 0)
+  let us = has(fl, RL_US)
+  let inf_w = 105 + 110 * 256 + 102 * 65536
+  let nan_w = 110 + 97 * 256 + 110 * 65536
+  var i = a
+  var err = E_NONE
+  var neg = 0
+  var isf = 0
+  let c0 = nb(s, i, e)
+  if c0 == 45 || (c0 == 43 && has(fl, RL_PLUS) == 1) {
+    if c0 == 45 {
+      neg = 1
+    }
+    i += 1
+  }
+  if has(fl, RL_INFNAN) == 1 && (word3(s, i, e, inf_w) == 1 || word3(s, i, e, nan_w) == 1) {
+    isf = 1
+    i += 3
+  } else if has(fl, RL_RADIX) == 1 && e - i > 2 && nb(s, i, e) == 48
+      && (nb(s, i + 1, e) == 120 || nb(s, i + 1, e) == 111 || nb(s, i + 1, e) == 98) {
+    var base = 2
+    if nb(s, i + 1, e) == 120 {
+      base = 16
+    } else if nb(s, i + 1, e) == 111 {
+      base = 8
+    }
+    if i > a {
+      err = E_SIGNEDRADIX
+    } else {
+      i += 2
+      let j = digits(s, e, i, base * 4 + us * 2 + 1, mut r)
+      if j < 0 {
+        err = E_RADIXDIGITS
+      } else {
+        i = j
+      }
+    }
+  } else {
+    let ds = i
+    let j = digits(s, e, i, 40 + us * 2 + 1, mut r)
+    if j < 0 {
+      err = E_SYNTAX
+    } else if has(fl, RL_LEADZ) == 0 && nb(s, ds, e) == 48 && j - ds > 1 {
+      err = E_LEADZERO
+      i = j
+    } else {
+      i = j
+      if nb(s, i, e) == 46 {
+        i += 1
+        isf = 1
+        let f = digits(s, e, i, 40 + us * 2, mut r)
+        if f < 0 {
+          err = E_FRACTION
+        } else {
+          i = f
+        }
+      }
+      if err == E_NONE && (nb(s, i, e) == 101 || nb(s, i, e) == 69) {
+        i += 1
+        if nb(s, i, e) == 43 || nb(s, i, e) == 45 {
+          i += 1
+        }
+        isf = 1
+        let x = digits(s, e, i, 40 + us * 2, mut r)
+        if x < 0 {
+          err = E_EXPONENT
+        } else {
+          i = x
+        }
+      }
+    }
+  }
+  set_r(mut r, NR_ERR, err)
+  set_r(mut r, NR_LEN, i - a)
+  set_r(mut r, NR_NEG, neg)
+  set_r(mut r, NR_FLOAT, isf)
+  return err
+}

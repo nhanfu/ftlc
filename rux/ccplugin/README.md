@@ -28,6 +28,8 @@ built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPD
 | `parse_double`, `parse_float`, `float_in_range` | `load.cpp` (`parse_floating`) | `floats.rux` (uses `rux/ccast/fnum.rux`) | `float.scn` |
 | `find`, `find_literal`, `find_loader`, `find_provider` | `plugin.cpp` | `registry.rux` (a table of this tree's plugins) | `registry.scn` |
 | `set_warnings`, `warnings_on`, `warning_flag` | `plugin.cpp` | `registry.rux` (flags in arena slot 7) | `warnings.scn` |
+| the Doc of `plugin.h` (nodes, kids, text, errors), `scan_number` with the readers' rules | `plugin.h`, `load.h` | `docload.rux`, `docnum.rux` | `jdoc.scn` (through `jsonload`) |
+| the JSON reader, `Reader` and `parse` | `plugins/data/json.cpp` | `jsonload.rux` (dump in `docdump.rux`) | `jdoc.scn` |
 
 `ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
 with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
@@ -39,8 +41,8 @@ program with status 3 after flushing the output of the earlier cases.
 The rest of `src/plugin` depends on FTLC's own C++ front end (tokens, AST, sema) or on data structures that have no
 Rux form yet. In order of what is needed next:
 
-- **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), the
-  JSON, CSV and TOML readers that fill a `Doc`, and `Parser::load_variable`, which needs the compiler's types.
+- **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), the CSV and TOML
+  readers that fill a `Doc` (the JSON reader is ported), and `Parser::load_variable`, which needs the compiler's types.
 - **Registry** (`plugin.cpp`): `find_collect`, `add_uses` and `with_hook`. The lookups and the warning flags are ported
   (`registry.rux`) over a table of the five plugins in this tree (`csv`, `json`, `re`, `sql`, `toml`). The reference
   harness registers the same fields, since it does not link the plugins, so the table has to follow `plugins/` by hand.

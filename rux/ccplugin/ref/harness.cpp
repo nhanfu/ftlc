@@ -5,29 +5,70 @@
 #include "unity.cpp"
 #undef main
 
+// The readers of the data plugins (plugins/data), compiled as they are: their parse functions fill a Doc, and their
+// FTLC_PLUGIN declarations register csv, json and toml with the registry.
+#include "plugins/data/json.cpp"
+#include "plugins/data/csv.cpp"
+#include "plugins/data/toml.cpp"
+
 #include <cstdio>
 #include <cstring>
 #include <string>
 
 using namespace Ftl;
 
-// The plugins of this FTLC tree that have registry metadata (plugins/data, plugins/regex, plugins/sql). The reference
-// harness does not link the plugins, so it registers the same fields here: the name, the literal kinds, the loaders and
-// the providers, copied from each plugin's FTLC_PLUGIN declaration.
+// The plugins of this FTLC tree that have registry metadata and no source in the harness (plugins/regex, plugins/sql).
+// The harness does not link them, so it registers the same fields here: the name, the literal kind and the provider,
+// copied from each plugin's FTLC_PLUGIN declaration.
 namespace {
-const Plugin::Plugin reg_csv{.name = "csv", .loaders = {".csv"}};
-const Plugin::Registrar reg_csv_r{reg_csv};
-const Plugin::Plugin reg_json{.name = "json", .loaders = {".json"}};
-const Plugin::Registrar reg_json_r{reg_json};
 const Plugin::Plugin reg_re{.name = "re", .literals = {"re"}};
 const Plugin::Registrar reg_re_r{reg_re};
 const Plugin::Plugin reg_sql{.name = "sql", .providers = {".sql"}};
 const Plugin::Registrar reg_sql_r{reg_sql};
-const Plugin::Plugin reg_toml{.name = "toml", .loaders = {".toml"}};
-const Plugin::Registrar reg_toml_r{reg_toml};
 }
 
 static std::string plugin_name(const Plugin::Plugin* p) { return p ? std::string(p->name) : std::string("none"); }
+
+// The text of a Doc, as ccplugin's docdump.rux writes it: see that file for the format.
+static std::string text_of(StringView s) { return std::to_string(s.size()) + ":" + std::string(s); }
+
+static void dump_node(const Plugin::Doc& d, u32 id, std::string& o);
+
+static void dump_value(const Plugin::Doc& d, u32 id, std::string& o) {
+    const Plugin::DNode& v = d.nodes[id];
+    switch (v.k) {
+        case Plugin::DK::Null: o += 'N'; break;
+        case Plugin::DK::Bool: o += v.b ? "B1" : "B0"; break;
+        case Plugin::DK::Int: o += "I" + std::to_string(v.i); break;
+        case Plugin::DK::UInt: o += "U" + std::to_string(v.u); break;
+        case Plugin::DK::Float: o += "D" + text_of(d.str(v)); break;
+        case Plugin::DK::Str: o += "S" + text_of(d.str(v)) + "!" + std::to_string(v.bad); break;
+        case Plugin::DK::Raw: o += "R" + text_of(d.str(v)); break;
+        case Plugin::DK::Arr:
+            o += '[';
+            for (u32 k = 0; k < v.n; ++k) {
+                if (k) o += ',';
+                dump_node(d, d.kids[v.a + k], o);
+            }
+            o += ']';
+            break;
+        case Plugin::DK::Obj:
+            o += '{';
+            for (u32 k = 0; k < v.n; ++k) {
+                if (k) o += ',';
+                const Plugin::DNode& c = d.nodes[d.kids[v.a + k]];
+                o += "K" + text_of(d.key(c)) + "@" + std::to_string(c.kpos) + "=";
+                dump_node(d, d.kids[v.a + k], o);
+            }
+            o += '}';
+            break;
+    }
+}
+
+static void dump_node(const Plugin::Doc& d, u32 id, std::string& o) {
+    dump_value(d, id, o);
+    o += "@" + std::to_string(d.nodes[id].pos) + "," + std::to_string(d.nodes[id].len);
+}
 
 static std::string unesc_in(const std::string& s) {
     std::string r;
@@ -69,6 +110,38 @@ int main() {
             std::printf("%s\n", esc_out(Plugin::cxx_string(arg)).c_str());
         } else if (op == "json") {
             std::printf("%s\n", esc_out(Plugin::json_string(arg)).c_str());
+        } else if (op == "jdoc" || op == "tdoc" || op == "cdoc") {
+            // the reader of the format on the argument (the file's bytes); the output is ERR at msg (on an error),
+            // else OK with the tree; a CSV file also gets its row and cell of the error
+            Plugin::Diags diags;
+            Plugin::FileIn in;
+            in.path = "input";
+            in.bytes = StringView(arg);
+            in.diags = &diags;
+            Plugin::Doc doc;
+            doc.bytes = in.bytes;  // as the loader does (load.cpp) before the reader runs
+            if (op == "jdoc") Plugins::Json::parse(in, doc);
+            else if (op == "tdoc") Plugins::Toml::parse(in, doc);
+            else Plugins::Csv::parse(in, doc);
+            std::string out;
+            bool failed = false;
+            for (const Plugin::Message& m : diags.messages) {
+                if (m.severity != Plugin::Severity::Error || failed) continue;
+                failed = true;
+                out = "ERR " + std::to_string(m.at) + " " + m.text;
+            }
+            if (op == "cdoc") {
+                if (!failed) out = "OK";
+                out += " ";
+                dump_node(doc, doc.root, out);
+                out += " row=" + std::to_string(doc.err_row) + " cell=" + std::to_string(doc.err_cell)
+                    + " defer=" + std::to_string(int(doc.err_deferred));
+            } else if (failed) {
+            } else {
+                out = "OK ";
+                dump_node(doc, doc.root, out);
+            }
+            std::printf("%s\n", esc_out(out).c_str());
         } else if (op == "utf8") {
             const u8* b = reinterpret_cast<const u8*>(arg.data());
             std::printf("%zu\n", usize(Plugin::utf8_invalid(b, b + arg.size())));

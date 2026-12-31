@@ -7,5 +7,5 @@ src="$1"; ftlc="$2"; out="$3"
 here=$(cd "$(dirname "$0")" && pwd)
 case $out in /*) ;; *) out=$PWD/$out ;; esac
 cd "$src"
-FTLC_NOCACHE=1 "$ftlc" -std=c++23 -O0 -w -DFTL_ARCH_X64 -DFTL_OS_LINUX -Isrc -Isrc/front -Isrc/support \
+FTLC_NOCACHE=1 "$ftlc" -std=c++23 -O0 -w -DFTL_ARCH_X64 -DFTL_OS_LINUX -I. -Isrc -Isrc/front -Isrc/support \
     -Ibuild/gen -I"$here" "$here/harness.cpp" -o "$out"
