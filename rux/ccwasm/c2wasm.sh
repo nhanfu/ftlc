@@ -148,31 +148,7 @@ awk '
 ' < "$WORK/unit.pf.c" > "$WORK/wrappers.c" || exit 2
 cat "$WORK/unit.wrap.c" "$WORK/wrappers.c" > "$WORK/all.c" || exit 2
 
-"$BUILD/meta" < "$WORK/all.c" > "$WORK/unit.meta.raw" || exit $?
-awk '
-function flush(   line) {
-  line = gl
-  if (line != "") {
-    if (hasdata == 0 && line ~ / zero=0 / && line ~ / undef=0 /)
-      sub(/ zero=0 /, " zero=1 ", line)
-    print line
-  }
-}
-/^; global [0-9]+ / {
-  flush()
-  gl = $0
-  idx = $3
-  hasdata = 0
-  next
-}
-{
-  if (gl != "" && $0 ~ ("^; data " idx " ")) hasdata = 1
-  flush()
-  gl = ""
-  print
-}
-END { flush() }
-' < "$WORK/unit.meta.raw" > "$WORK/unit.meta" || exit 2
+"$BUILD/meta" < "$WORK/all.c" > "$WORK/unit.meta" || exit $?
 # The synthetic main only has to reach functions defined by the user; the
 # runtime functions are reached through the calls the user program makes.
 # Get the user function list from the user translation unit (without the
