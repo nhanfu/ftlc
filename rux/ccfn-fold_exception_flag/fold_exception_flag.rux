@@ -1,0 +1,857 @@
+# rux/ccfn-fold_exception_flag/fold_exception_flag.rux: FTLC's pass fold_exception_flag (src/ir/exception_flag.cpp),
+# run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the
+# pass on every function, and prints the module in the plain format. Only this pass is ported.
+#
+#   fold_exception_flag < IR.txt > IR.txt         (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-fold_exception_flag/fold_exception_flag.rux OUT
+#
+# What the pass does (FTLC's words): a dataflow over the blocks of a function tracks whether the exception flag global
+# (module key exc_flag) is clear, set, or unknown. A load of the flag whose state is known becomes a constant; a
+# zero test of a known flag becomes a constant; a join block whose predecessors decide the flag gets a phi of the flag
+# value (phi_join). With lazy guards (module key lazy_guards) the same is done for every global marked lazy_guard that
+# the function only loads and stores.
+#
+# Representation: FTLC's Inst* identity is the value id (IN_ID) here; a value's defining instruction is looked up in
+# vid[] (refresh rebuilds it after every move of instructions). A constant is a number operand (K_NUM) in the plain
+# printout; a load or compare that FTLC turns into a Const is killed here (op Const, no operands, IN_DEAD), and its
+# uses are rewritten to number operands. Killed instructions still count in the block size, as FTLC's Const do.
+#
+# Not ported (exit 3, no output is written): a flag or stored constant that is not a small integer (more than 15
+# digits), and a module key that is not an integer.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a case the port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.calls
+use irlib.cfg
+use irlib.edit
+
+# the key names of the module, the function and the global facts, as the full format prints them
+data names {
+  KM_EXC = "exc_flag"
+  KM_LAZY = "lazy_guards"
+  KN_ENTRY = "exc_entry_clear"
+}
+
+const VIDM = 262143
+const NBLK = 32768
+const NGLB = 8192
+
+# Known states (FTLC's enum Known)
+const FL_TOP = 0
+const FL_CLR = 1
+const FL_SET = 2
+const FL_UNK = 3
+
+# comparison operations (the Op numbers of FTL_IR_OPS)
+const CMP_EQ = 31
+const CMP_NE = 32
+
+# cnt: scalar state of the pass
+const C_FLAG = 0
+const C_LAZY = 1
+const C_CUR_ID = 2
+const C_CUR_TY = 3
+const C_NZ = 4
+const C_GS = 5
+const C_NGUARD = 6
+
+# block record fields in bs (stride BS_W)
+const BS_W = 16
+const B_IN = 0
+const B_O0 = 1
+const B_O1 = 2
+const B_OID = 3
+const B_OTY = 4
+const B_QUEUED = 5
+const B_NS = 6
+const B_S0 = 7
+const B_S1 = 8
+
+# value id -> defining instruction index (-1 none), rebuilt by refresh
+arena vid: i64 slot 0 len 262144
+# per block: the record fields B_* (stride BS_W)
+arena bs: i64 slot 1 len 524288
+# work stack of the dataflow
+arena work: i64 slot 2 len 32768
+# value id -> the stamp of the last fold_flag that marked it as nonzero
+arena nzm: i64 slot 3 len 262144
+# scalar state (C_*)
+arena cnt: i64 slot 4 len 16
+# the phi operands of one join: [predecessor block, 1 when a number, the number or the value id]
+arena pj: i64 slot 5 len 12288
+# the run of one block being rebuilt (instruction indices)
+arena rb: i64 slot 6 len 131072
+# global index -> the stamp of the function that lists it as a lazy guard
+arena gm: i64 slot 7 len 8192
+
+# ---- lookups
+
+# the instruction that defines value id, or -1
+fn vi(id: i64) -> i64 {
+  if id < 0 || id > VIDM {
+    return 0 - 1
+  }
+  return vid[id & VIDM]
+}
+
+# the defining instruction of operand oi, or -1 when oi is not a value
+fn def_of(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    return vi(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+# rebuild vid for function fi (after any move of instructions)
+fn refresh(fi: i64) -> i64 {
+  var id = 0
+  let nid = ir::fn_get(fi, ir::FN_NEXT_ID)
+  while id < nid && id <= VIDM {
+    vid[id & VIDM] = 0 - 1
+    id = wrapping_add(id, 1)
+  }
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let iid = ir::inst_get(ii, ir::IN_ID)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 && iid >= 0 && iid <= VIDM {
+        vid[iid & VIDM] = ii
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# 1 when operand oi is an integer constant (a K_NUM with no '.', exponent, inf or nan)
+fn is_iconst(oi: i64) -> i64 {
+  return values::is_int(oi)
+}
+
+# the value of an integer constant operand; more than 15 digits end the program (status 3)
+fn ival(oi: i64) -> i64 {
+  if values::is_small(oi) == 0 {
+    ir::fail(3)
+  }
+  return values::int_of(oi)
+}
+
+# 1 when operand oi is the integer constant k
+fn is_const_k(oi: i64, k: i64) -> i64 {
+  if is_iconst(oi) == 0 {
+    return 0
+  }
+  if values::is_small(oi) == 0 {
+    return 0
+  }
+  if values::int_of(oi) == k {
+    return 1
+  }
+  return 0
+}
+
+# 1 when operand oi reads value id v
+fn is_ref(oi: i64, v: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF && (ir::op_get(oi, ir::OP_VAL) & VIDM) == (v & VIDM) {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's zero_test: instruction c is Eq or Ne of value v (operand 0 or 1) and the constant zero
+fn zero_test(c: i64, v: i64) -> i64 {
+  let op = ir::inst_get(c, ir::IN_OP)
+  if op != CMP_EQ && op != CMP_NE {
+    return 0
+  }
+  if ir::inst_get(c, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  let ob = ir::inst_get(c, ir::IN_OP_BEGIN)
+  if is_ref(ob, v) == 1 && is_const_k(ob + 1, 0) == 1 {
+    return 1
+  }
+  if is_ref(ob + 1, v) == 1 && is_const_k(ob, 0) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's decision_op: the operations that the join check accepts in a block
+fn decision_op(op: i64) -> i64 {
+  if (op >= 9 && op <= 21) || (op >= 31 && op <= 40) {
+    return 1
+  }
+  if op == 73 || op == 60 || op == 59 || op == 61 || op == 0 || op == 30 {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the address operand oi is the flag global (a GlobalAddr of the index in cnt[C_FLAG])
+fn is_addr(oi: i64) -> i64 {
+  let d = def_of(oi)
+  if d < 0 {
+    return 0
+  }
+  if ir::inst_get(d, ir::IN_OP) == ir::O_GLOBALADDR && ir::inst_get(d, ir::IN_IMM) == cnt[C_FLAG] {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's is_flag_load: a load of the flag word, i32 (and i64 for a lazy guard) with its memory type
+fn is_flag_load(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != ir::O_LOAD {
+    return 0
+  }
+  if is_addr(ir::inst_get(ii, ir::IN_OP_BEGIN)) == 0 {
+    return 0
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if ir::inst_get(ii, ir::IN_MEM_TY) != ty {
+    return 0
+  }
+  if ty == ir::TY_I32 {
+    return 1
+  }
+  return i64(ty == ir::TY_I64 && cnt[C_LAZY] == 1)
+}
+
+fn meet(a: i64, b: i64) -> i64 {
+  if a == FL_TOP {
+    return b
+  }
+  if b == FL_TOP {
+    return a
+  }
+  if a == b {
+    return a
+  }
+  return FL_UNK
+}
+
+# ---- the dataflow (FTLC's FlagFlow)
+
+fn bget(k: i64, f: i64) -> i64 {
+  return bs[(k & 32767) * BS_W + (f & 15)]
+}
+
+fn bset(k: i64, f: i64, v: i64) -> i64 {
+  bs[(k & 32767) * BS_W + (f & 15)] = v
+  return 0
+}
+
+# the state a block passes to its successor s, with b's two successors (CondBr) decided by the flag
+fn edge(p: i64, b: i64) -> i64 {
+  if bget(p, B_NS) == 2 && bget(p, B_S1) == b && bget(p, B_S0) != b {
+    return bget(p, B_O1)
+  }
+  return bget(p, B_O0)
+}
+
+# one instruction of the flag walk: returns the new state, with bit 4 set when the instruction is a store or call
+# (FTLC's step, which returns true). The current value is in cnt[C_CUR_ID] / cnt[C_CUR_TY] (-1 when none).
+fn step(ii: i64, s: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let lazy = cnt[C_LAZY]
+  if op == ir::O_STORE && is_addr(ob) == 1 {
+    let vo = ob + 1
+    var ns = FL_UNK
+    if lazy == 1 {
+      ns = FL_SET
+    } else if is_iconst(vo) == 1 {
+      if ival(vo) != 0 {
+        ns = FL_SET
+      } else {
+        ns = FL_CLR
+      }
+    }
+    var cid = 0 - 1
+    var cty = 0
+    let d = def_of(vo)
+    if d >= 0 {
+      let t = ir::inst_get(d, ir::IN_TY)
+      if t == ir::TY_I32 || t == ir::TY_I64 {
+        cid = ir::inst_get(d, ir::IN_ID)
+        cty = t
+      }
+    }
+    cnt[C_CUR_ID] = cid
+    cnt[C_CUR_TY] = cty
+    return ns | 4
+  }
+  if op == ir::O_CALL {
+    let fc = calls::callee(ii)
+    var keeps = 0
+    var always = 0
+    if fc >= 0 {
+      keeps = calls::keeps_exc_flag(fc)
+      always = calls::exc_always(fc)
+    }
+    if lazy == 1 {
+      if s == FL_SET {
+        return s
+      }
+    } else if keeps == 1 {
+      return s
+    }
+    cnt[C_CUR_ID] = 0 - 1
+    var ns = FL_UNK
+    if lazy == 0 && always == 1 {
+      ns = FL_SET
+    }
+    return ns | 4
+  }
+  if is_flag_load(ii) == 1 {
+    cnt[C_CUR_ID] = ir::inst_get(ii, ir::IN_ID)
+    cnt[C_CUR_TY] = ir::inst_get(ii, ir::IN_TY)
+  }
+  return s
+}
+
+# FTLC's FlagFlow::transfer: the state after block k, given its entry state s0
+fn transfer(fi: i64, k: i64, s0: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  cnt[C_CUR_ID] = 0 - 1
+  cnt[C_CUR_TY] = 0
+  var s = s0
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let r = step(ir::blk_inst(bi, j), s)
+    s = r & 3
+    j = wrapping_add(j, 1)
+  }
+  bset(k, B_O0, s)
+  bset(k, B_O1, s)
+  let cid = cnt[C_CUR_ID]
+  bset(k, B_OID, cid)
+  bset(k, B_OTY, cnt[C_CUR_TY])
+  if s != FL_UNK || cid < 0 {
+    return 0
+  }
+  let t = cfg::terminator(fi, k)
+  if t < 0 || ir::inst_get(t, ir::IN_OP) != ir::O_CONDBR {
+    return 0
+  }
+  if bget(k, B_NS) != 2 || bget(k, B_S0) == bget(k, B_S1) {
+    return 0
+  }
+  let cond = def_of(ir::inst_get(t, ir::IN_OP_BEGIN))
+  if cond < 0 || zero_test(cond, cid) == 0 {
+    return 0
+  }
+  if ir::inst_get(cond, ir::IN_OP) == CMP_NE {
+    bset(k, B_O0, FL_SET)
+    bset(k, B_O1, FL_CLR)
+  } else {
+    bset(k, B_O0, FL_CLR)
+    bset(k, B_O1, FL_SET)
+  }
+  return 0
+}
+
+# the successors of every block, kept in bs (edge needs them of the predecessors)
+fn record_succs(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let n = cfg::succs(fi, k)
+    bset(k, B_NS, n)
+    if n >= 1 {
+      bset(k, B_S0, cfg::succ_at(0))
+    }
+    if n >= 2 {
+      bset(k, B_S1, cfg::succ_at(1))
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+fn solve(fi: i64) -> i64 {
+  let n = ir::fn_get(fi, ir::FN_NBLOCKS)
+  record_succs(fi)
+  var k = 0
+  while k < n {
+    bset(k, B_IN, FL_TOP)
+    bset(k, B_O0, FL_TOP)
+    bset(k, B_O1, FL_TOP)
+    bset(k, B_OID, 0 - 1)
+    bset(k, B_OTY, 0)
+    bset(k, B_QUEUED, 0)
+    k = wrapping_add(k, 1)
+  }
+  var entry_clear = 0
+  let ki = ir::fn_key(fi, "KN_ENTRY.off", "KN_ENTRY.len")
+  if ki >= 0 && ir::kv_int(ki, 0) == 1 && cnt[C_LAZY] == 0 {
+    entry_clear = 1
+  }
+  if entry_clear == 1 {
+    bset(0, B_IN, FL_CLR)
+  } else {
+    bset(0, B_IN, FL_UNK)
+  }
+  var sp = 0
+  work[sp & 32767] = 0
+  sp = sp + 1
+  bset(0, B_QUEUED, 1)
+  while sp > 0 {
+    sp = sp - 1
+    let b = work[sp & 32767]
+    bset(b, B_QUEUED, 0)
+    let o0 = bget(b, B_O0)
+    let o1 = bget(b, B_O1)
+    transfer(fi, b, bget(b, B_IN))
+    if o0 == bget(b, B_O0) && o1 == bget(b, B_O1) {
+      continue
+    }
+    let ns = cfg::succs(fi, b)
+    var i = 0
+    while i < ns {
+      let s = cfg::succ_at(i)
+      i = wrapping_add(i, 1)
+      var kk = FL_TOP
+      if s == 0 {
+        kk = FL_UNK
+      }
+      if o0 == FL_TOP && kk == FL_TOP {
+        kk = meet(bget(s, B_IN), edge(b, s))
+      } else {
+        let pb = ir::blk_get(ir::fn_block(fi, s), ir::BK_PRED_BEGIN)
+        let np = ir::blk_get(ir::fn_block(fi, s), ir::BK_NPREDS)
+        var j = 0
+        while j < np && kk != FL_UNK {
+          kk = meet(kk, edge(ir::pred_get(pb + j), s))
+          j = wrapping_add(j, 1)
+        }
+      }
+      if kk == bget(s, B_IN) && bget(s, B_O0) != FL_TOP {
+        continue
+      }
+      bset(s, B_IN, kk)
+      if bget(s, B_QUEUED) == 0 {
+        bset(s, B_QUEUED, 1)
+        work[sp & 32767] = s
+        sp = sp + 1
+      }
+    }
+  }
+  return 0
+}
+
+# ---- rewrites
+
+# FTLC's become_const: the instruction ii is the constant v. Its uses read the number v, and it is killed (op Const,
+# no operands), so that it still counts in its block as FTLC's Const does.
+fn become_const(fi: i64, ii: i64, v: i64) -> i64 {
+  let id = ir::inst_get(ii, ir::IN_ID)
+  let off = values::num_text(v)
+  let len = ir::text_len(off)
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let u = ir::blk_inst(bi, j)
+      let ob = ir::inst_get(u, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(u, ir::IN_NOPS) {
+        if is_ref(ob + m, id) == 1 {
+          ir::op_set(ob + m, ir::OP_KIND, ir::K_NUM)
+          ir::op_set(ob + m, ir::OP_VAL, 0)
+          ir::op_set(ob + m, ir::OP_OFF, off)
+          ir::op_set(ob + m, ir::OP_LEN, len)
+          ir::op_set(ob + m, ir::OP_CST, 0)
+          ir::op_set(ob + m, ir::OP_DEF, 0 - 1)
+        }
+        m = wrapping_add(m, 1)
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  ir::inst_set(ii, ir::IN_OP, ir::O_CONST)
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  ir::inst_set(ii, ir::IN_DEAD, 1)
+  return 0
+}
+
+# 1 when every instruction that reads the value id reads it as a zero test
+fn only_zero_tested(fi: i64, id: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let u = ir::blk_inst(bi, j)
+      let ob = ir::inst_get(u, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(u, ir::IN_NOPS) {
+        if is_ref(ob + m, id) == 1 && zero_test(u, id) == 0 {
+          return 0
+        }
+        m = wrapping_add(m, 1)
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 1
+}
+
+# FTLC's phi_join: the flag load li in block k is the value of the flag at the join, decided by the predecessors. It
+# becomes a phi of the flag value, with the loads of the unknown predecessors placed before their terminators.
+# Returns 1 when the join was made.
+fn phi_join(fi: i64, k: i64, li: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let lid = ir::inst_get(li, ir::IN_ID)
+  let ty = ir::inst_get(li, ir::IN_TY)
+  let ltbaa = ir::inst_get(li, ir::IN_TBAA)
+  if bget(k, B_OID) != lid || bget(k, B_O0) == bget(k, B_O1) {
+    return 0
+  }
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  let np = ir::blk_get(bi, ir::BK_NPREDS)
+  var known = 0
+  var j = 0
+  while j < np {
+    let kk = edge(ir::pred_get(pb + j), k)
+    if kk == FL_TOP {
+      return 0
+    }
+    if kk != FL_UNK {
+      known = known + 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  if known == 0 {
+    return 0
+  }
+  if cnt[C_LAZY] == 1 && only_zero_tested(fi, lid) == 0 {
+    return 0
+  }
+  let nb = ir::blk_get(bi, ir::BK_NINSTS)
+  if nb > 12 {
+    return 0
+  }
+  let term = cfg::terminator(fi, k)
+  j = 0
+  while j < nb {
+    let u = ir::blk_inst(bi, j)
+    let op = ir::inst_get(u, ir::IN_OP)
+    if u != li && u != term && op != ir::O_PHI && decision_op(op) == 0 {
+      return 0
+    }
+    j = wrapping_add(j, 1)
+  }
+  # the address of the flag: the operand of li, or a new GlobalAddr at the start of the entry block
+  var addr = ir::op_get(ir::inst_get(li, ir::IN_OP_BEGIN), ir::OP_VAL)
+  let entry = ir::fn_block(fi, 0)
+  j = 0
+  while j < np {
+    let p = ir::pred_get(pb + j)
+    let kk = edge(p, k)
+    if kk != FL_UNK {
+      pj[(j & 4095) * 3] = p
+      pj[(j & 4095) * 3 + 1] = 1
+      pj[(j & 4095) * 3 + 2] = 0
+      if kk == FL_SET {
+        pj[(j & 4095) * 3 + 2] = 1
+      }
+    } else {
+      var vp = bget(p, B_OID)
+      let tp = bget(p, B_OTY)
+      var have = 0
+      if vp >= 0 && tp == ty {
+        have = 1
+      }
+      if have == 0 {
+        let ai = vi(addr)
+        if ai < 0 || ir::inst_get(ai, ir::IN_BLK) != entry {
+          let g = ir::insert_inst(fi, entry, 0, ir::O_GLOBALADDR)
+          ir::inst_set(g, ir::IN_TY, ir::TY_I64)
+          ir::inst_imm(g, cnt[C_FLAG])
+          addr = ir::inst_get(g, ir::IN_ID)
+          refresh(fi)
+        }
+        let pbi = ir::fn_block(fi, p)
+        let n = ir::blk_get(pbi, ir::BK_NINSTS)
+        var pos = n
+        if n > 0 && ir::inst_get(ir::blk_inst(pbi, n - 1), ir::IN_OP) >= ir::O_BR {
+          pos = n - 1
+        }
+        let ld = ir::insert_inst(fi, pbi, pos, ir::O_LOAD)
+        ir::op_add_ref(ld, addr)
+        ir::inst_set(ld, ir::IN_TY, ty)
+        ir::inst_mem(ld, ty, 0, ltbaa)
+        vp = ir::inst_get(ld, ir::IN_ID)
+        bset(p, B_OID, vp)
+        bset(p, B_OTY, ty)
+        refresh(fi)
+      }
+      pj[(j & 4095) * 3] = p
+      pj[(j & 4095) * 3 + 1] = 0
+      pj[(j & 4095) * 3 + 2] = vp
+    }
+    j = wrapping_add(j, 1)
+  }
+  # the phi: the operands in predecessor order
+  refresh(fi)
+  let l2 = vi(lid)
+  edit::ops_begin(l2)
+  j = 0
+  while j < np {
+    var at = 0
+    if pj[(j & 4095) * 3 + 1] == 1 {
+      at = values::op_add_int(l2, pj[(j & 4095) * 3 + 2])
+    } else {
+      at = ir::op_add_ref(l2, pj[(j & 4095) * 3 + 2])
+    }
+    ir::op_set(at, ir::OP_PRED, pj[(j & 4095) * 3])
+    j = wrapping_add(j, 1)
+  }
+  ir::inst_set(l2, ir::IN_OP, ir::O_PHI)
+  ir::inst_set(l2, ir::IN_MEM_TY, 0)
+  ir::inst_set(l2, ir::IN_TBAA, 0)
+  # li moves to just after the leading phis of block k (FTLC's erase_at, then insert_at(count_leading(Phi)))
+  let m = ir::blk_get(bi, ir::BK_NINSTS)
+  var n = 0
+  j = 0
+  while j < m {
+    let u = ir::blk_inst(bi, j)
+    if ir::inst_get(u, ir::IN_ID) != lid {
+      rb[n & 131071] = u
+      n = n + 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  var lead = 0
+  while lead < n && ir::inst_get(rb[lead & 131071], ir::IN_OP) == ir::O_PHI {
+    lead = lead + 1
+  }
+  edit::run_begin()
+  var x = 0
+  while x < lead {
+    edit::run_copy(rb[x & 131071])
+    x = wrapping_add(x, 1)
+  }
+  edit::run_copy(l2)
+  while x < n {
+    edit::run_copy(rb[x & 131071])
+    x = wrapping_add(x, 1)
+  }
+  edit::run_end(fi, k)
+  refresh(fi)
+  return 1
+}
+
+# ---- the pass
+
+# 1 when every access to global g in fi is a load or a store through its address, with at least one load
+fn only_accessed(fi: i64, g: i64) -> i64 {
+  refresh(fi)
+  var loads = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let u = ir::blk_inst(bi, j)
+      let ob = ir::inst_get(u, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(u, ir::IN_NOPS) {
+        let d = def_of(ob + m)
+        if d >= 0 && ir::inst_get(d, ir::IN_OP) == ir::O_GLOBALADDR && ir::inst_get(d, ir::IN_IMM) == g {
+          if m != 0 {
+            return 0
+          }
+          let op = ir::inst_get(u, ir::IN_OP)
+          if op != ir::O_LOAD && op != ir::O_STORE {
+            return 0
+          }
+          if op == ir::O_LOAD {
+            loads = 1
+          }
+        }
+        m = wrapping_add(m, 1)
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return loads
+}
+
+# FTLC's fold_flag: the flag word g (lazy when lazy is 1) of function fi. Returns 1 when something changed.
+fn fold_flag(fi: i64, g: i64, lazy: i64) -> i64 {
+  cnt[C_FLAG] = g
+  cnt[C_LAZY] = lazy
+  cnt[C_NZ] = cnt[C_NZ] + 1
+  refresh(fi)
+  solve(fi)
+  var any = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    var s = bget(k, B_IN)
+    if s != FL_TOP {
+      let bi = ir::fn_block(fi, k)
+      cnt[C_CUR_ID] = 0 - 1
+      cnt[C_CUR_TY] = 0
+      var fresh = 1
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, j)
+        let fl = is_flag_load(ii)
+        if fl == 1 && (s == FL_CLR || (s == FL_SET && lazy == 0)) {
+          if s == FL_SET {
+            become_const(fi, ii, 1)
+          } else {
+            become_const(fi, ii, 0)
+          }
+          any = 1
+          j = wrapping_add(j, 1)
+          continue
+        }
+        if fl == 1 && s == FL_SET {
+          nzm[ir::inst_get(ii, ir::IN_ID) & VIDM] = cnt[C_NZ]
+        }
+        var joined = 0
+        let lid = ir::inst_get(ii, ir::IN_ID)
+        let lty = ir::inst_get(ii, ir::IN_TY)
+        if fl == 1 && fresh == 1 && cnt[C_CUR_ID] < 0 && s == FL_UNK && k != 0 {
+          if ir::blk_get(bi, ir::BK_NPREDS) >= 2 {
+            joined = phi_join(fi, k, ii)
+          }
+        }
+        if joined == 1 {
+          any = 1
+          cnt[C_CUR_ID] = lid
+          cnt[C_CUR_TY] = lty
+          j = wrapping_add(j, 1)
+          continue
+        }
+        let r = step(ii, s)
+        s = r & 3
+        if (r & 4) != 0 {
+          fresh = 0
+        }
+        j = wrapping_add(j, 1)
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  # a compare of a nonzero flag word with zero is constant
+  var q = 0
+  while q < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, q)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let c = ir::blk_inst(bi, j)
+      let op = ir::inst_get(c, ir::IN_OP)
+      if (op == CMP_EQ || op == CMP_NE) && ir::inst_get(c, ir::IN_NOPS) == 2 {
+        let ob = ir::inst_get(c, ir::IN_OP_BEGIN)
+        var vo = ob
+        if is_iconst(ob) == 1 {
+          vo = ob + 1
+        }
+        if ir::op_get(vo, ir::OP_KIND) == ir::K_REF {
+          let id = ir::op_get(vo, ir::OP_VAL) & VIDM
+          if nzm[id] == cnt[C_NZ] && zero_test(c, id) == 1 {
+            if op == CMP_NE {
+              become_const(fi, c, 1)
+            } else {
+              become_const(fi, c, 0)
+            }
+            any = 1
+          }
+        }
+      }
+      j = wrapping_add(j, 1)
+    }
+    q = wrapping_add(q, 1)
+  }
+  return any
+}
+
+# FTLC's fold_exception_flag for function fi: the exception flag (exc >= 0) and the lazy guards (lazy_guards)
+fn fold_fn(fi: i64, exc: i64, lazy: i64) -> i64 {
+  if ir::fn_get(fi, ir::FN_NBLOCKS) == 0 {
+    return 0
+  }
+  if exc < 0 && lazy == 0 {
+    return 0
+  }
+  var any = 0
+  if exc >= 0 && only_accessed(fi, exc) == 1 {
+    any = any | fold_flag(fi, exc, 0)
+  }
+  if lazy == 0 {
+    return any
+  }
+  # the guards that fi uses, each once, in index order (FTLC's sorted unique list)
+  cnt[C_GS] = cnt[C_GS] + 1
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let u = ir::blk_inst(bi, j)
+      let ob = ir::inst_get(u, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(u, ir::IN_NOPS) {
+        let d = def_of(ob + m)
+        if d >= 0 && ir::inst_get(d, ir::IN_OP) == ir::O_GLOBALADDR {
+          let gi = ir::inst_get(d, ir::IN_IMM)
+          if gi >= 0 && gi < ir::gl_get(ir::G_NGLOB) && ir::glob_get(gi, ir::GB_LAZY_GUARD) == 1 {
+            gm[gi & 8191] = cnt[C_GS]
+          }
+        }
+        m = wrapping_add(m, 1)
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  var g = 0
+  while g < ir::gl_get(ir::G_NGLOB) {
+    if gm[g & 8191] == cnt[C_GS] && only_accessed(fi, g) == 1 {
+      any = any | fold_flag(fi, g, 1)
+    }
+    g = wrapping_add(g, 1)
+  }
+  return any
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var exc = -1
+  var lazy = 0
+  let ke = ir::mod_key("KM_EXC.off", "KM_EXC.len")
+  if ke >= 0 {
+    exc = ir::kv_int(ke, -1)
+  }
+  let kl = ir::mod_key("KM_LAZY.off", "KM_LAZY.len")
+  if kl >= 0 {
+    lazy = ir::kv_int(kl, 0)
+  }
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    cnt[C_LAZY] = lazy
+    fold_fn(fi, exc, lazy)
+    fi = wrapping_add(fi, 1)
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
