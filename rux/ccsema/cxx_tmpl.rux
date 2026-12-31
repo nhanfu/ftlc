@@ -97,6 +97,8 @@ const DA_POS = 32
 arena rt: i64 len 512
 const W_PERS = 12301
 const W_WORD = 12302
+const W_IFS = 12303
+const W_IFE = 12304
 
 data tw {
   T_VOID = "void"
@@ -114,6 +116,7 @@ data tw {
   NAMESPACE = "namespace"
   REQUEST = "__ftl_inst"
   DIGITS = "0123456789"
+  CONSTEXPR = "constexpr"
 }
 
 fn fail() -> i64 {
@@ -727,12 +730,81 @@ fn ev_primary() -> i64 {
     return wrapping_sub(0, ev_primary())
   }
   if k == tok::K_LP {
-    let v = ev_sum()
+    let v = ev_or()
     ev[0] = ev[0] + 1
     return v
   }
+  if k == tok::K_NOT {
+    return i64(ev_primary() == 0)
+  }
   fail()
   return 0
+}
+
+fn ev_rel() -> i64 {
+  var v = ev_sum()
+  var more = 1
+  while more == 1 {
+    let i = ev[0]
+    var k = -1
+    if i < ev[1] {
+      k = bk(i)
+    }
+    if k == tok::K_LT {
+      ev[0] = i + 1
+      v = i64(v < ev_sum())
+    } else if k == tok::K_GT {
+      ev[0] = i + 1
+      v = i64(v > ev_sum())
+    } else if k == tok::K_LE {
+      ev[0] = i + 1
+      v = i64(v <= ev_sum())
+    } else if k == tok::K_GE {
+      ev[0] = i + 1
+      v = i64(v >= ev_sum())
+    } else {
+      more = 0
+    }
+  }
+  return v
+}
+
+fn ev_equal() -> i64 {
+  var v = ev_rel()
+  var more = 1
+  while more == 1 {
+    let i = ev[0]
+    if i < ev[1] && bk(i) == tok::K_EQ {
+      ev[0] = i + 1
+      v = i64(v == ev_rel())
+    } else if i < ev[1] && bk(i) == tok::K_NE {
+      ev[0] = i + 1
+      v = i64(v != ev_rel())
+    } else {
+      more = 0
+    }
+  }
+  return v
+}
+
+fn ev_and() -> i64 {
+  var v = ev_equal()
+  while ev[0] < ev[1] && bk(ev[0]) == tok::K_ANDAND {
+    ev[0] = ev[0] + 1
+    let r = ev_equal()
+    v = i64(v != 0 && r != 0)
+  }
+  return v
+}
+
+fn ev_or() -> i64 {
+  var v = ev_and()
+  while ev[0] < ev[1] && bk(ev[0]) == tok::K_OROR {
+    ev[0] = ev[0] + 1
+    let r = ev_and()
+    v = i64(v != 0 || r != 0)
+  }
+  return v
 }
 
 fn ev_term() -> i64 {
@@ -1098,12 +1170,119 @@ fn spec_matches(s: i64, inst: i64) -> i64 {
   return r
 }
 
+# ---- `if constexpr`: a branch that is not taken must not instantiate anything
+
+# 1 when `if constexpr (` starts at token i
+fn is_if_constexpr(i: i64) -> i64 {
+  return i64(kind(i) == tok::K_KW && tok::tv_get(i) == tok::KW_IF && is_word(i + 1, "CONSTEXPR.off", "CONSTEXPR.len") == 1
+      && kind(i + 2) == tok::K_LP)
+}
+
+# the token after the statement that starts at token i
+fn stmt_end(i: i64) -> i64 {
+  let k = kind(i)
+  if k == tok::K_LBRACE {
+    return matching(i, tok::K_LBRACE, tok::K_RBRACE)
+  }
+  if k == tok::K_KW {
+    let w = tok::tv_get(i)
+    if w == tok::KW_IF {
+      var j = i + 1
+      if kind(j) != tok::K_LP {
+        j = wrapping_add(j, 1)
+      }
+      var e = stmt_end(matching(j, tok::K_LP, tok::K_RP))
+      if kind(e) == tok::K_KW && tok::tv_get(e) == tok::KW_ELSE {
+        e = stmt_end(e + 1)
+      }
+      return e
+    }
+    if w == tok::KW_FOR || w == tok::KW_WHILE || w == tok::KW_SWITCH {
+      return stmt_end(matching(i + 1, tok::K_LP, tok::K_RP))
+    }
+  }
+  var j = i
+  var more = 1
+  while more == 1 {
+    let c = kind(j)
+    if c == tok::K_EOF {
+      fail()
+    }
+    if c == tok::K_LP {
+      j = matching(j, tok::K_LP, tok::K_RP)
+    } else if c == tok::K_LBRACE {
+      j = matching(j, tok::K_LBRACE, tok::K_RBRACE)
+    } else {
+      if c == tok::K_SEMI {
+        more = 0
+      }
+      j = wrapping_add(j, 1)
+    }
+  }
+  return j
+}
+
+# the value of the condition in the parentheses at token lp: 1, 0, or -1 when it is not a constant of numbers
+fn condition_value(lp: i64) -> i64 {
+  let rp = matching(lp, tok::K_LP, tok::K_RP) - 1
+  let first = get(W_NB)
+  var j = lp + 1
+  while j < rp {
+    j = push_argument_token(j)
+  }
+  let n = get(W_NB)
+  var numbers = i64(n > first)
+  var k = first
+  while k < n {
+    if bk(k) == tok::K_ID || bk(k) == tok::K_KW {
+      numbers = 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  var r = -1
+  if numbers == 1 {
+    ev[0] = first
+    ev[1] = n
+    r = i64(ev_or() != 0)
+  }
+  put(W_NB, first)
+  return r
+}
+
+# for the `if constexpr` at token i whose condition has the value v: leaves the taken branch in W_IFS..W_IFE
+# (empty when there is none) and returns the token after the whole statement
+fn choose_branch(i: i64, v: i64) -> i64 {
+  let ts = matching(i + 2, tok::K_LP, tok::K_RP)
+  let te = stmt_end(ts)
+  var es = te
+  var ee = te
+  if kind(te) == tok::K_KW && tok::tv_get(te) == tok::KW_ELSE {
+    es = te + 1
+    ee = stmt_end(es)
+  }
+  if v == 1 {
+    put(W_IFS, ts)
+    put(W_IFE, te)
+  } else {
+    put(W_IFS, es)
+    put(W_IFE, ee)
+  }
+  return ee
+}
+
 # instantiate what the tokens s..e need (a first walk that emits only instances)
 fn discover(s: i64, e: i64) -> i64 {
   var i = s
   while i < e {
     let t = template_at(i)
-    if t >= 0 && kind(i + 1) == tok::K_LT && param_of(i) < 0 {
+    var v = -1
+    if is_if_constexpr(i) == 1 {
+      v = condition_value(i + 2)
+    }
+    if v >= 0 {
+      i = choose_branch(i, v)
+      discover(get(W_IFS), get(W_IFE))
+    } else if t >= 0 && kind(i + 1) == tok::K_LT && param_of(i) < 0 {
       i = use_template(t, i + 1)
       put(W_CLOSE, 0)
     } else {
@@ -1150,7 +1329,20 @@ fn rewrite(s: i64, e: i64, t: i64, inst: i64) -> i64 {
   while i < e {
     let p = param_of(i)
     let u = template_at(i)
-    if p >= 0 {
+    var v = -1
+    if is_if_constexpr(i) == 1 {
+      v = condition_value(i + 2)
+    }
+    if v >= 0 {
+      i = choose_branch(i, v)
+      let cs = get(W_IFS)
+      let ce = get(W_IFE)
+      if cs == ce {
+        emit(tok::K_SEMI, 0, 1, 0)
+      } else {
+        rewrite(cs, ce, t, inst)
+      }
+    } else if p >= 0 {
       let fr = get(W_FRAME)
       let a = fg(fr, F_AFIRST + p)
       let n = fg(fr, F_ACOUNT + p)
