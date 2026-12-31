@@ -3,8 +3,9 @@
 `ftlc-rux.sh` is a C compiler driver for the Rux parts:
 
 ```
-C sources -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
-          -> rux/ccsema/lower/lower.rux -> (-O1: IR passes, inline.rux) -> rux/ccdriver/va.rux
+C sources -> rux/pp -> minify.rux -> rux/ccdriver/meta.rux (data model + synth.c)
+          -> rux/ccdriver/pf.rux + rux/ccsema/lower/lower.rux
+          -> (-O1: irprep.rux, IR passes, inline.rux) -> irfin.rux
           -> rux/ccemit -> rux/ccasm -> rux/ccelf
 ```
 
@@ -60,22 +61,24 @@ dynamically; `ccelf` itself does not read archives.
 
 ## Build caching
 
-The script builds `pp`, `lower`, `ccemit`, `meta`, `pf`, `va`, `ccasm` and
-`ccelf`, plus (at `-O1` and above) every pass program `p_<dir>` from the
-`opt_passes` list, with
+The script builds `pp`, `minify`, `irprep`, `irfin`, `lower`, `ccemit`,
+`meta`, `pf`, `ccasm` and `ccelf`, plus (at `-O1` and above) every pass
+program `p_<dir>` from the `opt_passes` list, with
 `$RUL_LANG/rux/build/ruxc --lib=<root>/rux` when the binary is missing or older
 than its own `.rux` source or any `.rux` source of the module it uses. All
 missing or stale programs needed by an invocation are collected first and
-built in parallel with `xargs -P`, using the number of online CPUs by default
+built in parallel with `xargs -P`, using twice the online CPU count by default
 (`FTLC_RUX_JOBS` overrides the job count). A failing compiler build prints the
 error and the program name and makes the driver exit 2. Binaries and `start.o`
 are put in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`. With
 `FTLC_RUX_AS_LD=1`, `start.o` comes from host `as` and is cached as
 `start.as.o`, while the default `start.o` is a `ccasm` text object.
 
-On this 12-CPU machine, building all 57 stage programs from scratch with 12
-jobs takes 2.6 s (2.6-2.9 s measured for a full clean `-O1` compile of a
-one-line program), versus about 14.8 s with one job.
+On this 12-CPU machine, building the 26 stage programs from scratch takes
+about 2 s (versus about 14 s with one job). Translation-unit jobs use the same
+count as a rolling window: when the window is full the driver waits only for
+the oldest job, not for the whole batch. The compiler stamp also depends on
+`ftlc-rux.sh` itself, so changing the pass list refreshes `pass.tags`.
 
 ## Optimisation passes at `-O1`
 
@@ -87,17 +90,29 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 ccir-mem2reg ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
 ccfn-fold_known_compares ccfn-eliminate_dead_code ccir-tailrec
 ccfn-widen_counted_extensions ccfn-combine_byte_loads ccfn-combine_byte_stores
-ccfn-widen_sign_extensions ccfn-fold_known_compares ccfn-eliminate_dead_code
-ccfn-eliminate_dead_stores ccfn-combine_byte_loads ccfn-reassociate_by_height
-ccir-extend ccfn-eliminate_dead_code ccfn-sink_single_uses
+ccfn-widen_sign_extensions ccfn-eliminate_dead_code ccfn-eliminate_dead_stores
+ccfn-reassociate_by_height ccir-extend ccfn-sink_single_uses
 ```
 
 The list keeps the FTLC pipeline order but drops the passes that either exit
 with status 3 on the plain lowering metadata (many need full-format facts) or
 did not change the IR of the real corpus and benchmarks. This trim cut the
 `-O1` multi-file project compile time roughly in half with essentially the
-same generated code on the benchmarks; the remaining pass count is 19
-entries instead of 60.
+same generated code on the benchmarks; the remaining pass count is 16
+entries instead of 60 (the later duplicate occurrences of
+`fold_known_compares`, `combine_byte_loads` and `eliminate_dead_code` were
+removed after their earlier applications had already settled the IR).
+
+Before the pass loop, `irprep.rux` strips the synthetic main and renames the
+printf stubs in one process and prints feature flags for the pass list.
+Passes that cannot apply are skipped without launching their program:
+`ccir-mem2reg` needs an `Alloca` and no unreachable block;
+`ccfn-widen_counted_extensions` needs a `Phi` and an extension;
+`ccfn-widen_sign_extensions` needs a `SExt`, plus a `Phi` or `Sar`;
+`ccfn-combine_byte_loads` needs an `Or` and two unsigned byte loads in the
+same block; `ccfn-combine_byte_stores` and `ccfn-eliminate_dead_stores`
+need small stores and full-format `Const` facts (the plain lowering has
+none); and `ccir-tailrec` needs a self call.
 
 After the pass chain, `rux/ccdriver/inline.rux` (built with `irlib.ir`)
 inlines calls to small pure single-block functions defined in the module:
@@ -214,18 +229,22 @@ stub functions out of the IR. A few small fixups remain because the modules it
 drives do not handle these shapes yet:
 
 1. `rux/pp` emits `# line "file"` markers and `rux/ccast`'s lexer does not
-   accept lines beginning with `#`; the driver strips those lines.
+   accept lines beginning with `#`; `minify.rux` deletes those lines and drops
+   unnecessary whitespace while keeping the C token stream unchanged, so
+   `meta` and `lower` read a smaller unit.
    The driver's own parser for metadata accepts a bare `return;` in void
    functions, and `pf.rux` reads all adjacent string literals of a `printf`
    format so split formats such as `"%.2f " "%d"` receive the right stub
-   parameter types.
+   parameter types. `meta.rux` writes the synthetic main directly to
+   `synth.c` and `pf.rux` prepends it, removing the shell module-line parse and
+   `cat`.
 2. `rux/ccast`/`rux/ccsema` represent variadic calls with a hidden packed
    argument array rather than the C ABI, and `rux/ccsema` does not expand
    `printf`. `pf.rux` therefore rewrites each literal-format `printf` call to
    a numbered helper name and adds a matching fixed-signature prototype (no
    function body). Calls are renamed to `@printf` after lowering; `ccemit`
    uses the format string to recover the argument types for the ABI.
-   `va.rux` handles every other variadic libc call from the lowered packed
+   `irfin.rux` handles every other variadic libc call from the lowered packed
    array before `ccemit`, and leaves user-defined variadic functions packed.
 3. The plain lowering text carries globals and strings through side-channel
    `; global`, `; data`, `; reloc` and `; string` lines emitted by `meta.rux`.
@@ -235,14 +254,16 @@ drives do not handle these shapes yet:
    does not emit as a function definition.
 
 4. Function-pointer values are per-translation-unit ids in the lowering but
-   the external-call ABI uses addresses. Before `ccemit`, `fpnorm.awk` strips
-   the synthetic `main`, renames `__rux_user_main` and `@__rux_pf_N` calls,
+   the external-call ABI uses addresses. Before `ccemit`, `irfin.rux` merges
+   the variadic rewrite and function-pointer normalization: it strips the
+   synthetic `main`, renames `__rux_user_main` and `@__rux_pf_N` calls,
    converts function-id stores/returns/selects/phis and pointer comparisons
    into symbol addresses, and makes ccsema's id-to-address Select conversion
    pass existing addresses through. It also writes the `.type NAME,@function`
    directives needed by `ccasm`/`ccelf` for address-taken functions; `ccasm`
    then emits `pc32f` relocations and `ccelf` binds function PC32 references
-   through the PLT.
+   through the PLT. The old standalone `va.rux` and `fpnorm.awk` are kept in
+   the tree but are no longer in the driver path.
 5. `rux/ccast` discards the `inline` storage class; `meta.rux` notices inline
    function declarations in the token stream and marks their `fndef` so
    `ccemit` emits `.weak` instead of `.globl`. Static inline functions stay
@@ -344,61 +365,82 @@ project build (a same-session `COMPILE_ROUNDS=5` run):
 
 | project | -O0 Rux | -O0 FTLC | ratio | -O1 Rux | -O1 FTLC | ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| interp | 93.7 | 11.9 | 7.9x | 148.5 | 16.0 | 9.3x |
-| ray    | 164.3 | 12.8 | 12.8x | 224.9 | 19.4 | 11.6x |
-| lz     | 132.2 | 11.4 | 11.6x | 189.0 | 17.3 | 10.9x |
-| chess  | 121.9 | 10.8 | 11.3x | 196.7 | 15.2 | 12.9x |
+| interp | 76.4 | 11.0 | 6.9x | 114.5 | 15.1 | 7.6x |
+| ray    | 134.7 | 15.3 | 8.8x | 187.7 | 22.5 | 8.3x |
+| lz     | 116.6 | 11.2 | 10.4x | 157.7 | 18.8 | 8.4x |
+| chess  | 104.3 | 11.4 | 9.1x | 135.6 | 14.8 | 9.2x |
 
-The `-O2` runs in the same session were 149.5 / 285.7 / 175.3 / 189.2 ms
-(10.3x / 12.6x / 10.2x / 12.5x). The remaining ratio is mostly the price of
-the verified Rux stage programs and preprocessing the system headers per
-unit, not shell plumbing.
+Before this round (same script, previous README session) the values were:
+
+| project | -O0 Rux | -O1 Rux | -O2 Rux |
+|---|---:|---:|---:|
+| interp | 93.7 | 148.5 | 149.5 |
+| ray    | 164.3 | 224.9 | 285.7 |
+| lz     | 132.2 | 189.0 | 175.3 |
+| chess  | 121.9 | 196.7 | 189.2 |
+
+After this round the `-O2` runs in the same session were 111.1 / 197.4 /
+152.4 / 138.4 ms (6.7x / 8.7x / 8.6x / 9.0x versus FTLC). The remaining ratio
+is mostly the price of the verified Rux stage programs and preprocessing the
+system headers per unit, not shell plumbing.
+
+For the 26 Lua 5.4 translation units this round was profiled on (the 26 that
+compile; seven still exit 3 in the front end), with warm stage binaries and
+FTLC caching disabled:
+
+| compile command | before -O0 | after -O0 | before -O1 | after -O1 | FTLC |
+|---|---:|---:|---:|---:|---:|
+| one invocation, default jobs | 628 | 389 | 887 | 511 | 139-142 |
+| one invocation, `FTLC_RUX_JOBS=1` | 2684 | 2245 | 4206 | 3052 | 141 |
+| one driver command per file loop | 2971 | 2434 | 4416 | 3227 | ~150 |
+
+The default-jobs run benefits from the rolling window and two jobs per CPU;
+single-unit runs benefit from the minifier, the merged `irfin` pass, the hash
+index in `ccasm`, and the removed pass process launches.
 
 #### Where the time goes
 
 Profiling one large unit (`interp/parser.c`, 487 lines, 2.1k IR lines) with
 per-command timestamps gives the following representative breakdown (ms; the
-driver's stage binaries are warm, jobs=one for the measurement):
+driver's stage binaries are warm, jobs=one for the measurement; the driver
+startup and temp cleanup are outside the table):
 
 | step | -O0 | -O1 |
 |---|---:|---:|
-| driver startup, argument parsing, build freshness check | ~7 | ~8 |
 | `pp` (preprocess source and system headers) | 16-23 | 16-23 |
-| `sed` strip `#` marker lines | 1.5 | 1.5 |
-| `meta` (metadata parse) | 5-6 | 6-8 |
-| shell module-line parse / `synth.c` generation | 1 | 1 |
-| `pf` fed into `lower` through a pipe | 10 | 10 |
-| strip synthetic main / tree passes (19 programs) | (in `fpnorm`) | 2.5 + 55-65 |
-| `inline`, `va` | 0 / 1.7 | 2 / 1.5 |
-| `fpnorm.awk` (normalise function pointers, strip/rename) | 4.5 | 4 |
-| `ccemit` | 3.2 | 3 |
-| append `.type` lines | 2 | 2 |
-| `ccasm` | 8-13 | 6-12 |
-| fork/wait/temp cleanup/remainder | ~8 | ~8 |
+| `minify` (strip `#` markers, compact whitespace) | 1 | 1 |
+| `meta` (metadata parse, writes `synth.c`) | 5-7 | 4-6 |
+| `pf` fed into `lower` through a pipe | 7-10 | 7-10 |
+| `irprep` (strip main/rename + feature flags) | 0 | 3-4 |
+| IR passes (16 programs; many skipped) | 0 | 40-75 |
+| `inline` | 0 | 2 |
+| `irfin` (variadic rewrite + pointer normalization) | 4-6 | 4-6 |
+| `ccemit` | 3-4 | 3-4 |
+| append `.type` directives (shell builtin loop) | <0.2 | <0.2 |
+| `ccasm` | 5-9 | 5-9 |
+| driver startup, argument parsing, build freshness, cleanup | ~5-8 | ~5-8 |
 
-The multi-file projects run their four units in parallel (bounded by
-`FTLC_RUX_JOBS`), so the wall time is roughly the slowest unit plus the link,
-about 95-165 ms at `-O0` and 150-225 ms at `-O1` on the projects above.
+Compared with the previous round, `sed`, `cat` (for `synth.c` and `.type`),
+`mawk` (`fpnorm.awk`) and `va` are gone from the per-unit path, the extra
+intermediate IR files they wrote are gone, passes that cannot apply are not
+launched, and the Lua 26-file project is faster in both sequential and
+parallel runs.
 
-Cheap costs removed in this round, each visible in the table above:
+Changes that produced these numbers:
 
-- The compiler freshness check now uses one `.compiler.stamp` plus a cached
-  `pass.tags` list. When no Rux source is newer than the stamp, the driver
-  checks that the binaries exist and walks the source globs once, then copies
-  the pass tags with shell builtins instead of running recursive staleness
-  checks for all 28 stage programs and grepping all pass sources per
-  invocation.
-- The `-O1` pass list and tags are cached with the compiler build; `-O0`
-  does not run the pass preparation at all.
-- `pf` output is piped directly into `lower`, removing `unit.pf.c` and
-  `lower.c` and the intermediate write/read; `ccemit` writes assembly
-  directly to the final `.s` path instead of `unit.s` plus `cp`.
-- The synthetic-main strip/rename `sed` is only needed before `-O1` passes;
-  at `-O0` `fpnorm.awk` does the strip/rename and emits the `.type` lines in
-  the same pass. `fntypes.awk` is gone, its `.type` output is a side file
-  from `fpnorm.awk`.
-- `fpnorm.awk` runs under `mawk` when available (falling back to the system
-  `awk`), only scans definition lines for the highest value id and uses
-  string prefix/index checks instead of many regex matches per IR line.
-- The module line is parsed for `fndef` names with shell builtins instead of
-  `tr | sed` plus subshell loops.
+- `minify.rux` replaces the `sed '/^#/d'` stage and removes unneeded
+  whitespace, so both `meta` and `lower` read a smaller unit.
+- `meta` writes the old-style declarations and synthetic main directly, and
+  `pf` prepends that file; the shell module-line loop and `cat` are gone.
+- `irprep.rux` combines the `-O1` main strip/rename with feature scanning,
+  and the driver skips inapplicable passes and duplicate tail entries.
+- `irfin.rux` merges the packed-argument variadic rewrite and the
+  function-pointer normalization into one Rux pass and writes the `.type`
+  side file, removing the `va` process, `fpnorm.awk` and their intermediate
+  IR files from the path.
+- The driver resolves its root without `dirname`, uses `/usr/bin/rm`, counts
+  inputs and caches the CPU count in shell, avoids `wc` and `getconf` on
+  single-input runs, rolls the parallel job window instead of draining whole
+  batches, and defaults to two jobs per online CPU.
+- `ccasm` hashes symbol names for its lookups instead of scanning the symbol
+  table linearly.

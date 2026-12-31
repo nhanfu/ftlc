@@ -1,0 +1,1346 @@
+# rux/ccfn-expand_small_mem_copies/expand_small_mem_copies.rux: FTLC's pass expand_small_mem_copies(Function&, false, false)
+# (src/ir/memory.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the
+# module, runs the pass on every function, and prints the module in the plain format.
+#
+#   expand_small_mem_copies < IR.txt > IR.txt        (the input must be the full format: IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-expand_small_mem_copies/expand_small_mem_copies.rux OUT
+#
+# What the pass does (FTLC): a MemCopy of at most 32 bytes (64 for a copy with 64-byte alignment), or of at most 256
+# bytes when a local is one side and the copy is 16-byte aligned, is replaced by loads and stores of its words. A word
+# is as wide as the field of the local that it covers, else 8, 4, 2 or 1 bytes; a word that the destination local is
+# never read at is not copied. The vector kinds of the locals (a 16-byte copy or access) make the words 16 bytes wide
+# (the x86 vector ops are on).
+#
+# Port notes:
+#   - The alignment of a MemCopy is its key align of the full format (1 when it has none). The plain format prints no
+#     alignment, so the program must read the full format.
+#   - The x86 vector flag (target_has_x86_vector_ops) is taken as on: the x86 build of FTLC.
+#   - The zero-store merge (run when a vector local is written by a 16-byte access or copy): the zero stores that
+#     cover 16 bytes of such a local become one 16-byte store of a splat of zero (ported as zero_merge).
+#   - FTLC sets the alignment of some copies (set_align) before it expands them. The plain format does not print the
+#     alignment, so the new alignment is used inside the copy only, as FTLC uses it there.
+#   - Every decision is made before the first insertion (the analysis reads the definitions of the values, which an
+#     insertion moves). The copies are then expanded in order; each is found again by its operand index (IN_OP_BEGIN),
+#     which an insertion keeps.
+#   - Limits: 32 fields and 64 reads per local, 4096 locals in a function, 512 words per copy (else exit 4).
+#
+# Exit status: 0 parsed and printed; 3 input not IR / an unsupported shape; 4 an arena is too small; 1 I/O error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the key name of the full format that marks a lifetime store (read as "KLT.off", "KLT.len")
+data mk {
+  KLT = "lifetime"
+  KA = "align"
+}
+
+# the pass's own arrays (indexed by value id, by the alloca's value id, or by a local number)
+arena vmap: i64 slot 0 len 262144     # value id -> instruction index (-1 none)
+arena bse: i64 slot 1 len 262144      # value id -> value id of the local alloca it addresses (-1 none)
+arena boff: i64 slot 2 len 262144     # value id -> byte offset within that local
+arena vk: i64 slot 3 len 262144       # local -> vector local kind (0 none, 1 16 bytes, 2 32, 3 64)
+arena vza: i64 slot 4 len 262144      # local -> 1 when a 16-byte vector access or copy reaches it
+arena esc: i64 slot 5 len 262144      # local -> 1 when its address escapes
+arena rda: i64 slot 6 len 262144      # local -> 1 when it is read whole (or at an unknown offset)
+arena flt: i64 slot 7 len 262144      # local -> bit 1 when accessed as a float, bit 2 when accessed otherwise
+arena lno: i64 slot 8 len 262144      # local -> its number (-1 none)
+arena fl: i64 slot 9 len 131072       # the instructions of the function, in order
+arena cb: i64 slot 10 len 32768       # the blocks with a MemCopy
+arena cps: i64 slot 11 len 32768      # the MemCopy instructions of 16-byte alignment and more than 32 bytes
+arena fcnt: i64 slot 12 len 4096      # local number -> number of its fields
+arena foff: i64 slot 13 len 131072    # local number * 32 + j -> offset of field j
+arena fty: i64 slot 14 len 131072     # local number * 32 + j -> memory type of field j
+arena rcnt: i64 slot 15 len 4096      # local number -> number of its reads
+arena roff: i64 slot 16 len 262144    # local number * 64 + j -> offset of read j
+arena rwd: i64 slot 17 len 262144     # local number * 64 + j -> width of read j
+arena wo: i64 slot 18 len 512         # the words of the copy being expanded: offset
+arena ww: i64 slot 19 len 512         #   width
+arena wt: i64 slot 20 len 512         #   field type (0 none)
+arena wv: i64 slot 21 len 512         #   value id of the load of the word (-1 none)
+arena pgl: i64 slot 22 len 64         # the scalars of the program (P_*)
+arena digs: i64 slot 23 len 32        # the digits of a number written by put_dec
+arena wl: i64 slot 24 len 131072      # Adds waiting for their base (offsets)
+arena rc: i64 slot 25 len 131072      # the copies to expand: block, operand begin, alignment, float flag (RC_STRIDE each)
+
+const NVAL = 262144
+const NLOC = 4096
+const FMAX = 32
+const RMAX = 64
+const SPLIT_LOCAL_MAX = 256
+const RC_STRIDE = 4
+const RC_BI = 0
+const RC_OB = 1
+const RC_AL = 2
+const RC_FL = 3
+const K_REF = 0
+const K_NUM = 1
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_ARG = 2
+const O_MEMCOPY = 77
+const TY_NONE = 0
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const TY_V128 = 8
+const TY_V256 = 9
+const TY_V512 = 10
+
+# the scalars of the program (pgl)
+const P_FI = 0        # the function
+const P_NF = 1        # the number of instructions in fl
+const P_NCB = 2       # the number of blocks in cb
+const P_NCPS = 3      # the number of copies in cps
+const P_NLOC = 4      # the number of locals
+const P_NID = 5       # the value ids of the function are below this
+const P_NW = 6        # the number of entries in wl
+const P_AT = 7        # field_at_val: the byte offset of the value
+const P_AID = 8       # off_addr: the value id of the address made
+const P_CHG = 9       # 1 when a copy was expanded
+const P_MORE = 10     # a fixed-point step changed something
+const P_NWORD = 11    # the number of words of the copy
+const P_VCOPIES = 12  # classify: a 16-byte copy was seen (FTLC's vec_copies)
+const P_VREADY = 13   # the vector table is built (small_copy decides 16-byte copies)
+const P_ANY128 = 14   # any_v128
+const P_ANYWIDE = 15  # any_wide
+const P_ANYSMALL = 16 # any_small_copy
+const P_NRC = 17      # the number of copies to expand
+const P_EVEC = 19     # expand_copy: the word is a vector word
+const P_EFL = 20      # expand_copy: the copy is a float copy
+const P_EVT = 21      # expand_copy: the vector type
+const P_ZOFF = 22     # zero_at: the byte offset of the zero store
+const P_ZANY = 23     # zero_block: a merge was made
+const O_SPLAT = 78
+const O_CONST = 0
+
+# ---- small helpers
+
+# the value of the constant operand oi (K_NUM): an optional '-', then decimal digits or 0x hex digits
+fn num_val(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_NUM {
+    ir::fail(3)
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  var neg = 0
+  if 0 < n && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var base = 10
+  if i + 1 < n && ir::inb(off + i) == 48 && ir::inb(off + i + 1) == 120 {
+    base = 16
+    i = i + 2
+  }
+  if i >= n {
+    ir::fail(3)
+  }
+  var v = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    var d = 0 - 1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    }
+    if base == 16 {
+      if 97 <= c && c <= 102 {
+        d = c - 87
+      }
+      if 65 <= c && c <= 70 {
+        d = c - 55
+      }
+    }
+    if d < 0 {
+      ir::fail(3)
+    }
+    v = wrapping_add(wrapping_mul(v, base), d)
+    i = i + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+# write the decimal text of v into the text area; returns its offset (the length is ir::text_len)
+fn put_dec(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  var nd = 0
+  var y = x
+  digs[nd & 31] = y % 10
+  nd = nd + 1
+  y = y / 10
+  while y > 0 {
+    digs[nd & 31] = y % 10
+    nd = nd + 1
+    y = y / 10
+  }
+  var k = nd - 1
+  while k >= 0 {
+    ir::text_put(48 + digs[k & 31])
+    k = k - 1
+  }
+  return off
+}
+
+# 1 when a divides b (a > 0), else 0
+fn divides(a: i64, b: i64) -> i64 {
+  if a <= 0 {
+    return 0
+  }
+  if b % a == 0 {
+    return 1
+  }
+  return 0
+}
+
+# the instruction that defines value id v, -1 when none
+fn def_of_val(v: i64) -> i64 {
+  if 0 <= v && v < NVAL {
+    return vmap[v & 262143]
+  }
+  return 0 - 1
+}
+
+# the defining instruction of the value operand oi, -1 when oi is not a value
+fn def_of_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_REF {
+    return 0 - 1
+  }
+  return def_of_val(ir::op_get(oi, ir::OP_VAL))
+}
+
+# the value id of the operand oi, -1 when oi is not a value
+fn val_of_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_REF {
+    return 0 - 1
+  }
+  return ir::op_get(oi, ir::OP_VAL)
+}
+
+# append an operand copy of oi (a value by its id, a constant by its text) to instruction ii (the last made)
+fn add_copy(ii: i64, oi: i64) -> i64 {
+  let kd = ir::op_get(oi, ir::OP_KIND)
+  if kd == K_REF {
+    ir::op_add_ref(ii, ir::op_get(oi, ir::OP_VAL))
+  } else if kd == K_NUM {
+    ir::op_add_num(ii, ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+# append the constant v as an operand to instruction ii (the last made)
+fn add_num(ii: i64, v: i64) -> i64 {
+  let off = put_dec(v)
+  ir::op_add_num(ii, off, ir::text_len(off))
+  return 0
+}
+
+# the alignment of instruction ii: its key align (1 when none)
+fn align_of(ii: i64) -> i64 {
+  return ir::kv_int(ir::inst_key(ii, "KA.off", "KA.len"), 1)
+}
+
+
+# the width of a memory type (FTLC's ty_size)
+fn ty_size(t: i64) -> i64 {
+  if t == 1 { return 1 }
+  if t == 2 { return 2 }
+  if t == 3 { return 4 }
+  if t == 4 { return 8 }
+  if t == 5 { return 8 }
+  if t == 6 { return 16 }
+  if t == 7 { return 4 }
+  if t == 8 { return 16 }
+  if t == 9 { return 32 }
+  if t == 10 { return 64 }
+  return 0
+}
+
+# the integer type of a width (FTLC's int_ty_of_width)
+fn int_ty_of_width(w: i64) -> i64 {
+  if w == 8 { return TY_I64 }
+  if w == 4 { return TY_I32 }
+  if w == 2 { return TY_I16 }
+  return TY_I8
+}
+
+# 1 when a memory type is a vector (FTLC's is_ivec_ty)
+fn is_ivec(t: i64) -> i64 {
+  if t >= TY_V128 {
+    return 1
+  }
+  return 0
+}
+
+# ---- the locals
+
+# the alloca (its value id) that instruction ii is, or an offset of by a constant, -1 when none
+fn lb_inst(ii: i64) -> i64 {
+  if ii < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(ii, ir::IN_OP) == O_ALLOCA && ir::inst_get(ii, ir::IN_TY) >= 0 {
+    return ir::inst_get(ii, ir::IN_ID)
+  }
+  if ir::inst_get(ii, ir::IN_OP) != O_ADD || ir::inst_get(ii, ir::IN_NOPS) < 2 {
+    return 0 - 1
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0 - 1
+  }
+  let d = def_of_op(ob)
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_ALLOCA {
+    return 0 - 1
+  }
+  return ir::inst_get(d, ir::IN_ID)
+}
+
+# the alloca (value id) of the operand oi, -1 when oi is not the alloca itself
+fn direct_alloca(oi: i64) -> i64 {
+  let d = def_of_op(oi)
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_ALLOCA {
+    return 0 - 1
+  }
+  return ir::inst_get(d, ir::IN_ID)
+}
+
+# the local of the operand oi (lb_inst of its definition), -1 when none
+fn lb_op(oi: i64) -> i64 {
+  return lb_inst(def_of_op(oi))
+}
+
+# the float local of instruction ii: an alloca, or an Add of an alloca by a constant that is a multiple of 4 (-1 none)
+fn float_inst(ii: i64) -> i64 {
+  if ii < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(ii, ir::IN_OP) == O_ALLOCA {
+    return ir::inst_get(ii, ir::IN_ID)
+  }
+  if ir::inst_get(ii, ir::IN_OP) != O_ADD || ir::inst_get(ii, ir::IN_NOPS) < 2 {
+    return 0 - 1
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0 - 1
+  }
+  if num_val(ob + 1) % 4 != 0 {
+    return 0 - 1
+  }
+  return direct_alloca(ob)
+}
+
+# the local number of alloca id a
+fn local_no(a: i64) -> i64 {
+  return lno[a & 262143]
+}
+
+# ---- the offsets of the local addresses (FTLC's offsets_from_bases, as in rux/ccfn-split_copy_words)
+
+# 1 when the Add ii is an offset candidate: an i64 Add of two operands, the second a constant, with no base yet
+fn off_cand(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if ir::inst_get(ii, ir::IN_OP) != O_ADD || ir::inst_get(ii, ir::IN_TY) != TY_I64 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_NOPS) != 2 || ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0
+  }
+  if bse[(ir::inst_get(ii, ir::IN_ID)) & 262143] != 0 - 1 {
+    return 0
+  }
+  return 1
+}
+
+# base and offset of the Add ii (its first operand is a value with a base)
+fn off_take(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  let v0 = ir::op_get(ob, ir::OP_VAL)
+  bse[id & 262143] = bse[v0 & 262143]
+  boff[id & 262143] = boff[v0 & 262143] + num_val(ob + 1)
+  return 0
+}
+
+# the base and offset of every Add of a local
+fn offsets(nf: i64) -> i64 {
+  pgl[(P_NW) & 63] = 0
+  var t = 0
+  while t < nf {
+    let ii = fl[t & 131071]
+    if off_cand(ii) == 1 {
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let v0 = ir::op_get(ob, ir::OP_VAL)
+      if ir::op_get(ob, ir::OP_KIND) == K_REF && bse[v0 & 262143] != 0 - 1 {
+        off_take(ii)
+      } else if def_of_op(ob) >= 0 && ir::inst_get(def_of_op(ob), ir::IN_OP) == O_ADD {
+        wl[(pgl[P_NW]) & 131071] = ii
+        pgl[(P_NW) & 63] = pgl[(P_NW) & 63] + 1
+      }
+    }
+    t = t + 1
+  }
+  var more = 1
+  while more == 1 {
+    more = 0
+    var w = 0
+    var e = 0
+    while e < pgl[(P_NW) & 63] {
+      let ii = wl[e & 131071]
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      if ir::op_get(ob, ir::OP_KIND) == K_REF && bse[ir::op_get(ob, ir::OP_VAL) & 262143] != 0 - 1 {
+        off_take(ii)
+        more = 1
+      } else {
+        wl[w & 131071] = ii
+        w = w + 1
+      }
+      e = e + 1
+    }
+    pgl[(P_NW) & 63] = w
+  }
+  return 0
+}
+
+# ---- the copies
+
+# FTLC's small_copy (vectors_only false). Before the vector table is built (P_VREADY 0), a 16-byte copy that would be
+# tested sets P_VCOPIES and answers 0, as FTLC does (it sets vec_copies while vec_array is empty).
+fn small_copy(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != O_MEMCOPY || ir::inst_get(ii, ir::IN_IMM) <= 0 {
+    return 0
+  }
+  let imm = ir::inst_get(ii, ir::IN_IMM)
+  let al = align_of(ii)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if imm <= 32 || (al == 64 && imm <= 64) {
+    return 1
+  }
+  if imm > SPLIT_LOCAL_MAX {
+    return 0
+  }
+  let d = lb_op(ob)
+  let s = lb_op(ob + 1)
+  if al < 16 {
+    return i64(d >= 0 || s >= 0)
+  }
+  if pgl[(P_VREADY) & 63] == 0 {
+    pgl[(P_VCOPIES) & 63] = 1
+    return 0
+  }
+  return i64(divides(al, imm) == 1 && ((d >= 0 && vza[d & 262143] == 1) || (s >= 0 && vza[s & 262143] == 1)))
+}
+
+# the first scan: the vector kinds of the locals (vk), any_v128 and any_wide, the blocks of the copies (cb), and the
+# copies that are small (sets P_VCOPIES for the 16-byte ones)
+fn classify(nf: i64) -> i64 {
+  var t = 0
+  while t < nf {
+    let ii = fl[t & 131071]
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if op == O_LOAD || op == O_STORE || op == O_MEMCOPY {
+      if small_copy(ii) == 1 {
+        pgl[(P_ANYSMALL) & 63] = 1
+      }
+      let mt = ir::inst_get(ii, ir::IN_MEM_TY)
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      if op == O_MEMCOPY && ir::inst_get(ii, ir::IN_IMM) > 0 {
+        let bi = ir::inst_get(ii, ir::IN_BLK)
+        if pgl[(P_NCB) & 63] == 0 || cb[(pgl[P_NCB] - 1) & 32767] != bi {
+          cb[pgl[P_NCB] & 32767] = bi
+          pgl[(P_NCB) & 63] = pgl[(P_NCB) & 63] + 1
+        }
+      }
+      if (op == O_LOAD || op == O_STORE) && mt == TY_V128 && direct_alloca(ob) >= 0 {
+        vk[direct_alloca(ob) & 262143] = 1
+        pgl[(P_ANY128) & 63] = 1
+      } else if (op == O_LOAD || op == O_STORE) && mt == TY_V256 && direct_alloca(ob) >= 0 {
+        vk[direct_alloca(ob) & 262143] = 2
+        pgl[(P_ANYWIDE) & 63] = 1
+      } else if (op == O_LOAD || op == O_STORE) && mt == TY_V512 && direct_alloca(ob) >= 0 {
+        vk[direct_alloca(ob) & 262143] = 3
+        pgl[(P_ANYWIDE) & 63] = 1
+      } else if op == O_MEMCOPY && align_of(ii) == 16 && ir::inst_get(ii, ir::IN_IMM) == 16 {
+        if direct_alloca(ob) >= 0 {
+          vk[direct_alloca(ob) & 262143] = 1
+          pgl[(P_ANY128) & 63] = 1
+        }
+        if direct_alloca(ob + 1) >= 0 {
+          vk[direct_alloca(ob + 1) & 262143] = 1
+          pgl[(P_ANY128) & 63] = 1
+        }
+      }
+    }
+    t = t + 1
+  }
+  return 0
+}
+
+# FTLC's fixed point over the 16, 32 and 64-byte copies of two allocas: a copy takes the kind of the side that has one
+fn propagate_kinds() -> i64 {
+  pgl[(P_MORE) & 63] = 1
+  while pgl[(P_MORE) & 63] == 1 {
+    pgl[(P_MORE) & 63] = 0
+    var j = 0
+    while j < pgl[(P_NCB) & 63] {
+      let bi = cb[j & 32767]
+      var m = 0
+      while m < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, m)
+        let imm = ir::inst_get(ii, ir::IN_IMM)
+        if ir::inst_get(ii, ir::IN_OP) == O_MEMCOPY && ir::inst_get(ii, ir::IN_DEAD) == 0
+            && (imm == 16 || imm == 32 || imm == 64) {
+          let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+          let da = direct_alloca(ob)
+          let sa = direct_alloca(ob + 1)
+          if da >= 0 && sa >= 0 {
+            var vkk = 3
+            if imm == 16 {
+              vkk = 1
+            } else if imm == 32 {
+              vkk = 2
+            }
+            let d = vk[da & 262143]
+            let s = vk[sa & 262143]
+            let dk = i64(d == vkk)
+            let sk = i64(s == vkk)
+            let both = i64(d != 0 && s != 0)
+            if dk != sk && both == 0 {
+              vk[da & 262143] = vkk
+              vk[sa & 262143] = vkk
+              pgl[(P_MORE) & 63] = 1
+              if vkk == 1 {
+                pgl[(P_ANY128) & 63] = 1
+              }
+            }
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+  }
+  return 0
+}
+
+# the vector table (FTLC's vec_array): the locals reached by a 16-byte vector access or copy, the copies of 16-byte
+# alignment and more than 32 bytes (cps); then any_small_copy from them when it is not set yet
+fn vector_table(nf: i64) -> i64 {
+  pgl[(P_NCPS) & 63] = 0
+  var t = 0
+  while t < nf {
+    let ii = fl[t & 131071]
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if (op == O_LOAD || op == O_STORE) && is_ivec(ir::inst_get(ii, ir::IN_MEM_TY)) == 1 {
+      let a = lb_op(ir::inst_get(ii, ir::IN_OP_BEGIN))
+      if a >= 0 {
+        vza[a & 262143] = 1
+      }
+    } else if op == O_MEMCOPY && align_of(ii) >= 16 && ir::inst_get(ii, ir::IN_IMM) > 32
+        && ir::inst_get(ii, ir::IN_IMM) <= SPLIT_LOCAL_MAX {
+      cps[pgl[P_NCPS] & 32767] = ii
+      pgl[(P_NCPS) & 63] = pgl[(P_NCPS) & 63] + 1
+    }
+    t = t + 1
+  }
+  pgl[(P_MORE) & 63] = 1
+  while pgl[(P_MORE) & 63] == 1 {
+    pgl[(P_MORE) & 63] = 0
+    var c = 0
+    while c < pgl[(P_NCPS) & 63] {
+      let ob = ir::inst_get(cps[c & 32767], ir::IN_OP_BEGIN)
+      let d = lb_op(ob)
+      let s = lb_op(ob + 1)
+      if d >= 0 && s >= 0 && vza[d & 262143] != vza[s & 262143] {
+        vza[d & 262143] = 1
+        vza[s & 262143] = 1
+        pgl[(P_MORE) & 63] = 1
+      }
+      c = c + 1
+    }
+  }
+  if pgl[(P_ANYSMALL) & 63] == 0 {
+    var k = 0
+    while k < pgl[(P_NCPS) & 63] {
+      if small_copy(cps[k & 32767]) == 1 {
+        pgl[(P_ANYSMALL) & 63] = 1
+      }
+      k = k + 1
+    }
+  }
+  return 0
+}
+
+# ---- the fields, the reads and the escapes of the locals (FTLC's scan of the accesses)
+
+# the local (the alloca's value id) of the value v when it is not escaped, else -1; the offset of v in P_AT
+fn field_at_val(v: i64) -> i64 {
+  if v < 0 || v >= NVAL {
+    return 0 - 1
+  }
+  let a = bse[v & 262143]
+  if a < 0 || esc[a & 262143] == 1 {
+    return 0 - 1
+  }
+  pgl[(P_AT) & 63] = boff[v & 262143]
+  return a
+}
+
+# FTLC's field_access: the type of an access of size bytes at off of the value v (TY_NONE for none)
+fn field_access(v: i64, off: i64, size: i64) -> i64 {
+  let a = field_at_val(v)
+  if a < 0 {
+    return TY_NONE
+  }
+  let o = pgl[(P_AT) & 63]
+  let l = local_no(a)
+  if fcnt[l & 4095] == 0 {
+    return TY_NONE
+  }
+  var t = TY_NONE
+  var next_field = size
+  var j = 0
+  while j < fcnt[l & 4095] {
+    let fo = foff[(l * 32 + j) & 131071]
+    let ft = fty[(l * 32 + j) & 131071]
+    if fo == o + off && ty_size(ft) <= size - off && (t == TY_NONE || ty_size(ft) > ty_size(t)) {
+      t = ft
+    }
+    if fo > o + off && fo - o < next_field {
+      next_field = fo - o
+    }
+    j = j + 1
+  }
+  if t != TY_NONE {
+    return t
+  }
+  let gap = next_field - off
+  if gap >= 8 {
+    return TY_NONE
+  }
+  if gap >= 4 {
+    return TY_I32
+  }
+  if gap >= 2 {
+    return TY_I16
+  }
+  return TY_I8
+}
+
+# FTLC's unread: 1 when no read of the local of v overlaps the bytes off .. off + w, and the local is not read whole
+fn unread(v: i64, off: i64, w: i64) -> i64 {
+  let a = field_at_val(v)
+  if a < 0 || rda[a & 262143] == 1 {
+    return 0
+  }
+  let o = pgl[(P_AT) & 63]
+  let l = local_no(a)
+  var j = 0
+  while j < rcnt[l & 4095] {
+    let ro = roff[(l * 64 + j) & 262143]
+    let rw = rwd[(l * 64 + j) & 262143]
+    if ro < o + off + w && o + off < ro + rw {
+      return 0
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+# the local (value id of its alloca) of the operand oi through its base, -1 when none
+fn lb_of_val(oi: i64) -> i64 {
+  let v = val_of_op(oi)
+  if v < 0 || v >= NVAL {
+    return 0 - 1
+  }
+  return bse[v & 262143]
+}
+
+# an access of the local a at operand oi (its address) of instruction ii: the read, and the field
+fn scan_access(ii: i64, a: i64, oi: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let mt = ir::inst_get(ii, ir::IN_MEM_TY)
+  let o = boff[val_of_op(oi) & 262143]
+  let sz = ty_size(mt)
+  let l = local_no(a)
+  if o < 0 || sz == 0 {
+    if op == O_LOAD {
+      rda[a & 262143] = 1
+    }
+    return 0
+  }
+  if op == O_LOAD {
+    let rn = rcnt[l & 4095]
+    if rn >= RMAX {
+      ir::fail(4)
+    }
+    roff[(l * 64 + rn) & 262143] = o
+    rwd[(l * 64 + rn) & 262143] = sz
+    rcnt[l & 4095] = rn + 1
+  }
+  if is_ivec(mt) == 1 {
+    return 0
+  }
+  var j = 0
+  var found = 0
+  while j < fcnt[l & 4095] {
+    if foff[(l * 32 + j) & 131071] == o && ty_size(fty[(l * 32 + j) & 131071]) == sz {
+      found = 1
+    }
+    j = j + 1
+  }
+  if found == 0 {
+    let fc = fcnt[l & 4095]
+    if fc >= FMAX {
+      ir::fail(4)
+    }
+    foff[(l * 32 + fc) & 131071] = o
+    fty[(l * 32 + fc) & 131071] = mt
+    fcnt[l & 4095] = fc + 1
+  }
+  return 0
+}
+
+# the accesses of instruction ii: its escapes, its float marks, its reads and fields
+fn scan_inst(ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var selfbase = 0 - 1
+  if ir::inst_get(ii, ir::IN_TY) >= 0 {
+    selfbase = bse[(ir::inst_get(ii, ir::IN_ID)) & 262143]
+  }
+  var fuse = 1
+  if op == O_MEMCOPY || (op == O_ADD && float_inst(ii) >= 0) {
+    fuse = 0
+  }
+  var k = 0
+  while k < ir::inst_get(ii, ir::IN_NOPS) {
+    let oi = ob + k
+    if fuse == 1 {
+      let fa = float_inst(def_of_op(oi))
+      if fa >= 0 {
+        if k == 0 && (op == O_LOAD || op == O_STORE) && ir::inst_get(ii, ir::IN_MEM_TY) == TY_F32 {
+          flt[fa & 262143] = flt[fa & 262143] | 1
+        } else {
+          flt[fa & 262143] = flt[fa & 262143] | 2
+        }
+      }
+    }
+    let a = lb_of_val(oi)
+    if a >= 0 {
+      let access = (op == O_LOAD || op == O_STORE) && k == 0
+      if !access && op != O_MEMCOPY && !(op == O_ADD && k == 0 && selfbase == a) {
+        esc[a & 262143] = 1
+      }
+      if op == O_MEMCOPY && k == 1 {
+        rda[a & 262143] = 1
+      }
+      if access {
+        scan_access(ii, a, oi)
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# ---- the expansion of one copy
+
+# insert an instruction with operation op and value type ty (-1 none) at position pos of block bi of the function
+# pgl[(P_FI) & 63]; returns its index. Its operands are added at once, before any other instruction is made.
+fn ins(bi: i64, pos: i64, op: i64, ty: i64) -> i64 {
+  let ii = ir::insert_inst(pgl[(P_FI) & 63], bi, pos, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  return ii
+}
+
+# the position of the instruction whose first operand is at ob, in block bi (found again after each insertion)
+fn pos_of(bi: i64, ob: i64) -> i64 {
+  var j = 0
+  var r = 0 - 1
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    if r < 0 && ir::inst_get(ii, ir::IN_NOPS) > 0 && ir::inst_get(ii, ir::IN_OP_BEGIN) == ob
+        && ir::inst_get(ii, ir::IN_DEAD) == 0 {
+      r = j
+    }
+    j = j + 1
+  }
+  if r < 0 {
+    ir::fail(4)
+  }
+  return r
+}
+
+# the address oi plus off (off 0 is oi itself): an Add inserted at pos of block bi when off is not 0; its value id in
+# P_AID. Returns the number of instructions inserted.
+fn off_addr(bi: i64, pos: i64, oi: i64, off: i64) -> i64 {
+  if off == 0 {
+    return 0
+  }
+  let aii = ins(bi, pos, O_ADD, TY_I64)
+  add_copy(aii, oi)
+  add_num(aii, off)
+  pgl[(P_AID) & 63] = ir::inst_get(aii, ir::IN_ID)
+  return 1
+}
+
+# the address operand of instruction ii for offset off: oi itself for 0, else the Add made by off_addr
+fn add_addr(ii: i64, oi: i64, off: i64) -> i64 {
+  if off == 0 {
+    add_copy(ii, oi)
+  } else {
+    ir::op_add_ref(ii, pgl[(P_AID) & 63])
+  }
+  return 0
+}
+
+# the type of the value loaded for a word (FTLC's lt): the vector type, F64 for a float, I64 or I32
+fn word_load_ty(w: i64, ft: i64) -> i64 {
+  if pgl[(P_EVEC) & 63] == 1 {
+    return pgl[(P_EVT) & 63]
+  }
+  if pgl[(P_EFL) & 63] == 1 || ft == TY_F32 || ft == TY_F64 {
+    return TY_F64
+  }
+  if w == 8 {
+    return TY_I64
+  }
+  return TY_I32
+}
+
+# the memory type of a word (FTLC's memory type of the load and the store)
+fn word_mem_ty(w: i64, ft: i64) -> i64 {
+  if pgl[(P_EVEC) & 63] == 1 {
+    return pgl[(P_EVT) & 63]
+  }
+  if pgl[(P_EFL) & 63] == 1 {
+    return TY_F32
+  }
+  if ft == TY_F32 || ft == TY_F64 {
+    return ft
+  }
+  return int_ty_of_width(w)
+}
+
+# the copy at operand begin mob of block bi, with alignment al and float flag fl_on (decided before any insertion):
+# its words, then the loads (each after the address of its source word) and the stores (each after the address of its
+# destination word), the copy removed. Returns the number of instructions inserted.
+fn expand_copy(bi: i64, mob: i64, al: i64, fl_on: i64) -> i64 {
+  let mi = pos_block_inst(bi, mob)
+  let imm = ir::inst_get(mi, ir::IN_IMM)
+  let mtb = ir::inst_get(mi, ir::IN_TBAA)
+  let dv = val_of_op(mob)
+  let sv = val_of_op(mob + 1)
+  var vec = 0
+  if al >= 16 && divides(al, imm) == 1 {
+    vec = 1
+  }
+  var vt = TY_V128
+  if al == 64 {
+    vt = TY_V512
+  } else if al == 32 {
+    vt = TY_V256
+  }
+  pgl[(P_EVEC) & 63] = vec
+  pgl[(P_EFL) & 63] = fl_on
+  pgl[(P_EVT) & 63] = vt
+  var nw = 0
+  var off = 0
+  while off < imm {
+    var w = 1
+    if vec == 1 {
+      w = al
+    } else if fl_on == 1 {
+      w = 4
+    } else if imm - off >= 8 {
+      w = 8
+    } else if imm - off >= 4 {
+      w = 4
+    } else if imm - off >= 2 {
+      w = 2
+    }
+    var ft = TY_NONE
+    if vec == 0 && fl_on == 0 {
+      ft = field_access(dv, off, imm)
+      let st = field_access(sv, off, imm)
+      if ft == TY_NONE || (st != TY_NONE && ty_size(st) < ty_size(ft)) {
+        ft = st
+      }
+      if ft != TY_NONE {
+        w = ty_size(ft)
+      }
+    }
+    if nw >= 512 {
+      ir::fail(4)
+    }
+    wo[nw & 511] = off
+    ww[nw & 511] = w
+    wt[nw & 511] = ft
+    nw = nw + 1
+    off = off + w
+  }
+  var inserted = 0
+  var lp = pos_of(bi, mob)
+  var k = 0
+  while k < nw {
+    let w = ww[k & 511]
+    let ft = wt[k & 511]
+    let o = wo[k & 511]
+    wv[k & 511] = 0 - 1
+    if unread(dv, o, w) == 0 {
+      let na = off_addr(bi, lp, mob + 1, o)
+      lp = lp + na
+      let lii = ins(bi, lp, O_LOAD, word_load_ty(w, ft))
+      ir::inst_mem(lii, word_mem_ty(w, ft), 0, mtb)
+      add_addr(lii, mob + 1, o)
+      wv[k & 511] = ir::inst_get(lii, ir::IN_ID)
+      lp = lp + 1
+      inserted = inserted + na + 1
+    }
+    k = k + 1
+  }
+  var sp = pos_of(bi, mob)
+  k = 0
+  while k < nw {
+    let vid = wv[k & 511]
+    if vid >= 0 {
+      let o = wo[k & 511]
+      let w = ww[k & 511]
+      let ft = wt[k & 511]
+      let na = off_addr(bi, sp, mob, o)
+      sp = sp + na
+      let sii = ins(bi, sp, O_STORE, 0 - 1)
+      ir::inst_mem(sii, word_mem_ty(w, ft), 0, mtb)
+      add_addr(sii, mob, o)
+      ir::op_add_ref(sii, vid)
+      sp = sp + 1
+      inserted = inserted + na + 1
+    }
+    k = k + 1
+  }
+  ir::kill_inst(ir::blk_inst(bi, pos_of(bi, mob)))
+  return inserted
+}
+
+# the instruction of block bi whose first operand is at mob (fresh: found by its operands)
+fn pos_block_inst(bi: i64, mob: i64) -> i64 {
+  return ir::blk_inst(bi, pos_of(bi, mob))
+}
+
+# 1 when the operand oi is a parameter, or an Add of a parameter by a constant
+fn is_param_op(oi: i64) -> i64 {
+  let d = def_of_op(oi)
+  if d < 0 {
+    return 0
+  }
+  if ir::inst_get(d, ir::IN_OP) == O_ARG {
+    return 1
+  }
+  if ir::inst_get(d, ir::IN_OP) != O_ADD || ir::inst_get(d, ir::IN_NOPS) < 2 {
+    return 0
+  }
+  let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+  if ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0
+  }
+  if def_of_op(ob) >= 0 && ir::inst_get(def_of_op(ob), ir::IN_OP) == O_ARG {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's test of a copy of more than 64 bytes: one side is a local, and each side is a local or a parameter
+fn big_copy_ok(mob: i64) -> i64 {
+  let ld = field_at_val(val_of_op(mob)) >= 0
+  let ls = field_at_val(val_of_op(mob + 1)) >= 0
+  if !(ld || ls) {
+    return 0
+  }
+  if !(ld || is_param_op(mob) == 1) {
+    return 0
+  }
+  if !(ls || is_param_op(mob + 1) == 1) {
+    return 0
+  }
+  return 1
+}
+
+# ---- the zero-store merge (FTLC's, with the x86 vector ops on): the zero stores of a vector local that cover 16 bytes
+# become one 16-byte store of a splat of zero, placed where the first zero store was
+
+# the width mask of a store of memory type mt at byte off (bit i is byte i)
+fn zmask(off: i64, mt: i64) -> i64 {
+  let w = ty_size(mt)
+  return ((1 << w) - 1) << off
+}
+
+# the local (value id of its alloca) that the store ii writes a zero of 1 to 8 bytes into, -1 when none. Its offset is
+# in P_ZOFF. FTLC's zero_at: not a lifetime store; the address is the alloca, or an Add of it by a constant; the local is a
+# 16-byte vector local (vk 1) and the store lies in its first 16 bytes.
+fn zero_at(ii: i64) -> i64 {
+  if ii < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(ii, ir::IN_DEAD) == 1 || ir::inst_get(ii, ir::IN_OP) != O_STORE {
+    return 0 - 1
+  }
+  if ir::inst_key(ii, "KLT.off", "KLT.len") >= 0 {
+    return 0 - 1
+  }
+  let mt = ir::inst_get(ii, ir::IN_MEM_TY)
+  if mt != TY_I8 && mt != TY_I16 && mt != TY_I32 && mt != TY_I64 {
+    return 0 - 1
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0 - 1
+  }
+  if num_val(ob + 1) != 0 {
+    return 0 - 1
+  }
+  var off = 0
+  var a = direct_alloca(ob)
+  if a < 0 {
+    let d = def_of_op(ob)
+    if d >= 0 && ir::inst_get(d, ir::IN_OP) == O_ADD && ir::inst_get(d, ir::IN_NOPS) >= 2 {
+      let db = ir::inst_get(d, ir::IN_OP_BEGIN)
+      if ir::op_get(db + 1, ir::OP_KIND) == K_NUM {
+        off = num_val(db + 1)
+        a = direct_alloca(db)
+      }
+    }
+  }
+  if a < 0 || vk[a & 262143] != 1 {
+    return 0 - 1
+  }
+  if off < 0 || off + ty_size(mt) > 16 {
+    return 0 - 1
+  }
+  pgl[(P_ZOFF) & 63] = off
+  return a
+}
+
+# the merge of block bi: a zero store s0 of a vector local a, and the zero stores of a after it (up to the one that
+# completes the 16 bytes), become one 16-byte store of a splat of zero; the others are killed
+fn zero_block(bi: i64) -> i64 {
+  var p = 0
+  while p < ir::blk_get(bi, ir::BK_NINSTS) {
+    let s0 = ir::blk_inst(bi, p)
+    let a = zero_at(s0)
+    if a < 0 {
+      p = p + 1
+    } else {
+      let ob0 = ir::inst_get(s0, ir::IN_OP_BEGIN)
+      var mask = zmask(pgl[(P_ZOFF) & 63], ir::inst_get(s0, ir::IN_MEM_TY))
+      var last = p
+      var done = 0
+      var q = p + 1
+      while q < ir::blk_get(bi, ir::BK_NINSTS) && done == 0 {
+        let x = ir::blk_inst(bi, q)
+        if ir::inst_get(x, ir::IN_DEAD) == 0 {
+          let za = zero_at(x)
+          if za == a {
+            mask = mask | zmask(pgl[(P_ZOFF) & 63], ir::inst_get(x, ir::IN_MEM_TY))
+            last = q
+            if mask == 65535 {
+              done = 1
+            }
+          } else if ir::inst_get(x, ir::IN_OP) != O_ADD && ir::inst_get(x, ir::IN_OP) != O_CONST {
+            done = 1
+          }
+        }
+        q = q + 1
+      }
+      if mask != 65535 {
+        p = p + 1
+      } else {
+        var t = p + 1
+        while t <= last {
+          let x = ir::blk_inst(bi, t)
+          if zero_at(x) == a {
+            ir::kill_inst(x)
+          }
+          t = t + 1
+        }
+        let zi = ins(bi, p, O_SPLAT, TY_V128)
+        ir::inst_mem(zi, TY_I64, 0, 0)
+        add_num(zi, 0)
+        let zid = ir::inst_get(zi, ir::IN_ID)
+        let sp = pos_of(bi, ob0)
+        ir::inst_mem(ir::blk_inst(bi, sp), TY_V128, 0, 0)
+        ir::op_set(ob0, ir::OP_KIND, K_REF)
+        ir::op_set(ob0, ir::OP_VAL, a)
+        ir::op_set(ob0, ir::OP_DEF, 0 - 1)
+        ir::op_set(ob0 + 1, ir::OP_KIND, K_REF)
+        ir::op_set(ob0 + 1, ir::OP_VAL, zid)
+        ir::op_set(ob0 + 1, ir::OP_DEF, 0 - 1)
+        pgl[(P_ZANY) & 63] = 1
+        p = sp + 1
+      }
+    }
+  }
+  return 0
+}
+
+# the zero-store merge of every block of function fi; P_ZANY is set when a merge was made
+fn zero_merge(fi: i64) -> i64 {
+  pgl[(P_ZANY) & 63] = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    zero_block(ir::fn_block(fi, k))
+    k = k + 1
+  }
+  return 0
+}
+
+# the instructions and the value table after an insertion: the function's list, its value range and its vmap
+fn refresh_values(fi: i64) -> i64 {
+  let nf = collect(fi)
+  pgl[(P_NF) & 63] = nf
+  let nid = value_range(nf)
+  pgl[(P_NID) & 63] = nid
+  var id = 0
+  while id < nid {
+    vmap[id & 262143] = 0 - 1
+    id = id + 1
+  }
+  build_vmap(nf)
+  return 0
+}
+
+# ---- one function
+
+# the copies of function fi: their decisions, in the order of FTLC's rewrite (the blocks in order, the copies in order)
+# are recorded in rc before any insertion. Each record: block, operand begin, alignment (as FTLC sees it), float flag.
+fn decide_copies() -> i64 {
+  pgl[(P_NRC) & 63] = 0
+  var j = 0
+  while j < pgl[(P_NCB) & 63] {
+    let bi = cb[j & 32767]
+    var m = 0
+    while m < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, m)
+      if ir::inst_get(ii, ir::IN_OP) == O_MEMCOPY && ir::inst_get(ii, ir::IN_DEAD) == 0 && small_copy(ii) == 1 {
+        let mob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let imm = ir::inst_get(ii, ir::IN_IMM)
+        var al = align_of(ii)
+        let da = direct_alloca(mob)
+        let sa = direct_alloca(mob + 1)
+        var vkk = 1
+        while vkk <= 3 {
+          if imm == 8 * (1 << vkk) && al < imm && ((da >= 0 && vk[da & 262143] == vkk) || (sa >= 0 && vk[sa & 262143] == vkk)) {
+            al = imm
+          }
+          vkk = vkk + 1
+        }
+        var keep = 0
+        if imm > 64 && big_copy_ok(mob) == 0 {
+          keep = 1
+        }
+        if keep == 0 {
+          var vec = 0
+          if al >= 16 && divides(al, imm) == 1 {
+            vec = 1
+          }
+          var fl_on = 0
+          if vec == 0 && imm - (imm / 4) * 4 == 0 && imm <= 16
+              && ((da >= 0 && flt[da & 262143] == 1) || (sa >= 0 && flt[sa & 262143] == 1)) {
+            fl_on = 1
+          }
+          let r = pgl[(P_NRC) & 63] * RC_STRIDE
+          if r < 0 || r + RC_STRIDE > 131072 {
+            ir::fail(4)
+          }
+          rc[(r + RC_BI) & 131071] = bi
+          rc[(r + RC_OB) & 131071] = mob
+          rc[(r + RC_AL) & 131071] = al
+          rc[(r + RC_FL) & 131071] = fl_on
+          pgl[(P_NRC) & 63] = pgl[(P_NRC) & 63] + 1
+        }
+      }
+      m = m + 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# the expansion of function fi; returns 1 when a copy was expanded
+fn esm_fn(fi: i64) -> i64 {
+  pgl[(P_FI) & 63] = fi
+  pgl[(P_CHG) & 63] = 0
+  pgl[(P_NCB) & 63] = 0
+  pgl[(P_NCPS) & 63] = 0
+  pgl[(P_NLOC) & 63] = 0
+  pgl[(P_VCOPIES) & 63] = 0
+  pgl[(P_VREADY) & 63] = 0
+  pgl[(P_ANY128) & 63] = 0
+  pgl[(P_ANYWIDE) & 63] = 0
+  pgl[(P_ANYSMALL) & 63] = 0
+  let nf = collect(fi)
+  pgl[(P_NF) & 63] = nf
+  let nid = value_range(nf)
+  pgl[(P_NID) & 63] = nid
+  reset_tables(nid)
+  build_vmap(nf)
+  # the vector kinds and the copies
+  classify(nf)
+  if (pgl[(P_ANY128) & 63] == 1 || pgl[(P_ANYWIDE) & 63] == 1) && pgl[(P_NCB) & 63] > 0 {
+    propagate_kinds()
+  }
+  if pgl[(P_ANY128) & 63] == 1 {
+    zero_merge(fi)
+    if pgl[(P_ZANY) & 63] == 1 {
+      pgl[(P_CHG) & 63] = 1
+      refresh_values(fi)
+    }
+  }
+  if pgl[(P_VCOPIES) & 63] == 1 {
+    pgl[(P_VREADY) & 63] = 1
+    vector_table(nf)
+  }
+  pgl[(P_VREADY) & 63] = 1
+  if pgl[(P_ANYSMALL) & 63] == 0 {
+    return pgl[(P_CHG) & 63]
+  }
+  # the locals of the entry block, their offsets, and the accesses
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  var t = 0
+  while t < ir::blk_get(bb, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bb, t)
+    if ir::inst_get(ii, ir::IN_OP) == O_ALLOCA && ir::inst_get(ii, ir::IN_IMM) <= SPLIT_LOCAL_MAX {
+      let id = ir::inst_get(ii, ir::IN_ID)
+      if pgl[(P_NLOC) & 63] >= NLOC {
+        ir::fail(4)
+      }
+      bse[id & 262143] = id
+      lno[id & 262143] = pgl[(P_NLOC) & 63]
+      fcnt[pgl[P_NLOC] & 4095] = 0
+      rcnt[pgl[P_NLOC] & 4095] = 0
+      pgl[(P_NLOC) & 63] = pgl[(P_NLOC) & 63] + 1
+    }
+    t = t + 1
+  }
+  offsets(nf)
+  t = 0
+  while t < nf {
+    scan_inst(fl[t & 131071])
+    t = t + 1
+  }
+  decide_copies()
+  var r = 0
+  while r < pgl[(P_NRC) & 63] {
+    let bi = rc[(r * RC_STRIDE + RC_BI) & 131071]
+    let mob = rc[(r * RC_STRIDE + RC_OB) & 131071]
+    let al = rc[(r * RC_STRIDE + RC_AL) & 131071]
+    let fl_on = rc[(r * RC_STRIDE + RC_FL) & 131071]
+    expand_copy(bi, mob, al, fl_on)
+    pgl[(P_CHG) & 63] = 1
+    r = r + 1
+  }
+  return pgl[(P_CHG) & 63]
+}
+
+# the value ids of the function are below the returned number
+fn value_range(nf: i64) -> i64 {
+  var nid = 0
+  var t = 0
+  while t < nf {
+    let ii = fl[t & 131071]
+    if ir::inst_get(ii, ir::IN_TY) >= 0 && ir::inst_get(ii, ir::IN_ID) + 1 > nid {
+      nid = ir::inst_get(ii, ir::IN_ID) + 1
+    }
+    var m = 0
+    while m < ir::inst_get(ii, ir::IN_NOPS) {
+      let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+      if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) + 1 > nid {
+        nid = ir::op_get(oi, ir::OP_VAL) + 1
+      }
+      m = m + 1
+    }
+    t = t + 1
+  }
+  if nid > NVAL {
+    ir::fail(4)
+  }
+  return nid
+}
+
+# the tables of the value ids below nid, reset for a function
+fn reset_tables(nid: i64) -> i64 {
+  var id = 0
+  while id < nid {
+    vmap[id & 262143] = 0 - 1
+    bse[id & 262143] = 0 - 1
+    boff[id & 262143] = 0
+    vk[id & 262143] = 0
+    vza[id & 262143] = 0
+    esc[id & 262143] = 0
+    rda[id & 262143] = 0
+    flt[id & 262143] = 0
+    lno[id & 262143] = 0 - 1
+    id = id + 1
+  }
+  return 0
+}
+
+# the defining instruction of every value of the function
+fn build_vmap(nf: i64) -> i64 {
+  var t = 0
+  while t < nf {
+    let ii = fl[t & 131071]
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      vmap[ir::inst_get(ii, ir::IN_ID) & 262143] = ii
+    }
+    t = t + 1
+  }
+  return 0
+}
+
+# the instructions of function fi in order into fl; returns their number
+fn collect(fi: i64) -> i64 {
+  var n = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      fl[n & 131071] = ir::blk_inst(bi, j)
+      n = n + 1
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return n
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    esm_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

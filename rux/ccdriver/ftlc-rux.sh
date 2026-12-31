@@ -29,7 +29,11 @@ usage() {
   exit 2
 }
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd) || exit 2
+case $0 in
+  */*) SCRIPT_DIR=${0%/*} ;;
+  *) SCRIPT_DIR=. ;;
+esac
+ROOT=$(cd "$SCRIPT_DIR/../.." && pwd) || exit 2
 RUL_LANG=${RUL_LANG:-/home/nhanjs/projects/rul-wt/ruxc-fast}
 RUXC="$RUL_LANG/rux/build/ruxc"
 TMPDIR=${TMPDIR:-/tmp}
@@ -37,7 +41,9 @@ BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
 ASLD=${FTLC_RUX_AS_LD:-${FTLC_RUX_USE_AS_LD:-0}}
 if [ -x /usr/bin/mawk ]; then AWK=/usr/bin/mawk; else AWK=awk; fi
 
-mkdir -p "$BUILD" "$TMPDIR" || exit 2
+[ -d "$BUILD" ] || mkdir -p "$BUILD" || exit 2
+[ -d "$TMPDIR" ] || mkdir -p "$TMPDIR" || exit 2
+if [ -x /usr/bin/rm ]; then RM=/usr/bin/rm; else RM=rm; fi
 
 has_newer_rux() {
   local bin dir file sub base
@@ -107,6 +113,9 @@ with_prog() {
     lower) "$action" lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib" ;;
     ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
+    minify) "$action" minify "$ROOT/rux/ccdriver/minify.rux" "$ROOT/rux/ccdriver/minify.rux" ;;
+    irprep) "$action" irprep "$ROOT/rux/ccdriver/irprep.rux" "$ROOT/rux/ccdriver/irprep.rux" ;;
+    irfin) "$action" irfin "$ROOT/rux/ccdriver/irfin.rux" "$ROOT/rux/ccdriver/irfin.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
@@ -147,40 +156,72 @@ if [ "${FTLC_RUX_BUILD_WORKER:-0}" = 1 ]; then
 fi
 
 WORK=$(mktemp -d "$TMPDIR/ftlc-rux.XXXXXX") || exit 2
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+cleanup() {
+  "$RM" -rf "$WORK"
+}
+trap cleanup EXIT HUP INT TERM
 : > "$WORK/inputs"
 : > "$WORK/pp.opts"
 : > "$WORK/libs"
 : > "$WORK/libdirs"
 : > "$WORK/objects"
 
-JOBS=${FTLC_RUX_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
-case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+JOBS=
+detect_jobs() {
+  if [ -n "$JOBS" ]; then
+    return 0
+  fi
+  JOBS=${FTLC_RUX_JOBS:-}
+  if [ -z "$JOBS" ]; then
+    if [ -f "$BUILD/.jobs" ]; then
+      read -r JOBS < "$BUILD/.jobs" || JOBS=1
+    else
+      JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+      case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+      JOBS=$((JOBS * 2))
+      printf '%s\n' "$JOBS" > "$BUILD/.jobs" 2>/dev/null || :
+    fi
+  fi
+  case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+}
 
 JOB_PIDS=
 JOB_N=0
+JOB_RC=0
+wait_one() {
+  local pid status
+  [ "$JOB_N" -gt 0 ] || return 0
+  set -- $JOB_PIDS
+  pid=$1
+  shift
+  JOB_PIDS=$*
+  JOB_N=$((JOB_N - 1))
+  wait "$pid"
+  status=$?
+  if [ "$status" -ne 0 ] && [ "$JOB_RC" -eq 0 ]; then
+    JOB_RC=$status
+  fi
+  return 0
+}
+
 wait_jobs() {
-  local pid rc status
-  rc=0
-  for pid in $JOB_PIDS; do
-    wait "$pid"
-    status=$?
-    if [ "$status" -ne 0 ] && [ "$rc" -eq 0 ]; then
-      rc=$status
-    fi
+  while [ "$JOB_N" -gt 0 ]; do
+    wait_one
   done
-  JOB_PIDS=
-  JOB_N=0
-  if [ "$rc" -ne 0 ]; then
+  if [ "$JOB_RC" -ne 0 ]; then
+    local rc
+    rc=$JOB_RC
+    JOB_RC=0
     exit "$rc"
   fi
 }
 
 queue_job() {
+  [ -n "$JOBS" ] || JOBS=1
   JOB_PIDS="$JOB_PIDS $1"
   JOB_N=$((JOB_N + 1))
   if [ "$JOB_N" -ge "$JOBS" ]; then
-    wait_jobs
+    wait_one
   fi
 }
 
@@ -197,6 +238,7 @@ build_parallel() {
   if [ ! -s "$list" ]; then
     return 0
   fi
+  detect_jobs
   FTLC_RUX_BUILD_WORKER=1 FTLC_RUX_BUILD="$BUILD" RUL_LANG="$RUL_LANG" \
     xargs -P "$JOBS" -n 1 sh "$ROOT/rux/ccdriver/ftlc-rux.sh" < "$list"
   rc=$?
@@ -209,6 +251,7 @@ build_parallel() {
 MODE=link
 OUT=
 OPT_LEVEL=0
+NINPUTS=0
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -267,16 +310,23 @@ while [ $# -gt 0 ]; do
     --) shift
         while [ $# -gt 0 ]; do
           printf '%s\n' "$1" >> "$WORK/inputs"
+          NINPUTS=$((NINPUTS + 1))
           shift
         done
         ;;
     -*) usage ;;
-    *) printf '%s\n' "$1" >> "$WORK/inputs"; shift ;;
+    *)
+      printf '%s\n' "$1" >> "$WORK/inputs"
+      NINPUTS=$((NINPUTS + 1))
+      shift
+      ;;
   esac
 done
 
-NINPUTS=$(wc -l < "$WORK/inputs")
 [ "$NINPUTS" -gt 0 ] || usage
+if [ "$NINPUTS" -gt 1 ]; then
+  detect_jobs
+fi
 if [ -n "$OUT" ] && [ "$NINPUTS" -gt 1 ] && [ "$MODE" != "link" ]; then
   echo "ftlc-rux.sh: cannot specify -o with -$MODE and multiple input files" >&2
   exit 2
@@ -325,7 +375,8 @@ prepare_passes() {
 
 sources_newer_than_stamp() {
   local f
-  for f in "$ROOT"/rux/pp/*.rux "$ROOT"/rux/pp/parts/*.rux \
+  for f in "$ROOT"/rux/ccdriver/ftlc-rux.sh \
+           "$ROOT"/rux/pp/*.rux "$ROOT"/rux/pp/parts/*.rux \
            "$ROOT"/rux/ccdriver/*.rux "$ROOT"/rux/ccdriver/parts/*.rux \
            "$ROOT"/rux/ccsema/*.rux "$ROOT"/rux/ccsema/lower/*.rux \
            "$ROOT"/rux/ccast/*.rux "$ROOT"/rux/irlib/*.rux \
@@ -345,7 +396,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta va ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -386,7 +437,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   fi
@@ -420,13 +471,10 @@ ccfn-widen_counted_extensions
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
 ccfn-widen_sign_extensions
-ccfn-fold_known_compares
 ccfn-eliminate_dead_code
 ccfn-eliminate_dead_stores
-ccfn-combine_byte_loads
 ccfn-reassociate_by_height
 ccir-extend
-ccfn-eliminate_dead_code
 ccfn-sink_single_uses
 EOF_PASSES
 }
@@ -472,37 +520,33 @@ compile_to_asm() {
     *) echo "ftlc-rux.sh: cannot compile $src" >&2; return 2 ;;
   esac
 
-  sed '/^#/d' "$U/unit.i" > "$U/unit.c" || return 2
-  "$BUILD/meta" < "$U/unit.c" > "$U/unit.meta" || return $?
-
-  decls=
-  calls=
-  while IFS= read -r line; do
-    case $line in
-      '; module '*)
-        for tok in $line; do
-          case $tok in
-            fndef=*)
-              rest=${tok#fndef=}
-              name=${rest#*:}
-              name=${name#*:}
-              [ -n "$name" ] || continue
-              decls="${decls}int ${name}();
-"
-              calls="${calls} ${name}();"
-              ;;
-          esac
-        done
-        printf '%sint main(void) {%s return 0; }\n\n' "$decls" "$calls" > "$U/synth.c" || return 2
-        break
-        ;;
-    esac
-  done < "$U/unit.meta"
-  { cat "$U/synth.c"; "$BUILD/pf" < "$U/unit.c"; } | "$BUILD/lower" > "$U/raw.ir" || return $?
+  "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" || return 2
+  "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" || return $?
+  "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
+  unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
+  hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
   if [ "$OPT_LEVEL" -ge 1 ]; then
-    sed -e '/^func main(/,/^}/d' -e '/./,$!d' -e 's/@__rux_pf_[0-9][0-9]*/@printf/g' "$U/raw.ir" > "$U/unit.ir" || return 2
+    "$BUILD/irprep" < "$U/raw.ir" > "$U/unit.ir" 2> "$U/irflags" || return 2
     cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
     IR="$U/unit.ir"
+    read -r flagline < "$U/irflags" || flagline=
+    set -- $flagline
+    while [ $# -ge 2 ]; do
+      case $1 in
+        unreach) unreach=$2 ;;
+        alloca) alloca=$2 ;;
+        or) hasor=$2 ;;
+        byteload) byteload=$2 ;;
+        sext) hassext=$2 ;;
+        zext) haszext=$2 ;;
+        phi) hasphi=$2 ;;
+        smallstore) smallstore=$2 ;;
+        sar) hassar=$2 ;;
+        selfcall) selfcall=$2 ;;
+        const) hasconst=$2 ;;
+      esac
+      shift 2
+    done
   else
     IR="$U/raw.ir"
   fi
@@ -511,6 +555,22 @@ compile_to_asm() {
   if [ "$OPT_LEVEL" -ge 1 ]; then
     while read -r p tag; do
       [ -n "$p" ] || continue
+      run=1
+      case $p in
+        ccir-mem2reg)
+          if [ "$alloca" -eq 0 ] || [ "$unreach" -eq 1 ]; then run=0; fi ;;
+        ccfn-widen_counted_extensions)
+          if [ "$hasphi" -eq 0 ] || { [ "$hassext" -eq 0 ] && [ "$haszext" -eq 0 ]; }; then run=0; fi ;;
+        ccfn-combine_byte_loads)
+          if [ "$hasor" -eq 0 ] || [ "$byteload" -eq 0 ]; then run=0; fi ;;
+        ccfn-combine_byte_stores|ccfn-eliminate_dead_stores)
+          if [ "$hasconst" -eq 0 ] || [ "$smallstore" -eq 0 ]; then run=0; fi ;;
+        ccfn-widen_sign_extensions)
+          if [ "$hassext" -eq 0 ] || { [ "$hasphi" -eq 0 ] && [ "$hassar" -eq 0 ]; }; then run=0; fi ;;
+        ccir-tailrec)
+          if [ "$selfcall" -eq 0 ]; then run=0; fi ;;
+      esac
+      [ "$run" -eq 1 ] || continue
       [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
       rc=0
       if [ "$tag" = full ]; then
@@ -522,6 +582,7 @@ compile_to_asm() {
         tmp=$IR
         IR=$IRN
         IRN=$tmp
+        if [ "$p" = ccir-mem2reg ]; then hasphi=1; fi
       fi
     done < "$WORK/passes"
   fi
@@ -534,27 +595,26 @@ compile_to_asm() {
     fi
   fi
 
-  "$BUILD/va" < "$IR" > "$IRN" || return $?
-  IR=$IRN
   CEMIT_FLAGS=
   if [ "$OPT_LEVEL" -ge 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
   : > "$U/unit.ftypes" || return 2
-  "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IR" > "$U/unit.fin.ir" || return 2
+  "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$IR" > "$U/unit.fin.ir" || return $?
   if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" 2>/dev/null; then
     if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
-      "$BUILD/va" < "$U/unit.orig.ir" > "$IRN" || return $?
       : > "$U/unit.ftypes" || return 2
-      "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IRN" > "$U/unit.fin.ir" || return 2
+      "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$U/unit.orig.ir" > "$U/unit.fin.ir" || return $?
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     else
-      : > "$U/unit.ftypes" || return 2
-      "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IR" > "$U/unit.fin.ir" || return 2
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     fi
   fi
-  cat "$U/unit.ftypes" >> "$asm_out" || return 2
+  if [ -s "$U/unit.ftypes" ]; then
+    while IFS= read -r l; do
+      printf '%s\n' "$l"
+    done < "$U/unit.ftypes" >> "$asm_out" || return 2
+  fi
   return 0
 }
 

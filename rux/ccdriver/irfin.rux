@@ -1,0 +1,2093 @@
+# irnorm: normalize function pointer values in the driver IR before ccemit.
+# Replaces the fpnorm.awk pass: reads metadata from the file named by argv[0]
+# and IR from stdin, writes metadata and normalized IR on stdout, and writes
+# the .type directives for address-taken functions to argv[1] when given.
+cap STDIO|FS_READ|FS_WRITE|DIVERGE
+
+const META_MAX = 1048576
+const META_MASK = 1048575
+const IN_MAX = 4194304
+const IN_MASK = 4194303
+const OUT_MAX = 4194304
+const OUT_MASK = 4194303
+const TYS_MAX = 131072
+const TYS_MASK = 131071
+const PATH_MAX = 512
+
+const N_GLOB = 16384
+const N_FID = 8192
+const N_ID = 262144
+const N_VAL = 262144
+const N_LINE = 131072
+const N_RFP = 4096
+
+const S_MN = 0
+const S_META = 1
+const S_IN = 2
+const S_OUT = 3
+const S_TYS = 4
+const S_NGLOB = 5
+const S_NFID = 6
+const S_NRFP = 7
+const S_FIDLIST = 8
+const S_NFIDL = 9
+const S_NEXTID = 10
+const S_CURFP = 11
+const S_SKIPMAIN = 12
+const S_SEENIR = 13
+const S_NLINE = 14
+const S_TYSN = 15
+const S_HASFT = 16
+
+const S_LINE = 20
+const S_FID_ID = 0
+const S_FID_HO = 1
+const S_FID_HL = 2
+
+arena st: i64 slot 0 len 32
+arena meta: u8 slot 1 len 1048576
+arena inp: u8 slot 2 len 4194304
+arena outp: u8 slot 3 len 4194304
+arena tys: u8 slot 4 len 131072
+arena path: u8 slot 5 len 512
+arena gno: i64 slot 6 len 16384
+arena gnl: i64 slot 7 len 16384
+arena fidt: i64 slot 8 len 32768
+arena fgid: i64 slot 9 len 262144
+arena fpval: u8 slot 10 len 262144
+arena maybeid: u8 slot 11 len 262144
+arena slotid: u8 slot 12 len 262144
+arena rfo: i64 slot 13 len 4096
+arena rfl: i64 slot 14 len 4096
+arena lno: i64 slot 15 len 131072
+arena lnl: i64 slot 16 len 131072
+arena ist2: u8 slot 17 len 131072
+arena t2h: i64 slot 18 len 131072
+arena t2hl: i64 slot 19 len 131072
+arena fidl: i64 slot 20 len 8192
+
+data dF {
+  K_GBL = "; global "
+  K_MOD = "; module "
+  K_FNID = "fnid="
+  K_RETFP = "fretfp="
+  K_NAME = " name="
+  T_PREFIX = "\t.type "
+  T_SUFFIX = ", @function\n"
+  S_EQ = " = "
+  S_STORE_HEAD = "  Store."
+  S_ST64T6 = "Store.i64!t6"
+  S_ST64 = "Store.i64"
+  S_SELECT = "Select"
+  S_PHI = "Phi"
+  S_LOAD64B = "Load.i64!"
+  S_LOADS64 = "Load.si64"
+  S_LOAD64 = "Load.i64"
+  S_CALL = "Call"
+  S_EQOP = "Eq"
+  S_NEOP = "Ne"
+  S_COMMA = ", "
+  S_GA = "GlobalAddr #"
+  S_FUNC = "func "
+  S_RET = "  Ret "
+  S_PF = "__rux_pf_"
+  S_USERMAIN = "__rux_user_main"
+  S_FNPTR = "__ftl_fnptr_call<"
+  S_I64 = ":i64"
+  S_I32 = ":i32"
+  S_AT = "@"
+  S_NL = "\n"
+  S_SPACE = " "
+  S_PCT = "%"
+  S_IND = "  %"
+  S_CONT = "%f"
+}
+
+fn sget(i: i64) -> i64 {
+  return st[i & 31]
+}
+
+fn sset(i: i64, v: i64) -> i64 {
+  st[i & 31] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(dF) {
+    return i64(dF[i & 4095])
+  }
+  return 0
+}
+
+fn mget(i: i64) -> i64 {
+  if 0 <= i && i < META_MAX && i < sget(S_MN) {
+    return i64(meta[i & META_MASK])
+  }
+  return 0
+}
+
+fn ig(i: i64) -> i64 {
+  if 0 <= i && i < IN_MAX && i < sget(S_IN) {
+    return i64(inp[i & IN_MASK])
+  }
+  return 0
+}
+
+fn oput(c: i64) -> i64 {
+  let n = sget(S_OUT)
+  if n < 0 || OUT_MAX <= n {
+    sys_exit(4)
+  }
+  outp[n & OUT_MASK] = u8(c & 255)
+  sset(S_OUT, n + 1)
+  return 0
+}
+
+fn typut(c: i64) -> i64 {
+  let n = sget(S_TYSN)
+  if n < 0 || TYS_MAX <= n {
+    sys_exit(4)
+  }
+  tys[n & TYS_MASK] = u8(c & 255)
+  sset(S_TYSN, n + 1)
+  return 0
+}
+
+fn ocopy(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e {
+    oput(ig(p))
+    p = p + 1
+  }
+  return 0
+}
+
+fn olit(lo: i64, ln: i64) -> i64 {
+  var i = 0
+  while i < ln {
+    oput(dch(lo + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn tylit(lo: i64, ln: i64) -> i64 {
+  var i = 0
+  while i < ln {
+    typut(dch(lo + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn onum(v: i64) -> i64 {
+  var x = v
+  if x < 0 {
+    oput(45)
+    x = 0 - x
+  }
+  if x == 0 {
+    oput(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      oput(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn is_dig(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return 1
+  }
+  return 0
+}
+
+fn m_num_end(p: i64, e: i64) -> i64 {
+  var q = p
+  while q < e && is_dig(mget(q)) == 1 {
+    q = q + 1
+  }
+  return q
+}
+
+fn m_parse(p: i64, e: i64) -> i64 {
+  var q = p
+  var v = 0
+  while q < e && is_dig(mget(q)) == 1 {
+    v = v * 10 + (mget(q) - 48)
+    q = q + 1
+  }
+  return v
+}
+
+fn i_parse(p: i64, e: i64) -> i64 {
+  var q = p
+  var v = 0
+  while q < e && is_dig(ig(q)) == 1 {
+    v = v * 10 + (ig(q) - 48)
+    q = q + 1
+  }
+  return v
+}
+
+fn i_num_end(p: i64, e: i64) -> i64 {
+  var q = p
+  while q < e && is_dig(ig(q)) == 1 {
+    q = q + 1
+  }
+  return q
+}
+
+fn m_line_end(i: i64, e: i64) -> i64 {
+  var p = i
+  while p < e && mget(p) != 10 {
+    p = p + 1
+  }
+  return p
+}
+
+fn i_line_end(i: i64, e: i64) -> i64 {
+  var p = i
+  while p < e && ig(p) != 10 {
+    p = p + 1
+  }
+  return p
+}
+
+fn m_lit(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  if e - s < ln {
+    return 0
+  }
+  var i = 0
+  while i < ln {
+    if mget(s + i) != dch(lo + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn i_lit(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  if e - s < ln {
+    return 0
+  }
+  var i = 0
+  while i < ln {
+    if ig(s + i) != dch(lo + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn i_find(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  var p = s
+  while p + ln <= e {
+    if i_lit(p, e, lo, ln) == 1 {
+      return p
+    }
+    p = p + 1
+  }
+  return 0 - 1
+}
+
+fn m_find(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  var p = s
+  while p + ln <= e {
+    if m_lit(p, e, lo, ln) == 1 {
+      return p
+    }
+    p = p + 1
+  }
+  return 0 - 1
+}
+
+fn m_space(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e && mget(p) != 32 {
+    p = p + 1
+  }
+  return p
+}
+
+fn i_space(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e && ig(p) != 32 {
+    p = p + 1
+  }
+  return p
+}
+
+fn read_file_meta(pathn: i64) -> i64 {
+  if pathn <= 0 || pathn > PATH_MAX {
+    sys_exit(2)
+  }
+  let fd = sys_open_at(-100, path, 0, pathn, 0, 0)
+  if fd < 0 {
+    sys_exit(2)
+  }
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= META_MAX - 65536 {
+      let got = sys_read(fd, meta, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      more = 0
+    }
+  }
+  sys_close(fd)
+  sset(S_MN, n)
+  return 0
+}
+
+fn iset(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < IN_MAX {
+    inp[i & IN_MASK] = u8(v & 255)
+  }
+  return 0
+}
+
+fn read_all() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= IN_MAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      more = 0
+    }
+  }
+  sset(S_IN, n)
+  return 0
+}
+
+fn hex_nib(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 0
+}
+
+fn m_hex_eq_global(ho: i64, hl: i64, gi: i64) -> i64 {
+  let gl = gnl[gi & (N_GLOB - 1)]
+  if gl < 0 || hl != gl * 2 {
+    return 0
+  }
+  let go = gno[gi & (N_GLOB - 1)]
+  var i = 0
+  while i < gl {
+    let hv = hex_nib(mget(ho + 2 * i)) * 16 + hex_nib(mget(ho + 2 * i + 1))
+    if hv != mget(go + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn parse_globals() -> i64 {
+  let n = sget(S_MN)
+  var i = 0
+  while i < n {
+    let e = m_line_end(i, n)
+    if m_lit(i, e, "K_GBL.off", "K_GBL.len") == 1 {
+      var q = i + 9
+      while q < e && mget(q) == 32 {
+        q = q + 1
+      }
+      let gi = m_parse(q, e)
+      if 0 <= gi && gi < N_GLOB {
+        let np = m_find(i, e, "K_NAME.off", "K_NAME.len")
+        if np >= 0 {
+          let ns = np + 6
+          let ne = m_space(ns, e)
+          gno[gi & (N_GLOB - 1)] = ns
+          gnl[gi & (N_GLOB - 1)] = ne - ns
+          if sget(S_NGLOB) <= gi {
+            sset(S_NGLOB, gi + 1)
+          }
+        }
+      }
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  return 0
+}
+
+fn rfp_add(off: i64, len: i64) -> i64 {
+  let k = sget(S_NRFP)
+  if k < 0 || k >= N_RFP {
+    return 0
+  }
+  rfo[k & (N_RFP - 1)] = off
+  rfl[k & (N_RFP - 1)] = len
+  sset(S_NRFP, k + 1)
+  return 0
+}
+
+fn fid_add(id: i64, ho: i64, hl: i64) -> i64 {
+  let k = sget(S_NFID)
+  if k < 0 || k >= N_FID {
+    return 0
+  }
+  fidt[(k * 4) & (N_FID * 4 - 1)] = id
+  fidt[(k * 4 + 1) & (N_FID * 4 - 1)] = ho
+  fidt[(k * 4 + 2) & (N_FID * 4 - 1)] = hl
+  sset(S_NFID, k + 1)
+  return 0
+}
+
+fn fid_get_id(k: i64) -> i64 {
+  return fidt[(k * 4) & (N_FID * 4 - 1)]
+}
+
+fn fid_get_ho(k: i64) -> i64 {
+  return fidt[(k * 4 + 1) & (N_FID * 4 - 1)]
+}
+
+fn fid_get_hl(k: i64) -> i64 {
+  return fidt[(k * 4 + 2) & (N_FID * 4 - 1)]
+}
+
+fn parse_module() -> i64 {
+  let n = sget(S_MN)
+  var i = 0
+  while i < n {
+    let e = m_line_end(i, n)
+    if m_lit(i, e, "K_MOD.off", "K_MOD.len") == 1 {
+      var p = i + 9
+      while p < e {
+        while p < e && mget(p) == 32 {
+          p = p + 1
+        }
+        if p >= e {
+          break
+        }
+        let te = m_space(p, e)
+        if m_lit(p, te, "K_FNID.off", "K_FNID.len") == 1 {
+          let ts = p + 5
+          var r = ts
+          while r < te && mget(r) != 58 {
+            r = r + 1
+          }
+          if r < te {
+            let id = m_parse(ts, r)
+            r = r + 1
+            let ho = r
+            while r < te && mget(r) != 58 {
+              r = r + 1
+            }
+            if r < te {
+              fid_add(id, ho, r - ho)
+            }
+          }
+        } else if m_lit(p, te, "K_RETFP.off", "K_RETFP.len") == 1 {
+          rfp_add(p + 7, te - (p + 7))
+        }
+        p = te
+      }
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  return 0
+}
+
+fn build_fgid_and_types() -> i64 {
+  let nf = sget(S_NFID)
+  var k = 0
+  while k < nf {
+    let id = fid_get_id(k)
+    let ho = fid_get_ho(k)
+    let hl = fid_get_hl(k)
+    var gi = 0
+    let ng = sget(S_NGLOB)
+    var found = -1
+    while gi < ng && found < 0 {
+      if m_hex_eq_global(ho, hl, gi) == 1 {
+        found = gi
+      }
+      gi = gi + 1
+    }
+    if 0 <= found && 0 <= id && id < N_ID {
+      fgid[id & (N_ID - 1)] = found + 1
+      let m = sget(S_NFIDL)
+      if 0 <= m && m < N_FID {
+        fidl[m & (N_FID - 1)] = id
+        sset(S_NFIDL, m + 1)
+      }
+    }
+    # write .type for this fid unless an earlier fid has the same hex name
+    if 0 < hl && hl <= 1024 {
+      var dup = 0
+      var j = 0
+      while j < k && dup == 0 {
+        let phl = fid_get_hl(j)
+        if phl == hl {
+          let pho = fid_get_ho(j)
+          var same = 1
+          var x = 0
+          while x < hl && same == 1 {
+            if mget(pho + x) != mget(ho + x) {
+              same = 0
+            }
+            x = x + 1
+          }
+          if same == 1 {
+            dup = 1
+          }
+        }
+        j = j + 1
+      }
+      if dup == 0 {
+        tylit("T_PREFIX.off", "T_PREFIX.len")
+        var x = 0
+        while 2 * x < hl {
+          typut(hex_nib(mget(ho + 2 * x)) * 16 + hex_nib(mget(ho + 2 * x + 1)))
+          x = x + 1
+        }
+        tylit("T_SUFFIX.off", "T_SUFFIX.len")
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn collect_meta() -> i64 {
+  parse_globals()
+  parse_module()
+  build_fgid_and_types()
+  # output the metadata lines first, as awk prints each ';' line before the IR
+  let n = sget(S_MN)
+  var i = 0
+  while i < n {
+    let e = m_line_end(i, n)
+    if e > i && mget(i) == 59 {
+      var p = i
+      while p < e {
+        oput(mget(p))
+        p = p + 1
+      }
+      oput(10)
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  return 0
+}
+
+fn fgid_of(id: i64) -> i64 {
+  if 0 <= id && id < N_ID {
+    let v = fgid[id & (N_ID - 1)]
+    if v > 0 {
+      return v - 1
+    }
+  }
+  return 0 - 1
+}
+
+fn fgid_present(id: i64) -> i64 {
+  if fgid_of(id) >= 0 {
+    return 1
+  }
+  return 0
+}
+
+fn fpval_get(id: i64) -> i64 {
+  if 0 <= id && id < N_VAL {
+    if i64(fpval[id & (N_VAL - 1)]) != 0 {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn fpval_set(id: i64) -> i64 {
+  if 0 <= id && id < N_VAL {
+    fpval[id & (N_VAL - 1)] = u8(1)
+  }
+  return 0
+}
+
+fn maybe_set(id: i64) -> i64 {
+  if 0 <= id && id < N_VAL {
+    maybeid[id & (N_VAL - 1)] = u8(1)
+  }
+  return 0
+}
+
+fn is_num_span(s: i64, e: i64) -> i64 {
+  if s >= e {
+    return 0
+  }
+  var i = s
+  while i < e {
+    if is_dig(ig(i)) == 0 {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn i_starts(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  return i_lit(s, e, lo, ln)
+}
+
+# index just after the first line, split the IR into lines
+fn split_lines() -> i64 {
+  let n = sget(S_IN)
+  var i = 0
+  var k = 0
+  while i < n {
+    var e = i_line_end(i, n)
+    if k < N_LINE {
+      lno[k & (N_LINE - 1)] = i
+      lnl[k & (N_LINE - 1)] = e - i
+      k = k + 1
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  sset(S_NLINE, k)
+  return 0
+}
+
+fn def_id_at(s: i64, e: i64) -> i64 {
+  if e - s < 4 || ig(s) != 32 || ig(s + 1) != 32 || ig(s + 2) != 37 {
+    return 0 - 1
+  }
+  var p = s
+  while p < e && ig(p) != 58 {
+    p = p + 1
+  }
+  if p >= e || p <= s + 3 {
+    return 0 - 1
+  }
+  return i_parse(s + 3, p)
+}
+
+fn scan_maxid() -> i64 {
+  let nl = sget(S_NLINE)
+  var maxid = 0
+  var i = 0
+  while i < nl {
+    let s = lno[i & (N_LINE - 1)]
+    let e = s + lnl[i & (N_LINE - 1)]
+    let v = def_id_at(s, e)
+    if v > maxid {
+      maxid = v
+    }
+    i = i + 1
+  }
+  sset(S_NEXTID, maxid + 1)
+  return 0
+}
+
+fn new_id() -> i64 {
+  let id = sget(S_NEXTID)
+  sset(S_NEXTID, id + 1)
+  return id
+}
+
+fn mark_chains() -> i64 {
+  let nl = sget(S_NLINE)
+  var i = 0
+  while i + 2 < nl {
+    let s = lno[i & (N_LINE - 1)]
+    let e = s + lnl[i & (N_LINE - 1)]
+    if e - s >= 3 && ig(s) == 32 && ig(s + 1) == 32 && ig(s + 2) == 37 {
+      let eqp = i_find(s, e, "S_EQ.off", "S_EQ.len")
+      if eqp >= 0 && i_lit(eqp + 3, e, "S_EQOP.off", "S_EQOP.len") == 1 && ig(eqp + 5) == 32 {
+        let rest = eqp + 6
+        if rest < e {
+          let cs = rest
+          let cp = i_find(cs, e, "S_COMMA.off", "S_COMMA.len")
+          if cp >= 0 {
+            let hlen = cp - cs
+            let idend = i_num_end(cp + 2, e)
+            if idend > cp + 2 {
+              let id = i_parse(cp + 2, idend)
+              if fgid_present(id) == 1 {
+                let s2 = lno[(i + 1) & (N_LINE - 1)]
+                let e2 = s2 + lnl[(i + 1) & (N_LINE - 1)]
+                if e2 - s2 >= 3 && ig(s2) == 32 && ig(s2 + 1) == 32 && ig(s2 + 2) == 37 {
+                  let gap = i_find(s2, e2, "S_GA.off", "S_GA.len")
+                  if gap >= 0 {
+                    let gi = i_parse(gap + "S_GA.len", e2)
+                    let want = fgid_of(id)
+                    if gi == want {
+                      let s3 = lno[(i + 2) & (N_LINE - 1)]
+                      let e3 = s3 + lnl[(i + 2) & (N_LINE - 1)]
+                      if e3 - s3 >= 3 && ig(s3) == 32 && ig(s3 + 1) == 32 && ig(s3 + 2) == 37 &&
+                         i_find(s3, e3, "S_SELECT.off", "S_SELECT.len") >= 0 &&
+                         e3 - s3 >= 3 && ig(e3 - 3) == 44 && ig(e3 - 2) == 32 && ig(e3 - 1) == 48 {
+                        ist2[i & (N_LINE - 1)] = u8(1)
+                        t2h[(i + 2) & (N_LINE - 1)] = cs
+                        t2hl[(i + 2) & (N_LINE - 1)] = hlen
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn emit_eq(fid: i64, cur: i64) -> i64 {
+  let eq = new_id()
+  olit("S_IND.off", "S_IND.len")
+  onum(eq)
+  olit("S_I32.off", "S_I32.len")
+  olit("S_EQ.off", "S_EQ.len")
+  olit("S_EQOP.off", "S_EQOP.len")
+  olit("S_SPACE.off", "S_SPACE.len")
+  olit("S_PCT.off", "S_PCT.len")
+  onum(cur)
+  olit("S_COMMA.off", "S_COMMA.len")
+  onum(fid)
+  olit("S_NL.off", "S_NL.len")
+  return eq
+}
+
+fn conv_ref(cur: i64) -> i64 {
+  let nf = sget(S_NFIDL)
+  var k = 0
+  while k < nf {
+    let fid = fidl[k & (N_FID - 1)]
+    let gi = fgid_of(fid)
+    let eq = emit_eq(fid, cur)
+    let ad = new_id()
+    olit("S_IND.off", "S_IND.len")
+    onum(ad)
+    olit("S_I64.off", "S_I64.len")
+    olit("S_EQ.off", "S_EQ.len")
+    olit("S_GA.off", "S_GA.len")
+    onum(gi)
+    olit("S_NL.off", "S_NL.len")
+    let selv = new_id()
+    olit("S_IND.off", "S_IND.len")
+    onum(selv)
+    olit("S_I64.off", "S_I64.len")
+    olit("S_EQ.off", "S_EQ.len")
+    olit("S_SELECT.off", "S_SELECT.len")
+    olit("S_SPACE.off", "S_SPACE.len")
+    olit("S_PCT.off", "S_PCT.len")
+    onum(eq)
+    olit("S_COMMA.off", "S_COMMA.len")
+    olit("S_PCT.off", "S_PCT.len")
+    onum(ad)
+    olit("S_COMMA.off", "S_COMMA.len")
+    olit("S_PCT.off", "S_PCT.len")
+    onum(cur)
+    olit("S_NL.off", "S_NL.len")
+    fpval_set(selv)
+    cur = selv
+    k = k + 1
+  }
+  return cur
+}
+
+fn emit_ga(gi: i64) -> i64 {
+  let nid = new_id()
+  olit("S_IND.off", "S_IND.len")
+  onum(nid)
+  olit("S_I64.off", "S_I64.len")
+  olit("S_EQ.off", "S_EQ.len")
+  olit("S_GA.off", "S_GA.len")
+  onum(gi)
+  olit("S_NL.off", "S_NL.len")
+  fpval_set(nid)
+  return nid
+}
+
+fn ocopy_bytes(p: i64, from: i64, to: i64) -> i64 {
+  var q = from
+  while q < to {
+    oput(ig(p + q))
+    q = q + 1
+  }
+  return 0
+}
+
+fn rename_line(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e {
+    let pf = i_find(p, e, "S_PF.off", "S_PF.len")
+    let um = i_find(p, e, "S_USERMAIN.off", "S_USERMAIN.len")
+    if pf >= p && (um < p || pf <= um) {
+      # copy through '@' before __rux_pf_ and replace @__rux_pf_N with @printf
+      let at = pf - 1
+      var q = p
+      while q < at {
+        oput(ig(q))
+        q = q + 1
+      }
+      if at >= p && ig(at) == 64 {
+        olit("S_AT.off", "S_AT.len")
+        oput(112)
+        oput(114)
+        oput(105)
+        oput(110)
+        oput(116)
+        oput(102)
+        q = pf + "S_PF.len"
+        while q < e && is_dig(ig(q)) == 1 {
+          q = q + 1
+        }
+        p = q
+      } else {
+        oput(ig(p))
+        p = p + 1
+      }
+    } else if um >= p {
+      var q = p
+      while q < um {
+        oput(ig(q))
+        q = q + 1
+      }
+      oput(109)
+      oput(97)
+      oput(105)
+      oput(110)
+      p = um + "S_USERMAIN.len"
+    } else {
+      oput(ig(p))
+      p = p + 1
+    }
+  }
+  return 0
+}
+
+fn pre_rename() -> i64 {
+  let n = sget(S_IN)
+  var i = 0
+  var skipm = 0
+  while i < n {
+    let e = i_line_end(i, n)
+    if skipm == 1 {
+      if e - i == 1 && ig(i) == 125 {
+        skipm = 0
+      }
+    } else if i_lit(i, e, "S_FUNC.off", "S_FUNC.len") == 1 &&
+              e - i >= 10 && ig(i + 5) == 109 && ig(i + 6) == 97 &&
+              ig(i + 7) == 105 && ig(i + 8) == 110 && ig(i + 9) == 40 {
+      skipm = 1
+    } else {
+      rename_line(i, e)
+      if e < n {
+        oput(10)
+      }
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  let m = sget(S_OUT)
+  var k = 0
+  while k < m {
+    if 0 <= k && k < OUT_MAX && k < IN_MAX {
+      iset(k, i64(outp[k & OUT_MASK]))
+    }
+    k = k + 1
+  }
+  sset(S_IN, m)
+  sset(S_OUT, 0)
+  return 0
+}
+
+fn callee_in_rfp(cs: i64, ce: i64) -> i64 {
+  let n = sget(S_NRFP)
+  var k = 0
+  while k < n {
+    let ro = rfo[k & (N_RFP - 1)]
+    let rl = rfl[k & (N_RFP - 1)]
+    if rl == ce - cs {
+      var same = 1
+      var j = 0
+      while j < rl && same == 1 {
+        if mget(ro + j) != ig(cs + j) {
+          same = 0
+        }
+        j = j + 1
+      }
+      if same == 1 {
+        return 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn parse_slot_id(rest_s: i64, rest_e: i64, comma: i64) -> i64 {
+  if comma <= rest_s || ig(rest_s) != 37 {
+    return 0 - 1
+  }
+  return i_parse(rest_s + 1, comma)
+}
+
+fn handle_store_line(s: i64, e: i64) -> i64 {
+  # line starts "  Store."
+  var sp = s + 2
+  while sp < e && ig(sp) != 32 {
+    sp = sp + 1
+  }
+  if sp >= e {
+    ocopy(s, e)
+    return 0
+  }
+  let op_s = s + 2
+  let op_e = sp
+  let rest_s = sp + 1
+  if i_lit(op_s, op_e, "S_ST64T6.off", "S_ST64T6.len") == 1 &&
+     op_e - op_s == "S_ST64T6.len" {
+    let cp = i_find(rest_s, e, "S_COMMA.off", "S_COMMA.len")
+    if cp >= 0 {
+      let vs = cp + 2
+      if is_num_span(vs, e) == 1 {
+        let vv = i_parse(vs, e)
+        if fgid_present(vv) == 1 {
+          let nid = emit_ga(fgid_of(vv))
+          ocopy(s, cp + 2)
+          oput(37)
+          onum(nid)
+          return 0
+        }
+      } else if vs < e && ig(vs) == 37 {
+        let vv = i_parse(vs + 1, e)
+        if vv >= 0 && vv < N_VAL && i64(maybeid[vv & (N_VAL - 1)]) != 0 {
+          let cur = conv_ref(vv)
+          ocopy(s, cp + 2)
+          oput(37)
+          onum(cur)
+          return 0
+        }
+      }
+    }
+  } else if i_lit(op_s, op_e, "S_ST64.off", "S_ST64.len") == 1 &&
+            op_e - op_s == "S_ST64.len" {
+    let cp = i_find(rest_s, e, "S_COMMA.off", "S_COMMA.len")
+    if cp > rest_s {
+      let sl = parse_slot_id(rest_s, e, cp)
+      let vs = cp + 2
+      if sl >= 0 && is_num_span(vs, e) == 1 {
+        let vv = i_parse(vs, e)
+        if vv >= 0 && vv < N_VAL {
+          if fgid_present(vv) == 1 {
+            slotid[sl & (N_VAL - 1)] = u8(1)
+          } else {
+            slotid[sl & (N_VAL - 1)] = u8(0)
+          }
+        }
+      }
+    }
+  }
+  ocopy(s, e)
+  return 0
+}
+
+fn handle_phi(s: i64, e: i64) -> i64 {
+  let nid = def_id_at(s, e)
+  if nid < 0 {
+    return 0
+  }
+  var p = s
+  while p + 3 < e {
+    if ig(p) == 58 && ig(p + 1) == 32 && is_dig(ig(p + 2)) == 1 {
+      var q = p + 2
+      while q < e && is_dig(ig(q)) == 1 {
+        q = q + 1
+      }
+      if q < e && ig(q) == 93 {
+        let v = i_parse(p + 2, q)
+        if fgid_present(v) == 1 {
+          maybe_set(nid)
+          fpval_set(nid)
+        }
+      }
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+fn op_is(op_s: i64, op_e: i64, lo: i64, ln: i64) -> i64 {
+  if op_e - op_s != ln {
+    return 0
+  }
+  return i_lit(op_s, op_e, lo, ln)
+}
+
+fn handle_value_line(s: i64, e: i64) -> i64 {
+  let eqp = i_find(s, e, "S_EQ.off", "S_EQ.len")
+  if eqp < 0 {
+    ocopy(s, e)
+    return 0
+  }
+  let head_e = eqp
+  let restall = eqp + 3
+  var op_e = restall
+  while op_e < e && ig(op_e) != 32 {
+    op_e = op_e + 1
+  }
+  let op_s = restall
+  var rest_s = op_e
+  if rest_s < e {
+    rest_s = op_e + 1
+  }
+  let head_i64 = i_lit(eqp - 4, eqp, "S_I64.off", "S_I64.len")
+  let head_i32 = i_lit(eqp - 4, eqp, "S_I32.off", "S_I32.len")
+  if op_is(op_s, op_e, "S_ST64T6.off", "S_ST64T6.len") == 1 {
+    let cp = i_find(rest_s, e, "S_COMMA.off", "S_COMMA.len")
+    if cp >= 0 {
+      let vs = cp + 2
+      if is_num_span(vs, e) == 1 {
+        let vv = i_parse(vs, e)
+        if fgid_present(vv) == 1 {
+          let nid = emit_ga(fgid_of(vv))
+          ocopy(s, head_e)
+          olit("S_EQ.off", "S_EQ.len")
+          ocopy(op_s, op_e)
+          oput(32)
+          ocopy(rest_s, cp + 2)
+          oput(37)
+          onum(nid)
+          return 0
+        }
+      } else if vs < e && ig(vs) == 37 {
+        let vv = i_parse(vs + 1, e)
+        if vv >= 0 && vv < N_VAL && i64(maybeid[vv & (N_VAL - 1)]) != 0 {
+          let cur = conv_ref(vv)
+          ocopy(s, head_e)
+          olit("S_EQ.off", "S_EQ.len")
+          ocopy(op_s, op_e)
+          oput(32)
+          ocopy(rest_s, cp + 2)
+          oput(37)
+          onum(cur)
+          return 0
+        }
+      }
+    }
+  } else if op_is(op_s, op_e, "S_ST64.off", "S_ST64.len") == 1 {
+    let cp = i_find(rest_s, e, "S_COMMA.off", "S_COMMA.len")
+    if cp > rest_s {
+      let sl = parse_slot_id(rest_s, e, cp)
+      let vs = cp + 2
+      if sl >= 0 && is_num_span(vs, e) == 1 {
+        let vv = i_parse(vs, e)
+        if vv >= 0 && vv < N_VAL {
+          if fgid_present(vv) == 1 {
+            slotid[sl & (N_VAL - 1)] = u8(1)
+          } else {
+            slotid[sl & (N_VAL - 1)] = u8(0)
+          }
+        }
+      }
+    }
+  } else if op_is(op_s, op_e, "S_SELECT.off", "S_SELECT.len") == 1 {
+    # handled by fix_select
+  } else if op_is(op_s, op_e, "S_PHI.off", "S_PHI.len") == 1 && head_i64 == 1 {
+    handle_phi(s, e)
+  } else if i_lit(op_s, op_e, "S_LOAD64B.off", "S_LOAD64B.len") == 1 {
+    let nid = def_id_at(s, e)
+    if nid >= 0 {
+      fpval_set(nid)
+    }
+  } else if (op_is(op_s, op_e, "S_LOADS64.off", "S_LOADS64.len") == 1 ||
+             op_is(op_s, op_e, "S_LOAD64.off", "S_LOAD64.len") == 1) &&
+            rest_s < e && ig(rest_s) == 37 {
+    let nid = def_id_at(s, e)
+    if nid >= 0 {
+      let sl = i_parse(rest_s + 1, e)
+      if sl >= 0 && sl < N_VAL && i64(slotid[sl & (N_VAL - 1)]) != 0 {
+        maybe_set(nid)
+        fpval_set(nid)
+      }
+    }
+  } else if op_is(op_s, op_e, "S_CALL.off", "S_CALL.len") == 1 && head_i64 == 1 {
+    let nid = def_id_at(s, e)
+    if nid >= 0 && rest_s < e && ig(rest_s) == 64 {
+      let cs = rest_s + 1
+      let ce = i_space(cs, e)
+      var isfp = callee_in_rfp(cs, ce)
+      if isfp == 0 && i_lit(cs, ce, "S_FNPTR.off", "S_FNPTR.len") == 1 {
+        isfp = 1
+      }
+      if isfp == 1 {
+        fpval_set(nid)
+      }
+    }
+  } else if (op_is(op_s, op_e, "S_EQOP.off", "S_EQOP.len") == 1 ||
+             op_is(op_s, op_e, "S_NEOP.off", "S_NEOP.len") == 1) &&
+            head_i32 == 1 && i64(ist2[sget(S_LINE) & (N_LINE - 1)]) == 0 {
+    let cp = i_find(rest_s, e, "S_COMMA.off", "S_COMMA.len")
+    if cp >= 0 {
+      let a_s = rest_s
+      let a_e = cp
+      let b_s = cp + 2
+      let b_e = e
+      let anum = is_num_span(a_s, a_e)
+      let bnum = is_num_span(b_s, b_e)
+      if anum == 1 && bnum == 1 {
+        let va = i_parse(a_s, a_e)
+        let vb = i_parse(b_s, b_e)
+        if fgid_present(va) == 1 && fgid_present(vb) == 1 {
+          let n1 = emit_ga(fgid_of(va))
+          let n2 = emit_ga(fgid_of(vb))
+          ocopy(s, head_e)
+          olit("S_EQ.off", "S_EQ.len")
+          ocopy(op_s, op_e)
+          olit("S_SPACE.off", "S_SPACE.len")
+          oput(37)
+          onum(n1)
+          olit("S_COMMA.off", "S_COMMA.len")
+          oput(37)
+          onum(n2)
+          return 0
+        }
+      } else if anum == 1 && bnum == 0 {
+        let va = i_parse(a_s, a_e)
+        if fgid_present(va) == 1 && b_s < b_e && ig(b_s) == 37 {
+          let vb = i_parse(b_s + 1, b_e)
+          if fpval_get(vb) == 1 {
+            let n1 = emit_ga(fgid_of(va))
+            ocopy(s, head_e)
+            olit("S_EQ.off", "S_EQ.len")
+            ocopy(op_s, op_e)
+            olit("S_SPACE.off", "S_SPACE.len")
+            oput(37)
+            onum(n1)
+            olit("S_COMMA.off", "S_COMMA.len")
+            ocopy(b_s, b_e)
+            return 0
+          }
+        }
+      } else if anum == 0 && bnum == 1 {
+        let vb = i_parse(b_s, b_e)
+        if fgid_present(vb) == 1 && a_s < a_e && ig(a_s) == 37 {
+          let va = i_parse(a_s + 1, a_e)
+          if fpval_get(va) == 1 {
+            let n1 = emit_ga(fgid_of(vb))
+            ocopy(s, head_e)
+            olit("S_EQ.off", "S_EQ.len")
+            ocopy(op_s, op_e)
+            olit("S_SPACE.off", "S_SPACE.len")
+            ocopy(a_s, a_e)
+            olit("S_COMMA.off", "S_COMMA.len")
+            oput(37)
+            onum(n1)
+            return 0
+          }
+        }
+      }
+    }
+  }
+  ocopy(s, e)
+  return 0
+}
+
+fn fix_select(s: i64, e: i64) -> i64 {
+  # handles Select replacement carefully with both operands
+  let eqp = i_find(s, e, "S_EQ.off", "S_EQ.len")
+  if eqp < 0 {
+    ocopy(s, e)
+    return 0
+  }
+  let rest_s = eqp + 3
+  var op_e = rest_s
+  while op_e < e && ig(op_e) != 32 {
+    op_e = op_e + 1
+  }
+  if op_is(rest_s, op_e, "S_SELECT.off", "S_SELECT.len") == 0 {
+    return 1
+  }
+  if i_lit(eqp - 4, eqp, "S_I64.off", "S_I64.len") == 0 {
+    return 1
+  }
+  let r = op_e + 1
+  let c1 = i_find(r, e, "S_COMMA.off", "S_COMMA.len")
+  if c1 < 0 {
+    return 1
+  }
+  let c2 = i_find(c1 + 2, e, "S_COMMA.off", "S_COMMA.len")
+  if c2 < 0 || i_find(c2 + 2, e, "S_COMMA.off", "S_COMMA.len") >= 0 {
+    return 1
+  }
+  let a_s = c1 + 2
+  let a_e = c2
+  let b_s = c2 + 2
+  let b_e = e
+  var a_num = is_num_span(a_s, a_e)
+  var b_num = is_num_span(b_s, b_e)
+  var a_id = 0 - 1
+  var b_id = 0 - 1
+  if a_num == 1 {
+    let v = i_parse(a_s, a_e)
+    if fgid_present(v) == 1 {
+      a_id = emit_ga(fgid_of(v))
+    } else {
+      a_num = 0
+    }
+  }
+  if b_num == 1 {
+    let v = i_parse(b_s, b_e)
+    if fgid_present(v) == 1 {
+      b_id = emit_ga(fgid_of(v))
+    } else {
+      b_num = 0
+    }
+  }
+  if a_id < 0 && b_id < 0 {
+    return 1
+  }
+  ocopy(s, eqp)
+  olit("S_EQ.off", "S_EQ.len")
+  ocopy(rest_s, op_e)
+  oput(32)
+  ocopy(r, a_s)
+  if a_id >= 0 {
+    oput(37)
+    onum(a_id)
+  } else {
+    ocopy(a_s, a_e)
+  }
+  olit("S_COMMA.off", "S_COMMA.len")
+  if b_id >= 0 {
+    oput(37)
+    onum(b_id)
+  } else {
+    ocopy(b_s, b_e)
+  }
+  return 0
+}
+
+fn emit_line(i: i64) -> i64 {
+  let s = lno[i & (N_LINE - 1)]
+  let e = s + lnl[i & (N_LINE - 1)]
+  # metadata semicolon line passes through (meta lines already written)
+  if s < e && ig(s) == 59 {
+    ocopy(s, e)
+    oput(10)
+    return 0
+  }
+  if s == e {
+    if sget(S_SEENIR) == 1 {
+      oput(10)
+    }
+    return 0
+  }
+  sset(S_SEENIR, 1)
+  if i_lit(s, e, "S_FUNC.off", "S_FUNC.len") == 1 {
+    var p = s
+    while p < e && ig(p) != 40 {
+      p = p + 1
+    }
+    if p > s + 5 {
+      sset(S_CURFP, callee_in_rfp(s + 5, p))
+    }
+    ocopy(s, e)
+    oput(10)
+    return 0
+  }
+  var l_s = s
+  var l_e = e
+  # replace last char of a Select line with the head from the Eq chain
+  if t2hl[i & (N_LINE - 1)] > 0 {
+    let hs = t2h[i & (N_LINE - 1)]
+    let hl = t2hl[i & (N_LINE - 1)]
+    var lsp = e - 1
+    # output everything up to last char, then the head
+    ocopy(s, lsp)
+    ocopy(hs, hs + hl)
+    sset(S_LINE, i)
+    l_s = 0
+    l_e = 0
+    # and print newline
+    oput(10)
+    return 0
+  }
+  if i_lit(s, e, "S_RET.off", "S_RET.len") == 1 {
+    if sget(S_CURFP) == 1 {
+      let vs = s + 6
+      if is_num_span(vs, e) == 1 {
+        let vv = i_parse(vs, e)
+        if fgid_present(vv) == 1 {
+          let nid = emit_ga(fgid_of(vv))
+          ocopy(s, vs)
+          oput(37)
+          onum(nid)
+          oput(10)
+          return 0
+        }
+      } else if vs < e && ig(vs) == 37 {
+        let vv = i_parse(vs + 1, e)
+        let cur = conv_ref(vv)
+        ocopy(s, vs)
+        oput(37)
+        onum(cur)
+        oput(10)
+        return 0
+      }
+    }
+    ocopy(s, e)
+    oput(10)
+    return 0
+  }
+  if i_lit(s, e, "S_STORE_HEAD.off", "S_STORE_HEAD.len") == 1 {
+    handle_store_line(s, e)
+    oput(10)
+    return 0
+  }
+  if e - s >= 3 && ig(s) == 32 && ig(s + 1) == 32 && ig(s + 2) == 37 {
+    sset(S_LINE, i)
+    if fix_select(s, e) == 0 {
+      oput(10)
+      return 0
+    }
+    handle_value_line(s, e)
+    oput(10)
+    return 0
+  }
+  if i_find(s, e, "S_PF.off", "S_PF.len") >= 0 ||
+     i_find(s, e, "S_USERMAIN.off", "S_USERMAIN.len") >= 0 {
+    rename_line(s, e)
+    oput(10)
+    return 0
+  }
+  ocopy(l_s, l_e)
+  oput(10)
+  return 0
+}
+
+fn normalize() -> i64 {
+  split_lines()
+  scan_maxid()
+  mark_chains()
+  sset(S_SKIPMAIN, 0)
+  sset(S_SEENIR, 0)
+  sset(S_CURFP, 0)
+  let nl = sget(S_NLINE)
+  var i = 0
+  while i < nl {
+    emit_line(i)
+    i = i + 1
+  }
+  return 0
+}
+
+fn write_types(pathn: i64) -> i64 {
+  let n = sget(S_TYSN)
+  if n <= 0 {
+    return 0
+  }
+  if pathn <= 0 || pathn > PATH_MAX {
+    sys_exit(2)
+  }
+  let fd = sys_open_at(-100, path, 0, pathn, 577, 420)
+  if fd < 0 {
+    sys_exit(2)
+  }
+  var off = 0
+  while off < n {
+    var m = n - off
+    if m > 4096 {
+      m = 4096
+    }
+    if 0 <= off && off <= TYS_MAX - 4096 && 0 < m && m <= 4096 {
+      let w = sys_write(fd, tys, off, m)
+      if w <= 0 {
+        sys_close(fd)
+        sys_exit(2)
+      }
+      off = off + w
+    } else {
+      sys_close(fd)
+      sys_exit(2)
+    }
+  }
+  sys_close(fd)
+  return 0
+}
+
+const VAINMAX = 2097152
+const VAINMASK = 2097151
+const OUTMAX = 2097152
+const OUTMASK = 2097151
+const NV = 262144
+const VMASK = 262143
+const NSTORE = 2048
+const SMASK = 2047
+const NFN = 8192
+const FMASK = 8191
+
+const VW_N = 0
+const VW_OUT = 1
+const VW_NFN = 2
+const VW_SCNT = 3
+const VW_MAXID = 4
+
+arena vaout: u8 slot 21 len 2097152
+arena vw: i64 slot 22 len 32
+arena vfn: i64 slot 23 len 8192
+arena vk: i64 slot 24 len 262144
+arena vb: i64 slot 25 len 262144
+arena vo: i64 slot 26 len 262144
+arena vsb: i64 slot 27 len 2048
+arena vso: i64 slot 28 len 2048
+arena vsf: i64 slot 29 len 2048
+arena vlid: i64 slot 30 len 64
+
+data vd {
+  V_VARNAMES = "fprintf sprintf snprintf dprintf asprintf scanf fscanf sscanf open openat open64 openat64 fcntl ioctl syscall execl execlp execle err errx warn warnx syslog mq_open __printf_chk __fprintf_chk __sprintf_chk __snprintf_chk __asprintf_chk __dprintf_chk __open_2 __openat_2 __isoc99_scanf __isoc99_fscanf __isoc99_sscanf"
+  V_FUNC = "func "
+  V_CALL = "Call @"
+  V_EQ = " = "
+  V_ALLOCA = "Alloca "
+  V_ADD = "Add "
+  V_STORE = "Store."
+  V_ADD_EQ = " = Add "
+  V_LOAD_I = " = Load.i64 "
+  V_LOAD_F = " = Load.f64 "
+  V_COLON_I = ":i64"
+  V_COLON_F = ":f64"
+  V_I64_LIT = "i64"
+  V_F64_LIT = "f64"
+  V_PCT = "%"
+  V_COMMA = ", "
+  V_SPACE = " "
+  V_NL = "\n"
+  V_INDENT = "  %"
+  V_ADD_MID = " = Add %"
+  V_LOADS_MID = " = Load."
+  V_COMMA_PCT = ", %"
+  V_SPACE_PCT = " %"
+}
+
+fn vch(i: i64) -> i64 {
+  if 0 <= i && i < len(vd) {
+    return i64(vd[i & 65535])
+  }
+  return 0
+}
+
+fn voput(c: i64) -> i64 {
+  let n = vw[VW_OUT]
+  if n < 0 || OUTMAX <= n {
+    sys_exit(4)
+  }
+  vaout[n & OUTMASK] = u8(c & 255)
+  vw[VW_OUT] = n + 1
+  return 0
+}
+
+fn vocopy(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e {
+    voput(ig(p))
+    p = p + 1
+  }
+  return 0
+}
+
+fn volit(lo: i64, ln: i64) -> i64 {
+  var i = 0
+  while i < ln {
+    voput(vch(lo + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn vonum(v: i64) -> i64 {
+  var x = v
+  if x == 0 {
+    voput(48)
+    return 0
+  }
+  var p = 1000000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (x / p) % 10
+    if d != 0 || started == 1 {
+      voput(48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+fn parse_u(p: i64, e: i64) -> i64 {
+  var q = p
+  var v = 0
+  while q < e && is_dig(ig(q)) == 1 {
+    v = v * 10 + (ig(q) - 48)
+    q = q + 1
+  }
+  return v
+}
+
+fn num_end(p: i64, e: i64) -> i64 {
+  var q = p
+  while q < e && is_dig(ig(q)) == 1 {
+    q = q + 1
+  }
+  return q
+}
+
+fn first_ns(i: i64, e: i64) -> i64 {
+  var q = i
+  while q < e && (ig(q) == 32 || ig(q) == 9 || ig(q) == 13) {
+    q = q + 1
+  }
+  return q
+}
+
+fn va_line_end(i: i64, e: i64) -> i64 {
+  var p = i
+  while p < e && ig(p) != 10 {
+    p = p + 1
+  }
+  return p
+}
+
+fn lit_at(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  if e - s < ln {
+    return 0
+  }
+  var i = 0
+  while i < ln {
+    if ig(s + i) != vch(lo + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn find_lit(s: i64, e: i64, lo: i64, ln: i64) -> i64 {
+  var i = s
+  while i + ln <= e {
+    if lit_at(i, e, lo, ln) == 1 {
+      return i
+    }
+    i = i + 1
+  }
+  return 0 - 1
+}
+
+fn is_rest_space(s: i64, e: i64) -> i64 {
+  var i = s
+  while i < e {
+    let c = ig(i)
+    if c != 32 && c != 9 && c != 13 {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn collect_funcs(n: i64) -> i64 {
+  var i = 0
+  var cnt = 0
+  while i < n {
+    let e = va_line_end(i, n)
+    if lit_at(i, e, "V_FUNC.off", "V_FUNC.len") == 1 {
+      var p = i + 5
+      let s = p
+      while p < e && ig(p) != 40 {
+        p = p + 1
+      }
+      if p > s && p < e && cnt < 4096 {
+        vfn[(2 * cnt) & FMASK] = s
+        vfn[(2 * cnt + 1) & FMASK] = p - s
+        cnt = cnt + 1
+      }
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  vw[VW_NFN] = cnt
+  return 0
+}
+
+fn is_defined(off: i64, len: i64) -> i64 {
+  let n = vw[VW_NFN]
+  var k = 0
+  while k < n {
+    let so = vfn[(2 * k) & FMASK]
+    let sl = vfn[(2 * k + 1) & FMASK]
+    if sl == len {
+      var ok = 1
+      var j = 0
+      while j < len && ok == 1 {
+        if ig(so + j) != ig(off + j) {
+          ok = 0
+        }
+        j = j + 1
+      }
+      if ok == 1 {
+        return 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn is_variadic_name(off: i64, len: i64) -> i64 {
+  let base = "V_VARNAMES.off"
+  let n = "V_VARNAMES.len"
+  var p = 0
+  while p < n {
+    while p < n && vch(base + p) == 32 {
+      p = p + 1
+    }
+    let s = p
+    while p < n && vch(base + p) != 32 {
+      p = p + 1
+    }
+    let l = p - s
+    if l == len {
+      var ok = 1
+      var j = 0
+      while j < l && ok == 1 {
+        if vch(base + s + j) != ig(off + j) {
+          ok = 0
+        }
+        j = j + 1
+      }
+      if ok == 1 {
+        return 1
+      }
+    }
+  }
+  return 0
+}
+
+fn va_scan_maxid(fs: i64, fe: i64) -> i64 {
+  var maxid = 0 - 1
+  var p = fs
+  while p < fe {
+    if ig(p) == 37 && p + 1 < fe && is_dig(ig(p + 1)) == 1 {
+      let v = parse_u(p + 1, fe)
+      if v > maxid {
+        maxid = v
+      }
+    }
+    p = p + 1
+  }
+  vw[VW_MAXID] = maxid
+  return 0
+}
+
+fn va_new_id() -> i64 {
+  let id = vw[VW_MAXID] + 1
+  vw[VW_MAXID] = id
+  return id
+}
+
+fn add_store(base: i64, off: i64, fl: i64) -> i64 {
+  let cnt = vw[VW_SCNT]
+  var j = 0
+  var found = 0
+  while j < cnt && j < NSTORE {
+    if vsb[j & SMASK] == base && vso[j & SMASK] == off {
+      vsf[j & SMASK] = fl
+      found = 1
+    }
+    j = j + 1
+  }
+  if found == 0 && cnt < NSTORE {
+    vsb[cnt & SMASK] = base
+    vso[cnt & SMASK] = off
+    vsf[cnt & SMASK] = fl
+    vw[VW_SCNT] = cnt + 1
+  }
+  return 0
+}
+
+fn scan_meta(fs: i64, fe: i64) -> i64 {
+  vw[VW_SCNT] = 0
+  var i = fs
+  while i < fe {
+    let le = va_line_end(i, fe)
+    let q = first_ns(i, le)
+    if q < le && ig(q) == 37 {
+      let id = parse_u(q + 1, le)
+      if id < NV {
+        vk[id & VMASK] = vk[id & VMASK]
+        vk[id & VMASK] = 0
+        let eq = find_lit(q, le, "V_EQ.off", "V_EQ.len")
+        if eq >= 0 {
+          let os = eq + 3
+          if lit_at(os, le, "V_ALLOCA.off", "V_ALLOCA.len") == 1 {
+            vk[id & VMASK] = 1
+          } else if lit_at(os, le, "V_ADD.off", "V_ADD.len") == 1 {
+            var p = os + 4
+            if p < le && ig(p) == 37 {
+              let base = parse_u(p + 1, le)
+              var r = p
+              while r < le && ig(r) != 44 {
+                r = r + 1
+              }
+              if r + 1 < le {
+                var s = r + 1
+                while s < le && (ig(s) == 32 || ig(s) == 9) {
+                  s = s + 1
+                }
+                if s < le && is_dig(ig(s)) == 1 {
+                  let off = parse_u(s, le)
+                  vk[id & VMASK] = 2
+                  vb[id & VMASK] = base
+                  vo[id & VMASK] = off
+                }
+              }
+            }
+          }
+        }
+      }
+    } else if lit_at(q, le, "V_STORE.off", "V_STORE.len") == 1 {
+      var fl = 0
+      if q + 6 < le && ig(q + 6) == 102 {
+        fl = 1
+      }
+      var p = q + 1
+      while p < le && ig(p) != 32 && ig(p) != 9 {
+        p = p + 1
+      }
+      while p < le && (ig(p) == 32 || ig(p) == 9) {
+        p = p + 1
+      }
+      if p < le && ig(p) == 37 {
+        let a = parse_u(p + 1, le)
+        if a < NV {
+          let k = vk[a & VMASK]
+          if k == 1 {
+            add_store(a, 0, fl)
+          } else if k == 2 {
+            let base = vb[a & VMASK]
+            let off = vo[a & VMASK]
+            if base < NV && vk[base & VMASK] == 1 {
+              add_store(base, off, fl)
+            }
+          }
+        }
+      }
+    }
+    if le < fe {
+      i = le + 1
+    } else {
+      i = fe
+    }
+  }
+  return 0
+}
+
+fn emit_load_slot(slot: i64, base: i64, allocid: i64) -> i64 {
+  var fl = 0
+  let cnt = vw[VW_SCNT]
+  var j = 0
+  while j < cnt && j < NSTORE {
+    if vsb[j & SMASK] == allocid && vso[j & SMASK] == slot * 8 {
+      if vsf[j & SMASK] == 1 {
+        fl = 1
+      }
+    }
+    j = j + 1
+  }
+  let aid = va_new_id()
+  let lid = va_new_id()
+  volit("V_INDENT.off", "V_INDENT.len")
+  vonum(aid)
+  volit("V_COLON_I.off", "V_COLON_I.len")
+  volit("V_ADD_MID.off", "V_ADD_MID.len")
+  vonum(base)
+  volit("V_COMMA.off", "V_COMMA.len")
+  vonum(slot * 8)
+  volit("V_NL.off", "V_NL.len")
+  volit("V_INDENT.off", "V_INDENT.len")
+  vonum(lid)
+  if fl == 1 {
+    volit("V_COLON_F.off", "V_COLON_F.len")
+    volit("V_LOADS_MID.off", "V_LOADS_MID.len")
+    volit("V_F64_LIT.off", "V_F64_LIT.len")
+    volit("V_SPACE_PCT.off", "V_SPACE_PCT.len")
+  } else {
+    volit("V_COLON_I.off", "V_COLON_I.len")
+    volit("V_LOADS_MID.off", "V_LOADS_MID.len")
+    volit("V_I64_LIT.off", "V_I64_LIT.len")
+    volit("V_SPACE_PCT.off", "V_SPACE_PCT.len")
+  }
+  vonum(aid)
+  volit("V_NL.off", "V_NL.len")
+  vlid[slot & 63] = lid
+  return 0
+}
+
+fn try_call(ls: i64, le: i64, nx: i64) -> i64 {
+  let ca = find_lit(ls, le, "V_CALL.off", "V_CALL.len")
+  if ca < 0 {
+    return 0
+  }
+  let noff = ca + 6
+  var ne = noff
+  while ne < le && ig(ne) != 32 && ig(ne) != 9 && ig(ne) != 13 {
+    ne = ne + 1
+  }
+  if ne <= noff || is_variadic_name(noff, ne - noff) == 0 {
+    return 0
+  }
+  if is_defined(noff, ne - noff) == 1 {
+    return 0
+  }
+  if ne >= le || ig(ne) != 32 {
+    return 0
+  }
+  var p = ne + 1
+  var lp = 0 - 1
+  while p < le {
+    if ig(p) == 37 && p + 1 < le && is_dig(ig(p + 1)) == 1 {
+      lp = p
+    }
+    p = p + 1
+  }
+  if lp < 0 {
+    return 0
+  }
+  let al = parse_u(lp + 1, le)
+  let ldend = num_end(lp + 1, le)
+  if is_rest_space(ldend, le) == 0 {
+    return 0
+  }
+  if al >= NV || vk[al & VMASK] != 1 {
+    return 0
+  }
+  var keep = lp
+  var had = 0
+  if lp >= ne + 2 && ig(lp - 2) == 44 && ig(lp - 1) == 32 {
+    keep = lp - 2
+    had = 1
+  } else if lp >= ne + 1 && ig(lp - 1) == 32 {
+    keep = lp - 1
+    had = 0
+  } else {
+    return 0
+  }
+  var maxs = 0 - 1
+  let cnt = vw[VW_SCNT]
+  var j = 0
+  while j < cnt && j < NSTORE {
+    if vsb[j & SMASK] == al && (vso[j & SMASK] % 8) == 0 {
+      let s = vso[j & SMASK] / 8
+      if s > maxs {
+        maxs = s
+      }
+    }
+    j = j + 1
+  }
+  var nslots = 0
+  if maxs >= 0 {
+    nslots = maxs + 1
+  }
+  if nslots > 32 {
+    nslots = 32
+  }
+  var s = 0
+  while s < nslots {
+    emit_load_slot(s, al, al)
+    s = s + 1
+  }
+  vocopy(ls, keep)
+  s = 0
+  while s < nslots {
+    if s == 0 && had == 0 {
+      volit("V_SPACE_PCT.off", "V_SPACE_PCT.len")
+    } else {
+      volit("V_COMMA_PCT.off", "V_COMMA_PCT.len")
+    }
+    vonum(vlid[s & 63])
+    s = s + 1
+  }
+  vocopy(ldend, nx)
+  return 1
+}
+
+fn process_func(fs: i64, fe: i64) -> i64 {
+  va_scan_maxid(fs, fe)
+  scan_meta(fs, fe)
+  var i = fs
+  while i < fe {
+    let le = va_line_end(i, fe)
+    var nx = le
+    if le < fe && ig(le) == 10 {
+      nx = le + 1
+    }
+    if try_call(i, le, nx) == 0 {
+      vocopy(i, nx)
+    }
+    i = nx
+  }
+  return 0
+}
+
+fn find_func_end(start: i64, n: i64) -> i64 {
+  var i = start
+  while i < n {
+    let e = va_line_end(i, n)
+    if i < e && ig(i) == 125 {
+      if e < n {
+        return e + 1
+      }
+      return n
+    }
+    if e < n {
+      i = e + 1
+    } else {
+      i = n
+    }
+  }
+  return n
+}
+
+
+
+fn va_transform() -> i64 {
+  let n = sget(S_IN)
+  vw[VW_N] = n
+  collect_funcs(n)
+  var i = 0
+  while i < n {
+    let e = va_line_end(i, n)
+    let nx = i + 0
+    var end_i = nx
+    if e < n {
+      end_i = e + 1
+    } else {
+      end_i = n
+    }
+    if lit_at(i, e, "V_FUNC.off", "V_FUNC.len") == 1 {
+      let fe = find_func_end(end_i, n)
+      process_func(i, fe)
+      i = fe
+    } else {
+      vocopy(i, end_i)
+      i = end_i
+    }
+  }
+  let nb = vw[VW_OUT]
+  var k = 0
+  while k < nb {
+    if 0 <= k && k < OUT_MAX && k < 2097152 {
+      iset(k, i64(vaout[k & 2097151]))
+    }
+    k = k + 1
+  }
+  sset(S_IN, nb)
+  return 0
+}
+
+entry fn main() -> i64 {
+  let argc = sys_argc()
+  if argc < 1 {
+    sys_exit(2)
+  }
+  let pn = sys_argv(0, path, 0, PATH_MAX)
+  if pn <= 0 || pn >= PATH_MAX {
+    sys_exit(2)
+  }
+  read_file_meta(pn)
+  read_all()
+  sset(S_OUT, 0)
+  va_transform()
+  sset(S_OUT, 0)
+  sset(S_NGLOB, 0)
+  sset(S_NFID, 0)
+  sset(S_NRFP, 0)
+  sset(S_NFIDL, 0)
+  sset(S_TYSN, 0)
+  sset(S_LINE, 0)
+  pre_rename()
+  collect_meta()
+  split_lines()
+  scan_maxid()
+  mark_chains()
+  sset(S_SKIPMAIN, 0)
+  sset(S_SEENIR, 0)
+  sset(S_CURFP, 0)
+  let nl = sget(S_NLINE)
+  var li = 0
+  while li < nl {
+    emit_line(li)
+    li = li + 1
+  }
+  let o = sget(S_OUT)
+  if 0 < o && o <= OUT_MAX {
+    let w = sys_write(1, outp, 0, o)
+    if w < 0 {
+      sys_exit(1)
+    }
+  }
+  if argc >= 2 {
+    let tn = sys_argv(1, path, 0, PATH_MAX)
+    if tn > 0 && tn < PATH_MAX {
+      write_types(tn)
+    }
+  }
+  sys_exit(0)
+  return 0
+}

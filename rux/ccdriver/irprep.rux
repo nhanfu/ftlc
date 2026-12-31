@@ -1,0 +1,492 @@
+# irprep: prepare the lowered IR for the -O1 passes.  Strip the synthetic
+# main function and rename printf helper calls like the old sed filter, and
+# print feature flags on stderr so the driver can skip inapplicable passes.
+cap STDIO|DIVERGE
+
+const INMAX = 8388608
+const INMASK = 8388607
+const OUTMAX = 8388608
+const OUTMASK = 8388607
+
+const S_N = 0
+const S_OUT = 1
+const S_SKIP = 2
+const S_STARTED = 3
+const S_FN = 4
+const S_FNS = 5
+const S_FNL = 6
+const S_FIRSTB = 7
+const S_UNREACH = 8
+const S_ALLOCA = 9
+const S_OR = 10
+const S_BYTELOAD = 11
+const S_SEXT = 12
+const S_ZEXT = 13
+const S_PHI = 14
+const S_SMALLSTORE = 15
+const S_SAR = 16
+const S_SELFCALL = 17
+const S_CONST = 18
+const S_FLAGN = 19
+const S_CUROR = 20
+const S_CURLI8 = 21
+
+arena st: i64 slot 0 len 32
+arena inp: u8 slot 1 len 8388608
+arena outp: u8 slot 2 len 8388608
+arena flagb: u8 slot 3 len 512
+
+data d0 {
+  D_PF = "__rux_pf_"
+  D_EQ = " = "
+  D_FMATCH = "; preds"
+  D_CALL = "Call @"
+  D_MAINHDR = "func main("
+  D_FUNC = "func "
+  D_ALLOCA = "= Alloca"
+  D_OR = "= Or "
+  D_LOADI8 = "Load.i8"
+  D_LOADS8 = "Load.si8"
+  D_SEXT = "= SExt"
+  D_ZEXT = "= ZExt"
+  D_PHI = "= Phi "
+  D_ST_I8 = "Store.i8"
+  D_ST_S8 = "Store.si8"
+  D_ST_I16 = "Store.i16"
+  D_ST_S16 = "Store.si16"
+  D_ST_I32 = "Store.i32"
+  D_ST_S32 = "Store.si32"
+  D_SAR = "= Sar "
+  D_CONST = "= Const"
+  O_ALLOCA = "Alloca"
+  O_OR = "Or "
+  O_LI8 = "Load.i8"
+  O_SEXT = "SExt"
+  O_ZEXT = "ZExt"
+  O_PHI = "Phi "
+  O_SAR = "Sar "
+  O_CONST = "Const"
+  O_CALL = "Call @"
+  F_UNREACH = "unreach "
+  F_ALLOCA = "alloca "
+  F_OR = "or "
+  F_BYTELOAD = "byteload "
+  F_SEXT = "sext "
+  F_ZEXT = "zext "
+  F_PHI = "phi "
+  F_SMALLSTORE = "smallstore "
+  F_SAR = "sar "
+  F_SELFCALL = "selfcall "
+  F_CONST = "const "
+}
+
+fn sget(i: i64) -> i64 {
+  return st[i & 31]
+}
+
+fn sset(i: i64, v: i64) -> i64 {
+  st[i & 31] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i & 1023])
+  }
+  return 0
+}
+
+fn ig(i: i64) -> i64 {
+  if 0 <= i && i < INMAX && i < sget(S_N) {
+    return i64(inp[i & INMASK])
+  }
+  return 0
+}
+
+fn og(i: i64) -> i64 {
+  if 0 <= i && i < OUTMAX && i < sget(S_OUT) {
+    return i64(outp[i & OUTMASK])
+  }
+  return 0
+}
+
+fn oput(c: i64) -> i64 {
+  let n = sget(S_OUT)
+  if n < 0 || OUTMAX <= n {
+    sys_exit(4)
+  }
+  outp[n & OUTMASK] = u8(c & 255)
+  sset(S_OUT, n + 1)
+  return 0
+}
+
+fn fput(c: i64) -> i64 {
+  let n = sget(S_FLAGN)
+  if n < 0 || 512 <= n {
+    sys_exit(4)
+  }
+  flagb[n & 511] = u8(c & 255)
+  sset(S_FLAGN, n + 1)
+  return 0
+}
+
+fn fstr(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    fput(dch(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn fnum(v: i64) -> i64 {
+  fput(48 + (v & 1))
+  return 0
+}
+
+fn flag(name_off: i64, name_len: i64, v: i64) -> i64 {
+  fstr(name_off, name_len)
+  fnum(v)
+  fput(32)
+  return 0
+}
+
+fn read_all() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      more = 0
+    }
+  }
+  sset(S_N, n)
+  return 0
+}
+
+fn eq_in(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  if e - s < n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if ig(s + i) != dch(off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn is_digit(c: i64) -> i64 {
+  return i64(48 <= c && c <= 57)
+}
+
+fn pf_at(p: i64, e: i64) -> i64 {
+  if p >= e || ig(p) != 64 {
+    return 0
+  }
+  var i = 0
+  while i < "D_PF.len" {
+    if p + 1 + i >= e || ig(p + 1 + i) != dch("D_PF.off" + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  if p + 10 >= e || is_digit(ig(p + 10)) == 0 {
+    return 0
+  }
+  return 1
+}
+
+fn emit_renamed(s: i64, e: i64) -> i64 {
+  var p = s
+  while p < e {
+    if pf_at(p, e) == 1 {
+      oput(64)
+      oput(112)
+      oput(114)
+      oput(105)
+      oput(110)
+      oput(116)
+      oput(102)
+      p = p + 10
+      while p < e && is_digit(ig(p)) == 1 {
+        p = p + 1
+      }
+    } else {
+      oput(ig(p))
+      p = p + 1
+    }
+  }
+  return 0
+}
+
+fn strip_main() -> i64 {
+  let n = sget(S_N)
+  var s = 0
+  var skip = 0
+  var started = 0
+  while s < n {
+    var e = s
+    while e < n && ig(e) != 10 {
+      e = e + 1
+    }
+    if skip == 0 && eq_in(s, e, "D_MAINHDR.off", "D_MAINHDR.len") == 1 {
+      skip = 1
+    } else if skip == 1 {
+      if e - s == 1 && ig(s) == 125 {
+        skip = 0
+      }
+    } else if started == 0 && s == e {
+      # drop leading empty lines like sed '/./,$!d'
+    } else {
+      started = 1
+      emit_renamed(s, e)
+      if e < n {
+        oput(10)
+      }
+    }
+    if e < n {
+      s = e + 1
+    } else {
+      s = n
+    }
+  }
+  return 0
+}
+
+fn sub_at(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  var p = s
+  while p + n <= e {
+    if og(p) == dch(off) {
+      var k = 1
+      while k < n && og(p + k) == dch(off + k) {
+        k = k + 1
+      }
+      if k == n {
+        return 1
+      }
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+fn starts_out(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  if e - s < n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if og(s + i) != dch(off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn has_sub(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  return sub_at(s, e, off, n)
+}
+
+fn self_call(s: i64, e: i64) -> i64 {
+  let fns = sget(S_FNS)
+  let fnl = sget(S_FNL)
+  if fnl <= 0 {
+    return 0
+  }
+  var p = s
+  while p + 6 <= e {
+    if og(p) == 67 && og(p + 1) == 97 && og(p + 2) == 108 && og(p + 3) == 108 && og(p + 4) == 32 && og(p + 5) == 64 {
+      let cs = p + 6
+      var ce = cs
+      while ce < e && og(ce) != 32 && og(ce) != 44 && og(ce) != 41 {
+        ce = ce + 1
+      }
+      if ce - cs == fnl {
+        var same = 1
+        var k = 0
+        while k < fnl && same == 1 {
+          if og(cs + k) != og(fns + k) {
+            same = 0
+          }
+          k = k + 1
+        }
+        if same == 1 {
+          return 1
+        }
+      }
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+fn find_sub(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  var p = s
+  while p + n <= e {
+    if og(p) == dch(off) {
+      var k = 1
+      while k < n && og(p + k) == dch(off + k) {
+        k = k + 1
+      }
+      if k == n {
+        return p
+      }
+    }
+    p = p + 1
+  }
+  return 0 - 1
+}
+
+fn starts_at(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  if e - s < n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if og(s + i) != dch(off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn scan_features() -> i64 {
+  let n = sget(S_OUT)
+  var s = 0
+  while s < n {
+    var e = s
+    while e < n && og(e) != 10 {
+      e = e + 1
+    }
+    if starts_out(s, e, "D_FUNC.off", "D_FUNC.len") == 1 {
+      var p = s + 5
+      while p < e && og(p) != 40 {
+        p = p + 1
+      }
+      sset(S_FNS, s + 5)
+      sset(S_FNL, p - (s + 5))
+      sset(S_FIRSTB, 1)
+      sset(S_CUROR, 0)
+      sset(S_CURLI8, 0)
+    }
+    if e > s && og(s) == 98 {
+      var p = s + 1
+      while p < e && is_digit(og(p)) == 1 {
+        p = p + 1
+      }
+      if p < e && og(p) == 58 && p > s + 1 {
+        sset(S_CUROR, 0)
+        sset(S_CURLI8, 0)
+        if sget(S_FIRSTB) == 1 {
+          sset(S_FIRSTB, 0)
+        } else if sget(S_UNREACH) == 0 && has_sub(s, e, "D_FMATCH.off", "D_FMATCH.len") == 0 {
+          sset(S_UNREACH, 1)
+        }
+      }
+    }
+    if e - s >= 8 && og(s) == 32 && og(s + 1) == 32 && og(s + 2) == 83 {
+      if sget(S_SMALLSTORE) == 0 {
+        if starts_at(s + 2, e, "D_ST_I8.off", "D_ST_I8.len") == 1 ||
+           starts_at(s + 2, e, "D_ST_S8.off", "D_ST_S8.len") == 1 ||
+           starts_at(s + 2, e, "D_ST_I16.off", "D_ST_I16.len") == 1 ||
+           starts_at(s + 2, e, "D_ST_S16.off", "D_ST_S16.len") == 1 ||
+           starts_at(s + 2, e, "D_ST_I32.off", "D_ST_I32.len") == 1 ||
+           starts_at(s + 2, e, "D_ST_S32.off", "D_ST_S32.len") == 1 {
+          sset(S_SMALLSTORE, 1)
+        }
+      }
+    } else {
+      let ep = find_sub(s, e, "D_EQ.off", "D_EQ.len")
+      if ep >= 0 {
+        let r = ep + 3
+        if sget(S_ALLOCA) == 0 && starts_at(r, e, "O_ALLOCA.off", "O_ALLOCA.len") == 1 {
+          sset(S_ALLOCA, 1)
+        } else if sget(S_BYTELOAD) == 0 && starts_at(r, e, "O_OR.off", "O_OR.len") == 1 {
+          sset(S_OR, 1)
+          sset(S_CUROR, sget(S_CUROR) + 1)
+        } else if sget(S_BYTELOAD) == 0 && starts_at(r, e, "O_LI8.off", "O_LI8.len") == 1 {
+          sset(S_CURLI8, sget(S_CURLI8) + 1)
+        } else if sget(S_SEXT) == 0 && starts_at(r, e, "O_SEXT.off", "O_SEXT.len") == 1 {
+          sset(S_SEXT, 1)
+        } else if sget(S_ZEXT) == 0 && starts_at(r, e, "O_ZEXT.off", "O_ZEXT.len") == 1 {
+          sset(S_ZEXT, 1)
+        } else if sget(S_PHI) == 0 && starts_at(r, e, "O_PHI.off", "O_PHI.len") == 1 {
+          sset(S_PHI, 1)
+        } else if sget(S_SAR) == 0 && starts_at(r, e, "O_SAR.off", "O_SAR.len") == 1 {
+          sset(S_SAR, 1)
+        } else if sget(S_CONST) == 0 && starts_at(r, e, "O_CONST.off", "O_CONST.len") == 1 {
+          sset(S_CONST, 1)
+        } else if sget(S_SELFCALL) == 0 && starts_at(r, e, "O_CALL.off", "O_CALL.len") == 1 {
+          if self_call(s, e) == 1 {
+            sset(S_SELFCALL, 1)
+          }
+        }
+        if sget(S_CUROR) > 0 && sget(S_CURLI8) >= 2 {
+          sset(S_BYTELOAD, 1)
+        }
+      }
+    }
+    if e < n {
+      s = e + 1
+    } else {
+      s = n
+    }
+  }
+  return 0
+}
+
+fn revert() -> i64 {
+  return 0
+}
+
+fn emit_flags() -> i64 {
+  sset(S_FLAGN, 0)
+  flag("F_UNREACH.off", "F_UNREACH.len", sget(S_UNREACH))
+  flag("F_ALLOCA.off", "F_ALLOCA.len", sget(S_ALLOCA))
+  flag("F_OR.off", "F_OR.len", sget(S_OR))
+  flag("F_BYTELOAD.off", "F_BYTELOAD.len", sget(S_BYTELOAD))
+  flag("F_SEXT.off", "F_SEXT.len", sget(S_SEXT))
+  flag("F_ZEXT.off", "F_ZEXT.len", sget(S_ZEXT))
+  flag("F_PHI.off", "F_PHI.len", sget(S_PHI))
+  flag("F_SMALLSTORE.off", "F_SMALLSTORE.len", sget(S_SMALLSTORE))
+  flag("F_SAR.off", "F_SAR.len", sget(S_SAR))
+  flag("F_SELFCALL.off", "F_SELFCALL.len", sget(S_SELFCALL))
+  flag("F_CONST.off", "F_CONST.len", sget(S_CONST))
+  fput(10)
+  let n = sget(S_FLAGN)
+  if 0 < n && n <= 512 {
+    let w = sys_write(2, flagb, 0, n)
+    if w < 0 {
+      sys_exit(1)
+    }
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  read_all()
+  sset(S_OUT, 0)
+  strip_main()
+  scan_features()
+  emit_flags()
+  let o = sget(S_OUT)
+  if 0 < o && o <= OUTMAX {
+    let w = sys_write(1, outp, 0, o)
+    if w < 0 {
+      sys_exit(1)
+    }
+  }
+  sys_exit(0)
+  return 0
+}

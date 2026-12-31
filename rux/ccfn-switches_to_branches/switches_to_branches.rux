@@ -1,0 +1,233 @@
+# rux/ccfn-switches_to_branches/switches_to_branches.rux: FTLC's pass switches_to_branches(Function&)
+# (src/ir/switch.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads
+# the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   switches_to_branches < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1, or the plain one)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-switches_to_branches/switches_to_branches.rux OUT
+#
+# A block whose terminator is a Switch with exactly two successors (the default and one other target) and whose
+# other target is the range of exactly one case record, not the whole value range, becomes a CondBr: the true
+# target is the case's block, the false target the default. The condition is `v == lo` (lo == hi) or
+# `(v - lo) <u hi - lo + 1` (`v - lo` is left out when lo is 0). Each constant is printed as FTLC prints a constant of
+# the value's type (signed, the low 32 bits for i32). The new instructions go before the terminator, with fresh ids.
+# The predecessor lists do not change (the same two edges remain), so no CFG rebuild is needed.
+#
+# Not ported (exit 3, no output): a Switch whose value is a numeric literal (its type is not printed) and a value
+# whose type is neither i32 nor i64.
+#
+# Exit status: 0 the input was parsed and printed; 3 unsupported input; 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the digits of a constant, from the least significant
+arena dig: i64 slot 0 len 32
+# the type of each block's Switch value (see record_switch)
+arena swty: i64 slot 1 len 32768
+
+const O_SUB = 10
+const O_EQ = 31
+const O_ULT = 37
+const O_CONDBR = 90
+const O_SWITCH = 91
+const MASK32 = 4294967295
+const HALF32 = 2147483648
+const TWO32 = 4294967296
+const MIN64 = 0 - 9223372036854775807 - 1
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+# the value a constant of type w prints as: w is 1 for i64 (the value itself), 0 for i32 (its low 32 bits, signed)
+fn kval(v: i64, w: i64) -> i64 {
+  if w == 1 {
+    return v
+  }
+  var x = v & MASK32
+  if x >= HALF32 {
+    x = x - TWO32
+  }
+  return x
+}
+
+# writes the decimal text of x to the text area; returns its offset (its length is ir::text_len of that)
+fn put_dec(x: i64) -> i64 {
+  let off = ir::text_begin()
+  var m = x
+  if x < 0 {
+    if x == MIN64 {
+      fail(3)
+    }
+    ir::text_put(45)
+    m = 0 - x
+  }
+  # an i64 has at most 19 decimal digits; the bound of nd (below 24, the length of dig) is kept in the loop test
+  var nd = 0
+  if m == 0 {
+    dig[0] = 0
+    nd = 1
+  }
+  while m > 0 && nd < 24 {
+    dig[nd & 31] = m % 10
+    nd = nd + 1
+    m = m / 10
+  }
+  if m > 0 {
+    fail(4)
+  }
+  var j = nd - 1
+  while j >= 0 {
+    ir::text_put(48 + dig[j & 31])
+    j = j - 1
+  }
+  return off
+}
+
+# the text of a constant of type w with value v (see kval); returns its offset
+fn konst(v: i64, w: i64) -> i64 {
+  return put_dec(kval(v, w))
+}
+
+# the operand of a Switch (its only operand, the value), or -1 when it has another number of operands
+fn switch_operand(t: i64) -> i64 {
+  if ir::inst_get(t, ir::IN_NOPS) != 1 {
+    return 0 - 1
+  }
+  return ir::inst_get(t, ir::IN_OP_BEGIN)
+}
+
+# records, for block bi, the type of its Switch's value in swty[bi]: -1 when the defining instruction is unknown,
+# -2 when the operand is not a value. It runs on every block of a function before any block of it is changed: the
+# reader's facts (OP_DEF, the index of the defining instruction) are valid only until an edit moves instructions.
+fn record_switch(bi: i64) -> i64 {
+  var ty = 0 - 2
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n > 0 {
+    let t = ir::blk_inst(bi, n - 1)
+    if ir::inst_get(t, ir::IN_OP) == O_SWITCH {
+      ty = 0 - 1
+      let oi = switch_operand(t)
+      if oi >= 0 && ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+        let vi = ir::op_get(oi, ir::OP_DEF)
+        if vi >= 0 {
+          ty = ir::inst_get(vi, ir::IN_TY)
+        }
+      }
+    }
+  }
+  swty[bi & 32767] = ty
+  return 0
+}
+
+# one block: 1 when its Switch became a CondBr
+fn block_switch(fi: i64, bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n == 0 {
+    return 0
+  }
+  let t = ir::blk_inst(bi, n - 1)
+  if ir::inst_get(t, ir::IN_OP) != O_SWITCH {
+    return 0
+  }
+  let dflt = ir::inst_get(t, ir::IN_SW_DEFAULT)
+  let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(t, ir::IN_NCASE)
+  # the successors are the default and one other target: that target must be the only one, and its case record the
+  # only one that names it
+  var one_t = 0 - 1
+  var spans = 0
+  var lo = 0
+  var hi = 0
+  var j = 0
+  while j < nc {
+    let s = ir::case_get(cb + j, ir::CS_SUCC)
+    if s != dflt {
+      if one_t < 0 {
+        one_t = s
+      }
+      if s != one_t {
+        return 0
+      }
+      spans = spans + 1
+      lo = ir::case_get(cb + j, ir::CS_LO)
+      hi = ir::case_get(cb + j, ir::CS_HI)
+    }
+    j = j + 1
+  }
+  if one_t < 0 || spans != 1 {
+    return 0
+  }
+  let vty = swty[bi & 32767]
+  if vty != ir::TY_I32 && vty != ir::TY_I64 {
+    fail(3)
+  }
+  let vid = ir::op_get(switch_operand(t), ir::OP_VAL)
+  var wide = 0
+  if vty == ir::TY_I64 {
+    wide = 1
+  }
+  var full = MASK32
+  if wide == 1 {
+    full = 0 - 1
+  }
+  if wrapping_sub(hi, lo) == full {
+    return 0
+  }
+  # the value the condition tests: d = v - lo (no Sub when lo is 0 or lo == hi). Each new instruction goes right
+  # before the terminator, and its operands are added right after it (the operand arena is appended to).
+  var d = vid
+  if lo != 0 && lo != hi {
+    let s = ir::insert_inst(fi, bi, ir::blk_get(bi, ir::BK_NINSTS) - 1, O_SUB)
+    ir::inst_set(s, ir::IN_TY, vty)
+    ir::op_add_ref(s, vid)
+    let so = konst(lo, wide)
+    ir::op_add_num(s, so, ir::text_len(so))
+    d = ir::inst_get(s, ir::IN_ID)
+  }
+  var cop = O_ULT
+  var cv = wrapping_add(wrapping_sub(hi, lo), 1)
+  if lo == hi {
+    cop = O_EQ
+    cv = lo
+  }
+  let c = ir::insert_inst(fi, bi, ir::blk_get(bi, ir::BK_NINSTS) - 1, cop)
+  ir::inst_set(c, ir::IN_TY, ir::TY_I32)
+  ir::op_add_ref(c, d)
+  let co = konst(cv, wide)
+  ir::op_add_num(c, co, ir::text_len(co))
+  # the terminator (still the last instruction: the new ones went before it) becomes the CondBr
+  let tt = ir::blk_inst(bi, ir::blk_get(bi, ir::BK_NINSTS) - 1)
+  ir::inst_set(tt, ir::IN_OP, O_CONDBR)
+  ir::inst_set(tt, ir::IN_TARGET0, one_t)
+  ir::inst_set(tt, ir::IN_TARGET1, dflt)
+  let oi = ir::inst_get(tt, ir::IN_OP_BEGIN)
+  ir::op_set(oi, ir::OP_KIND, ir::K_REF)
+  ir::op_set(oi, ir::OP_VAL, ir::inst_get(c, ir::IN_ID))
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    var k = 0
+    while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+      record_switch(ir::fn_block(f, k))
+      k = k + 1
+    }
+    k = 0
+    while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+      block_switch(f, ir::fn_block(f, k))
+      k = k + 1
+    }
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
