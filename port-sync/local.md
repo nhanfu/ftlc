@@ -107,6 +107,11 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - Đã gộp: sửa e2e/03, e2e/04 (`oc/w-fix4`), `rux/ccplugin` đợt 3.
 - `oc/w-vec` giữ `rux/ccemit` và các thư mục vector hoá mới (`ccfn-vector*`, `ccfn-slp*`); `oc/cw-obj2` giữ `rux/ccmacho`, `rux/ccpe`.
 
+## Cập nhật 15:43
+
+- Đã gộp: `rux/ccwasm` phần vector (`oc/cw-wasm5`). `rux/ccwasm`, `rux/ccmacho`, `rux/ccpe` đã được trả.
+- `oc/cw-plugin4` giữ `rux/ccplugin` (bộ đọc JSON, CSV, TOML).
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
