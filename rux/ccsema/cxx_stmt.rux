@@ -6,6 +6,7 @@ use ccsema.cxx_ast as ast
 use ccsema.cxx_state as state
 use ccsema.cxx_type as typ
 use ccsema.cxx_expr as expr
+use ccsema.cxx_decl as decl
 use ccsema.cxx_ops as ops
 
 fn stmt_new(k: i64) -> i64 {
@@ -26,7 +27,7 @@ fn is_decl_start() -> i64 {
     if cw == state::CW_CLASS || cw == state::CW_CONSTEXPR {
       return 1
     }
-    if state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p), tok::tl_get(p), 0) >= 0 {
+    if typ::is_type_at(p) == 1 {
       return 1
     }
   }
@@ -223,7 +224,84 @@ fn parse_local_decl() -> i64 {
     state::syset(si, state::S_SCOPE, state::depth())
     var init = -1
     var direct = 0
-    if state::is_ref(ty) == 1 {
+    var ty2 = ty
+    if tok::peek_kind() == tok::K_LBRACE && state::is_struct(ty) == 1 && ops::find_user_ctor(ty) >= 0 {
+      tok::advance()
+      var head_a = -1
+      var last_a = -1
+      while tok::peek_kind() != tok::K_RBRACE {
+        let a = expr::mat(expr::parse_assign())
+        ast::set_next(a, -1)
+        if head_a < 0 {
+          head_a = a
+        } else {
+          ast::set_next(last_a, a)
+        }
+        last_a = a
+        if tok::peek_kind() == tok::K_COMMA {
+          tok::advance()
+        } else if tok::peek_kind() != tok::K_RBRACE {
+          state::fail()
+        }
+      }
+      tok::advance()
+      init = ops::construct_object(ty, expr::var_node(ms, ty), head_a)
+    } else if tok::peek_kind() == tok::K_LBRACE || (tok::peek_kind() == tok::K_ASSIGN
+        && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_LBRACE) {
+      if tok::peek_kind() == tok::K_ASSIGN {
+        tok::advance()
+      }
+      if state::is_ref(ty) == 1 || (state::is_struct(ty) == 1 && ops::class_needs_ctor(ty) == 1) {
+        state::fail()
+      }
+      let list = decl::parse_initlist(ty)
+      ty2 = ast::ty(list)
+      if state::is_array(ty) == 0 && state::is_struct(ty) == 0 {
+        ty2 = ty
+      }
+      model::sy_set(ms, model::SY_TY, ty2)
+      state::syset(si, state::S_TY, ty2)
+      if state::is_array(ty) == 1 || state::is_struct(ty) == 1 {
+        init = list
+      } else {
+        init = ast::bin(model::NK_ASSIGN, ty, expr::var_node(ms, ty), list)
+      }
+    } else if state::is_array(ty) == 1 && tok::peek_kind() == tok::K_ASSIGN {
+      tok::advance()
+      if model::ty_base(ty) != model::TK_CHAR {
+        state::fail()
+      }
+      init = decl::parse_string_array(ty)
+      if model::ty_count_of(ty) < 0 {
+        ty2 = ast::ty(init)
+        model::sy_set(ms, model::SY_TY, ty2)
+        state::syset(si, state::S_TY, ty2)
+      }
+    } else if state::is_array(ty) == 1 {
+      let et = model::ty_base(ty)
+      if model::ty_count_of(ty) < 0 || state::is_array(et) == 1 && state::is_struct(model::ty_base(et)) == 1 {
+        state::fail()
+      }
+      if state::is_struct(et) == 1 {
+        # an array of objects: one constructor call per element; destructors are not covered
+        if ops::class_has_dtor(et) == 1 {
+          state::fail()
+        }
+        if ops::class_needs_ctor(et) == 1 || ops::find_user_ctor(et) >= 0 {
+          if model::ty_count_of(ty) > 64 {
+            state::fail()
+          }
+          var k = 0
+          while k < model::ty_count_of(ty) {
+            let off = expr::mk_int(k * model::ty_size(et), model::TK_LONG)
+            let base_p = expr::decay(expr::var_node(ms, ty))
+            let obj = ast::un(model::NK_DEREF, et, ast::bin(model::NK_ADD, state::ty_ptr(et), base_p, off))
+            init = ops::comma_join(init, ops::construct_object(et, obj, -1))
+            k = wrapping_add(k, 1)
+          }
+        }
+      }
+    } else if state::is_ref(ty) == 1 {
       if state::is_ref(ty) == 1 {
         let base_ty = model::ty_base(ty)
         if state::is_ref(base_ty) == 1 {
@@ -296,6 +374,12 @@ fn parse_local_decl() -> i64 {
     } else if state::is_struct(ty) == 1 {
       let obj = expr::var_node(ms, ty)
       init = ops::construct_object(ty, obj, -1)
+    }
+    # a const integer with a constant initializer can size an array
+    if state::g(state::W_SPEC_CONST) == 1 && init >= 0 && ast::kind(init) == model::NK_ASSIGN
+        && ast::kind(ast::b(init)) == model::NK_INT {
+      state::syset(si, state::S_CLS, -2)
+      state::syset(si, state::S_AUX, ast::val(ast::b(init)))
     }
     let d = stmt_new(model::NK_DECL)
     ast::set_sym(d, ms)
@@ -518,6 +602,9 @@ fn parse_for() -> i64 {
     state::fail()
   }
   tok::advance()
+  if at_range_for() == 1 {
+    return parse_range_for()
+  }
   let sym_mark = state::g(state::W_NSYM)
   let live_mark = state::live_count()
   let saved_depth = state::depth()
@@ -600,6 +687,254 @@ fn parse_jump(kind: i64) -> i64 {
   return blk
 }
 
+fn parse_switch() -> i64 {
+  tok::advance()
+  if tok::peek_kind() != tok::K_LP {
+    state::fail()
+  }
+  tok::advance()
+  var c = expr::mat(expr::parse_expr())
+  if tok::peek_kind() != tok::K_RP || state::is_int(ast::ty(c)) == 0 {
+    state::fail()
+  }
+  tok::advance()
+  c = expr::cast_to(c, expr::promote(ast::ty(c)))
+  var cont = state::depth()
+  if state::g(state::W_NLOOP) > 0 {
+    cont = state::cont_depth()
+  }
+  state::loop_push(state::depth(), cont)
+  state::s(state::W_SWTY, ast::ty(c))
+  if tok::peek_kind() != tok::K_LBRACE {
+    state::fail()
+  }
+  let b = parse_block()
+  state::loop_pop()
+  let n = stmt_new(model::NK_SWITCH)
+  ast::set_a(n, c)
+  ast::set_b(n, b)
+  return n
+}
+
+# a `case v:` or `default:` label, a statement of its own in the switch's block
+fn parse_case() -> i64 {
+  let dflt = tok::at_kw(tok::KW_DEFAULT)
+  tok::advance()
+  var v = -1
+  if dflt != 1 {
+    let x = expr::const_of(expr::parse_cond())
+    v = expr::mk_int(x, state::g(state::W_SWTY))
+  }
+  if tok::peek_kind() != tok::K_COLON {
+    state::fail()
+  }
+  tok::advance()
+  let n = stmt_new(model::NK_CASE)
+  ast::set_a(n, v)
+  return n
+}
+
+# `auto x = e;`, `auto *p = e;`, `auto &r = e;`
+fn parse_auto_decl() -> i64 {
+  tok::advance()
+  var isref = 0
+  while tok::peek_kind() == tok::K_STAR || tok::peek_kind() == tok::K_AMP {
+    if tok::peek_kind() == tok::K_AMP {
+      isref = 1
+    }
+    tok::advance()
+  }
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  let p = tok::st_get(tok::S_POS)
+  tok::advance()
+  if tok::peek_kind() != tok::K_ASSIGN {
+    state::fail()
+  }
+  tok::advance()
+  var e = expr::mat(expr::parse_assign())
+  var ty = ast::ty(e)
+  if state::is_ref(ty) == 1 {
+    ty = model::ty_base(ty)
+  }
+  if state::is_array(ty) == 1 {
+    ty = state::ty_ptr(model::ty_base(ty))
+    e = expr::decay(e)
+  }
+  if isref == 1 {
+    ty = state::ty_ref(ty)
+  }
+  if tok::peek_kind() != tok::K_SEMI {
+    state::fail()
+  }
+  tok::advance()
+  let d = declare_local(tok::tv_get(p), tok::tl_get(p), ty)
+  let ms = state::syg(d, state::S_MSYM)
+  var init = -1
+  if isref == 1 {
+    let bound = expr::bind_ref(e, ty)
+    init = ast::bin(model::NK_ASSIGN, ty, expr::var_node(ms, ty), bound)
+  } else if state::is_struct(ty) == 1 {
+    if ast::kind(e) == model::NK_CALL && expr::is_ctor_expr(e) == 0 {
+      init = e
+    } else {
+      init = ops::copy_construct(ty, expr::var_node(ms, ty), e)
+      if init < 0 {
+        state::fail()
+      }
+    }
+    if ops::class_has_dtor(ty) == 1 {
+      state::fail()
+    }
+  } else {
+    init = ast::bin(model::NK_ASSIGN, ty, expr::var_node(ms, ty), e)
+  }
+  let n = stmt_new(model::NK_DECL)
+  ast::set_sym(n, ms)
+  ast::set_a(n, init)
+  if state::is_struct(ty) == 1 && ast::kind(init) == model::NK_CALL && init == e {
+    ast::set_aux(n, 1)
+  }
+  return n
+}
+
+# a new local variable in the current scope; returns its symbol record
+fn declare_local(noff: i64, nlen: i64, ty: i64) -> i64 {
+  let moff = state::mcopy_tok(noff, nlen)
+  let ms = state::msym_new(moff, nlen, model::SYK_VAR, ty)
+  model::sy_set(ms, model::SY_GLOBAL, 0)
+  let si = state::sym_add(moff, nlen, ms, ty)
+  state::syset(si, state::S_SCOPE, state::depth())
+  return si
+}
+
+# 1 when the `for (` at the cursor is `for (decl : array)`
+fn at_range_for() -> i64 {
+  var p = tok::st_get(tok::S_POS)
+  var more = 1
+  var n = 0
+  while more == 1 && n < 32 {
+    let k = tok::tk_get(p)
+    if k == tok::K_COLON {
+      return 1
+    }
+    if k == tok::K_SEMI || k == tok::K_QUEST || k == tok::K_EOF || k == tok::K_ASSIGN {
+      return 0
+    }
+    p = wrapping_add(p, 1)
+    n = wrapping_add(n, 1)
+  }
+  return 0
+}
+
+# `for (T x : a) body` over an array, as an index loop
+fn parse_range_for() -> i64 {
+  let sym_mark = state::g(state::W_NSYM)
+  let saved_depth = state::depth()
+  state::scope_enter()
+  var isauto = 0
+  var isref = 0
+  var ety = -1
+  var noff = 0
+  var nlen = 0
+  while tok::at_kw(tok::KW_CONST) == 1 {
+    tok::advance()
+  }
+  if tok::at_kw(33) == 1 {
+    isauto = 1
+    tok::advance()
+    if tok::peek_kind() == tok::K_AMP {
+      isref = 1
+      tok::advance()
+    }
+    if tok::peek_kind() != tok::K_ID {
+      state::fail()
+    }
+    let p = tok::st_get(tok::S_POS)
+    noff = tok::tv_get(p)
+    nlen = tok::tl_get(p)
+    tok::advance()
+  } else {
+    let base = typ::spec_parse()
+    ety = typ::declarator(base, 0)
+    noff = state::g(state::W_DNAME_OFF)
+    nlen = state::g(state::W_DNAME_LEN)
+  }
+  if tok::peek_kind() != tok::K_COLON {
+    state::fail()
+  }
+  tok::advance()
+  let arr = expr::mat(expr::parse_expr())
+  var aty = ast::ty(arr)
+  if state::is_array(aty) == 0 || model::ty_count_of(aty) < 0 {
+    state::fail()
+  }
+  if tok::peek_kind() != tok::K_RP {
+    state::fail()
+  }
+  tok::advance()
+  let count = model::ty_count_of(aty)
+  let et = model::ty_base(aty)
+  if isauto == 1 {
+    ety = et
+    if isref == 1 {
+      ety = state::ty_ref(et)
+    }
+  }
+  # the hidden index
+  let ims = state::msym_new(0, 0, model::SYK_VAR, model::TK_LONG)
+  model::sy_set(ims, model::SY_GLOBAL, 0)
+  let init = stmt_new(model::NK_DECL)
+  ast::set_sym(init, ims)
+  ast::set_a(init, ast::bin(model::NK_ASSIGN, model::TK_LONG, expr::var_node(ims, model::TK_LONG), expr::mk_int(0, model::TK_LONG)))
+  let cond = ast::bin(model::NK_LT, model::TK_BOOL, expr::var_node(ims, model::TK_LONG), expr::mk_int(count, model::TK_LONG))
+  let step = ast::un(model::NK_POSTINC, model::TK_LONG, expr::var_node(ims, model::TK_LONG))
+  ast::sval(step, 1)
+  # the element of this round
+  var off = expr::var_node(ims, model::TK_LONG)
+  if model::ty_size(et) != 1 {
+    off = ast::bin(model::NK_MUL, model::TK_LONG, off, expr::mk_int(model::ty_size(et), model::TK_LONG))
+  }
+  let pt = state::ty_ptr(et)
+  let elem = ast::un(model::NK_DEREF, et, ast::bin(model::NK_ADD, pt, expr::decay(arr), off))
+  state::loop_push(state::depth(), state::depth())
+  state::scope_enter()
+  let v = declare_local(noff, nlen, ety)
+  let vms = state::syg(v, state::S_MSYM)
+  var vinit = -1
+  if state::is_ref(ety) == 1 {
+    vinit = ast::bin(model::NK_ASSIGN, ety, expr::var_node(vms, ety), expr::bind_ref(elem, ety))
+  } else if state::is_struct(ety) == 1 {
+    if ops::class_has_dtor(ety) == 1 {
+      state::fail()
+    }
+    vinit = ops::copy_construct(ety, expr::var_node(vms, ety), elem)
+    if vinit < 0 {
+      state::fail()
+    }
+  } else {
+    vinit = ast::bin(model::NK_ASSIGN, ety, expr::var_node(vms, ety), expr::cast_to(elem, ety))
+  }
+  let vd = stmt_new(model::NK_DECL)
+  ast::set_sym(vd, vms)
+  ast::set_a(vd, vinit)
+  let body = parse_block()
+  state::loop_pop()
+  ast::set_next(vd, body)
+  ast::set_next(body, -1)
+  let inner = stmt_new(model::NK_BLOCK)
+  ast::set_a(inner, vd)
+  let n = stmt_new(model::NK_FOR)
+  ast::set_a(n, cond)
+  ast::set_b(n, init)
+  ast::set_c(n, inner)
+  ast::set_d(n, step)
+  state::s(state::W_NSYM, sym_mark)
+  state::s(state::W_DEPTH, saved_depth)
+  return n
+}
+
 fn parse_stmt() -> i64 {
   if tok::peek_kind() == tok::K_LBRACE {
     return parse_block()
@@ -608,8 +943,30 @@ fn parse_stmt() -> i64 {
     tok::advance()
     return stmt_new(model::NK_EMPTY)
   }
+  if tok::at_kw(34) == 1 {
+    decl::parse_typedef()
+    return stmt_new(model::NK_EMPTY)
+  }
+  if decl::at_enum_definition() == 1 {
+    decl::parse_enum()
+    return stmt_new(model::NK_EMPTY)
+  }
+  let here = tok::st_get(tok::S_POS)
+  if state::word_at(here) == state::CW_USING && decl::at_alias() == 1 {
+    decl::parse_alias()
+    return stmt_new(model::NK_EMPTY)
+  }
+  if tok::at_kw(33) == 1 {
+    return parse_auto_decl()
+  }
   if is_decl_start() == 1 {
     return parse_local_decl()
+  }
+  if tok::at_kw(tok::KW_SWITCH) == 1 {
+    return parse_switch()
+  }
+  if tok::at_kw(tok::KW_CASE) == 1 || tok::at_kw(tok::KW_DEFAULT) == 1 {
+    return parse_case()
   }
   if tok::at_kw(tok::KW_IF) == 1 {
     return parse_if()
@@ -632,8 +989,7 @@ fn parse_stmt() -> i64 {
   if tok::at_kw(tok::KW_CONTINUE) == 1 {
     return parse_jump(model::NK_CONTINUE)
   }
-  if tok::at_kw(tok::KW_SWITCH) == 1 || tok::at_kw(tok::KW_CASE) == 1 || tok::at_kw(tok::KW_DEFAULT) == 1
-      || tok::at_kw(tok::KW_GOTO) == 1 {
+  if tok::at_kw(tok::KW_GOTO) == 1 {
     state::fail()
   }
   var e = expr::parse_expr()
