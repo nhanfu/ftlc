@@ -1,0 +1,245 @@
+# rux/ccfn-pair_divisions/pair_divisions.rux: FTLC's pass pair_divisions(Function&) (src/ir/prepare_codegen.cpp), run on
+# the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format. Only this pass is ported.
+#
+#   pair_divisions < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-pair_divisions/pair_divisions.rux OUT
+#
+# The pass: for a division (UDiv, URem, SDiv or SRem) by a non-constant, its mate (the other of the pair: the remainder
+# for a quotient) with the same type and the same operands is moved up to just after it. The mate is searched in the
+# same block after the division, then in the dominated blocks, depth first in the order of FTLC's dom_children, with a
+# budget of 4096 instructions.
+#
+# Moves: FTLC erases the mate and inserts it at the new place. Here the mate's record is marked dead (IN_DEAD, which the
+# printer skips) and a copy of it is put in the block run after the division, with IN_DEAD clear. The dead records are
+# skipped by every search, so the search sees the same instructions FTLC does.
+#
+# Operand equality: two value operands are equal when they name the same value. Two constant operands are equal only
+# in the full format (IRREF_FULL=1), when they name the same Const instruction; in the plain format constants are not
+# shared by name, so they are not equal (FTLC gives every constant its own instruction).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is written);
+# 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+use irlib.edit
+
+# the pass's own array: the depth-first stack of dominator-tree blocks (positions)
+arena pst: i64 slot 0 len 32768
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_SDIV = 12
+const O_UDIV = 13
+const O_SRem = 14
+const O_UREM = 15
+const BUDGET = 4096
+
+# ---- pair_divisions (FTLC src/ir/prepare_codegen.cpp)
+
+# the mate of a division op (0 when op has none)
+fn pd_mate(op: i64) -> i64 {
+  if op == O_UDIV {
+    return O_UREM
+  }
+  if op == O_UREM {
+    return O_UDIV
+  }
+  if op == O_SDIV {
+    return O_SRem
+  }
+  if op == O_SRem {
+    return O_SDIV
+  }
+  return 0
+}
+
+# 1 when operand oi is a constant (FTLC is_const: a Const instruction; a plain number is one)
+fn pd_isconst(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_NUM {
+    return 1
+  }
+  if k == K_REF {
+    let di = values::op_def_inst(oi)
+    if di >= 0 && ir::inst_get(di, ir::IN_OP) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  ir::fail(3)
+  return 0
+}
+
+# 1 when operands a and b are the same value (see the header on constants)
+fn pd_same(a: i64, b: i64) -> i64 {
+  let ka = ir::op_get(a, ir::OP_KIND)
+  let kb = ir::op_get(b, ir::OP_KIND)
+  if ka == K_REF && kb == K_REF {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  if ka == K_NUM && kb == K_NUM && ir::op_get(a, ir::OP_CST) == 1 && ir::op_get(b, ir::OP_CST) == 1 {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+  }
+  return 0
+}
+
+# 1 when instruction d (a live record) is the mate of instruction i: same op m, type and operands
+fn pd_is_mate(d: i64, m: i64, i: i64) -> i64 {
+  if ir::inst_get(d, ir::IN_DEAD) == 1 {
+    return 0
+  }
+  if ir::inst_get(d, ir::IN_OP) != m || ir::inst_get(d, ir::IN_TY) != ir::inst_get(i, ir::IN_TY) {
+    return 0
+  }
+  let db = ir::inst_get(d, ir::IN_OP_BEGIN)
+  let ib = ir::inst_get(i, ir::IN_OP_BEGIN)
+  if pd_same(db, ib) == 0 {
+    return 0
+  }
+  if pd_same(db + 1, ib + 1) == 0 {
+    return 0
+  }
+  return 1
+}
+
+# the number of live instructions of block position k
+fn pd_live(bi: i64) -> i64 {
+  var n = 0
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let nb = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  while j < nb {
+    if ir::inst_get(b0 + j, ir::IN_DEAD) == 0 {
+      n = n + 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return n
+}
+
+# push the dominator-tree children of block position k on the stack, in ascending position (FTLC's dom_children order)
+fn pd_push_children(fi: i64, k: i64, sp: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var p = 1
+  var s = sp
+  while p < nb {
+    if cfg::idom(p) == k {
+      if 0 <= s && s < 32768 {
+        pst[s & 32767] = p
+      } else {
+        ir::fail(4)
+      }
+      s = s + 1
+    }
+    p = wrapping_add(p, 1)
+  }
+  return s
+}
+
+# the record index of a mate of instruction i (op m) in the blocks dominated by position k, or -1. The search is FTLC's:
+# depth first, the last child first, and the budget counts live instructions of each block visited.
+fn pd_find_dominated(fi: i64, k: i64, m: i64, i: i64) -> i64 {
+  var budget = BUDGET
+  var sp = pd_push_children(fi, k, 0)
+  while sp > 0 && budget > 0 {
+    sp = sp - 1
+    let c = pst[sp & 32767]
+    let cbi = ir::fn_block(fi, c)
+    let live = pd_live(cbi)
+    if live < budget {
+      budget = budget - live
+    } else {
+      budget = 0
+    }
+    let c0 = ir::blk_get(cbi, ir::BK_INST_BEGIN)
+    let cn = ir::blk_get(cbi, ir::BK_NINSTS)
+    var x = 0
+    while x < cn {
+      if pd_is_mate(c0 + x, m, i) == 1 {
+          return c0 + x
+      }
+      x = wrapping_add(x, 1)
+    }
+    sp = pd_push_children(fi, c, sp)
+  }
+  return 0 - 1
+}
+
+# FTLC's pair_divisions for one function fi
+fn pd_fn(fi: i64) -> i64 {
+  values::build_defs(fi)
+  cfg::dominators(fi)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var r = 0
+    while r < ir::blk_get(bi, ir::BK_NINSTS) {
+      let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+      let n = ir::blk_get(bi, ir::BK_NINSTS)
+      let i = b0 + r
+      let m = pd_mate(ir::inst_get(i, ir::IN_OP))
+      if ir::inst_get(i, ir::IN_DEAD) == 0 && m != 0 {
+        if pd_isconst(ir::inst_get(i, ir::IN_OP_BEGIN) + 1) == 0 {
+          # the mate in the same block after this division, else in the dominated blocks
+          var at = 0 - 1
+          var x = r + 1
+          while x < n && at < 0 {
+            if pd_is_mate(b0 + x, m, i) == 1 {
+              at = b0 + x
+            }
+            x = wrapping_add(x, 1)
+          }
+          if at < 0 {
+            at = pd_find_dominated(fi, k, m, i)
+          }
+          if at >= 0 {
+            # the mate leaves its block (killed here, copied below) and goes in after this division
+            ir::kill_inst(at)
+            edit::run_begin()
+            var p = 0
+            while p < n {
+              edit::run_copy(b0 + p)
+              if p == r {
+                let cp = edit::run_copy(at)
+                ir::inst_set(cp, ir::IN_DEAD, 0)
+              }
+              p = wrapping_add(p, 1)
+            }
+            edit::run_end(fi, k)
+            # the copy is at r + 1; FTLC's k++ moves the scan past it as well
+            r = r + 1
+          }
+        }
+      }
+      r = wrapping_add(r, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    pd_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
