@@ -15,6 +15,10 @@ ccelf [-static] [-dynamic-linker PATH] [-o OUT] [-lc] [-lm] [-L DIR] OBJ...
   `PT_DYNAMIC`, `.dynsym`, `.dynstr`, a SysV `.hash`, `.rela.dyn`, `.plt`,
   `.got` and `DT_NEEDED libc.so.6` (plus `libm.so.6` with `-lm`).
   Functions go through PLT entries with `R_X86_64_GLOB_DAT` GOT slots;
+  a PC32 reference to an undefined function that is not a direct call/jmp
+  (such as taking the address of `puts`) is also bound to the PLT entry when
+  the object marks it as a function (`pc32f` from `ccasm` or `STT_FUNC` in
+  ELF input), not turned into a data copy;
   undefined data referenced directly with PC32 gets a `.bss` copy and an
   `R_X86_64_COPY` relocation. `DF_BIND_NOW`/`DF_1_NOW` make the loader bind
   every slot before entry.

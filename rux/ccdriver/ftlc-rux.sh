@@ -35,6 +35,7 @@ RUXC="$RUL_LANG/rux/build/ruxc"
 TMPDIR=${TMPDIR:-/tmp}
 BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
 ASLD=${FTLC_RUX_AS_LD:-${FTLC_RUX_USE_AS_LD:-0}}
+if [ -x /usr/bin/mawk ]; then AWK=/usr/bin/mawk; else AWK=awk; fi
 
 mkdir -p "$BUILD" "$TMPDIR" || exit 2
 
@@ -288,6 +289,7 @@ ensure_pp() {
   fi
 }
 
+PASS_DIRS=
 prepare_passes() {
   local p src fullset
   [ -f "$WORK/pass.names" ] && return 0
@@ -299,6 +301,7 @@ prepare_passes() {
     pass_source "$p" || exit 2
     src=$PASS_SRC
     printf '%s %s\n' "$p" "$src" >> "$WORK/pass.srcs" || exit 2
+    PASS_DIRS="$PASS_DIRS ${src%/*}"
     set -- "$@" "$src"
   done < "$WORK/pass.names"
   if [ $# -gt 0 ]; then
@@ -320,9 +323,55 @@ prepare_passes() {
   done < "$WORK/pass.srcs" > "$WORK/passes" || exit 2
 }
 
+sources_newer_than_stamp() {
+  local f
+  for f in "$ROOT"/rux/pp/*.rux "$ROOT"/rux/pp/parts/*.rux \
+           "$ROOT"/rux/ccdriver/*.rux "$ROOT"/rux/ccdriver/parts/*.rux \
+           "$ROOT"/rux/ccsema/*.rux "$ROOT"/rux/ccsema/lower/*.rux \
+           "$ROOT"/rux/ccast/*.rux "$ROOT"/rux/irlib/*.rux \
+           "$ROOT"/rux/ccemit/*.rux "$ROOT"/rux/ccemit/parts/*.rux \
+           "$ROOT"/rux/ccasm/*.rux "$ROOT"/rux/ccelf/*.rux \
+           "$ROOT"/rux/ccfn-*/*.rux "$ROOT"/rux/ccir-*/*.rux; do
+    [ -f "$f" ] || continue
+    [ "$f" -nt "$BUILD/.compiler.stamp" ] && return 0
+  done
+  return 1
+}
+
 ensure_compiler() {
-  local extra p
+  local extra p b
   if [ -n "${PROGRAMS_COMPILER:-}" ]; then
+    return 0
+  fi
+  b=fresh
+  [ -f "$BUILD/.compiler.stamp" ] || b=stale
+  for p in pp pf lower ccemit meta va ccasm ccelf; do
+    [ -x "$BUILD/$p" ] || { b=stale; break; }
+  done
+  if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
+    [ -x "$BUILD/inline" ] || b=stale
+    if [ "$b" = fresh ]; then
+      [ -f "$BUILD/pass.tags" ] || b=stale
+      if [ "$b" = fresh ]; then
+        while read -r p b2; do
+          [ -n "$p" ] || continue
+          [ -x "$BUILD/p_$p" ] || { b=stale; break; }
+        done < "$BUILD/pass.tags"
+      fi
+    fi
+  fi
+  if [ "$b" = fresh ]; then
+    sources_newer_than_stamp && b=stale
+  fi
+  if [ "$b" = fresh ]; then
+    if [ "$OPT_LEVEL" -ge 1 ]; then
+      : > "$WORK/passes" || exit 2
+      while read -r p b2; do
+        [ -n "$p" ] || continue
+        printf '%s %s\n' "$p" "$b2"
+      done < "$BUILD/pass.tags" > "$WORK/passes" || exit 2
+    fi
+    PROGRAMS_COMPILER=1
     return 0
   fi
   extra=
@@ -338,6 +387,10 @@ ensure_compiler() {
     done < "$WORK/pass.names"
   fi
   build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
+  fi
+  : > "$BUILD/.compiler.stamp" || exit 2
   PROGRAMS_COMPILER=1
 }
 
@@ -420,34 +473,39 @@ compile_to_asm() {
   esac
 
   sed '/^#/d' "$U/unit.i" > "$U/unit.c" || return 2
-  "$BUILD/pf" < "$U/unit.c" > "$U/unit.pf.c" || return $?
   "$BUILD/meta" < "$U/unit.c" > "$U/unit.meta" || return $?
 
-  tr ' ' '\n' < "$U/unit.meta" | sed -n 's/^fndef=//p' > "$U/fndefs" || return 2
-  {
-    while IFS=: read -r np st name; do
-      [ -n "$name" ] || continue
-      printf 'int %s();\n' "$name"
-    done < "$U/fndefs"
-    printf 'int main(void) {'
-    while IFS=: read -r np st name; do
-      [ -n "$name" ] || continue
-      printf ' %s();' "$name"
-    done < "$U/fndefs"
-    printf ' return 0; }\n\n'
-  } > "$U/synth.c" || return 2
-  cat "$U/synth.c" "$U/unit.pf.c" > "$U/lower.c" || return 2
-
-  "$BUILD/lower" < "$U/lower.c" > "$U/raw.ir" || return $?
-  awk '
-    { gsub(/@__rux_pf_[0-9]+/, "@printf") }
-    /^func main\(/ { skip = 1; next }
-    skip == 1 { if ($0 == "}") { skip = 0 } next }
-    !started && $0 == "" { next }
-    { gsub(/__rux_user_main/, "main"); print; started = 1 }
-  ' "$U/raw.ir" > "$U/unit.ir" || return 2
-  cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
-  IR="$U/unit.ir"
+  decls=
+  calls=
+  while IFS= read -r line; do
+    case $line in
+      '; module '*)
+        for tok in $line; do
+          case $tok in
+            fndef=*)
+              rest=${tok#fndef=}
+              name=${rest#*:}
+              name=${name#*:}
+              [ -n "$name" ] || continue
+              decls="${decls}int ${name}();
+"
+              calls="${calls} ${name}();"
+              ;;
+          esac
+        done
+        printf '%sint main(void) {%s return 0; }\n\n' "$decls" "$calls" > "$U/synth.c" || return 2
+        break
+        ;;
+    esac
+  done < "$U/unit.meta"
+  { cat "$U/synth.c"; "$BUILD/pf" < "$U/unit.c"; } | "$BUILD/lower" > "$U/raw.ir" || return $?
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    sed -e '/^func main(/,/^}/d' -e '/./,$!d' -e 's/@__rux_pf_[0-9][0-9]*/@printf/g' "$U/raw.ir" > "$U/unit.ir" || return 2
+    cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
+    IR="$U/unit.ir"
+  else
+    IR="$U/raw.ir"
+  fi
   IRN="$U/unit.next.ir"
 
   if [ "$OPT_LEVEL" -ge 1 ]; then
@@ -482,17 +540,21 @@ compile_to_asm() {
   if [ "$OPT_LEVEL" -ge 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
-  cat "$U/unit.meta" "$IR" | awk -f "$ROOT/rux/ccdriver/fpnorm.awk" > "$U/unit.fin.ir" || return 2
-  if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$U/unit.s" 2>/dev/null; then
+  : > "$U/unit.ftypes" || return 2
+  "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IR" > "$U/unit.fin.ir" || return 2
+  if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" 2>/dev/null; then
     if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
       "$BUILD/va" < "$U/unit.orig.ir" > "$IRN" || return $?
-      cat "$U/unit.meta" "$IRN" | awk -f "$ROOT/rux/ccdriver/fpnorm.awk" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
+      : > "$U/unit.ftypes" || return 2
+      "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IRN" > "$U/unit.fin.ir" || return 2
+      "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     else
-      cat "$U/unit.meta" "$IR" | awk -f "$ROOT/rux/ccdriver/fpnorm.awk" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
+      : > "$U/unit.ftypes" || return 2
+      "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IR" > "$U/unit.fin.ir" || return 2
+      "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     fi
   fi
-  awk -f "$ROOT/rux/ccdriver/fntypes.awk" "$U/unit.meta" >> "$U/unit.s" || return 2
-  cp "$U/unit.s" "$asm_out" || return 2
+  cat "$U/unit.ftypes" >> "$asm_out" || return 2
   return 0
 }
 
