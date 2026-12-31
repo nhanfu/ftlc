@@ -473,6 +473,7 @@ ccfn-fold_known_compares
 ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
 ccir-tailrec
+ccfn-return_boolean_calls
 ccfn-combine_sincos
 ccir-constants
 ccfn-propagate_constant_arguments
