@@ -7,9 +7,9 @@
 # Build: ruxc --lib=<worktree>/rux rux/ccfn-register_args/register_args.rux OUT
 #
 # Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or it has a case
-# this port does not do (a word made of two floats in one register: FTLC's x86 pair; more than 8 parameters in a
-# planned function; more than 4 pieces of a parameter); no output is written; 4 an arena is too small; 1 a read or
-# write error.
+# this port does not do (more than 16 parameters in a function; a piece offset of 32 or more); no output is written;
+# 4 an arena is too small (more than 32 pieces of a parameter, more than 128 stores or address adds for one argument,
+# the piece pool full); 1 a read or write error.
 #
 # What the pass does, in FTLC's order. A function whose I64 parameters carry small struct pieces (arg_pieces) gets a
 # plan when they fit in the argument registers (6 integer, 8 float; the last planned parameter is cleared until they
@@ -36,25 +36,28 @@ use irlib.values
 arena ev: i64 slot 0 len 8          # operand codes of the instruction being made
 arena vty: i64 slot 1 len 131072    # the type of each value id this pass made
 arena vst: i64 slot 2 len 131072    # the function (its number + 1) that made each of those values
-arena rp: i64 slot 3 len 128        # pieces of set s at s*32: (offset, mem, sign) per piece, count at s*32+24 (sets 0..3)
+arena rp: i64 slot 3 len 512        # pieces of set s at s*128: (offset, mem, sign) per piece, count at s*128+127 (sets 0..3)
 arena rw: i64 slot 4 len 32         # word types of set s at s*8 (sets 0..3)
+arena rwp: i64 slot 21 len 32       # 1 when word w of set s at s*8+w is a pair of floats (FTLC's x86 pair)
+arena pwp: i64 slot 22 len 262144   # the pair flags of the planned words, at ((g*16+k)*4+w) as pwt
+arena pst: i64 slot 23 len 65536    # the first pool piece of parameter key g*16+k (pool: arena ppc; its top is sc[5])
 arena ww: i64 slot 5 len 8          # the words being packed or unpacked (codes; -1 none)
 arena rc: i64 slot 6 len 32         # reg_words counters
 arena sc: i64 slot 7 len 16         # 0 the function's stamp (its number + 1)
 arena pln: i64 slot 8 len 4096      # 1 when the function has a byval plan
-arena pcn: i64 slot 9 len 32768     # pieces of parameter k of function g at g*8+k
-arena ppc: i64 slot 10 len 524288   # its pieces at ((g*8+k)*4+q)*3: offset, mem, sign
-arena pwn: i64 slot 11 len 32768    # its words
-arena pwt: i64 slot 12 len 131072   # its word types at ((g*8+k)*4+w)
-arena pal: i64 slot 13 len 32768    # its alignment
+arena pcn: i64 slot 9 len 65536     # pieces of parameter k of function g at g*8+k
+arena ppc: i64 slot 10 len 2097152  # the pool of pieces: piece q of key g*16+k at (pst[key]+q)*3: offset, mem, sign
+arena pwn: i64 slot 11 len 65536    # its words
+arena pwt: i64 slot 12 len 262144   # its word types at ((g*16+k)*4+w)
+arena pal: i64 slot 13 len 65536    # its alignment
 arena adm: i64 slot 14 len 131072   # only_addressed marks on value ids (a stamp per (g,k)); -7 on the adds of stored_vals
-arena fx: i64 slot 15 len 256       # per function: the start of parameter k at k, its slot id at 8+k, its Arg id at 16+k,
-                                    # the old parameter types at 32+k
+arena fx: i64 slot 15 len 256       # per function: the start of parameter k at k, its slot id at 16+k, its Arg id at 32+k,
+                                    # the old parameter types at 48+k (k < 16)
 arena cw: i64 slot 16 len 64        # the prologue's word Args of parameter k at k*4+w
 arena cj: i64 slot 17 len 64        # a call's words for argument j at j*4+w
-arena vv: i64 slot 18 len 8         # the stored values of the pieces of the argument being packed (codes)
+arena vv: i64 slot 18 len 32        # the stored values of the pieces of the argument being packed (codes)
 arena pnp: i64 slot 20 len 4096       # the parameter count of each planned function before its rewrite
-arena lst: i64 slot 19 len 64       # stored_vals: the stores at 0..15, the adds at 16..31; the counts at 32 and 33
+arena lst: i64 slot 19 len 256      # stored_vals: the stores at 0..127, the adds at 128..255
 
 const TY_VOID = 0
 const TY_I8 = 1
@@ -76,6 +79,14 @@ const O_ADD = 9
 const O_OR = 17
 const O_SHL = 19
 const O_SHR = 21
+const O_SPLAT = 78
+const O_VOP = 82
+const O_VTOINT = 83
+const VT_LOWF32 = 5
+const VT_LOWF64 = 6
+const SPLAT_LOW_ANY = 2
+const VOP_UNPCKLPS = 3092                # x86_vop_unpcklps: 0x14 | 3 << 10
+const VOP_SHUFPS1 = 72902                # x86_vop_shufps(1): 0xC6 | 3 << 10 | 1 << 12 | 1 << 16
 const O_ZEXT = 60
 const O_TRUNC = 61
 const O_SEXT8 = 62
@@ -96,6 +107,11 @@ const O_RET = 92
 const O_UNREACHABLE = 93
 
 # ---- small helpers
+
+# the pool index of piece p of key (g*16+k): ppc[pat(key, p) & 2097151] is its offset, +1 its mem, +2 its sign
+fn pat(key: i64, p: i64) -> i64 {
+  return (pst[key & 65535] + p) * 3
+}
 
 # the size in bytes of a memory type (FTLC's ty_size)
 fn size_of(m: i64) -> i64 {
@@ -245,17 +261,42 @@ fn bin(fi: i64, op: i64, ty: i64) -> i64 {
   return cof(mk(fi, op, ty, 2))
 }
 
+# FTLC's float_lane: a V128 whose low lane is the float code v (the Splat's memory type is v's type)
+fn flane(fi: i64, v: i64) -> i64 {
+  ev[0] = v
+  let ii = mk(fi, O_SPLAT, TY_V128, 1)
+  ir::inst_mem(ii, ctype(v, TY_F64), 0, 0)
+  ir::inst_imm(ii, SPLAT_LOW_ANY)
+  return cof(ii)
+}
+
+# the immediate of a VOp (FTLC's imm, printed in hex in the bracket, which irlib keeps in IN_HEXIMM)
+fn vop_imm(ii: i64, v: i64) -> i64 {
+  ir::inst_imm(ii, v)
+  ir::inst_set(ii, ir::IN_HEXIMM, v)
+  return 0
+}
+
+# FTLC's low_lane: the scalar of type t (kind VT_LOWF32 or VT_LOWF64) in the low lane of the vector code v
+fn lowint(fi: i64, v: i64, t: i64, kind: i64) -> i64 {
+  ev[0] = v
+  let ii = mk(fi, O_VTOINT, t, 1)
+  ir::inst_imm(ii, kind)
+  return cof(ii)
+}
+
 # ---- the ABI: word types of a piece list (FTLC's reg_words), for set s
 
 fn reg_words(s: i64) -> i64 {
-  let base = s * 32
-  let cnt = rp[(base + 24) & 127]
+  let base = s * 128
+  let cnt = rp[(base + 127) & 511]
   var w = 0
   while w < 4 {
     rw[(s * 8 + w) & 31] = TY_VOID
+    rwp[(s * 8 + w) & 31] = 0
     w = w + 1
   }
-  if cnt == 1 && rp[(base + 1) & 127] == TY_V128 {
+  if cnt == 1 && rp[(base + 1) & 511] == TY_V128 {
     rw[(s * 8) & 31] = TY_V128
     return 1
   }
@@ -268,8 +309,8 @@ fn reg_words(s: i64) -> i64 {
   var n = 0
   var p = 0
   while p < cnt {
-    let off = rp[(base + 3 * p) & 127]
-    let mem = rp[(base + 3 * p + 1) & 127]
+    let off = rp[(base + 3 * p) & 511]
+    let mem = rp[(base + 3 * p + 1) & 511]
     let k = off / 8
     if k >= 4 {
       ir::fail(3)
@@ -303,7 +344,8 @@ fn reg_words(s: i64) -> i64 {
     } else if nint == 0 && nf64 == 0 && nf32 == 1 && rc[(16 + w) & 31] == 0 {
       t = TY_F32
     } else if nint == 0 && nf64 == 0 && nf32 == 2 {
-      ir::fail(3)
+      t = TY_F64
+      rwp[(s * 8 + w) & 31] = 1
     } else if nf32 == 0 && nf64 == 0 && nint == 0 {
       t = TY_I64
     } else if rc[(12 + w) & 31] == 1 {
@@ -317,24 +359,26 @@ fn reg_words(s: i64) -> i64 {
 
 # the pieces of parameter k of function g into set s, with their word types (from the plan); returns the pieces
 fn stage(g: i64, k: i64, s: i64) -> i64 {
-  let base = s * 32
-  let key = g * 8 + k
-  let n = pcn[key & 32767]
+  let base = s * 128
+  let key = g * 16 + k
+  let n = pcn[key & 65535]
   var p = 0
   while p < n {
-    let at = ((key * 4) + p) * 3
-    rp[(base + 3 * p) & 127] = ppc[at & 524287]
-    rp[(base + 3 * p + 1) & 127] = ppc[(at + 1) & 524287]
-    rp[(base + 3 * p + 2) & 127] = ppc[(at + 2) & 524287]
+    let at = pat(key, p)
+    rp[(base + 3 * p) & 511] = ppc[at & 2097151]
+    rp[(base + 3 * p + 1) & 511] = ppc[(at + 1) & 2097151]
+    rp[(base + 3 * p + 2) & 511] = ppc[(at + 2) & 2097151]
     p = p + 1
   }
-  rp[(base + 24) & 127] = n
-  let nw = pwn[key & 32767]
+  rp[(base + 127) & 511] = n
+  let nw = pwn[key & 65535]
   var w = 0
   while w < 4 {
     rw[(s * 8 + w) & 31] = TY_VOID
+    rwp[(s * 8 + w) & 31] = 0
     if w < nw {
-      rw[(s * 8 + w) & 31] = pwt[((key * 4) + w) & 131071]
+      rw[(s * 8 + w) & 31] = pwt[((key * 4) + w) & 262143]
+      rwp[(s * 8 + w) & 31] = pwp[((key * 4) + w) & 262143]
     }
     w = w + 1
   }
@@ -347,18 +391,19 @@ fn pack(fi: i64, base: i64, vmode: i64, s: i64) -> i64 {
   var k = 0
   while k < 4 {
     ww[k & 7] = 0 - 1
+    ww[(4 + k) & 7] = 0 - 1
     k = k + 1
   }
-  let cnt = rp[(s * 32 + 24) & 127]
+  let cnt = rp[(s * 128 + 127) & 511]
   var p = 0
   while p < cnt {
-    let off = rp[(s * 32 + 3 * p) & 127]
-    let mem = rp[(s * 32 + 3 * p + 1) & 127]
-    let sg = rp[(s * 32 + 3 * p + 2) & 127]
+    let off = rp[(s * 128 + 3 * p) & 511]
+    let mem = rp[(s * 128 + 3 * p + 1) & 511]
+    let sg = rp[(s * 128 + 3 * p + 2) & 511]
     k = off / 8
     if mem == TY_V128 {
       if vmode == 1 {
-        ww[k & 7] = vv[p & 7]
+        ww[k & 7] = vv[p & 31]
       } else {
         ev[0] = base
         ww[k & 7] = ld(fi, TY_V128, TY_V128, 0)
@@ -374,7 +419,7 @@ fn pack(fi: i64, base: i64, vmode: i64, s: i64) -> i64 {
       }
       var l = 0
       if vmode == 1 {
-        l = vv[p & 7]
+        l = vv[p & 31]
       } else {
         ev[0] = offset(fi, base, off)
         l = ld(fi, lt, mem, sg)
@@ -383,7 +428,27 @@ fn pack(fi: i64, base: i64, vmode: i64, s: i64) -> i64 {
         l = un(fi, O_FTRUNC, TY_F32, l)
       }
       if sse {
-        ww[k & 7] = l
+        if rwp[(s * 8 + k) & 31] == 0 {
+          ww[k & 7] = l
+        } else if ww[(4 + k) & 7] == 0 - 1 {
+          ww[(4 + k) & 7] = l
+        } else {
+          # the second float of a pair: unpcklps of the two lanes, the even one first
+          let lo = ww[(4 + k) & 7]
+          var x = lo
+          var y = l
+          if off % 8 == 0 {
+            x = l
+            y = lo
+          }
+          let xl = flane(fi, x)
+          let yl = flane(fi, y)
+          ev[0] = xl
+          ev[1] = yl
+          let ui = mk(fi, O_VOP, TY_V128, 2)
+          vop_imm(ui, VOP_UNPCKLPS)
+          ww[k & 7] = lowint(fi, cof(ui), TY_F64, VT_LOWF64)
+        }
       } else {
         if ctype(l, want_of(mem)) == TY_F32 {
           l = un(fi, O_BITCAST, TY_I32, l)
@@ -428,12 +493,12 @@ fn pack(fi: i64, base: i64, vmode: i64, s: i64) -> i64 {
 
 # FTLC's unpack_words: store the words in ww (of set s) at the address base; the words are references
 fn unpack(fi: i64, base: i64, s: i64) -> i64 {
-  let cnt = rp[(s * 32 + 24) & 127]
+  let cnt = rp[(s * 128 + 127) & 511]
   var p = 0
   while p < cnt {
-    let off = rp[(s * 32 + 3 * p) & 127]
-    let mem = rp[(s * 32 + 3 * p + 1) & 127]
-    let sg = rp[(s * 32 + 3 * p + 2) & 127]
+    let off = rp[(s * 128 + 3 * p) & 511]
+    let mem = rp[(s * 128 + 3 * p + 1) & 511]
+    let sg = rp[(s * 128 + 3 * p + 2) & 511]
     let j = off / 8
     var v = ww[j & 7]
     let wt = rw[(s * 8 + j) & 31]
@@ -442,7 +507,18 @@ fn unpack(fi: i64, base: i64, s: i64) -> i64 {
       ev[1] = v
       st(fi, TY_V128)
     } else {
-      if wt != TY_F32 {
+      if rwp[(s * 8 + j) & 31] == 1 {
+        # a pair: the float of this piece is the low lane (the odd one moved down by shufps first)
+        var x = flane(fi, v)
+        if off % 8 != 0 {
+          ev[0] = x
+          ev[1] = x
+          let si = mk(fi, O_VOP, TY_V128, 2)
+          vop_imm(si, VOP_SHUFPS1)
+          x = cof(si)
+        }
+        v = lowint(fi, x, TY_F32, VT_LOWF32)
+      } else if wt != TY_F32 {
         if off % 8 != 0 {
           ev[0] = v
           ev[1] = cnum(off % 8 * 8)
@@ -562,7 +638,7 @@ fn private_temp(t: i64, ii: i64) -> i64 {
 
 # 1 when every use of parameter k of function f is an address that a load, a store, a copy or an add reads
 fn only_addressed(f: i64, k: i64) -> i64 {
-  let st = f * 8 + k + 1
+  let st = f * 16 + k + 1
   var grew = 1
   while grew == 1 {
     grew = 0
@@ -641,19 +717,42 @@ fn plan_fn(g: i64) -> i64 {
     return 0
   }
   let np = ir::fn_get(g, ir::FN_NPARAMS)
-  if np > 8 {
+  if np > 16 {
     ir::fail(3)
   }
   pnp[g & 4095] = np
   let pb = ir::fn_get(g, ir::FN_PARAM_BEGIN)
   var k = 0
   while k < np {
-    pcn[(g * 8 + k) & 32767] = 0
-    pwn[(g * 8 + k) & 32767] = 0
-    pal[(g * 8 + k) & 32767] = 8
+    pcn[(g * 16 + k) & 65535] = 0
+    pwn[(g * 16 + k) & 65535] = 0
+    pal[(g * 16 + k) & 65535] = 8
     k = k + 1
   }
+  # the pieces are counted per parameter, then each parameter with pieces takes its block of the pool
   var a = 0
+  while a < na {
+    let pr = calls::piece(g, 65536 + a, 0)
+    if pr >= 0 && pr < np && ir::param_get(pb + pr) == TY_I64 {
+      pcn[(g * 16 + pr) & 65535] = pcn[(g * 16 + pr) & 65535] + 1
+    }
+    a = a + 1
+  }
+  k = 0
+  while k < np {
+    let key = g * 16 + k
+    let c = pcn[key & 65535]
+    if c > 0 {
+      if c > 32 || (sc[5] + c) * 3 > 2097152 {
+        ir::fail(4)
+      }
+      pst[key & 65535] = sc[5]
+      sc[5] = sc[5] + c
+      pcn[key & 65535] = 0
+    }
+    k = k + 1
+  }
+  a = 0
   while a < na {
     let which = 65536 + a
     let pr = calls::piece(g, which, 0)
@@ -662,27 +761,27 @@ fn plan_fn(g: i64) -> i64 {
     let mem = calls::piece(g, which, 3)
     let sg = calls::piece(g, which, 4)
     if pr >= 0 && pr < np && ir::param_get(pb + pr) == TY_I64 {
-      let key = g * 8 + pr
-      let c = pcn[key & 32767]
-      if c >= 4 || off < 0 || off >= 32 || mem < 0 || mem > 10 || sg < 0 {
+      let key = g * 16 + pr
+      let c = pcn[key & 65535]
+      if off < 0 || off >= 32 || mem < 0 || mem > 10 || sg < 0 {
         ir::fail(3)
       }
-      ppc[((key * 4 + c) * 3) & 524287] = off
-      ppc[((key * 4 + c) * 3 + 1) & 524287] = mem
-      ppc[((key * 4 + c) * 3 + 2) & 524287] = sg
-      pcn[key & 32767] = c + 1
-      pal[key & 32767] = al
+      ppc[pat(key, c) & 2097151] = off
+      ppc[(pat(key, c) + 1) & 2097151] = mem
+      ppc[(pat(key, c) + 2) & 2097151] = sg
+      pcn[key & 65535] = c + 1
+      pal[key & 65535] = al
     }
     a = a + 1
   }
   k = 0
   while k < np {
-    let key = g * 8 + k
-    let c = pcn[key & 32767]
+    let key = g * 16 + k
+    let c = pcn[key & 65535]
     if c > 0 {
-      if ppc[((key * 4 + c - 1) * 3) & 524287] >= 16 || pal[key & 32767] > 16 {
+      if ppc[(pat(key, c - 1)) & 2097151] >= 16 || pal[key & 65535] > 16 {
         if only_addressed(g, k) == 0 {
-          pcn[key & 32767] = 0
+          pcn[key & 65535] = 0
         }
       }
     }
@@ -694,17 +793,18 @@ fn plan_fn(g: i64) -> i64 {
     var xi = 0
     k = 0
     while k < np {
-      let key = g * 8 + k
+      let key = g * 16 + k
       var n = 0
-      if pcn[key & 32767] > 0 {
+      if pcn[key & 65535] > 0 {
         stage(g, k, 2)
         n = reg_words(2)
         var w = 0
         while w < n {
-          pwt[((key * 4) + w) & 131071] = rw[(16 + w) & 31]
+          pwt[((key * 4) + w) & 262143] = rw[(16 + w) & 31]
+          pwp[((key * 4) + w) & 262143] = rwp[(16 + w) & 31]
           w = w + 1
         }
-        pwn[key & 32767] = n
+        pwn[key & 65535] = n
       }
       let pt = ir::param_get(pb + k)
       if n == 0 {
@@ -716,7 +816,7 @@ fn plan_fn(g: i64) -> i64 {
       }
       var w2 = 0
       while w2 < n {
-        let wt = pwt[((key * 4) + w2) & 131071]
+        let wt = pwt[((key * 4) + w2) & 262143]
         if wt == TY_F64 || wt == TY_F32 || wt == TY_V128 {
           xi = xi + 1
         } else {
@@ -732,7 +832,7 @@ fn plan_fn(g: i64) -> i64 {
       var last = 0 - 1
       k = 0
       while k < np {
-        if pcn[(g * 8 + k) & 32767] > 0 {
+        if pcn[(g * 16 + k) & 65535] > 0 {
           last = k
         }
         k = k + 1
@@ -740,13 +840,13 @@ fn plan_fn(g: i64) -> i64 {
       if last < 0 {
         greedy = 0
       } else {
-        pcn[(g * 8 + last) & 32767] = 0
+        pcn[(g * 16 + last) & 65535] = 0
       }
     }
   }
   k = 0
   while k < np {
-    if pcn[(g * 8 + k) & 32767] > 0 {
+    if pcn[(g * 16 + k) & 65535] > 0 {
       pln[g & 4095] = 1
     }
     k = k + 1
@@ -762,8 +862,8 @@ fn rewrite_sig(f: i64) -> i64 {
   let pb = ir::fn_get(f, ir::FN_PARAM_BEGIN)
   var k = 0
   while k < np {
-    fx[(32 + k) & 255] = ir::param_get(pb + k)
-    fx[(16 + k) & 255] = 0 - 1
+    fx[(48 + k) & 255] = ir::param_get(pb + k)
+    fx[(32 + k) & 255] = 0 - 1
     k = k + 1
   }
   ir::fn_set(f, ir::FN_PARAM_BEGIN, ir::gl_get(ir::G_NPARAM))
@@ -772,14 +872,14 @@ fn rewrite_sig(f: i64) -> i64 {
   k = 0
   while k < np {
     fx[k & 255] = total
-    let key = f * 8 + k
-    if pcn[key & 32767] == 0 {
-      ir::fn_param(f, fx[(32 + k) & 255])
+    let key = f * 16 + k
+    if pcn[key & 65535] == 0 {
+      ir::fn_param(f, fx[(48 + k) & 255])
       total = total + 1
     } else {
       var w = 0
-      while w < pwn[key & 32767] {
-        ir::fn_param(f, pwt[((key * 4) + w) & 131071])
+      while w < pwn[key & 65535] {
+        ir::fn_param(f, pwt[((key * 4) + w) & 262143])
         total = total + 1
         w = w + 1
       }
@@ -795,11 +895,11 @@ fn prologue(f: i64) -> i64 {
   let np = ir::fn_get(f, ir::FN_NPARAMS)
   var k = 0
   while k < np {
-    let key = f * 8 + k
-    if pcn[key & 32767] > 0 {
+    let key = f * 16 + k
+    if pcn[key & 65535] > 0 {
       var w = 0
-      while w < pwn[key & 32767] {
-        let wt = pwt[((key * 4) + w) & 131071]
+      while w < pwn[key & 65535] {
+        let wt = pwt[((key * 4) + w) & 262143]
         let ii = edit::run_new(f, O_ARG, wt)
         ir::inst_imm(ii, fx[k & 255] + w)
         let id = ir::inst_get(ii, ir::IN_ID)
@@ -812,18 +912,18 @@ fn prologue(f: i64) -> i64 {
   }
   k = 0
   while k < np {
-    let key = f * 8 + k
-    if pcn[key & 32767] > 0 {
+    let key = f * 16 + k
+    if pcn[key & 65535] > 0 {
       let sl = edit::run_new(f, O_ALLOCA, TY_I64)
       ir::inst_imm(sl, 32)
       let sid = ir::inst_get(sl, ir::IN_ID)
       setv(sid, TY_I64)
-      fx[(8 + k) & 255] = sid
+      fx[(16 + k) & 255] = sid
       stage(f, k, 2)
       var w = 0
       while w < 4 {
         ww[w & 7] = cw[((k * 4) + w) & 63]
-        if w >= pwn[key & 32767] {
+        if w >= pwn[key & 65535] {
           ww[w & 7] = 0 - 1
         }
         w = w + 1
@@ -854,8 +954,8 @@ fn rewrite_entry(f: i64) -> i64 {
       }
       if op == O_ARG {
         let k = ir::inst_get(ii, ir::IN_IMM)
-        if k >= 0 && k < np && pcn[(f * 8 + k) & 32767] > 0 {
-          fx[(16 + k) & 255] = ir::inst_get(ii, ir::IN_ID)
+        if k >= 0 && k < np && pcn[(f * 16 + k) & 65535] > 0 {
+          fx[(32 + k) & 255] = ir::inst_get(ii, ir::IN_ID)
         } else {
           let nc = edit::run_copy(ii)
           if k >= 0 && k < np {
@@ -892,9 +992,9 @@ fn copied_src(t: i64, j: i64) -> i64 {
     if xop == O_MEMCOPY && ir::op_get(xob, ir::OP_KIND) == ir::K_REF && ir::op_get(xob, ir::OP_VAL) == t {
       let size = ir::inst_get(x, ir::IN_IMM)
       var p = 0
-      while p < pcn[(g * 8 + j) & 32767] {
-        let at = ((g * 8 + j) * 4 + p) * 3
-        if ppc[at & 524287] + size_of(ppc[(at + 1) & 524287]) > size {
+      while p < pcn[(g * 16 + j) & 65535] {
+        let at = pat(g * 16 + j, p)
+        if ppc[at & 2097151] + size_of(ppc[(at + 1) & 2097151]) > size {
           return 0 - 1
         }
         p = p + 1
@@ -941,10 +1041,10 @@ fn stored_vals(t: i64, j: i64) -> i64 {
   if cnt != 1 {
     return 0
   }
-  let np = pcn[(g * 8 + j) & 32767]
+  let np = pcn[(g * 16 + j) & 65535]
   var p = 0
   while p < np {
-    vv[p & 7] = 0 - 1
+    vv[p & 31] = 0 - 1
     p = p + 1
   }
   let need = values::uses(t) - 1
@@ -960,7 +1060,7 @@ fn stored_vals(t: i64, j: i64) -> i64 {
       var found = 0
       var a2 = 0
       while a2 < nad {
-        if lst[(16 + a2) & 63] == x {
+        if lst[(128 + a2) & 255] == x {
           found = 1
         }
         a2 = a2 + 1
@@ -1000,33 +1100,33 @@ fn stored_vals(t: i64, j: i64) -> i64 {
         if addr_is_t == 1 {
           seen = seen + 1
         } else {
-          if nad >= 16 {
-            return 0
+          if nad >= 128 {
+            ir::fail(4)
           }
-          lst[(16 + nad) & 63] = values::def(a)
+          lst[(128 + nad) & 255] = values::def(a)
           nad = nad + 1
         }
-        if nst >= 16 {
-          return 0
+        if nst >= 128 {
+          ir::fail(4)
         }
-        lst[(nst) & 63] = x
+        lst[(nst) & 255] = x
         nst = nst + 1
         let mem = ir::inst_get(x, ir::IN_MEM_TY)
         let end = off + size_of(mem)
         var pi = 0
         while pi < np {
-          let at = ((g * 8 + j) * 4 + pi) * 3
-          let po = ppc[at & 524287]
-          let pm = ppc[(at + 1) & 524287]
+          let at = pat(g * 16 + j, pi)
+          let po = ppc[at & 2097151]
+          let pm = ppc[(at + 1) & 2097151]
           if !(po + size_of(pm) <= off || end <= po) {
             if po != off || pm != mem {
               return 0
             }
-            if vv[pi & 7] < 0 {
+            if vv[pi & 31] < 0 {
               if ir::op_get(xob + 1, ir::OP_KIND) == ir::K_REF {
-                vv[pi & 7] = cref(ir::op_get(xob + 1, ir::OP_VAL))
+                vv[pi & 31] = cref(ir::op_get(xob + 1, ir::OP_VAL))
               } else {
-                vv[pi & 7] = crec(xob + 1)
+                vv[pi & 31] = crec(xob + 1)
               }
             }
           }
@@ -1041,9 +1141,9 @@ fn stored_vals(t: i64, j: i64) -> i64 {
   }
   var pi2 = 0
   while pi2 < np {
-    let at = ((g * 8 + j) * 4 + pi2) * 3
-    let pm = ppc[(at + 1) & 524287]
-    let v = vv[pi2 & 7]
+    let at = pat(g * 16 + j, pi2)
+    let pm = ppc[(at + 1) & 2097151]
+    let v = vv[pi2 & 31]
     if v < 0 {
       return 0
     }
@@ -1054,12 +1154,12 @@ fn stored_vals(t: i64, j: i64) -> i64 {
   }
   var ki = 0
   while ki < nst {
-    ir::kill_inst(lst[(ki) & 63])
+    ir::kill_inst(lst[(ki) & 255])
     ki = ki + 1
   }
   var ka = 0
   while ka < nad {
-    ir::kill_inst(lst[(16 + ka) & 63])
+    ir::kill_inst(lst[(128 + ka) & 255])
     ka = ka + 1
   }
   return 1
@@ -1070,8 +1170,8 @@ fn decide(ii: i64, g: i64) -> i64 {
   sc[3] = ii
   sc[4] = g
   var j = 0
-  while j < ir::inst_get(ii, ir::IN_NOPS) && j < 8 {
-    if pcn[(g * 8 + j) & 32767] > 0 {
+  while j < ir::inst_get(ii, ir::IN_NOPS) && j < 16 {
+    if pcn[(g * 16 + j) & 65535] > 0 {
       let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + j
       if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
         let t = ir::op_get(oi, ir::OP_VAL)
@@ -1096,8 +1196,8 @@ fn emit_call(f: i64, ii: i64, g: i64) -> i64 {
     ir::fail(3)
   }
   var j = 0
-  while j < nops && j < 8 {
-    if pcn[(g * 8 + j) & 32767] > 0 {
+  while j < nops && j < 16 {
+    if pcn[(g * 16 + j) & 65535] > 0 {
       let oi = ob + j
       if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
         ir::fail(3)
@@ -1105,7 +1205,7 @@ fn emit_call(f: i64, ii: i64, g: i64) -> i64 {
       let t = ir::op_get(oi, ir::OP_VAL)
       stage(g, j, 2)
       let rn = reg_words(2)
-      if rn != pwn[(g * 8 + j) & 32767] {
+      if rn != pwn[(g * 16 + j) & 65535] {
         ir::fail(3)
       }
       let src = copied_src(t, j)
@@ -1127,12 +1227,12 @@ fn emit_call(f: i64, ii: i64, g: i64) -> i64 {
   let nc = edit::run_copy(ii)
   edit::ops_begin(nc)
   j = 0
-  while j < nops && j < 8 {
-    if pcn[(g * 8 + j) & 32767] == 0 {
+  while j < nops && j < 16 {
+    if pcn[(g * 16 + j) & 65535] == 0 {
       edit::op_add_copy(nc, ob + j)
     } else {
       var w = 0
-      while w < pwn[(g * 8 + j) & 32767] {
+      while w < pwn[(g * 16 + j) & 65535] {
         let c = cj[((j * 4) + w) & 63]
         if c % 4 == 0 {
           ir::op_add_ref(nc, c / 4)
@@ -1192,8 +1292,8 @@ fn replace_args(f: i64) -> i64 {
   let np = ir::fn_get(f, ir::FN_NPARAMS)
   var k = 0
   while k < np {
-    if pcn[(f * 8 + k) & 32767] > 0 && fx[(16 + k) & 255] >= 0 {
-      ir::replace_uses(f, fx[(16 + k) & 255], fx[(8 + k) & 255])
+    if pcn[(f * 16 + k) & 65535] > 0 && fx[(32 + k) & 255] >= 0 {
+      ir::replace_uses(f, fx[(32 + k) & 255], fx[(16 + k) & 255])
     }
     k = k + 1
   }
