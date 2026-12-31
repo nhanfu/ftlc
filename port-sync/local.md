@@ -119,7 +119,7 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 ## Cập nhật 16:43
 
 - DeepSeek hết hạn mức tuần. Đã gộp phần đã commit của `oc/w-fix2`, `oc/w-fix3`, `oc/w-vec`; Haiku làm tiếp lần lượt, các thư mục đó vẫn đang giữ.
-- Đã gộp `oc/cw-prep`. `oc/cw-wasm6` giữ `rux/ccwasm`.
+- Đã gộp `oc/cw-prep`. `rux/ccwasm` đang để trống.
 
 ## Đề nghị cho cloud
 
