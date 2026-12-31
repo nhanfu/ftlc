@@ -33,6 +33,11 @@ Gộp thêm (đêm 31/12): `simplify` (các luật hay dùng), `unswitch_loops` 
 `unroll` (mở hết, vòng nhiều khối), `unroll_and_jam`; `vectorize`/`slp` cần `ccemit`/`ccasm` sinh được lệnh vector
 trước; lint, `cca64`, `ccrun` như mục dưới.
 
+**Cần xem (cloud dừng ở đây, `rux-port` = `da68252`):** ở `-O2`, driver bỏ qua im lặng pass thoát khác 0. Trên 97
+`cctests/progs` + `ccdriver/tests`: `constant_local_tables` thoát 3 ở 129 chương trình (thoát 3 cả với một hàm rỗng kèm
+`unit.meta`), `thread_decided_branches` và `duplicate_small_joins` thoát 3 ở 128, `return_boolean_calls` thoát 4 ở 107.
+Chưa rõ hết nguyên nhân; nên sửa trước khi port thêm.
+
 **Chặn:** chương trình `ccsema/lower` (gồm cả `ccast`) đã chạm giới hạn chứng minh của `ruxc` ("the proof slice ran out of
 space"): thêm vài dòng là không build được. `({...})`, `sizeof` struct vô danh / VLA, `packed` cần tách chương trình
 hoặc nâng giới hạn trong rul-lang trước.
