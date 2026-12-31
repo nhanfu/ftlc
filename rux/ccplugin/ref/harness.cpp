@@ -110,6 +110,11 @@ int main() {
             std::printf("\n");
         } else if (op == "trim") {
             std::printf("%s\n", esc_out(std::string(Plugin::trim(arg))).c_str());
+        } else {
+            // an operation that is not known is refused, as ccplugin does (status 3), never ignored
+            std::fprintf(stderr, "unknown operation: %s\n", op.c_str());
+            std::fflush(stdout);
+            return 3;
         }
     }
     return 0;
