@@ -42,19 +42,25 @@ it runs FTLC's own `optimize()` and prints the module the back end receives.
 
 ## Status (2026-12-31)
 
-The 257 programs of `rux/ccemit/tests`, `rux/ccdriver/tests` and `rux/cctests`, compared with FTLC's own AArch64
-build on exit status and stdout under `qemu-aarch64`:
+The 259 programs of `rux/ccemit/tests`, `rux/ccdriver/tests`, `rux/cctests` and `rux/cca64/tests`, compared with
+FTLC's own AArch64 build on exit status and stdout under `qemu-aarch64`:
 
 | level | pass | not passing |
 |---|---|---|
-| `-O0` | 257 | none |
-| `-O2` | 246 | 10 use vectors (refused), 1 is the `irlib` fault below |
+| `-O0` | 259 | none |
+| `-O1`, `-O2`, `-O3` | 258 | 1, the `irlib` fault below |
+
+Vector values (`v128`, `v2f64`) are done: the `VOp` forms of `src/arch/a64/neon_form.h`, the integer and floating
+point lane operations, splats, constants and lane moves. The instructions are written as `.inst` words built the way
+`a64_asm.h` builds them. `tests/` holds two programs that make FTLC vectorize; `check.sh` runs `ccemit/tests` when
+no file is named, so name them: `sh rux/cca64/check.sh -O3 rux/cca64/tests/*.c`. Vector forms that no program
+here reaches are untested.
 
 ## Not done
 
-- Vector types (`v128` and wider) and their operations: exit 3. FTLC vectorizes some loops at `-O2`.
+- `v256` and wider, and vector arguments passed on the stack: exit 3. FTLC does not use `v256` for AArch64.
 - `sigsetjmp`, threads (`__ftl_clone`), signal trampolines and the vDSO call: those runtime functions are written as
   `brk`, so a program that reaches them stops. `setjmp` and `longjmp` are done.
 - Register allocation and the folds of `codegen.cpp`.
-- `ccdriver/tests/60_float_prec.c` at `-O2` fails to link: `rux/irlib` reads the operand `inf@%n` of a call as part
-  of the callee name.
+- `ccdriver/tests/60_float_prec.c` above `-O0` fails to link: `rux/irlib` reads the operand `inf@%n` of a call as
+  part of the callee name.
