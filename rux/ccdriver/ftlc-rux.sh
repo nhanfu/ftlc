@@ -477,9 +477,13 @@ ccfn-return_boolean_calls
 ccfn-combine_sincos
 ccir-constants
 ccfn-propagate_constant_arguments
+ccfn-register_args
+ccfn-return_in_registers
 ccfn-expand_small_mem_copies
 ccfn-fold_unwritten_loads
+ccfn-canonicalize_constants
 ccfn-merge_narrow_stores
+ccfn-load_through_alloca_phis
 ccfn-switches_to_branches
 ccfn-thread_constant_branches
 ccfn-float_phi_webs
@@ -498,6 +502,7 @@ ccfn-phi_join_reloads
 ccfn-forward_stores_through_joins
 ccfn-widen_sign_extensions
 ccfn-fold_loop_bound_compares
+ccfn-merge_equality_chains
 ccfn-fold_branch_conditions
 ccfn-fold_branch_conditions_one_bit
 ccfn-thread_decided_branches
@@ -505,7 +510,9 @@ ccir-jumpthread
 ccfn-if_convert
 ccfn-fold_dominated_branches
 ccir-branches
+ccfn-search_sorted_tables
 ccfn-reassociate_loop_chains
+ccfn-fill_loops_as_memset
 ccfn-eliminate_dead_stores
 ccfn-drop_stores_of_loaded_values
 ccfn-reassociate_by_height
