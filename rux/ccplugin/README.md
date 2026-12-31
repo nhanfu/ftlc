@@ -1,0 +1,63 @@
+# rux/ccplugin: FTLC's plugin helpers in Rux
+
+A port of the plugin system of FTLC 0.4.28 (`src/plugin`) to Rux, piece by piece. Nothing here is used by the FTLC
+build. The reference is FTLC's own code: `ref/harness.cpp` includes FTLC's unity source unchanged and calls its
+functions, and `check.sh` compares the two on the same scenarios.
+
+## Build and check
+
+```sh
+export RUL_LANG=/path/to/rul-lang          # built with bash rux/bootstrap.sh
+FTLC_SRC=/path/to/ftlc-0.4.28 FTLC=/path/to/ftlc sh rux/ccplugin/check.sh
+```
+
+`FTLC_SRC` is a source tree of FTLC 0.4.28 with `build/gen` (the default is the read-only reference copy). The
+reference is built with `FTLC` (its `build/stage2` by default) and nothing is written into `FTLC_SRC`. The program is
+built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPDIR`.
+
+## What is ported
+
+| Piece | FTLC source | Rux | Scenario |
+|---|---|---|---|
+| `cxx_string`, `utf8_invalid`, `iequal`, `trim` | `plugin.cpp`, `load.cpp` (`Plugin::trim`) | `cxxstr.rux` | `cxx.scn`, `utf8.scn`, `iequal.scn`, `trim.scn`, `escapes.scn` |
+| `is_c_cxx_keyword`, `project`, `plain_identifier`, `field_name` | `load.cpp` | `names.rux` (keyword table generated from `load.cpp`) | `keyword.scn`, `project.scn`, `field.scn` |
+| `is_load_pattern`, `component_matches` | `load.cpp` | `patmatch.rux` | `glob.scn` |
+
+`ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
+with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
+packed into integers (one byte per letter), so there is no string table. An operation that is not ported ends the
+program with status 3 after flushing the output of the earlier cases.
+
+## Not ported yet
+
+The rest of `src/plugin` depends on FTLC's own C++ front end (tokens, AST, sema) or on data structures that have no
+Rux form yet. In order of what is needed next:
+
+- **`json_string`** (`plugin.cpp`): the escape is `json_str` of `diag_render.cpp`. `rux/ccrun/parts/base.rux` already has
+  it, but as a part of another program, so it cannot be imported here without a shared module outside this folder.
+- **Number parsing** (`load.h` `scan_number`, `load.cpp` `Plugin::parse_number`, `parse_double`, `parse_float`):
+  the decimal and hex scanner is small, but the float conversion must round exactly like `strtod`.
+- **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), `bind_field`, the
+  JSON, CSV and TOML readers that fill a `Doc`, and `Parser::load_variable`, which needs the compiler's types.
+- **Registry** (`plugin.cpp`): `find`, `find_literal`, `find_loader`, `find_provider`, `find_collect`, `add_uses`,
+  `with_hook`, `set_warnings` and the registrar, which depend on the compiled-in plugin table.
+- **Plugin data** (`plugin.h`): `Diags`, `Out`, `Doc`, `Program`, `Decl`, `Type`. These need a Rux representation
+  before any hook can be ported.
+- **Hooks** (`derive.cpp`, `view.cpp`, `collect.cpp`, `explain.cpp`) and the emitter (`emit.cpp`: output paths, the
+  manifest, file writes, `hex_hash`): they act on the parsed program, so they wait for a port of the parser.
+- **Lexer helpers** used by the plugin API (`skip_cxx_token`, `skip_cxx_hole`, `skip_cxx_literal`, in
+  `front/lexer.cpp`): outside `src/plugin`, not started.
+
+The plugins in `plugins/` (data, sql, regex, si, soa, layout) are not part of this port. Their behaviour depends on the
+hooks above.
+
+## Notes on the Rux side
+
+- Module functions are called as `module::name` (`cxxstr::cxx_string`), and a module that calls another names it with
+  its own `use` line.
+- A region that a function writes must be passed with `mut`; the compiler warns when a call to a writing function is
+  missing it.
+- A loop bounded by a parameter needs a counter in its condition (`while i < n && steps < 65536 @bound(65536)`), since
+  the prover does not track the starting value of a variable. The verifier accepts bounds up to 1000000.
+- A function takes at most four non-region parameters, so two ranges of one region are passed as offsets into it,
+  with the operations' arguments split at a 0x1F byte.

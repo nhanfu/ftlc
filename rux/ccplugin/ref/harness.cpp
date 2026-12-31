@@ -1,0 +1,77 @@
+// The reference for rux/ccplugin: FTLC's own plugin helpers (src/plugin/plugin.cpp, src/plugin/load.cpp), called on
+// the scenario read from stdin. It is built with the unity source of FTLC, so every helper is FTLC's own code.
+// Protocol: see rux/ccplugin/ccplugin.rux.
+#define main ftlc_unity_main
+#include "unity.cpp"
+#undef main
+
+#include <cstdio>
+#include <string>
+
+using namespace Ftl;
+
+static std::string unesc_in(const std::string& s) {
+    std::string r;
+    for (usize i = 0; i < s.size(); ++i) {
+        if (s[i] == '\\' && i + 1 < s.size() && s[i + 1] == '\\') {
+            r += '\\', ++i;
+        } else if (s[i] == '\\' && i + 3 < s.size() && s[i + 1] == 'x') {
+            r += char(std::stoi(s.substr(i + 2, 2), nullptr, 16)), i += 3;
+        } else {
+            r += s[i];
+        }
+    }
+    return r;
+}
+
+static std::string esc_out(const std::string& s) {
+    std::string r;
+    for (unsigned char c : s) {
+        if (c == '\\') r += "\\\\";
+        else if (c < 0x20 || c > 0x7e) {
+            char b[8];
+            std::snprintf(b, sizeof b, "\\x%02x", c);
+            r += b;
+        } else r += char(c);
+    }
+    return r;
+}
+
+int main() {
+    char line[1 << 16];
+    while (std::fgets(line, sizeof line, stdin)) {
+        std::string s = line;
+        if (!s.empty() && s.back() == '\n') s.pop_back();
+        usize tab = s.find('\t');
+        if (tab == std::string::npos) continue;
+        std::string op = s.substr(0, tab);
+        std::string arg = unesc_in(s.substr(tab + 1));
+        if (op == "cxx") {
+            std::printf("%s\n", esc_out(Plugin::cxx_string(arg)).c_str());
+        } else if (op == "json") {
+            std::printf("%s\n", esc_out(Plugin::json_string(arg)).c_str());
+        } else if (op == "utf8") {
+            const u8* b = reinterpret_cast<const u8*>(arg.data());
+            std::printf("%zu\n", usize(Plugin::utf8_invalid(b, b + arg.size())));
+        } else if (op == "iequal") {
+            usize sep = arg.find('\x1f');
+            std::string a = arg.substr(0, sep), b = sep == std::string::npos ? "" : arg.substr(sep + 1);
+            std::printf("%d\n", int(Plugin::iequal(a, b)));
+        } else if (op == "keyword") {
+            std::printf("%d\n", int(is_c_cxx_keyword(arg)));
+        } else if (op == "project") {
+            std::printf("%s\n", esc_out(Plugin::project(arg)).c_str());
+        } else if (op == "field") {
+            std::printf("%s\n", esc_out(Plugin::field_name(arg)).c_str());
+        } else if (op == "isglob") {
+            std::printf("%d\n", int(is_load_pattern(arg)));
+        } else if (op == "cmatch") {
+            usize sep = arg.find('\x1f');
+            std::string p = arg.substr(0, sep), n = sep == std::string::npos ? "" : arg.substr(sep + 1);
+            std::printf("%d\n", int(component_matches(p, n)));
+        } else if (op == "trim") {
+            std::printf("%s\n", esc_out(std::string(Plugin::trim(arg))).c_str());
+        }
+    }
+    return 0;
+}
