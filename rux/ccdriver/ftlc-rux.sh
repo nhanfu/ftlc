@@ -504,8 +504,17 @@ ccfn-fold_dominated_branches
 ccir-branches
 ccfn-reassociate_loop_chains
 ccfn-eliminate_dead_stores
+ccfn-drop_stores_of_loaded_values
 ccfn-reassociate_by_height
+ccfn-split_combined_stores
+ccfn-split_reloaded_copies
+ccfn-reduce_counter_products
+ccfn-rebase_latch_counters
+ccfn-split_copy_words
 ccir-extend
+ccfn-fold_three_way_compares
+ccfn-sink_increments
+ccfn-narrow_floats
 ccfn-sink_single_uses
 EOF_PASSES
 }
