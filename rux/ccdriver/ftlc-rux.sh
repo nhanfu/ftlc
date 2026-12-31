@@ -542,6 +542,11 @@ ccfn-sink_into_arms
 ccfn-drop_stores_of_loaded_values
 ccfn-sink_single_uses
 ccir-switch
+ccfn-rebase_on_increment
+ccfn-count_from_start
+ccfn-disjoint_ors_as_adds
+ccfn-widen_scaled_int_indexes
+ccfn-pair_divisions
 EOF_PASSES
 }
 
