@@ -96,6 +96,7 @@ Many passes change nothing on the state above because they expect what earlier p
 | `merge_equality_chains` | `canonicalize_constants` |
 | `search_sorted_tables` | `local_value_numbering,simplify,simplify_cfg,form_switches,local_value_numbering,simplify,hoist_loop_invariants,eliminate_dead_code,simplify_cfg` |
 | `fill_loops_as_memset` | `local_value_numbering,simplify,simplify_cfg,hoist_loop_invariants,eliminate_dead_code,simplify_cfg` (and a source that calls `memset`, `long` counter) |
+| `widen_scaled_int_indexes` | `simplify` (its `Mul` by a power of two becomes the `Shl nsw` that the pass reads; `(long)(x * 4)` on `int x`) |
 
 Before reporting that no input changes a pass, try the passes that `src/ir/pipeline.cpp` runs before its call.
 
@@ -202,6 +203,7 @@ noted; all use base preparation first.
 | `src/ir/widen.cpp` | `widen_sign_extensions`, `widen_counted_extensions`, `retire_narrow_counters` |
 | `src/ir/builtins.cpp` | `lower_builtin_calls`, `lower_bit_builtins`, `lower_mem_builtins`, `combine_sincos` |
 | `src/ir/coroutines.cpp` | `split_coroutines` (module pass, uses the driver's -O level), `forward_invariant_locals` |
+| `src/ir/prepare_codegen.cpp` | `remove_trivial_phis`, `rebase_on_increment`, `count_from_start`, `disjoint_ors_as_adds`, `xors_of_ands_as_andn`, `widen_scaled_int_indexes`, `pair_divisions` (all `promote_allocas` first), `realign_locals` (no prerequisite: keeps over-aligned allocas, align > 16) |
 
 Prerequisites among these: `search_sorted_tables`, `scan_sorted_tables`,
 `form_value_tables`, and `reload_constant_loads` run `fold_unwritten_globals`

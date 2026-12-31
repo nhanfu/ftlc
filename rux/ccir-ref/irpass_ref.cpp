@@ -998,6 +998,25 @@ static const PassEntry passes[] = {
      [](Module& m) { split_coroutines(m, irref_level); }},
     {"forward_invariant_locals", "src/ir/coroutines.cpp", "none", nullptr,
      [](Module& m) { irref_each(m, [&](Function& f) { forward_invariant_locals(f); }); }},
+
+    // src/ir/prepare_codegen.cpp: the codegen preparation passes.
+    {"remove_trivial_phis", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { remove_trivial_phis(f); }); }},
+    {"rebase_on_increment", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { rebase_on_increment(f); }); }},
+    {"count_from_start", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { count_from_start(f); }); }},
+    {"disjoint_ors_as_adds", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { disjoint_ors_as_adds(f); }); }},
+    {"xors_of_ands_as_andn", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { xors_of_ands_as_andn(f); }); }},
+    {"widen_scaled_int_indexes", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { widen_scaled_int_indexes(f); }); }},
+    {"pair_divisions", "src/ir/prepare_codegen.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { pair_divisions(f); }); }},
+    // Keeps over-aligned allocas (align > 16) in place: SSA promotion would remove them.
+    {"realign_locals", "src/ir/prepare_codegen.cpp", "none", nullptr,
+     [](Module& m) { irref_each(m, [&](Function& f) { realign_locals(f); }); }},
 };
 
 static const PassEntry* find_pass(const char* name) {
