@@ -87,6 +87,10 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - `oc/w-fix3` giữ việc phân loại `rux/ccdifftest/passes/MISMATCHES.md` và sửa các thư mục `ccfn-*`/`ccir-*` liệt kê ở đó
   (trừ các bước `oc/cw-t1` đang giữ).
 
+## Cập nhật 14:43
+
+- Đã gộp `claude/ftlc-port-cloud-fix` đến `a853d09` (`cclex`, `ccincreport`) và `oc/cw-t1`.
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
