@@ -926,6 +926,20 @@ wait_jobs
 
 ensure_start
 
+# the runtime of _Thread_local objects, linked only when an object uses it
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  if grep -q __rux_tls_addr "$a" 2>/dev/null; then
+    if [ ! -f "$BUILD/rt_tls.o" ] || [ "$ROOT/rux/ccdriver/rt/tls.c" -nt "$BUILD/rt_tls.o" ]; then
+      FTLC_RUX_BUILD="$BUILD" RUL_LANG="$RUL_LANG" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
+        -c -O2 "$ROOT/rux/ccdriver/rt/tls.c" -o "$BUILD/rt_tls.tmp.$$.o" || exit 2
+      mv "$BUILD/rt_tls.tmp.$$.o" "$BUILD/rt_tls.o" || exit 2
+    fi
+    printf '%s\n' "$BUILD/rt_tls.o" >> "$WORK/objects"
+    break
+  fi
+done < "$WORK/objects"
+
 set -- "$START_OBJ"
 while IFS= read -r a; do
   [ -n "$a" ] || continue
