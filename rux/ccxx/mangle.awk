@@ -1,5 +1,6 @@
 # makes the qualified and operator names of C++ functions assembler symbols: in "func NAME(...)" and "@NAME"
 function sym(s) {
+  if (s ~ /^__ftl_fnptr_call</) return s  # a call through a pointer: the emitter expands it
   if (s == "__builtin_is_constant_evaluated") return "__cxxrt_is_constant_evaluated"
   sub(/^__ftl_/, "__cxxrt_", s)  # the C path drops functions of the reserved prefix
   gsub(/::/, "__", s); gsub(/~/, ".dtor.", s); gsub(/\+/, ".pl", s); gsub(/-/, ".mi", s); gsub(/\*/, ".ml", s)

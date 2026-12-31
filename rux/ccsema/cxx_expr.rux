@@ -12,6 +12,11 @@ use ccsema.cxx_over as over
 use ccsema.cxx_virt as virt
 use ccsema.cxx_new as cnew
 
+# the model symbol fields of an address-taken function (as in the lowering)
+const SY_FID = 12
+const SY_FKEY = 13
+const SY_FKLEN = 14
+
 arena pfa: i64 len 256
 
 fn pfa_get(i: i64) -> i64 {
@@ -1362,6 +1367,12 @@ fn parse_qname(global: i64) -> i64 {
         return call_fd(fd, args, -1)
       }
       let gv = find_var_qualified(cur, o2, l2)
+      if gv < 0 {
+        let fv = only_function_in(cur, o2, l2)
+        if fv >= 0 {
+          return func_value(fv)
+        }
+      }
       if gv >= 0 {
         return var_expr(gv)
       }
@@ -1607,6 +1618,10 @@ fn parse_primary() -> i64 {
       if gv0 >= 0 && state::is_struct(state::syg(gv0, state::S_TY)) == 1 {
         return var_expr(gv0)
       }
+      let fv = fnptr_named(toff, tlen)
+      if fv >= 0 {
+        return fv
+      }
       let args = parse_args()
       # method in the current class first, then free function
       if state::g(state::W_CURCLS) >= 0 {
@@ -1664,6 +1679,11 @@ fn parse_primary() -> i64 {
     if gv >= 0 {
       return var_expr(gv)
     }
+    # a function's name as a value
+    let f = only_function(toff, tlen)
+    if f >= 0 {
+      return func_value(f)
+    }
     state::fail()
   }
   if k == tok::K_DCOLON {
@@ -1683,6 +1703,175 @@ fn parse_primary() -> i64 {
   return -1
 }
 
+# the free function of that name when there is exactly one
+fn only_function(toff: i64, tlen: i64) -> i64 {
+  var found = -1
+  var i = 0
+  let n = state::g(state::W_NFN)
+  while i < n {
+    if state::fng(i, state::F_KIND) == state::FK_FREE
+        && state::name_tok_eq(toff, tlen, state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN)) == 1
+        && state::ns_visible(state::g(state::W_CURNS), state::fng(i, state::F_NS), 0) == 1 {
+      if found >= 0 {
+        return -1
+      }
+      found = i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return found
+}
+
+# the free function of that name in namespace ns when there is exactly one
+fn only_function_in(ns: i64, toff: i64, tlen: i64) -> i64 {
+  var found = -1
+  var i = 0
+  let n = state::g(state::W_NFN)
+  while i < n {
+    if state::fng(i, state::F_KIND) == state::FK_FREE && state::fng(i, state::F_NS) == ns
+        && state::name_tok_eq(toff, tlen, state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN)) == 1 {
+      if found >= 0 {
+        return -1
+      }
+      found = i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return found
+}
+
+# the value of function fd: its function id, typed as a pointer to it (the lowering's representation)
+fn func_value(fd: i64) -> i64 {
+  let rty = state::fng(fd, state::F_RTY)
+  if state::is_struct(rty) == 1 || state::is_ref(rty) == 1 {
+    state::fail()
+  }
+  let f = model::ty_func_new(rty)
+  var k = 0
+  while k < state::fng(fd, state::F_PN) {
+    let pt = state::fn_param_ty(fd, k)
+    if state::is_struct(pt) == 1 {
+      state::fail()
+    }
+    model::ty_func_param(f, pt)
+    k = wrapping_add(k, 1)
+  }
+  var fid = state::fn_fid(fd)
+  if fid == 0 {
+    fid = state::g(state::W_NFIDN) + 16
+    state::s(state::W_NFIDN, state::g(state::W_NFIDN) + 1)
+    state::fn_fid_set(fd, fid)
+    state::fn_make_msyms(fd)
+    let ms = state::fng(fd, state::F_MSYM)
+    let ko = model::text_begin()
+    state::key_put(f)
+    model::sy_set(ms, SY_FID, fid)
+    model::sy_set(ms, SY_FKEY, ko)
+    model::sy_set(ms, SY_FKLEN, state::text_len_from(ko))
+    model::sy_set(ms, model::SY_GID, state::glob_next())
+  }
+  return mk_int(fid, state::ty_ptr(f))
+}
+
+# `name(` where name is a variable or a field holding a function pointer: that value, else -1
+fn fnptr_named(toff: i64, tlen: i64) -> i64 {
+  let ls = state::find_local(toff, tlen)
+  if ls >= 0 {
+    if state::is_fnptr(state::syg(ls, state::S_TY)) == 1 {
+      return var_expr(ls)
+    }
+    return -1
+  }
+  if state::g(state::W_CURCLS) >= 0 {
+    let cls = state::g(state::W_CURCLS)
+    let fi = field_find_tok(cls, toff, tlen)
+    if fi >= 0 {
+      if state::is_fnptr(model::ty_field_type(cls, fi)) == 1 {
+        return member_expr(ast::un(model::NK_DEREF, cls, this_var()), cls, fi)
+      }
+      return -1
+    }
+  }
+  let gv = state::find_global_var(toff, tlen)
+  if gv >= 0 && state::is_fnptr(state::syg(gv, state::S_TY)) == 1 {
+    return var_expr(gv)
+  }
+  return -1
+}
+
+# a call through the function pointer callee: the call the emitter dispatches on the function id
+fn indirect_call(callee: i64, args: i64) -> i64 {
+  let f = model::ty_base(ast::ty(callee))
+  let rty = model::ty_base(f)
+  let np = model::ty_nparams(f)
+  var head = -1
+  var last = -1
+  var p = args
+  var k = 0
+  while p >= 0 {
+    let nxt = ast::next(p)
+    if k >= np {
+      state::fail()
+    }
+    let pt = model::ty_param(f, k)
+    var a = p
+    if state::is_ref(pt) == 1 {
+      a = bind_ref(p, pt)
+    } else {
+      a = cast_to(decay(p), pt)
+    }
+    ast::set_next(a, -1)
+    if head < 0 {
+      head = a
+    } else {
+      ast::set_next(last, a)
+    }
+    last = a
+    k = wrapping_add(k, 1)
+    p = nxt
+  }
+  if k != np {
+    state::fail()
+  }
+  ast::set_next(callee, -1)
+  if head < 0 {
+    head = callee
+  } else {
+    ast::set_next(last, callee)
+  }
+  let name = model::text_begin()
+  fnptr_prefix()
+  state::key_put(f)
+  state::mput_byte(62)
+  let c = ast::new(model::NK_CALL, rty)
+  ast::set_fn(c, -1)
+  ast::set_a(c, head)
+  ast::set_txt(c, name, state::text_len_from(name))
+  state::fps_add(name, state::text_len_from(name), f)
+  return c
+}
+
+fn fnptr_prefix() -> i64 {
+  state::mput_byte(95)
+  state::mput_byte(95)
+  state::mput_byte(102)
+  state::mput_byte(116)
+  state::mput_byte(108)
+  state::mput_byte(95)
+  state::mput_byte(102)
+  state::mput_byte(110)
+  state::mput_byte(112)
+  state::mput_byte(116)
+  state::mput_byte(114)
+  state::mput_byte(95)
+  state::mput_byte(99)
+  state::mput_byte(97)
+  state::mput_byte(108)
+  state::mput_byte(108)
+  state::mput_byte(60)
+  return 0
+}
+
 # ---- postfix: member access, method calls, ++/--
 
 fn postfix(e0: i64) -> i64 {
@@ -1690,7 +1879,10 @@ fn postfix(e0: i64) -> i64 {
   var more = 1
   while more == 1 {
     let k = tok::peek_kind()
-    if k == tok::K_DOT || k == tok::K_ARROW {
+    if k == tok::K_LP && state::is_fnptr(ast::ty(e)) == 1 {
+      let args = parse_args()
+      e = indirect_call(e, args)
+    } else if k == tok::K_DOT || k == tok::K_ARROW {
       e = mat(e)
       var arrow = 0
       if k == tok::K_ARROW {
@@ -1712,7 +1904,16 @@ fn postfix(e0: i64) -> i64 {
       if state::is_struct(cls) == 0 {
         state::fail()
       }
+      var fpf = -1
       if tok::peek_kind() == tok::K_LP {
+        fpf = field_find_tok(cls, noff, nlen)
+        if fpf >= 0 && state::is_fnptr(model::ty_field_type(cls, fpf)) == 0 {
+          fpf = -1
+        }
+      }
+      if fpf >= 0 {
+        e = member_expr(base, cls, fpf)
+      } else if tok::peek_kind() == tok::K_LP {
         let args = parse_args()
         let fd = pick_method(cls, noff, nlen, args)
         if fd < 0 {
@@ -1942,11 +2143,18 @@ fn parse_unary() -> i64 {
   if k == tok::K_STAR {
     tok::advance()
     let e = parse_unary()
+    # `*f` of a function pointer is the same function
+    if state::is_fnptr(ast::ty(e)) == 1 {
+      return e
+    }
     return deref(e)
   }
   if k == tok::K_AMP {
     tok::advance()
     let e = parse_unary()
+    if ast::kind(e) == model::NK_INT && state::is_fnptr(ast::ty(e)) == 1 {
+      return e
+    }
     return addr_of(e)
   }
   if k == tok::K_INC || k == tok::K_DEC {
