@@ -474,6 +474,7 @@ ccfn-fold_known_compares
 ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
 ccir-tailrec
+ccfn-order_blocks
 ccfn-return_boolean_calls
 ccfn-combine_sincos
 ccir-constants
@@ -489,9 +490,11 @@ ccfn-canonicalize_constants
 ccfn-merge_narrow_stores
 ccfn-load_through_alloca_phis
 ccfn-switches_to_branches
+ccfn-order_blocks
 ccfn-thread_constant_branches
 ccfn-float_phi_webs
 ccfn-constant_local_tables
+ccfn-order_blocks
 ccfn-widen_sign_extensions
 ccfn-widen_counted_extensions
 ccfn-eliminate_dead_code
@@ -511,8 +514,10 @@ ccfn-combine_byte_stores
 ccfn-merge_loop_entries
 ccfn-retire_narrow_counters
 ccfn-promote_loop_loads
+ccfn-order_blocks
 ccfn-phi_join_reloads
 ccfn-forward_stores_through_joins
+ccfn-order_blocks
 ccfn-widen_sign_extensions
 ccfn-unswitch_loops
 ccfn-fold_constant_branches
@@ -522,6 +527,7 @@ ccfn-fold_loop_bound_compares
 ccfn-merge_equality_chains
 ccfn-fold_branch_conditions
 ccfn-fold_branch_conditions_one_bit
+ccfn-order_blocks
 ccfn-thread_decided_branches
 ccir-jumpthread
 ccfn-if_convert
@@ -543,6 +549,7 @@ ccfn-simplify
 ccfn-eliminate_dead_code
 ccfn-eliminate_dead_stores
 ccfn-drop_stores_of_loaded_values
+ccfn-order_blocks
 ccfn-reassociate_by_height
 ccfn-split_combined_stores
 ccfn-split_reloaded_copies
@@ -560,13 +567,17 @@ ccfn-sink_increments
 ccfn-narrow_floats
 ccfn-form_fp_abs
 ccfn-eliminate_dead_code
+ccfn-order_blocks
 ccfn-duplicate_small_joins
 ccfn-merge_select_diamonds
 ccfn-prefetch_tree_descents
 ccfn-prefetch_search_probes
+ccfn-order_blocks
 ccfn-merge_constant_stores
 ccfn-fold_fresh_local_loads
+ccfn-order_blocks
 ccfn-merge_constant_stores
+ccfn-order_blocks
 ccfn-merge_zero_stores
 ccfn-merge_duplicate_phis
 ccfn-simplify
