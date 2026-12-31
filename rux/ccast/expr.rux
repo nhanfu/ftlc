@@ -52,6 +52,311 @@ fn exa_set(i: i64, v: i64) -> i64 {
   return 0
 }
 
+# ---- __attribute__((cleanup(f)))
+#
+# The preprocessor writes the attribute as `__rux_leave f`. Each variable that has it is an entry of a linked list,
+# 8 slots in cle: the entry below it, its symbol, its name, its type, and f's name and type. CL_TOP is the innermost
+# live entry (0: none); leaving a scope calls the functions from CL_TOP down to the scope's entry. A goto's calls are
+# only known once its label has been read, so gotos and labels are recorded in clg and rewritten by leave_finish.
+arena cle: i64 len 4096
+arena clg: i64 len 4096
+arena clv: i64 len 16
+const CL_TOP = 0
+const CL_N = 1
+const CL_BRK = 2
+const CL_CONT = 3
+const CL_SPEC = 4
+const CL_DECL = 5
+const CL_NREC = 6
+const CL_NTMP = 7
+const CL_LOST = 8
+
+fn cl_get(i: i64) -> i64 {
+  return clv[i & 15]
+}
+
+fn cl_set(i: i64, v: i64) -> i64 {
+  clv[i & 15] = v
+  return 0
+}
+
+fn cle_get(e: i64, k: i64) -> i64 {
+  return cle[((e & 511) * 8 + (k & 7)) & 4095]
+}
+
+fn cle_set(e: i64, k: i64, v: i64) -> i64 {
+  cle[((e & 511) * 8 + (k & 7)) & 4095] = v
+  return 0
+}
+
+fn clg_get(i: i64, k: i64) -> i64 {
+  return clg[((i & 1023) * 4 + (k & 3)) & 4095]
+}
+
+# the start of a function: nothing is live
+fn leave_reset() -> i64 {
+  var i = 0
+  while i < 16 {
+    cl_set(i, 0)
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# 1 when the current token is the marker __rux_leave
+fn at_leave() -> i64 {
+  let p = tok::pos()
+  if tok::tk_get(p) != tok::K_ID || tok::tl_get(p) != 11 {
+    return 0
+  }
+  let off = tok::tv_get(p)
+  if tok::src_get(off) == 95 && tok::src_get(off + 1) == 95 && tok::src_get(off + 2) == 114 && tok::src_get(off + 3) == 117 {
+    if tok::src_get(off + 4) == 120 && tok::src_get(off + 5) == 95 && tok::src_get(off + 6) == 108 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# consume any markers, keeping the function's token position (+1) in the slot
+fn take_leave(slot: i64) -> i64 {
+  while at_leave() == 1 {
+    tok::advance()
+    if tok::peek_not(tok::K_ID) {
+      tok::fail(3)
+    }
+    cl_set(slot, tok::pos() + 1)
+    tok::advance()
+  }
+  return 0
+}
+
+# the variable of the symbol sym is live from here, to be passed to the function named at token fnpos - 1
+fn leave_push(sym: i64, fnpos: i64) -> i64 {
+  let p = fnpos - 1
+  let fi = sym::sym_find(tok::tv_get(p), tok::tl_get(p))
+  if fi < 0 {
+    tok::fail(3)
+  }
+  let fk = sym::yk_get(fi)
+  if fk != sym::SY_IFUNC && fk != sym::SY_OFUNC {
+    tok::fail(3)
+  }
+  let fty = sym::fty_get(fi)
+  if fty < 0 {
+    tok::fail(3)
+  }
+  if cty::ty_func_nparams(fty) != 1 || cty::ty_func_variadic(fty) == 1 {
+    tok::fail(3)
+  }
+  let e = cl_get(CL_N) + 1
+  if e >= 512 {
+    tok::fail(3)
+  }
+  cl_set(CL_N, e)
+  cle_set(e, 0, cl_get(CL_TOP))
+  cle_set(e, 1, sym)
+  cle_set(e, 2, sym::ys_get(sym))
+  cle_set(e, 3, sym::yn_get(sym))
+  cle_set(e, 4, sym::yt_get(sym))
+  cle_set(e, 5, sym::ys_get(fi))
+  cle_set(e, 6, sym::yn_get(fi))
+  cle_set(e, 7, fty)
+  cl_set(CL_TOP, e)
+  return 0
+}
+
+# the statement `f(&v)` of the entry e
+fn leave_call(e: i64) -> i64 {
+  let fty = cle_get(e, 7)
+  let v = ast::new_node(ast::N_VAR, cle_get(e, 2), cle_get(e, 3), -1)
+  ast::nt_set(v, cle_get(e, 4))
+  let arg = conv(make_addrof(v), cty::ty_func_param(fty, 0))
+  ast::nx_set(arg, -1)
+  let c = ast::new_node(ast::N_CALL, cle_get(e, 5), cle_get(e, 6), arg)
+  ast::nt_set(c, cty::ty_func_ret(fty))
+  let s = ast::new_stmt(ast::S_EXPR)
+  ast::se_set(s, c)
+  return s
+}
+
+# the statement s added to the block blk after last (-1: blk is empty); returns s
+fn blk_add(blk: i64, last: i64, s: i64) -> i64 {
+  if last < 0 {
+    ast::sl_set(blk, s)
+  } else {
+    ast::snx_set(last, s)
+  }
+  return s
+}
+
+# the calls for leaving the entries from `from` down to `to`, added to blk after last; returns the new last
+fn leave_append(blk: i64, last: i64, from: i64, to: i64) -> i64 {
+  var l = last
+  var e = from
+  while e != to && e != 0 {
+    l = blk_add(blk, l, leave_call(e))
+    e = cle_get(e, 0)
+  }
+  return l
+}
+
+# a jump statement j that leaves the entries above `to`: the block of their calls and j
+fn leave_jump(j: i64, to: i64) -> i64 {
+  if cl_get(CL_TOP) == to {
+    return j
+  }
+  leave_check(to)
+  let blk = ast::new_stmt(ast::S_BLOCK)
+  let last = leave_append(blk, -1, cl_get(CL_TOP), to)
+  blk_add(blk, last, j)
+  return blk
+}
+
+# a call names its variable, so an inner declaration that hides one of them ends the program
+fn leave_check(to: i64) -> i64 {
+  var e = cl_get(CL_TOP)
+  while e != to && e != 0 {
+    if sym::sym_find(cle_get(e, 2), cle_get(e, 3)) != cle_get(e, 1) {
+      tok::fail(3)
+    }
+    e = cle_get(e, 0)
+  }
+  return 0
+}
+
+# `return e;` (e < 0: without a value) with live entries: the value is computed before the calls
+fn leave_return(e: i64) -> i64 {
+  let r = ast::new_stmt(ast::S_RETURN)
+  if cl_get(CL_TOP) == 0 {
+    if e >= 0 {
+      ast::se_set(r, e)
+    }
+    return r
+  }
+  leave_check(0)
+  let blk = ast::new_stmt(ast::S_BLOCK)
+  var last = -1
+  if e >= 0 {
+    let c = cl_get(CL_NTMP)
+    cl_set(CL_NTMP, c + 1)
+    let no = tok::name_begin()
+    tok::name_put(46)
+    tok::name_put(108)
+    tok::name_put(118)
+    name_put_num(c)
+    let nl = tok::name_len(no)
+    let rt = tok::st_get((tok::S_RTY))
+    let v = ast::new_node(ast::N_VAR, no, nl, -1)
+    ast::nt_set(v, rt)
+    let d = ast::new_stmt(ast::S_DECL)
+    ast::sx_set(d, v)
+    let lhs = ast::new_node(ast::N_VAR, no, nl, -1)
+    ast::nt_set(lhs, rt)
+    let asg = ast::new_bin(ast::N_ASSIGN, lhs, e)
+    ast::nt_set(asg, rt)
+    ast::se_set(d, asg)
+    last = blk_add(blk, last, d)
+    let use_v = ast::new_node(ast::N_VAR, no, nl, -1)
+    ast::nt_set(use_v, rt)
+    ast::se_set(r, use_v)
+  }
+  last = leave_append(blk, last, cl_get(CL_TOP), 0)
+  blk_add(blk, last, r)
+  return blk
+}
+
+# a goto (kind 1) or label (kind 2) named by the token at pos, with what is live there
+fn leave_record(kind: i64, node: i64, pos: i64) -> i64 {
+  let n = cl_get(CL_NREC)
+  if n >= 1024 {
+    cl_set(CL_LOST, 1)
+    return 0
+  }
+  clg[(n * 4) & 4095] = kind
+  clg[(n * 4 + 1) & 4095] = node
+  clg[(n * 4 + 2) & 4095] = cl_get(CL_TOP)
+  clg[(n * 4 + 3) & 4095] = pos
+  cl_set(CL_NREC, n + 1)
+  return 0
+}
+
+# 1 when the entry e is among those live at top
+fn leave_live(e: i64, top: i64) -> i64 {
+  var t = top
+  while t != 0 {
+    if t == e {
+      return 1
+    }
+    t = cle_get(t, 0)
+  }
+  return 0
+}
+
+# 1 when the tokens at a and b spell the same name
+fn same_name(a: i64, b: i64) -> i64 {
+  let n = tok::tl_get(a)
+  if tok::tl_get(b) != n {
+    return 0
+  }
+  let x = tok::tv_get(a)
+  let y = tok::tv_get(b)
+  var i = 0
+  while i < n {
+    if tok::src_get(x + i) != tok::src_get(y + i) {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# the end of a function: every goto that leaves a scope gets its calls, in place
+fn leave_finish() -> i64 {
+  if cl_get(CL_N) == 0 {
+    return 0
+  }
+  let n = cl_get(CL_NREC)
+  var i = 0
+  while i < n {
+    if clg_get(i, 0) == 1 && clg_get(i, 2) != 0 {
+      let g = clg_get(i, 1)
+      let from = clg_get(i, 2)
+      var found = 0
+      var ltop = 0
+      var j = 0
+      while j < n {
+        if clg_get(j, 0) == 2 {
+          if same_name(clg_get(i, 3), clg_get(j, 3)) == 1 {
+            found = 1
+            ltop = clg_get(j, 2)
+          }
+        }
+        j = wrapping_add(j, 1)
+      }
+      if found == 0 {
+        tok::fail(3)
+      }
+      var to = from
+      while to != 0 && leave_live(to, ltop) == 0 {
+        to = cle_get(to, 0)
+      }
+      if to != from {
+        let g2 = ast::new_stmt(ast::S_GOTO)
+        ast::sx_set(g2, ast::sx_get(g))
+        ast::sk_set(g, ast::S_BLOCK)
+        let last = leave_append(g, -1, from, to)
+        blk_add(g, last, g2)
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  if cl_get(CL_LOST) == 1 {
+    tok::fail(3)
+  }
+  return 0
+}
+
 # the type of the node m
 fn ty_of(m: i64) -> i64 {
   return ast::nt_get(m)
@@ -2339,7 +2644,9 @@ fn parse_statement_expr() -> i64 {
   tok::advance()
   let m = ast::new_stmt(ast::S_BLOCK)
   let mark = tok::ns()
-  parse_items(m, tok::K_RBRACE)
+  if parse_items(m, tok::K_RBRACE) == 1 {
+    tok::fail(3)
+  }
   sym::sym_reset(mark)
   tok::expect(tok::K_RP)
   var last = ast::sl_get(m)
@@ -2476,7 +2783,7 @@ fn is_decl_start() -> i64 {
     return 0
   }
   if tok::tk_get(p) == tok::K_ID {
-    if at_alignas() == 1 || at_ext_qual() == 1 || at_static_assert() == 1 {
+    if at_alignas() == 1 || at_ext_qual() == 1 || at_static_assert() == 1 || at_leave() == 1 {
       return 1
     }
     if typeof_word_at(p) == 1 {
@@ -2805,7 +3112,9 @@ fn parse_specs(local: i64) -> i64 {
     let p = tok::pos()
     let kind = tok::tk_get(p)
     if kind == tok::K_ID {
-      if base < 0 && words == 0 && at_alignas() == 1 {
+      if at_leave() == 1 {
+        take_leave(CL_SPEC)
+      } else if base < 0 && words == 0 && at_alignas() == 1 {
         skip_alignas()
       } else if base < 0 && words == 0 && at_ext_qual() == 1 {
         if tok::peek_ident_word_b(tok::WOFF_TLS, tok::WLEN_TLS) {
@@ -3197,6 +3506,7 @@ fn parse_decl_ops(depth: i64, param: i64) -> i64 {
     }
     row_add_op(depth, OPK_PTR, pq)
   }
+  take_leave(CL_DECL)
   if tok::peek_is(tok::K_ID) {
     let p = tok::pos()
     row_set(depth, 1, tok::tv_get(p))
@@ -3286,7 +3596,9 @@ fn func_callable(ft: i64) -> i64 {
 # parse a declarator (spec: the specifier list of parse_specs; param: 1 in a parameter list). Applies the ops to the
 # base type, makes the symbol when param is 0, and returns the declared type (for a function, its function type).
 fn parse_declarator(spec: i64, param: i64) -> i64 {
-  return parse_decl_core(spec, param, 0)
+  let kind = parse_decl_core(spec, param, 0)
+  take_leave(CL_DECL)
+  return kind
 }
 
 fn parse_decl_core(spec: i64, param: i64, depth: i64) -> i64 {
@@ -3710,7 +4022,9 @@ fn vla_size_ref(sym: i64) -> i64 {
 }
 
 fn parse_local_decl() -> i64 {
+  cl_set(CL_SPEC, 0)
   let spec = parse_specs(1)
+  let spec_leave = cl_get(CL_SPEC)
   let ext = (spec / 2048) % 2
   let istd = (spec / 4096) % 2
   let isstatic = (spec / 16384) % 2
@@ -3722,8 +4036,13 @@ fn parse_local_decl() -> i64 {
   }
   var more = 1
   while more == 1 {
+    cl_set(CL_DECL, 0)
     let kind = parse_declarator(spec, 0)
     let sym = tok::st_get((tok::S_DSYM))
+    var leave = cl_get(CL_DECL)
+    if leave == 0 {
+      leave = spec_leave
+    }
     if kind == DK_FUNC {
       if tok::peek_is(tok::K_ASSIGN) || tok::peek_is(tok::K_LBRACE) {
         tok::fail(3)
@@ -3812,6 +4131,9 @@ fn parse_local_decl() -> i64 {
         ast::snx_set(last, d)
       }
       last = d
+      if leave != 0 {
+        leave_push(sym, leave)
+      }
     }
     if tok::peek_is(tok::K_COMMA) {
       tok::advance()
@@ -3852,9 +4174,15 @@ fn is_decl_start_b() -> bool {
 # the statements up to the closing token, added as the items of the block m
 fn parse_items(m: i64, closer: i64) -> i64 {
   var last = -1
+  var jumped = 0
+  let mark = cl_get(CL_TOP)
   while tok::peek_kind() != closer {
     if tok::peek_is(tok::K_EOF) {
       tok::fail(3)
+    }
+    jumped = 0
+    if tok::at_kw_b(tok::KW_RETURN) || tok::at_kw_b(tok::KW_BREAK) || tok::at_kw_b(tok::KW_CONTINUE) || tok::at_kw_b(tok::KW_GOTO) {
+      jumped = 1
     }
     let c = parse_stmt()
     if last < 0 {
@@ -3865,8 +4193,28 @@ fn parse_items(m: i64, closer: i64) -> i64 {
     last = c
   }
   tok::advance()
-  return 0
+  if cl_get(CL_TOP) == mark {
+    return 0
+  }
+  # falling off the end of the block leaves its variables (a jump has made its own calls)
+  if jumped == 0 {
+    leave_append(m, last, cl_get(CL_TOP), mark)
+  }
+  cl_set(CL_TOP, mark)
+  return 1
 }
+# the body of a loop: break and continue inside it leave down to what is live here
+fn parse_loop_body() -> i64 {
+  let brk = cl_get(CL_BRK)
+  let cont = cl_get(CL_CONT)
+  cl_set(CL_BRK, cl_get(CL_TOP))
+  cl_set(CL_CONT, cl_get(CL_TOP))
+  let b = parse_scoped_stmt()
+  cl_set(CL_BRK, brk)
+  cl_set(CL_CONT, cont)
+  return b
+}
+
 # a statement used as the body of if, else, while, do, for or switch: a leading label and the
 # statements after it form one Block (FTLC's scoped_statement)
 fn parse_scoped_stmt() -> i64 {
@@ -4026,7 +4374,7 @@ fn parse_stmt() -> i64 {
     tok::expect(tok::K_LP)
     let c = parse_expr()
     tok::expect(tok::K_RP)
-    let b = parse_scoped_stmt()
+    let b = parse_loop_body()
     let m = ast::new_stmt(ast::S_WHILE)
     ast::se_set(m, c)
     ast::sb_set(m, b)
@@ -4034,7 +4382,7 @@ fn parse_stmt() -> i64 {
   }
   if tok::at_kw_b(tok::KW_DO) {
     tok::advance()
-    let b = parse_scoped_stmt()
+    let b = parse_loop_body()
     if tok::at_kw(tok::KW_WHILE) != 1 {
       tok::fail(3)
     }
@@ -4053,6 +4401,7 @@ fn parse_stmt() -> i64 {
     tok::expect(tok::K_LP)
     # a declaration in the initializer is in scope in the for statement only
     let fmark = tok::ns()
+    let lmark = cl_get(CL_TOP)
     var init = -1
     if is_decl_start_b() {
       init = parse_local_decl()
@@ -4078,14 +4427,28 @@ fn parse_stmt() -> i64 {
       step = parse_expr()
       tok::expect(tok::K_RP)
     }
-    let b = parse_scoped_stmt()
+    let b = parse_loop_body()
     let m = ast::new_stmt(ast::S_FOR)
     ast::se_set(m, cond)
     ast::si_set(m, init)
     ast::sb_set(m, b)
     ast::sx_set(m, step)
+    var out = m
+    if cl_get(CL_TOP) != lmark {
+      # a variable of the for statement is left after the loop
+      out = ast::new_stmt(ast::S_BLOCK)
+      var first = m
+      if init >= 0 {
+        first = init
+        ast::snx_set(init, m)
+        ast::si_set(m, -1)
+      }
+      ast::sl_set(out, first)
+      leave_append(out, m, cl_get(CL_TOP), lmark)
+      cl_set(CL_TOP, lmark)
+    }
     sym::sym_reset(fmark)
-    return m
+    return out
   }
   if tok::at_kw_b(tok::KW_RETURN) {
     tok::advance()
@@ -4095,8 +4458,7 @@ fn parse_stmt() -> i64 {
         tok::fail(3)
       }
       tok::advance()
-      let m = ast::new_stmt(ast::S_RETURN)
-      return m
+      return leave_return(-1)
     }
     var e = parse_expr()
     if tok::mode_has(tok::MODE_SYM) == 1 {
@@ -4104,9 +4466,7 @@ fn parse_stmt() -> i64 {
       e = conv(e, tok::st_get((tok::S_RTY)))
     }
     tok::expect(tok::K_SEMI)
-    let m = ast::new_stmt(ast::S_RETURN)
-    ast::se_set(m, e)
-    return m
+    return leave_return(e)
   }
   if tok::at_kw_b(tok::KW_SWITCH) {
     tok::advance()
@@ -4121,7 +4481,10 @@ fn parse_stmt() -> i64 {
     tok::st_set((tok::S_SWH), -1)
     tok::st_set((tok::S_SWT), -1)
     tok::st_set((tok::S_SWIN), tok::st_get((tok::S_SWIN)) + 1)
+    let brk = cl_get(CL_BRK)
+    cl_set(CL_BRK, cl_get(CL_TOP))
     let body = parse_scoped_stmt()
+    cl_set(CL_BRK, brk)
     tok::st_set((tok::S_SWIN), tok::st_get((tok::S_SWIN)) - 1)
     let m = ast::new_stmt(ast::S_SWITCH)
     ast::se_set(m, e)
@@ -4171,6 +4534,9 @@ fn parse_stmt() -> i64 {
     tok::advance()
     if tok::peek_is(tok::K_STAR) {
       tok::advance()
+      if cl_get(CL_TOP) != 0 {
+        tok::fail(3)
+      }
       let e = parse_expr()
       tok::expect(tok::K_SEMI)
       let g = ast::new_stmt(ast::S_GOTO)
@@ -4184,6 +4550,8 @@ fn parse_stmt() -> i64 {
     tok::expect(tok::K_SEMI)
     let g = ast::new_stmt(ast::S_GOTO)
     ast::sx_set(g, pos)
+    leave_check(0)
+    leave_record(1, g, pos)
     return g
   }
   if k == tok::K_ID && tok::tk_get((tok::pos() + 1)) == tok::K_COLON {
@@ -4193,18 +4561,19 @@ fn parse_stmt() -> i64 {
     tok::advance()
     let l = ast::new_stmt(ast::S_LABEL)
     ast::sx_set(l, pos)
+    leave_record(2, l, pos)
     labels::def_label(tok::tv_get(pos), tok::tl_get(pos), l)
     return l
   }
   if tok::at_kw_b(tok::KW_BREAK) {
     tok::advance()
     tok::expect(tok::K_SEMI)
-    return ast::new_stmt(ast::S_BREAK)
+    return leave_jump(ast::new_stmt(ast::S_BREAK), cl_get(CL_BRK))
   }
   if tok::at_kw_b(tok::KW_CONTINUE) {
     tok::advance()
     tok::expect(tok::K_SEMI)
-    return ast::new_stmt(ast::S_CONTINUE)
+    return leave_jump(ast::new_stmt(ast::S_CONTINUE), cl_get(CL_CONT))
   }
   # an expression statement (a declaration, a label, switch, case, default and goto end the program in the parse above)
   let e = parse_expr()
