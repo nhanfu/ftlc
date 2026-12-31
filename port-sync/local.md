@@ -90,6 +90,7 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 ## Cập nhật 14:43
 
 - Đã gộp `claude/ftlc-port-cloud-fix` đến `a853d09` (`cclex`, `ccincreport`) và `oc/cw-t1`.
+- `oc/cw-plugin2` giữ `rux/ccplugin` (port tiếp).
 
 ## Đề nghị cho cloud
 
