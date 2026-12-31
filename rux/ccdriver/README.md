@@ -365,10 +365,10 @@ project build (a same-session `COMPILE_ROUNDS=5` run):
 
 | project | -O0 Rux | -O0 FTLC | ratio | -O1 Rux | -O1 FTLC | ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| interp | 80.9 | 10.5 | 7.7x | 117.2 | 14.8 | 7.9x |
-| ray    | 129.8 | 14.0 | 9.3x | 178.6 | 19.3 | 9.3x |
-| lz     | 107.0 | 11.0 | 9.7x | 152.2 | 17.1 | 8.9x |
-| chess  | 100.7 | 8.9 | 11.3x | 145.9 | 14.6 | 10.0x |
+| interp | 76.4 | 11.0 | 6.9x | 114.5 | 15.1 | 7.6x |
+| ray    | 134.7 | 15.3 | 8.8x | 187.7 | 22.5 | 8.3x |
+| lz     | 116.6 | 11.2 | 10.4x | 157.7 | 18.8 | 8.4x |
+| chess  | 104.3 | 11.4 | 9.1x | 135.6 | 14.8 | 9.2x |
 
 Before this round (same script, previous README session) the values were:
 
@@ -379,8 +379,8 @@ Before this round (same script, previous README session) the values were:
 | lz     | 132.2 | 189.0 | 175.3 |
 | chess  | 121.9 | 196.7 | 189.2 |
 
-After this round the `-O2` runs in the same session were 112.8 / 196.4 /
-147.7 / 150.4 ms (7.1x / 9.4x / 8.2x / 9.7x versus FTLC). The remaining ratio
+After this round the `-O2` runs in the same session were 111.1 / 197.4 /
+152.4 / 138.4 ms (6.7x / 8.7x / 8.6x / 9.0x versus FTLC). The remaining ratio
 is mostly the price of the verified Rux stage programs and preprocessing the
 system headers per unit, not shell plumbing.
 
@@ -390,8 +390,8 @@ FTLC caching disabled:
 
 | compile command | before -O0 | after -O0 | before -O1 | after -O1 | FTLC |
 |---|---:|---:|---:|---:|---:|
-| one invocation, default jobs | 628 | 391 | 887 | 520 | 136-143 |
-| one invocation, `FTLC_RUX_JOBS=1` | 2684 | 2266 | 4206 | 3070 | 141 |
+| one invocation, default jobs | 628 | 389 | 887 | 511 | 139-142 |
+| one invocation, `FTLC_RUX_JOBS=1` | 2684 | 2245 | 4206 | 3052 | 141 |
 | one driver command per file loop | 2971 | 2434 | 4416 | 3227 | ~150 |
 
 The default-jobs run benefits from the rolling window and two jobs per CPU;
