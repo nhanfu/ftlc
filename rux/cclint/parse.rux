@@ -339,15 +339,7 @@ fn new_node(k: i64, a: i64, b: i64, t: i64) -> i64 {
   store::set_ev(e, 0)
   store::set_efl(e, 0)
   store::set_edk(e, 0)
-  # what comes from a bit-field is not judged in a comparison or a format
-  var bits = 0
-  if a >= 0 {
-    bits = store::efl(a) & node::FL_BITFIELD
-  }
-  if b >= 0 {
-    bits = bits | (store::efl(b) & node::FL_BITFIELD)
-  }
-  store::set_efl(e, bits)
+  store::set_efl(e, 0)
   if a >= 0 {
     store::set_etok(e, store::etok(a))
   } else {
@@ -516,7 +508,6 @@ fn struct_spec() -> i64 {
   }
   var total = 0
   var last = -1
-  var opaque = 0
   while accept(tok::K_RBRACE) != 1 {
     if static_assertion() == 1 {
       continue
@@ -529,7 +520,7 @@ fn struct_spec() -> i64 {
         die()
       }
       last = add_member(t, last, -1, base)
-      total = member_end(uflag, total, base)
+      total = 8 * member_end(uflag, (total + 7) / 8, base)
       more = 0
     }
     while more == 1 {
@@ -549,28 +540,26 @@ fn struct_spec() -> i64 {
           die()
         }
         width = store::ev(w)
-        opaque = 1
-        # as C promotes it: int holds every value of a narrower field
-        if width < 32 {
-          mt = ty::INT
-        }
       }
       attributes()
       if name >= 0 {
         last = add_member(t, last, name, mt)
         if width >= 0 {
-          store::set_mbit(last, 1)
+          # 1: int holds every value of the field, so arithmetic promotes it to int; 2: a wider field
+          store::set_mbit(last, 1 + i64(width >= 32))
         }
-        total = member_end(uflag, total, mt)
+      }
+      if width >= 0 {
+        total = bit_end(uflag, total, mt, width)
+      } else if name >= 0 {
+        total = 8 * member_end(uflag, (total + 7) / 8, mt)
       }
       more = accept(tok::K_COMMA)
     }
     expect(tok::K_SEMI)
   }
   attributes()
-  if opaque == 1 {
-    store::set_yflags(t, ty::flags(t) | ty::F_OPAQUE)
-  }
+  total = (total + 7) / 8
   store::set_ysize(t, total)
   let al = ty::align(t)
   if al > 0 {
@@ -595,6 +584,24 @@ fn add_member(t: i64, last: i64, name: i64, mt: i64) -> i64 {
     store::set_mnext(last, m)
   }
   return m
+}
+
+# the size in bits after a bit-field of width bits and type mt, from `total` bits (System V x86-64)
+fn bit_end(uflag: i64, total: i64, mt: i64, width: i64) -> i64 {
+  if uflag != 0 {
+    if width > total {
+      return width
+    }
+    return total
+  }
+  let unit = 8 * ty::size(mt)
+  if unit <= 0 {
+    return total + width
+  }
+  if width == 0 || total / unit != (total + width - 1) / unit {
+    return (total + unit - 1) / unit * unit + width
+  }
+  return total + width
 }
 
 # the size of a struct (or, with uflag, a union) of `total` bytes after a member of type mt
@@ -1727,6 +1734,9 @@ fn member_offset(t: i64, s: i64) -> i64 {
   var m = store::yfirst(t)
   var at = 0
   while m >= 0 {
+    if store::mbit(m) != 0 {
+      return -1
+    }
     let mt = store::mty(m)
     let al = ty::align(mt)
     if ty::has(t, ty::F_UNION) == 0 && al > 0 {
@@ -2001,7 +2011,9 @@ fn postfix(e0: i64) -> i64 {
       let m = member_of(store::et(e), i64(k == tok::K_ARROW), s)
       e = lvalue(new_node(node::E_MEMBER, e, -1, store::mty(m)))
       if store::mbit(m) == 1 {
-        store::set_efl(e, store::efl(e) | node::FL_BITFIELD)
+        store::set_efl(e, store::efl(e) | node::FL_NARROW + node::FL_FIELD)
+      } else if store::mbit(m) == 2 {
+        store::set_efl(e, store::efl(e) | node::FL_FIELD)
       }
       store::set_ev(e, s)
       if k == tok::K_ARROW {
@@ -2046,7 +2058,7 @@ fn unary() -> i64 {
   let k = cur()
   if k == tok::K_MINUS || k == tok::K_PLUS || k == tok::K_TILDE {
     advance()
-    let a = unary()
+    let a = promoted_field(unary())
     let t = ty::promote(store::et(a))
     if store::ek(a) == node::E_INT {
       var v = store::ev(a)
@@ -2353,16 +2365,23 @@ fn shift_check(left: i64, lt: i64, r: i64) -> i64 {
   return 0
 }
 
+# a narrow bit-field operand of an operator is an int; as an argument it keeps its declared type
+fn promoted_field(e: i64) -> i64 {
+  if store::ek(e) == node::E_MEMBER && (store::efl(e) & node::FL_NARROW) != 0 {
+    store::set_et(e, ty::INT)
+  }
+  return e
+}
+
 # the operator op between l (from token l0) and r; G_OPAT is its token
 fn finish_binary(op: i64, l: i64, r: i64, l0: i64) -> i64 {
-  if op >= node::E_LT && op <= node::E_NE {
-    if ((store::efl(l) | store::efl(r)) & node::FL_BITFIELD) != 0 {
-      die()
-    }
-  }
+  promoted_field(l)
+  promoted_field(r)
   if op >= node::E_EQ - 4 && op <= node::E_NE {
     lint::sign_compare(l, r, l0)
-    if store::ek(l) == node::E_INT || store::ek(r) == node::E_INT {
+    # FTLC does not judge the range of a bit-field
+    if (store::ek(l) == node::E_INT || store::ek(r) == node::E_INT)
+      && ((store::efl(l) | store::efl(r)) & node::FL_FIELD) == 0 {
       lint::type_limits(op, l, r, l0)
     }
   }

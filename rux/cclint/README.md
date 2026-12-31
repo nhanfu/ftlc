@@ -42,8 +42,7 @@ help line and the closing count.
 
 Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: statement expressions, inline asm with operands, functions declared through
 parentheses, attributes that could change a check (`unused`, `format`, `cleanup` ...), C++. Also a program whose check
-needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, a comparison or format
-argument of a bit-field, the size of a packed struct or one with bit-fields, a header's struct or constant that is not
+needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, the size of a packed struct, a header's struct or constant that is not
 in the tables of `parse.rux`, and a format argument from a library function that is not there.
 
 ## Builtins and variable arguments
