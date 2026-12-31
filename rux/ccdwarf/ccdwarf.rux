@@ -1,0 +1,2243 @@
+# rux/ccdwarf/ccdwarf.rux: the DWARF section writer of FTLC (src/os/dwarf.cpp, dwarf_sections) as a program.
+#
+#   ccdwarf < INPUT > OUTPUT
+#
+# INPUT holds the inputs of dwarf_sections as text, one record per line (INPUT.md has the format). OUTPUT holds the
+# sections .debug_info, .debug_abbrev, .debug_line and, when a function has frame rows, .debug_frame: for each one a
+# line "NAME SIZE", the SIZE bytes that dwarf_sections gives, and a line end. The reference is ref/dwarf_ref.cpp, which
+# runs FTLC's own dwarf.cpp on the same input.
+#
+# Exit status: 0 the sections were written; 2 the input is malformed (the line is named on stderr); 4 an arena is too
+# small; 1 a read or write error. Nothing is written on stdout unless the status is 0 (or the write itself failed).
+#
+# Memory is in fixed arenas. The input is read whole into tx, and the escapes of a text are removed in place, so a
+# text is a span (start, length) of tx. Each kind of record has a table with its own arena. The records that belong to
+# a type or a function (mem; ln, cf, sv, vo, var) follow it in the input, so its rows are one range of their table.
+# Every index is checked by the accessor of its arena, so the proof needs no run-time check.
+
+cap STDIO|DIVERGE
+
+# the input
+arena tx: u8 slot 0 len 16777216
+# the sections, one after the other
+arena ob: u8 slot 1 len 16777216
+# the debug types (the type lines)
+arena ty: i64 slot 2 len 589824
+# the members of the types (mem)
+arena mb: i64 slot 3 len 917504
+# the functions (fn)
+arena fa: i64 slot 4 len 1310720
+# the line entries of the functions (ln): the position and the expanded line
+arena la: i64 slot 5 len 2097152
+# the frame rows (cf): the position, the CFA offset, the CFA register, the saved registers
+arena ca: i64 slot 6 len 4194304
+# the saved registers (sv): the register and the offset
+arena sa: i64 slot 7 len 524288
+# the frame offsets of the variables (vo)
+arena oa: i64 slot 8 len 524288
+# the variables (var)
+arena va: i64 slot 9 len 4194304
+# the globals (glob): the address (0 without one), the name
+arena ga: i64 slot 10 len 393216
+# the globals with a type (dbg): the global and the type
+arena da: i64 slot 11 len 131072
+# the line map (map): the first expanded line, the line in the file, the path
+arena ma: i64 slot 12 len 196608
+# the #line marks (mark): the line, the delta, the path (its length 0: keeps the file)
+arena ka: i64 slot 13 len 196608
+# the foreign lines (foreign): the line, the path
+arena xa: i64 slot 14 len 131072
+# the paths, each text once: the start, the length, the next one of its hash chain, its file number
+arena pa: i64 slot 15 len 262144
+# the type references to patch: the position and the type
+arena ra: i64 slot 16 len 2097152
+# the first path of each hash value, plus 1
+arena ht: i64 slot 17 len 65536
+# global state, see the G_ constants
+arena gl: i64 slot 18 len 64
+# the fields of the row being read: the start of field k is fl[k], its length fl[NFLD + k]
+arena fl: i64 slot 19 len 32
+# small texts for stderr and for the lines between the sections
+arena eb: u8 slot 20 len 64
+
+const TXMAX = 16777216
+const TXIN = 16777200
+const OBMAX = 16777216
+const TY_W = 9
+const TY_MAX = 65536
+const MB_W = 7
+const MB_MAX = 131072
+const FN_W = 20
+const FN_MAX = 65536
+const LN_W = 2
+const LN_MAX = 1048576
+const CF_W = 4
+const CF_MAX = 1048576
+const SV_W = 2
+const SV_MAX = 262144
+const VO_W = 1
+const VO_MAX = 524288
+const VR_W = 8
+const VR_MAX = 524288
+const GB_W = 3
+const GB_MAX = 131072
+const DG_W = 2
+const DG_MAX = 65536
+const MP_W = 3
+const MP_MAX = 65536
+const MK_W = 3
+const MK_MAX = 65536
+const FO_W = 2
+const FO_MAX = 65536
+const PT_W = 4
+const PT_MAX = 65536
+const RF_W = 2
+const RF_MAX = 1048576
+const HTMAX = 65536
+const NFLD = 16
+const EBMAX = 64
+
+# the fields of a type; the kinds are those of IR::DebugType
+const TY_KIND = 0
+const TY_ENC = 1
+const TY_SIZE = 2
+const TY_ELEM = 3
+const TY_COUNT = 4
+const TY_LIBSTR = 5
+const TY_NAME = 6
+const TY_NLEN = 7
+# the first member, until the type is written; then its position in .debug_info
+const TY_AT = 8
+const KIND_BASE = 0
+const KIND_POINTER = 1
+const KIND_REFERENCE = 2
+const KIND_STRUCT = 3
+const KIND_UNION = 4
+const KIND_ARRAY = 5
+const KIND_OPAQUE = 6
+
+# the fields of a member
+const MB_TYPE = 0
+const MB_OFF = 1
+const MB_BITS = 2
+const MB_BITOFF = 3
+const MB_BASE = 4
+const MB_NAME = 5
+const MB_NLEN = 6
+
+# the fields of a function; F_LN and the next ones: the first row and the number of rows in the five tables
+const F_START = 0
+const F_ENTRY = 1
+const F_END = 2
+const F_CFI = 3
+const F_OUTER = 4
+const F_HAS = 5
+const F_DECL = 6
+const F_INTERNAL = 7
+const F_NAME = 8
+const F_NLEN = 9
+const F_LN = 10
+const F_CF = 12
+const F_SV = 14
+const F_VO = 16
+const F_VR = 18
+
+# the fields of a variable
+const V_TYPE = 0
+const V_ROUND = 1
+const V_AT = 2
+const V_PARAM = 3
+const V_INDIRECT = 4
+const V_SLOT = 5
+const V_NAME = 6
+const V_NLEN = 7
+# the offset of a variable that has none (no_var_off)
+const NO_OFF = -2147483648
+
+# the globals (gl)
+const GN = 0
+const GLINE = 1
+const GOUT = 2
+const GBASE = 3
+const GNF = 4
+const GSEEN = 5
+const GTEXT = 6
+const GCODE = 7
+const GCXX = 8
+const GINPUT = 9
+const GCWD = 10
+const GCWDLEN = 11
+const GFILE = 12
+const GTYMAX = 13
+const GTYLINE = 14
+const GGBMAX = 15
+const GGBLINE = 16
+const GNOADDR = 17
+const GRFILE = 18
+const GRLINE = 19
+const GNFILES = 20
+const GEBN = 21
+# the ends of the sections in ob
+const GEND = 22
+# the numbers of rows of the tables
+const NTY = 30
+const NMB = 31
+const NFN = 32
+const NLN = 33
+const NCF = 34
+const NSV = 35
+const NVO = 36
+const NVR = 37
+const NGB = 38
+const NDG = 39
+const NMP = 40
+const NMK = 41
+const NFO = 42
+const NPT = 43
+const NRF = 44
+# the text of a path that is not in the input: "<input>", the name FTLC's diagnostics start with
+const GSTDIN = 45
+
+# the seen bits of the lines that come once
+const SEEN_IMG = 1
+const SEEN_CWD = 2
+const SEEN_INPUT = 4
+const SEEN_FILE = 8
+
+# the tags: a 1 bit, then the bytes of the word
+const T_IMG = 23686503
+const T_INPUT = 1552336057716
+const T_CWD = 23295844
+const T_FILE = 6013152357
+const T_MAP = 23945584
+const T_MARK = 6130070123
+const T_FOREIGN = 100890578780776302
+const T_TYPE = 6249082981
+const T_MEM = 23946605
+const T_FN = 91758
+const T_LN = 93294
+const T_CF = 90982
+const T_SV = 95094
+const T_VO = 95855
+const T_VAR = 24535410
+const T_GLOB = 6030126946
+const T_DBG = 23356007
+
+# the first expanded line of the foreign lines (diag_foreign_base), and the flag that source_of drops (body_line_flag)
+const FOREIGN = 4026531840
+const LINEMASK = 2147483647
+const U32 = 4294967295
+
+# the abbreviation codes
+const AB_CU = 1
+const AB_SUB = 2
+const AB_SUBVARS = 3
+const AB_BASE = 4
+const AB_POINTER = 5
+const AB_VOIDPTR = 6
+const AB_REFERENCE = 7
+const AB_STRUCT = 8
+const AB_UNION = 9
+const AB_OPAQUE = 10
+const AB_MEMBER = 11
+const AB_BITMEMBER = 12
+const AB_INHERIT = 13
+const AB_ARRAY = 14
+const AB_SUBRANGE = 15
+const AB_SUBRANGE_UNKNOWN = 16
+const AB_PARAM = 17
+const AB_VAR = 18
+const AB_GLOBAL = 19
+const AB_SUB_TYPED = 20
+const AB_SUBVARS_TYPED = 21
+const AB_VARIANT_PART = 22
+const AB_VARIANT_RANGE = 23
+const AB_VARIANT_DEFAULT = 24
+
+# the attributes and the forms
+const AT_LOCATION = 2
+const AT_NAME = 3
+const AT_BYTE_SIZE = 11
+const AT_BIT_SIZE = 13
+const AT_STMT_LIST = 16
+const AT_LOW_PC = 17
+const AT_HIGH_PC = 18
+const AT_LANGUAGE = 19
+const AT_DISCR = 21
+const AT_COMP_DIR = 27
+const AT_PRODUCER = 37
+const AT_COUNT = 55
+const AT_MEMBER_LOC = 56
+const AT_DECL_FILE = 58
+const AT_DECL_LINE = 59
+const AT_DECLARATION = 60
+const AT_DISCR_LIST = 61
+const AT_ENCODING = 62
+const AT_EXTERNAL = 63
+const AT_FRAME_BASE = 64
+const AT_TYPE = 73
+const AT_DATA_BIT_OFFSET = 107
+const FORM_ADDR = 1
+const FORM_DATA2 = 5
+const FORM_DATA4 = 6
+const FORM_DATA8 = 7
+const FORM_STRING = 8
+const FORM_BLOCK1 = 10
+const FORM_DATA1 = 11
+const FORM_FLAG = 12
+const FORM_UDATA = 15
+const FORM_REF4 = 19
+const FORM_SEC_OFFSET = 23
+const FORM_EXPRLOC = 24
+const FORM_FLAG_PRESENT = 25
+
+# the texts, separated by |, by number
+const L_HEADER = 0
+const L_ONE = 1
+const L_FTLC = 2
+const L_SHORT_LEN = 3
+const L_SHORT = 4
+const L_UCHAR = 5
+const L_STDIN = 6
+# four section names, from .debug_info
+const L_SECTIONS = 7
+const L_PROGRAM = 11
+const L_COLON = 12
+const E_CAP = 13
+const E_READ = 14
+const E_WRITE = 15
+const E_HEADER = 16
+const E_NOEND = 17
+const E_FIELDS = 18
+const E_TAG = 19
+const E_NUM = 20
+const E_RANGE = 21
+const E_ESCAPE = 22
+const E_TWICE = 23
+const E_ORDER = 24
+const E_OWNER = 25
+const E_NOFUNC = 26
+const E_ADDR = 27
+const E_TYPE = 28
+const E_GLOB = 29
+const E_MISSING = 30
+const E_CWD = 31
+
+data lits {
+  LITS = "ftlc-dwarf-in|1|FTLC|__short_len|__short|unsigned char|<input>|.debug_info|.debug_abbrev|.debug_line|.debug_frame|ccdwarf: line |: |input or output too large|read error|write error|not an ftlc-dwarf-in 1 file|the last line has no line end|wrong number of fields|unknown record|number expected|number out of range|escape or byte not allowed|a second line of a record that comes once|the map or mark lines are not in order|no type or fn line before this line|a fn line without a function takes no ln or var line|an address after a glob line without one|no such type|no such glob|no img line or no cwd line|directory name too long"
+}
+
+fn lit_byte(i: i64) -> i64 {
+  if 0 <= i && i < "LITS.len" {
+    return i64(lits["LITS.off" + i])
+  }
+  return 124
+}
+
+# where the text k starts, and its length (the texts are few and rarely asked for, so nothing is kept)
+fn lit_at(k: i64) -> i64 {
+  var i = 0
+  var left = k
+  while 0 < left && i < "LITS.len" {
+    if lit_byte(i) == 124 {
+      left -= 1
+    }
+    i += 1
+  }
+  return i
+}
+
+fn lit_len(k: i64) -> i64 {
+  let at = lit_at(k)
+  var n = 0
+  while lit_byte(at + n) != 124 {
+    n += 1
+  }
+  return n
+}
+
+# the small texts: eput adds a byte to eb, eflush writes eb to the descriptor fd
+fn eflush(fd: i64) -> i64 {
+  let n = gl[GEBN]
+  gl[GEBN] = 0
+  if 0 < n && n <= EBMAX {
+    if fd == 1 {
+      let w = sys_write(1, eb, 0, n)
+      return w - n
+    }
+    let w2 = sys_write(2, eb, 0, n)
+  }
+  return 0
+}
+
+fn eput(fd: i64, c: i64) -> i64 {
+  let n = gl[GEBN]
+  if 0 <= n && n < EBMAX {
+    eb[n] = u8(c & 255)
+    gl[GEBN] = n + 1
+    if n + 1 == EBMAX {
+      return eflush(fd)
+    }
+  }
+  return 0
+}
+
+fn elit(fd: i64, k: i64) -> i64 {
+  let at = lit_at(k)
+  let n = lit_len(k)
+  var i = 0
+  while i < n {
+    eput(fd, lit_byte(at + i))
+    i += 1
+  }
+  return 0
+}
+
+fn enum_num(fd: i64, v: i64) -> i64 {
+  var p = 1000000000000000
+  var started = 0
+  while 0 < p {
+    let d = (v / p) % 10
+    if d != 0 || started == 1 || p == 1 {
+      eput(fd, 48 + d)
+      started = 1
+    }
+    p = p / 10
+  }
+  return 0
+}
+
+# end with the status code: the message names the line of the input
+fn stop(code: i64, k: i64) -> i64 {
+  gl[GEBN] = 0
+  elit(2, L_PROGRAM)
+  enum_num(2, gl[GLINE])
+  elit(2, L_COLON)
+  elit(2, k)
+  eput(2, 10)
+  eflush(2)
+  sys_exit(code)
+  return 0
+}
+
+fn bad(k: i64) -> i64 {
+  return stop(2, k)
+}
+
+# the tables: XXg(i, k) is the field k of the row i, XXs(i, k, v) sets it
+fn tyg(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < TY_MAX && 0 <= k && k < TY_W {
+    return ty[i * TY_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn tys(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < TY_MAX && 0 <= k && k < TY_W {
+    ty[i * TY_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn mbg(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < MB_MAX && 0 <= k && k < MB_W {
+    return mb[i * MB_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn mbs(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < MB_MAX && 0 <= k && k < MB_W {
+    mb[i * MB_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn fag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < FN_MAX && 0 <= k && k < FN_W {
+    return fa[i * FN_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn fas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < FN_MAX && 0 <= k && k < FN_W {
+    fa[i * FN_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn lag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < LN_MAX && 0 <= k && k < LN_W {
+    return la[i * LN_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn las(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < LN_MAX && 0 <= k && k < LN_W {
+    la[i * LN_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn cag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < CF_MAX && 0 <= k && k < CF_W {
+    return ca[i * CF_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn cas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < CF_MAX && 0 <= k && k < CF_W {
+    ca[i * CF_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn sag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < SV_MAX && 0 <= k && k < SV_W {
+    return sa[i * SV_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn sas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < SV_MAX && 0 <= k && k < SV_W {
+    sa[i * SV_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn oag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < VO_MAX && 0 <= k && k < VO_W {
+    return oa[i * VO_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn oas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < VO_MAX && 0 <= k && k < VO_W {
+    oa[i * VO_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn vag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < VR_MAX && 0 <= k && k < VR_W {
+    return va[i * VR_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn vas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < VR_MAX && 0 <= k && k < VR_W {
+    va[i * VR_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn gag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < GB_MAX && 0 <= k && k < GB_W {
+    return ga[i * GB_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn gas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < GB_MAX && 0 <= k && k < GB_W {
+    ga[i * GB_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn dag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < DG_MAX && 0 <= k && k < DG_W {
+    return da[i * DG_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn das(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < DG_MAX && 0 <= k && k < DG_W {
+    da[i * DG_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn mag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < MP_MAX && 0 <= k && k < MP_W {
+    return ma[i * MP_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn mas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < MP_MAX && 0 <= k && k < MP_W {
+    ma[i * MP_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn kag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < MK_MAX && 0 <= k && k < MK_W {
+    return ka[i * MK_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn kas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < MK_MAX && 0 <= k && k < MK_W {
+    ka[i * MK_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn xag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < FO_MAX && 0 <= k && k < FO_W {
+    return xa[i * FO_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn xas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < FO_MAX && 0 <= k && k < FO_W {
+    xa[i * FO_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn pag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < PT_MAX && 0 <= k && k < PT_W {
+    return pa[i * PT_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn pas(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < PT_MAX && 0 <= k && k < PT_W {
+    pa[i * PT_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn rag(i: i64, k: i64) -> i64 {
+  if 0 <= i && i < RF_MAX && 0 <= k && k < RF_W {
+    return ra[i * RF_W + k]
+  }
+  return stop(4, E_CAP)
+}
+
+fn ras(i: i64, k: i64, v: i64) -> i64 {
+  if 0 <= i && i < RF_MAX && 0 <= k && k < RF_W {
+    ra[i * RF_W + k] = v
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn glg(k: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    return gl[k]
+  }
+  return stop(4, E_CAP)
+}
+
+# a new row of the table whose row count is the global k
+fn new_row(k: i64) -> i64 {
+  if 0 <= k && k < 64 {
+    let n = gl[k]
+    gl[k] = n + 1
+    return n
+  }
+  return stop(4, E_CAP)
+}
+
+fn txg(i: i64) -> i64 {
+  if 0 <= i && i < TXMAX {
+    return i64(tx[i])
+  }
+  return stop(4, E_CAP)
+}
+
+fn txs(i: i64, c: i64) -> i64 {
+  if 0 <= i && i < TXMAX {
+    tx[i] = u8(c & 255)
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+# the fields of a row
+fn foff(k: i64) -> i64 {
+  if 0 <= k && k < NFLD {
+    return fl[k]
+  }
+  return bad(E_FIELDS)
+}
+
+fn flen(k: i64) -> i64 {
+  if 0 <= k && k < NFLD {
+    return fl[NFLD + k]
+  }
+  return bad(E_FIELDS)
+}
+
+fn fset(k: i64, off: i64, n: i64) -> i64 {
+  if 0 <= k && k < NFLD {
+    fl[k] = off
+    fl[NFLD + k] = n
+    return 0
+  }
+  return bad(E_FIELDS)
+}
+
+fn fields(n: i64) -> i64 {
+  if gl[GNF] != n + 1 {
+    return bad(E_FIELDS)
+  }
+  return 0
+}
+
+fn is_dash(k: i64) -> i64 {
+  if flen(k) == 1 {
+    if txg(foff(k)) == 45 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the number in the field k: an optional '-', then 1 to 18 digits; it is between lo and hi
+fn num(k: i64, lo: i64, hi: i64) -> i64 {
+  let off = foff(k)
+  let n = flen(k)
+  var i = 0
+  if 0 < n {
+    if txg(off) == 45 {
+      i = 1
+    }
+  }
+  let neg = i
+  if n == i || 18 < n - i {
+    return bad(E_NUM)
+  }
+  var v = 0
+  while i < n {
+    let c = txg(off + i)
+    if c < 48 || 57 < c {
+      return bad(E_NUM)
+    }
+    v = v * 10 + (c - 48)
+    i += 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  if v < lo || hi < v {
+    return bad(E_RANGE)
+  }
+  return v
+}
+
+fn num_flag(k: i64) -> i64 {
+  return num(k, 0, 1)
+}
+
+fn num_byte(k: i64) -> i64 {
+  return num(k, 0, 255)
+}
+
+fn num_u32(k: i64) -> i64 {
+  return num(k, 0, U32)
+}
+
+fn num_s32(k: i64) -> i64 {
+  return num(k, NO_OFF, 2147483647)
+}
+
+fn num_frame(k: i64) -> i64 {
+  return num(k, -1073741824, 1073741824)
+}
+
+fn num_any(k: i64) -> i64 {
+  return num(k, -999999999999999999, 999999999999999999)
+}
+
+fn num_addr(k: i64) -> i64 {
+  return num(k, 0, 999999999999999999)
+}
+
+# a type number, or -1; the numbers are compared with the number of types when all of them are read
+fn num_type(k: i64) -> i64 {
+  let v = num(k, -1, 2147483647)
+  if gl[GTYMAX] < v {
+    gl[GTYMAX] = v
+    gl[GTYLINE] = gl[GLINE]
+  }
+  return v
+}
+
+# the text in the field k: the escapes \\ \t \n and, not in a path, \0 are replaced in place, and the field gets the
+# length of the result, which is also the value
+fn text(k: i64, path: i64) -> i64 {
+  let off = foff(k)
+  let n = flen(k)
+  var i = 0
+  var m = 0
+  while i < n {
+    var c = txg(off + i)
+    if c == 0 {
+      return bad(E_ESCAPE)
+    }
+    if c == 92 {
+      i += 1
+      var e = 0
+      if i < n {
+        e = txg(off + i)
+      }
+      if e == 116 {
+        c = 9
+      } else if e == 110 {
+        c = 10
+      } else if e == 48 && path == 0 {
+        c = 0
+      } else if e != 92 {
+        return bad(E_ESCAPE)
+      }
+    }
+    if m != i {
+      txs(off + m, c)
+    }
+    m += 1
+    i += 1
+  }
+  fset(k, off, m)
+  return m
+}
+
+# the paths: each text has one number, so that two paths are the same file when their numbers are the same
+fn span_same(a: i64, b: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    if txg(a + i) != txg(b + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn intern(off: i64, n: i64) -> i64 {
+  var h = n
+  var i = 0
+  while i < n {
+    h = (h * 31 + txg(off + i)) & 1048575
+    i += 1
+  }
+  h = (h ^ (h >> 8)) & 65535
+  if 0 <= h && h < HTMAX {
+    let first = ht[h]
+    var p = first - 1
+    while 0 <= p {
+      if pag(p, 1) == n {
+        if span_same(pag(p, 0), off, n) == 1 {
+          return p
+        }
+      }
+      p = pag(p, 2)
+    }
+    p = new_row(NPT)
+    pas(p, 0, off)
+    pas(p, 1, n)
+    pas(p, 2, first - 1)
+    ht[h] = p + 1
+    return p
+  }
+  return 0
+}
+
+fn path(k: i64) -> i64 {
+  let n = text(k, 1)
+  return intern(foff(k), n)
+}
+
+# the records
+fn once(bit: i64) -> i64 {
+  if (gl[GSEEN] & bit) != 0 {
+    return bad(E_TWICE)
+  }
+  gl[GSEEN] = gl[GSEEN] | bit
+  return 0
+}
+
+fn read_type() -> i64 {
+  fields(7)
+  let t = new_row(NTY)
+  tys(t, TY_KIND, num(1, 0, 6))
+  tys(t, TY_ENC, num_byte(2))
+  tys(t, TY_SIZE, num_u32(3))
+  tys(t, TY_ELEM, num_type(4))
+  tys(t, TY_COUNT, num_any(5))
+  tys(t, TY_LIBSTR, num_flag(6))
+  let n = text(7, 0)
+  tys(t, TY_NAME, foff(7))
+  tys(t, TY_NLEN, n)
+  # the first member; the last one is before the first member of the next type
+  tys(t, TY_AT, gl[NMB])
+  return 0
+}
+
+fn read_mem() -> i64 {
+  fields(6)
+  if gl[NTY] == 0 {
+    return bad(E_OWNER)
+  }
+  let m = new_row(NMB)
+  mbs(m, MB_TYPE, num_type(1))
+  mbs(m, MB_OFF, num_u32(2))
+  mbs(m, MB_BITS, num_byte(3))
+  mbs(m, MB_BITOFF, num_byte(4))
+  mbs(m, MB_BASE, num_flag(5))
+  let n = text(6, 0)
+  mbs(m, MB_NAME, foff(6))
+  mbs(m, MB_NLEN, n)
+  return 0
+}
+
+fn read_fn() -> i64 {
+  if gl[GNF] != 6 {
+    fields(8)
+  }
+  let f = new_row(NFN)
+  fas(f, F_START, num_u32(1))
+  fas(f, F_ENTRY, num_u32(2))
+  fas(f, F_END, num_u32(3))
+  fas(f, F_CFI, num_flag(4))
+  fas(f, F_OUTER, num_flag(5))
+  if gl[GNF] == 9 {
+    fas(f, F_HAS, 1)
+    fas(f, F_DECL, num_u32(6))
+    fas(f, F_INTERNAL, num_flag(7))
+    let n = text(8, 0)
+    fas(f, F_NAME, foff(8))
+    fas(f, F_NLEN, n)
+  }
+  fas(f, F_LN, gl[NLN])
+  fas(f, F_CF, gl[NCF])
+  fas(f, F_SV, gl[NSV])
+  fas(f, F_VO, gl[NVO])
+  fas(f, F_VR, gl[NVR])
+  return 0
+}
+
+# a new row of the last function, in the table of the count k; at is the function field of that table; code 1 when
+# the row needs a function with a name
+fn own_row(k: i64, at: i64, code: i64) -> i64 {
+  let f = gl[NFN] - 1
+  if f < 0 {
+    return bad(E_OWNER)
+  }
+  if code == 1 {
+    if fag(f, F_HAS) == 0 {
+      return bad(E_NOFUNC)
+    }
+  }
+  fas(f, at + 1, fag(f, at + 1) + 1)
+  return new_row(k)
+}
+
+fn read_var() -> i64 {
+  fields(7)
+  let v = own_row(NVR, F_VR, 1)
+  vas(v, V_TYPE, num_type(1))
+  vas(v, V_ROUND, num_frame(2))
+  vas(v, V_AT, num_s32(3))
+  vas(v, V_PARAM, num_flag(4))
+  vas(v, V_INDIRECT, num_flag(5))
+  vas(v, V_SLOT, num_flag(6))
+  let n = text(7, 0)
+  vas(v, V_NAME, foff(7))
+  vas(v, V_NLEN, n)
+  return 0
+}
+
+fn read_glob() -> i64 {
+  fields(2)
+  let g = new_row(NGB)
+  if is_dash(1) == 1 {
+    gl[GNOADDR] = 1
+  } else {
+    if gl[GNOADDR] == 1 {
+      return bad(E_ADDR)
+    }
+    gas(g, 0, num_addr(1))
+  }
+  let n = text(2, 0)
+  gas(g, 1, foff(2))
+  gas(g, 2, n)
+  return 0
+}
+
+fn read_dbg() -> i64 {
+  fields(2)
+  let d = new_row(NDG)
+  let g = num(1, 0, 2147483647)
+  if gl[GGBMAX] < g {
+    gl[GGBMAX] = g
+    gl[GGBLINE] = gl[GLINE]
+  }
+  das(d, 0, g)
+  das(d, 1, num_type(2))
+  return 0
+}
+
+fn read_map() -> i64 {
+  fields(3)
+  let m = new_row(NMP)
+  mas(m, 0, num_u32(1))
+  mas(m, 1, num_u32(2))
+  mas(m, 2, path(3))
+  if 0 < m {
+    if mag(m, 0) < mag(m - 1, 0) {
+      return bad(E_ORDER)
+    }
+  }
+  return 0
+}
+
+fn read_mark() -> i64 {
+  fields(3)
+  let m = new_row(NMK)
+  kas(m, 0, num_u32(1))
+  kas(m, 1, num_any(2))
+  kas(m, 2, path(3))
+  if 0 < m {
+    if kag(m, 0) < kag(m - 1, 0) {
+      return bad(E_ORDER)
+    }
+  }
+  return 0
+}
+
+fn tag_of() -> i64 {
+  let n = flen(0)
+  let off = foff(0)
+  if n < 1 || 7 < n {
+    return 0
+  }
+  var v = 1
+  var i = 0
+  while i < n {
+    v = v * 256 + txg(off + i)
+    i += 1
+  }
+  return v
+}
+
+fn read_other(t: i64) -> i64 {
+  if t == T_IMG {
+    fields(3)
+    once(SEEN_IMG)
+    gl[GTEXT] = num_addr(1)
+    gl[GCODE] = num_addr(2)
+    gl[GCXX] = num_flag(3)
+  } else if t == T_INPUT {
+    fields(1)
+    once(SEEN_INPUT)
+    gl[GINPUT] = path(1)
+  } else if t == T_CWD {
+    fields(1)
+    once(SEEN_CWD)
+    let n = text(1, 1)
+    if 4095 < n {
+      return bad(E_CWD)
+    }
+    gl[GCWD] = foff(1)
+    gl[GCWDLEN] = n
+  } else if t == T_FILE {
+    fields(1)
+    once(SEEN_FILE)
+    gl[GFILE] = path(1)
+  } else if t == T_MAP {
+    read_map()
+  } else if t == T_MARK {
+    read_mark()
+  } else if t == T_FOREIGN {
+    fields(2)
+    let x = new_row(NFO)
+    xas(x, 0, num_u32(1))
+    xas(x, 1, path(2))
+  } else {
+    return bad(E_TAG)
+  }
+  return 0
+}
+
+fn read_record() -> i64 {
+  let t = tag_of()
+  if t == T_LN {
+    fields(2)
+    let i = own_row(NLN, F_LN, 1)
+    las(i, 0, num_u32(1))
+    las(i, 1, num_u32(2))
+  } else if t == T_CF {
+    fields(4)
+    let i = own_row(NCF, F_CF, 0)
+    cas(i, 0, num_u32(1))
+    cas(i, 1, num_s32(2))
+    cas(i, 2, num_byte(3))
+    cas(i, 3, num_byte(4))
+  } else if t == T_SV {
+    fields(2)
+    let i = own_row(NSV, F_SV, 0)
+    sas(i, 0, num_byte(1))
+    sas(i, 1, num(2, -32768, 32767))
+  } else if t == T_VO {
+    fields(1)
+    let i = own_row(NVO, F_VO, 0)
+    if is_dash(1) == 1 {
+      oas(i, 0, NO_OFF)
+    } else {
+      oas(i, 0, num_frame(1))
+    }
+  } else if t == T_VAR {
+    read_var()
+  } else if t == T_FN {
+    read_fn()
+  } else if t == T_TYPE {
+    read_type()
+  } else if t == T_MEM {
+    read_mem()
+  } else if t == T_GLOB {
+    read_glob()
+  } else if t == T_DBG {
+    read_dbg()
+  } else {
+    read_other(t)
+  }
+  return 0
+}
+
+fn field_is(k: i64, lit: i64) -> i64 {
+  let n = lit_len(lit)
+  if flen(k) != n {
+    return 0
+  }
+  let at = lit_at(lit)
+  var i = 0
+  while i < n {
+    if txg(foff(k) + i) != lit_byte(at + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn read_header() -> i64 {
+  if gl[GNF] != 2 {
+    return bad(E_HEADER)
+  }
+  if field_is(0, L_HEADER) == 0 || field_is(1, L_ONE) == 0 {
+    return bad(E_HEADER)
+  }
+  return 0
+}
+
+fn read_input() -> i64 {
+  var more = 1
+  while more == 1 {
+    let n = gl[GN]
+    if 0 <= n && n <= TXIN - 65536 {
+      let got = sys_read(0, tx, n, 65536)
+      if got < 0 {
+        return stop(1, E_READ)
+      }
+      if got == 0 {
+        more = 0
+      } else {
+        gl[GN] = n + got
+      }
+    } else {
+      return stop(4, E_CAP)
+    }
+  }
+  return 0
+}
+
+fn parse() -> i64 {
+  let n = gl[GN]
+  gl[GINPUT] = -1
+  gl[GTYMAX] = -1
+  gl[GGBMAX] = -1
+  if 0 < n {
+    if txg(n - 1) != 10 {
+      gl[GLINE] = 1
+      return bad(E_NOEND)
+    }
+  }
+  var p = 0
+  while p < n {
+    gl[GLINE] = gl[GLINE] + 1
+    var k = 0
+    var s = p
+    var c = txg(p)
+    while c != 10 {
+      if c == 9 {
+        fset(k, s, p - s)
+        k += 1
+        s = p + 1
+      }
+      p += 1
+      c = txg(p)
+    }
+    fset(k, s, p - s)
+    gl[GNF] = k + 1
+    p += 1
+    if gl[GLINE] == 1 {
+      read_header()
+    } else {
+      read_record()
+    }
+  }
+  if (gl[GSEEN] & 3) != 3 {
+    return bad(E_MISSING)
+  }
+  if gl[NTY] <= gl[GTYMAX] {
+    gl[GLINE] = gl[GTYLINE]
+    return bad(E_TYPE)
+  }
+  if gl[NGB] <= gl[GGBMAX] {
+    gl[GLINE] = gl[GGBLINE]
+    return bad(E_GLOB)
+  }
+  if (gl[GSEEN] & SEEN_FILE) == 0 {
+    let at = lit_at(L_STDIN)
+    let m = lit_len(L_STDIN)
+    var i = 0
+    while i < m {
+      txs(n + i, lit_byte(at + i))
+      i += 1
+    }
+    gl[GFILE] = intern(n, m)
+  }
+  return 0
+}
+
+# the output: put adds a byte; pos is the position in the section
+fn put(c: i64) -> i64 {
+  let n = gl[GOUT]
+  if 0 <= n && n < OBMAX {
+    ob[n] = u8(c & 255)
+    gl[GOUT] = n + 1
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+fn pos() -> i64 {
+  return gl[GOUT] - gl[GBASE]
+}
+
+# the n low bytes of v, the lowest first
+fn put_le(n: i64, v: i64) -> i64 {
+  var x = v
+  var i = 0
+  while i < n {
+    put(x & 255)
+    x = x >> 8
+    i += 1
+  }
+  return 0
+}
+
+fn put4(v: i64) -> i64 {
+  return put_le(4, v)
+}
+
+fn put8(v: i64) -> i64 {
+  return put_le(8, v)
+}
+
+# v at the position at of the section, in 4 bytes
+fn patch4(at: i64, v: i64) -> i64 {
+  let a = gl[GBASE] + at
+  if 0 <= a && a < OBMAX - 4 {
+    ob[a] = u8(v & 255)
+    ob[a + 1] = u8((v >> 8) & 255)
+    ob[a + 2] = u8((v >> 16) & 255)
+    ob[a + 3] = u8((v >> 24) & 255)
+    return 0
+  }
+  return stop(4, E_CAP)
+}
+
+# v is unsigned: a negative number is one of 64 bits, and >> brings in zeros
+fn uleb(v: i64) -> i64 {
+  var x = v
+  while (x >> 7) != 0 {
+    put((x & 127) | 128)
+    x = x >> 7
+  }
+  put(x)
+  return 0
+}
+
+fn sleb(v: i64) -> i64 {
+  var x = v
+  while x < -64 || 63 < x {
+    put((x & 127) | 128)
+    if x < 0 {
+      x = (x >> 7) | -144115188075855872
+    } else {
+      x = x >> 7
+    }
+  }
+  put(x & 127)
+  return 0
+}
+
+# a span and a 0
+fn cstr(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(txg(off + i))
+    i += 1
+  }
+  put(0)
+  return 0
+}
+
+fn cstr_lit(k: i64) -> i64 {
+  let at = lit_at(k)
+  let n = lit_len(k)
+  var i = 0
+  while i < n {
+    put(lit_byte(at + i))
+    i += 1
+  }
+  put(0)
+  return 0
+}
+
+fn digit_at(off: i64, n: i64, i: i64) -> i64 {
+  if i < n {
+    let c = txg(off + i)
+    if 48 <= c && c <= 57 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the shown name (append_shown_name) and a 0: each '@' that digits follow is left out, with the digits
+fn name(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    let c = txg(off + i)
+    var skip = 0
+    if c == 64 {
+      skip = digit_at(off, n, i + 1)
+    }
+    i += 1
+    if skip == 1 {
+      while digit_at(off, n, i) == 1 {
+        i += 1
+      }
+    } else {
+      put(c)
+    }
+  }
+  put(0)
+  return 0
+}
+
+# the source line of an expanded line. map_line: the path of the file and the line in it go to GRFILE and GRLINE
+fn map_base(line: i64) -> i64 {
+  gl[GRFILE] = gl[GFILE]
+  gl[GRLINE] = line
+  if FOREIGN <= line {
+    let k = line - FOREIGN
+    if k < gl[NFO] {
+      gl[GRLINE] = xag(k, 0)
+      gl[GRFILE] = xag(k, 1)
+      return 1
+    }
+  }
+  # the last entry that starts at the line or before it
+  var lo = 0
+  var hi = gl[NMP]
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if line < mag(mid, 0) {
+      hi = mid
+    } else {
+      lo = mid + 1
+    }
+  }
+  if 0 < lo {
+    gl[GRLINE] = (line - mag(lo - 1, 0) + mag(lo - 1, 1)) & U32
+    gl[GRFILE] = mag(lo - 1, 2)
+  }
+  return 0
+}
+
+# the #line marks: the last mark before the line that is in the same file changes the line and, with a name, the file
+fn map_line(line: i64) -> i64 {
+  if map_base(line) == 1 {
+    return 0
+  }
+  let file = gl[GRFILE]
+  let at = gl[GRLINE]
+  var lo = 0
+  var hi = gl[NMK]
+  while lo < hi {
+    let mid = (lo + hi) / 2
+    if kag(mid, 0) < line {
+      lo = mid + 1
+    } else {
+      hi = mid
+    }
+  }
+  var hit = 0
+  while 0 < lo && hit == 0 {
+    lo -= 1
+    map_base(kag(lo, 0))
+    if gl[GRFILE] == file {
+      hit = 1
+    }
+  }
+  gl[GRFILE] = file
+  gl[GRLINE] = at
+  if hit == 1 {
+    var v = at + kag(lo, 1)
+    if v < 1 {
+      v = 1
+    }
+    gl[GRLINE] = v & U32
+    let named = kag(lo, 2)
+    if 0 < pag(named, 1) {
+      gl[GRFILE] = named
+    }
+  }
+  return 0
+}
+
+# the number of a file in the line table; a new file gets the next one
+fn file_of(p: i64) -> i64 {
+  let known = pag(p, 3)
+  if known != 0 {
+    return known
+  }
+  let n = gl[GNFILES] + 1
+  gl[GNFILES] = n
+  pas(p, 3, n)
+  return n
+}
+
+# the file number of an expanded line, 0 when it has none; the line goes to GRLINE
+fn source_of(expanded: i64) -> i64 {
+  let line = expanded & LINEMASK
+  if line == 0 {
+    return 0
+  }
+  map_line(line)
+  let p = gl[GRFILE]
+  if pag(p, 1) == 0 {
+    return 0
+  }
+  if txg(pag(p, 0)) == 60 {
+    return 0
+  }
+  return file_of(p)
+}
+
+# .debug_info. A reference to a type is written as 0 and patched when all types have a position
+fn ref(t: i64) -> i64 {
+  let r = new_row(NRF)
+  ras(r, 0, pos())
+  ras(r, 1, t)
+  put4(0)
+  return 0
+}
+
+# the first member of the type t, and the one after its last (TY_AT holds it until the types are written)
+fn mem_first(t: i64) -> i64 {
+  if t < gl[NTY] {
+    return tyg(t, TY_AT)
+  }
+  return gl[NMB]
+}
+
+# a member whose type is filled in later: the value is the position to patch
+fn lit_member(k: i64, off: i64) -> i64 {
+  uleb(AB_MEMBER)
+  cstr_lit(k)
+  let at = pos()
+  put4(0)
+  put4(off)
+  return at
+}
+
+fn plain_member(m: i64) -> i64 {
+  uleb(AB_MEMBER)
+  cstr(mbg(m, MB_NAME), mbg(m, MB_NLEN))
+  ref(mbg(m, MB_TYPE))
+  put4(mbg(m, MB_OFF))
+  return 0
+}
+
+# the library string of 24 bytes: a variant part with the short form (length in the last byte) and the long one
+fn string_variants(t: i64, m0: i64, m1: i64, ch: i64) -> i64 {
+  uleb(AB_STRUCT)
+  name(tyg(t, TY_NAME), tyg(t, TY_NLEN))
+  put4(tyg(t, TY_SIZE))
+  let len_die = pos()
+  let len_ty = lit_member(L_SHORT_LEN, 23)
+  uleb(AB_VARIANT_PART)
+  put4(len_die)
+  uleb(AB_VARIANT_RANGE)
+  put(4)
+  put(1)
+  put(0)
+  put(255)
+  put(0)
+  let arr_ty = lit_member(L_SHORT, 0)
+  put(0)
+  uleb(AB_VARIANT_DEFAULT)
+  var m = m0
+  while m < m1 {
+    plain_member(m)
+    m += 1
+  }
+  put_le(3, 0)
+  patch4(len_ty, pos())
+  uleb(AB_BASE)
+  cstr_lit(L_UCHAR)
+  put(8)
+  put4(1)
+  patch4(arr_ty, pos())
+  uleb(AB_ARRAY)
+  ref(ch)
+  uleb(AB_SUBRANGE)
+  put8(23)
+  put(0)
+  return 0
+}
+
+# the element type of the characters when the type t is the library string, else -1
+fn string_char(t: i64, m0: i64, m1: i64) -> i64 {
+  if tyg(t, TY_KIND) == KIND_STRUCT && tyg(t, TY_LIBSTR) == 1 && tyg(t, TY_SIZE) == 24 && m1 - m0 == 3 {
+    let p = mbg(m0, MB_TYPE)
+    if 0 <= p {
+      return tyg(p, TY_ELEM)
+    }
+  }
+  return -1
+}
+
+fn members(m0: i64, m1: i64) -> i64 {
+  var m = m0
+  while m < m1 {
+    let ty = mbg(m, MB_TYPE)
+    if 0 <= ty {
+      if mbg(m, MB_BASE) == 1 {
+        uleb(AB_INHERIT)
+        ref(ty)
+        put4(mbg(m, MB_OFF))
+      } else if mbg(m, MB_BITS) != 0 {
+        uleb(AB_BITMEMBER)
+        cstr(mbg(m, MB_NAME), mbg(m, MB_NLEN))
+        ref(ty)
+        put4(mbg(m, MB_OFF) * 8 + mbg(m, MB_BITOFF))
+        put(mbg(m, MB_BITS))
+      } else {
+        plain_member(m)
+      }
+    }
+    m += 1
+  }
+  put(0)
+  return 0
+}
+
+fn type_die(t: i64, m0: i64, m1: i64) -> i64 {
+  let kind = tyg(t, TY_KIND)
+  let elem = tyg(t, TY_ELEM)
+  if kind == KIND_BASE {
+    uleb(AB_BASE)
+    name(tyg(t, TY_NAME), tyg(t, TY_NLEN))
+    put(tyg(t, TY_ENC))
+    put4(tyg(t, TY_SIZE))
+  } else if (kind == KIND_POINTER || kind == KIND_ARRAY) && elem < 0 {
+    uleb(AB_VOIDPTR)
+    put(8)
+  } else if kind == KIND_POINTER || kind == KIND_REFERENCE {
+    if kind == KIND_POINTER {
+      uleb(AB_POINTER)
+    } else {
+      uleb(AB_REFERENCE)
+    }
+    put(8)
+    ref(elem)
+  } else if kind == KIND_OPAQUE {
+    uleb(AB_OPAQUE)
+    name(tyg(t, TY_NAME), tyg(t, TY_NLEN))
+  } else if kind == KIND_ARRAY {
+    uleb(AB_ARRAY)
+    ref(elem)
+    let count = tyg(t, TY_COUNT)
+    if 0 <= count {
+      uleb(AB_SUBRANGE)
+      put8(count)
+    } else {
+      uleb(AB_SUBRANGE_UNKNOWN)
+    }
+    put(0)
+  } else {
+    let ch = string_char(t, m0, m1)
+    if 0 <= ch {
+      string_variants(t, m0, m1, ch)
+    } else {
+      if kind == KIND_STRUCT {
+        uleb(AB_STRUCT)
+      } else {
+        uleb(AB_UNION)
+      }
+      name(tyg(t, TY_NAME), tyg(t, TY_NLEN))
+      put4(tyg(t, TY_SIZE))
+      members(m0, m1)
+    }
+  }
+  return 0
+}
+
+# the frame offset of the variable k of the function f; NO_OFF when it has none
+fn var_off(f: i64, k: i64) -> i64 {
+  if k < fag(f, F_VO + 1) {
+    return oag(fag(f, F_VO) + k, 0)
+  }
+  return NO_OFF
+}
+
+fn var_die(v: i64, off: i64) -> i64 {
+  if vag(v, V_PARAM) == 1 {
+    uleb(AB_PARAM)
+  } else {
+    uleb(AB_VAR)
+  }
+  cstr(vag(v, V_NAME), vag(v, V_NLEN))
+  ref(vag(v, V_TYPE))
+  let len_at = gl[GOUT]
+  let r = vag(v, V_ROUND)
+  put(0)
+  put(145)
+  if r != 0 {
+    sleb(off + r - 1)
+  } else {
+    sleb(off)
+  }
+  if vag(v, V_INDIRECT) == 1 {
+    put(6)
+  }
+  if r != 0 {
+    put(17)
+    sleb(0 - r)
+    put(26)
+    put(35)
+    uleb(vag(v, V_AT))
+  }
+  let n = gl[GOUT] - len_at - 1
+  if 0 <= len_at && len_at < OBMAX {
+    ob[len_at] = u8(n & 255)
+  }
+  return 0
+}
+
+fn func_die(f: i64) -> i64 {
+  let entry = fag(f, F_ENTRY)
+  let end = fag(f, F_END)
+  if fag(f, F_LN + 1) == 0 || fag(f, F_DECL) == 0 || end <= entry {
+    return 0
+  }
+  let fi = source_of(fag(f, F_DECL))
+  if fi == 0 {
+    return 0
+  }
+  let li = gl[GRLINE]
+  let v0 = fag(f, F_VR)
+  let nv = fag(f, F_VR + 1)
+  # the variable without a name and a slot holds the type of the result; any: one of the others has a place
+  var any = 0
+  var ret = -1
+  var k = 0
+  while k < nv {
+    let ty = vag(v0 + k, V_TYPE)
+    if vag(v0 + k, V_NLEN) == 0 && vag(v0 + k, V_SLOT) == 0 {
+      ret = ty
+    } else if var_off(f, k) != NO_OFF && 0 <= ty {
+      any = 1
+    }
+    k += 1
+  }
+  if 0 <= ret {
+    if any == 1 {
+      uleb(AB_SUBVARS_TYPED)
+    } else {
+      uleb(AB_SUB_TYPED)
+    }
+  } else if any == 1 {
+    uleb(AB_SUBVARS)
+  } else {
+    uleb(AB_SUB)
+  }
+  name(fag(f, F_NAME), fag(f, F_NLEN))
+  put8(gl[GTEXT] + entry)
+  put8(end - entry)
+  uleb(fi)
+  uleb(li)
+  put(1 - fag(f, F_INTERNAL))
+  uleb(1)
+  put(156)
+  if 0 <= ret {
+    ref(ret)
+  }
+  if any == 1 {
+    k = 0
+    while k < nv {
+      let off = var_off(f, k)
+      if off != NO_OFF && 0 <= vag(v0 + k, V_TYPE) && vag(v0 + k, V_NLEN) != 0 {
+        var_die(v0 + k, off)
+      }
+      k += 1
+    }
+    put(0)
+  }
+  return 0
+}
+
+fn global_die(d: i64) -> i64 {
+  let g = dag(d, 0)
+  let addr = gag(g, 0)
+  if addr != 0 {
+    uleb(AB_GLOBAL)
+    name(gag(g, 1), gag(g, 2))
+    ref(dag(d, 1))
+    uleb(9)
+    put(3)
+    put8(addr)
+  }
+  return 0
+}
+
+fn info_section() -> i64 {
+  put4(0)
+  put_le(2, 4)
+  put4(0)
+  put(8)
+  uleb(AB_CU)
+  cstr_lit(L_FTLC)
+  if gl[GCXX] == 1 {
+    put_le(2, 4)
+  } else {
+    put_le(2, 12)
+  }
+  let inp = gl[GINPUT]
+  if 0 <= inp {
+    cstr(pag(inp, 0), pag(inp, 1))
+  } else {
+    put(0)
+  }
+  if gl[GCWDLEN] == 0 {
+    put(46)
+  }
+  cstr(gl[GCWD], gl[GCWDLEN])
+  put8(gl[GTEXT])
+  put8(gl[GCODE])
+  put4(0)
+  var t = 0
+  while t < gl[NTY] {
+    let m0 = mem_first(t)
+    let m1 = mem_first(t + 1)
+    tys(t, TY_AT, pos())
+    type_die(t, m0, m1)
+    t += 1
+  }
+  var f = 0
+  while f < gl[NFN] {
+    func_die(f)
+    f += 1
+  }
+  var d = 0
+  while d < gl[NDG] {
+    global_die(d)
+    d += 1
+  }
+  put(0)
+  var r = 0
+  while r < gl[NRF] {
+    let ty = rag(r, 1)
+    if 0 <= ty {
+      patch4(rag(r, 0), tyg(ty, TY_AT))
+    }
+    r += 1
+  }
+  patch4(0, pos() - 4)
+  return 0
+}
+
+# .debug_abbrev
+fn ab(code: i64, tag: i64, children: i64) -> i64 {
+  uleb(code)
+  uleb(tag)
+  put(children)
+  return 0
+}
+
+fn at(a: i64, form: i64) -> i64 {
+  uleb(a)
+  uleb(form)
+  return 0
+}
+
+fn ab_end() -> i64 {
+  return put_le(2, 0)
+}
+
+fn ab_subprogram(code: i64, children: i64, typed: i64) -> i64 {
+  ab(code, 46, children)
+  at(AT_NAME, FORM_STRING)
+  at(AT_LOW_PC, FORM_ADDR)
+  at(AT_HIGH_PC, FORM_DATA8)
+  at(AT_DECL_FILE, FORM_UDATA)
+  at(AT_DECL_LINE, FORM_UDATA)
+  at(AT_EXTERNAL, FORM_FLAG)
+  at(AT_FRAME_BASE, FORM_EXPRLOC)
+  if typed == 1 {
+    at(AT_TYPE, FORM_REF4)
+  }
+  return ab_end()
+}
+
+fn ab_variable(code: i64, tag: i64, global: i64) -> i64 {
+  ab(code, tag, 0)
+  at(AT_NAME, FORM_STRING)
+  at(AT_TYPE, FORM_REF4)
+  if global == 1 {
+    at(AT_EXTERNAL, FORM_FLAG_PRESENT)
+  }
+  at(AT_LOCATION, FORM_EXPRLOC)
+  return ab_end()
+}
+
+fn ab_pointer(code: i64, tag: i64, typed: i64) -> i64 {
+  ab(code, tag, 0)
+  at(AT_BYTE_SIZE, FORM_DATA1)
+  if typed == 1 {
+    at(AT_TYPE, FORM_REF4)
+  }
+  return ab_end()
+}
+
+fn ab_record(code: i64, tag: i64) -> i64 {
+  ab(code, tag, 1)
+  at(AT_NAME, FORM_STRING)
+  at(AT_BYTE_SIZE, FORM_DATA4)
+  return ab_end()
+}
+
+fn abbrev_section() -> i64 {
+  ab(AB_CU, 17, 1)
+  at(AT_PRODUCER, FORM_STRING)
+  at(AT_LANGUAGE, FORM_DATA2)
+  at(AT_NAME, FORM_STRING)
+  at(AT_COMP_DIR, FORM_STRING)
+  at(AT_LOW_PC, FORM_ADDR)
+  at(AT_HIGH_PC, FORM_DATA8)
+  at(AT_STMT_LIST, FORM_SEC_OFFSET)
+  ab_end()
+  ab_subprogram(AB_SUB, 0, 0)
+  ab_subprogram(AB_SUB_TYPED, 0, 1)
+  ab_subprogram(AB_SUBVARS, 1, 0)
+  ab_subprogram(AB_SUBVARS_TYPED, 1, 1)
+  ab(AB_BASE, 36, 0)
+  at(AT_NAME, FORM_STRING)
+  at(AT_ENCODING, FORM_DATA1)
+  at(AT_BYTE_SIZE, FORM_DATA4)
+  ab_end()
+  ab_pointer(AB_POINTER, 15, 1)
+  ab_pointer(AB_VOIDPTR, 15, 0)
+  ab_pointer(AB_REFERENCE, 16, 1)
+  ab_record(AB_STRUCT, 19)
+  ab_record(AB_UNION, 23)
+  ab(AB_OPAQUE, 19, 0)
+  at(AT_NAME, FORM_STRING)
+  at(AT_DECLARATION, FORM_FLAG_PRESENT)
+  ab_end()
+  ab(AB_MEMBER, 13, 0)
+  at(AT_NAME, FORM_STRING)
+  at(AT_TYPE, FORM_REF4)
+  at(AT_MEMBER_LOC, FORM_DATA4)
+  ab_end()
+  ab(AB_BITMEMBER, 13, 0)
+  at(AT_NAME, FORM_STRING)
+  at(AT_TYPE, FORM_REF4)
+  at(AT_DATA_BIT_OFFSET, FORM_DATA4)
+  at(AT_BIT_SIZE, FORM_DATA1)
+  ab_end()
+  ab(AB_INHERIT, 28, 0)
+  at(AT_TYPE, FORM_REF4)
+  at(AT_MEMBER_LOC, FORM_DATA4)
+  ab_end()
+  ab(AB_ARRAY, 1, 1)
+  at(AT_TYPE, FORM_REF4)
+  ab_end()
+  ab(AB_SUBRANGE, 33, 0)
+  at(AT_COUNT, FORM_DATA8)
+  ab_end()
+  ab(AB_SUBRANGE_UNKNOWN, 33, 0)
+  ab_end()
+  ab_variable(AB_PARAM, 5, 0)
+  ab_variable(AB_VAR, 52, 0)
+  ab_variable(AB_GLOBAL, 52, 1)
+  ab(AB_VARIANT_PART, 51, 1)
+  at(AT_DISCR, FORM_REF4)
+  ab_end()
+  ab(AB_VARIANT_RANGE, 25, 1)
+  at(AT_DISCR_LIST, FORM_BLOCK1)
+  ab_end()
+  ab(AB_VARIANT_DEFAULT, 25, 1)
+  ab_end()
+  put(0)
+  return 0
+}
+
+# .debug_line. The header names the files that the program uses, so number_files looks up the same lines first
+fn number_files() -> i64 {
+  var f = 0
+  while f < gl[NFN] {
+    let i0 = fag(f, F_LN)
+    let n = fag(f, F_LN + 1)
+    let end = fag(f, F_END)
+    var i = 0
+    while i < n {
+      if end <= lag(i0 + i, 0) {
+        break
+      }
+      source_of(lag(i0 + i, 1))
+      i += 1
+    }
+    f += 1
+  }
+  return 0
+}
+
+fn line_sequence(f: i64) -> i64 {
+  let i0 = fag(f, F_LN)
+  let n = fag(f, F_LN + 1)
+  let end = fag(f, F_END)
+  var open = 0
+  var file = 1
+  var line = 1
+  var here = 0
+  var i = 0
+  while i < n {
+    let p = lag(i0 + i, 0)
+    if end <= p {
+      break
+    }
+    let fi = source_of(lag(i0 + i, 1))
+    if fi != 0 {
+      let li = gl[GRLINE]
+      if open == 0 {
+        put(0)
+        uleb(9)
+        put(2)
+        put8(gl[GTEXT] + p)
+        open = 1
+        here = p
+      }
+      if fi != file {
+        put(4)
+        uleb(fi)
+        file = fi
+      }
+      if li != line {
+        put(3)
+        sleb(li - line)
+        line = li
+      }
+      if p != here {
+        put(2)
+        uleb((p - here) & U32)
+        here = p
+      }
+      put(1)
+    }
+    i += 1
+  }
+  if open == 1 {
+    if end != here {
+      put(2)
+      uleb(end - here)
+    }
+    put(0)
+    uleb(1)
+    put(1)
+  }
+  return 0
+}
+
+# the names of the files, in the order of their numbers
+fn file_names() -> i64 {
+  # the references are not needed any more: their table takes the path of each number
+  var p = 0
+  while p < gl[NPT] {
+    let k = pag(p, 3)
+    if k != 0 {
+      ras(k, 0, p)
+    }
+    p += 1
+  }
+  var k = 1
+  while k <= gl[GNFILES] {
+    let q = rag(k, 0)
+    cstr(pag(q, 0), pag(q, 1))
+    put_le(3, 0)
+    k += 1
+  }
+  put(0)
+  return 0
+}
+
+fn line_section() -> i64 {
+  number_files()
+  put4(0)
+  put_le(2, 4)
+  put4(0)
+  put(1)
+  put(1)
+  put(1)
+  put(-5)
+  put(14)
+  put(13)
+  # the numbers of operands of the standard opcodes 1 to 12: 0 1 1 1 1 0 0 0 1 0 0 1
+  put4(16843008)
+  put4(1)
+  put4(16777217)
+  put(0)
+  file_names()
+  patch4(6, pos() - 10)
+  var f = 0
+  while f < gl[NFN] {
+    line_sequence(f)
+    f += 1
+  }
+  patch4(0, pos() - 4)
+  return 0
+}
+
+# .debug_frame
+fn pad(start: i64) -> i64 {
+  while ((pos() - start) & 7) != 0 {
+    put(0)
+  }
+  return patch4(start, pos() - start - 4)
+}
+
+fn advance(delta: i64) -> i64 {
+  if delta < 64 {
+    put(64 | delta)
+  } else if delta < 256 {
+    put(2)
+    put(delta)
+  } else if delta < 65536 {
+    put(3)
+    put_le(2, delta)
+  } else {
+    put(4)
+    put4(delta)
+  }
+  return 0
+}
+
+# the registers that a row saves (from 'from' to 'to') or restores
+fn saves(f: i64, from: i64, to: i64) -> i64 {
+  let s0 = fag(f, F_SV)
+  let n = fag(f, F_SV + 1)
+  var k = from
+  while k < to && k < n {
+    put(128 | sag(s0 + k, 0))
+    # the offset divided by -8, rounded to 0
+    uleb((0 - sag(s0 + k, 1)) / 8)
+    k += 1
+  }
+  k = to
+  while k < from && k < n {
+    put(192 | sag(s0 + k, 0))
+    k += 1
+  }
+  return 0
+}
+
+fn frame_entry(f: i64) -> i64 {
+  let start = fag(f, F_START)
+  let end = fag(f, F_END)
+  if fag(f, F_CFI) == 0 || end <= start {
+    return 0
+  }
+  let from = pos()
+  put8(0)
+  put8(gl[GTEXT] + start)
+  put8(end - start)
+  if fag(f, F_OUTER) == 1 {
+    put(7)
+    uleb(16)
+  }
+  var cur = start
+  var off = 8
+  var reg = 7
+  var saved = 0
+  let r0 = fag(f, F_CF)
+  let n = fag(f, F_CF + 1)
+  var i = 0
+  while i < n {
+    let r = r0 + i
+    let a = cag(r, 0)
+    if end <= a {
+      break
+    }
+    if a != cur {
+      advance((a - cur) & U32)
+    }
+    if cag(r, 2) != reg {
+      put(12)
+      uleb(cag(r, 2))
+      uleb(cag(r, 1))
+    } else if cag(r, 1) != off {
+      put(14)
+      uleb(cag(r, 1))
+    }
+    saves(f, saved, cag(r, 3))
+    cur = a
+    off = cag(r, 1)
+    reg = cag(r, 2)
+    saved = cag(r, 3)
+    i += 1
+  }
+  return pad(from)
+}
+
+fn frame_section() -> i64 {
+  put4(0)
+  put4(U32)
+  put(1)
+  put(0)
+  uleb(1)
+  sleb(-8)
+  put(16)
+  put(12)
+  uleb(7)
+  uleb(8)
+  put(144)
+  uleb(1)
+  pad(0)
+  var f = 0
+  while f < gl[NFN] {
+    frame_entry(f)
+    f += 1
+  }
+  return 0
+}
+
+fn any_cfi() -> i64 {
+  var f = 0
+  while f < gl[NFN] {
+    if fag(f, F_CFI) == 1 {
+      return 1
+    }
+    f += 1
+  }
+  return 0
+}
+
+fn close_section(k: i64) -> i64 {
+  if 0 <= k && k < 4 {
+    gl[GEND + k] = gl[GOUT]
+  }
+  gl[GBASE] = gl[GOUT]
+  return 0
+}
+
+fn write_range(from: i64, to: i64) -> i64 {
+  var i = from
+  while 0 <= i && i < to && to <= OBMAX {
+    let w = sys_write(1, ob, i, to - i)
+    if w <= 0 || to - i < w {
+      return stop(1, E_WRITE)
+    }
+    i += w
+  }
+  return 0
+}
+
+fn write_sections(count: i64) -> i64 {
+  var k = 0
+  var from = 0
+  while k < count {
+    let to = glg(GEND + k)
+    elit(1, L_SECTIONS + k)
+    eput(1, 32)
+    enum_num(1, to - from)
+    eput(1, 10)
+    if eflush(1) != 0 {
+      return stop(1, E_WRITE)
+    }
+    write_range(from, to)
+    eput(1, 10)
+    if eflush(1) != 0 {
+      return stop(1, E_WRITE)
+    }
+    from = to
+    k += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  read_input()
+  parse()
+  if 0 <= gl[GINPUT] {
+    file_of(gl[GINPUT])
+  }
+  info_section()
+  close_section(0)
+  abbrev_section()
+  close_section(1)
+  line_section()
+  close_section(2)
+  var count = 3
+  if any_cfi() == 1 {
+    frame_section()
+    close_section(3)
+    count = 4
+  }
+  write_sections(count)
+  sys_exit(0)
+  return 0
+}
