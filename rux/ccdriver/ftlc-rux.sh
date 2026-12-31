@@ -474,6 +474,7 @@ ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
 ccir-tailrec
 ccfn-combine_sincos
+ccir-constants
 ccfn-propagate_constant_arguments
 ccfn-expand_small_mem_copies
 ccfn-fold_unwritten_loads
