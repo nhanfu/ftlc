@@ -88,14 +88,10 @@ same existing C pipeline:
   preprocess `.cpp` with the C++ predefined macros, run `cpp` to translate to C,
   and feed the result to the existing C stages.
 
-Files to create under `rux/ccsema/cpp/` (each module small enough for the proof
-kernel): `cpp_tok.rux` (line-marker filter, lexer, tokens), `cpp_state.rux` (types,
-classes, fields, functions, namespaces, locals, output and name mangling),
-`cpp_type.rux` (type specifiers and declarators), `cpp_expr.rux` (expression grammar,
-name resolution, overload choice, C expression emission), `cpp_decl.rux`
-(declarations, class/method scanning), `cpp_stmt.rux` (statements, automatic
-destructor calls), `cpp_scan.rux` (pass 1: collect declarations/classes/functions),
-`cpp_emit.rux` (pass 2: emit C), and `cpp.rux` (the program). Tests go in
+Files created: `rux/ccsema/cpp_tok.rux`, `cpp_state.rux`, `cpp_type.rux`, `cpp_expr.rux`,
+`cpp_emit_expr.rux`, `cpp_scan.rux`, `cpp_decl.rux`, `cpp_dtor.rux`, `cpp_stmt.rux`,
+`cpp_emit.rux` (one small module each), the program `rux/ccsema/cpp/cpp.rux`, and the
+check `rux/ccsema/cpp/check.sh`. Tests go in
 `rux/ccsema/cpp/corpus/` with a run script that compiles each `.cpp` twice: with
 `ftlc` (the expected stdout/exit) and through `pp` -> `cpp` -> the Rux C driver
 (`ftlc-rux.sh` on the generated `.i`). The check is runtime stdout/exit equality at

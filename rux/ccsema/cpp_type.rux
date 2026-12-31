@@ -1,0 +1,584 @@
+# rux/ccsema/cpp_type.rux: the module ccsema.cpp_type, declaration specifiers and declarators of the C++ subset.
+#
+#   use ccsema.cpp_type
+#   type::parse_specs()          # a base type (qualifiers/storage accepted); flags in the spec words below
+#   type::parse_declarator(base, allow_abstract)  # pointers/references, name (in decl_name_*) and one array suffix
+#   type::parse_params()         # the (...) after a function/method name, into the temporary param list
+#   type::parse_abstract(base)   # stars/references only (for casts and sizeof)
+#   type::is_type_start()        # whether a declaration/type starts at the current token
+
+use ccsema.cpp_tok
+use ccsema.cpp_state
+
+# gl words used by this module (above the state module's own)
+const GX_STATIC = 22
+const GX_EXTERN = 23
+const GX_TYPEDEF = 24
+const GX_INLINE = 25
+const GX_VARARG = 26
+const GX_DNAME_OFF = 27
+const GX_DNAME_LEN = 28
+const GX_END = 29
+
+fn at_ident_pos(p: i64) -> i64 {
+  if cpp_tok::tk_at(p) == cpp_tok::K_ID && cpp_tok::kw_at(p) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn at_ident() -> i64 {
+  return at_ident_pos(cpp_tok::pos())
+}
+
+fn at_kw(w: i64) -> i64 {
+  return cpp_tok::at_kw(w)
+}
+
+fn kw_at_p(p: i64) -> i64 {
+  let k = cpp_tok::kw_at(p)
+  if k == 0 {
+    return -1
+  }
+  return k - 1
+}
+
+fn tk_at_p(p: i64) -> i64 {
+  return cpp_tok::tk_at(p)
+}
+
+# search the current namespace chain (and using namespaces) for a class
+fn find_class_scoped(noff: i64, nlen: i64) -> i64 {
+  var nsid = cpp_state::gl_get((cpp_state::G_CUR_NS))
+  var more = 1
+  while more == 1 {
+    let c = cpp_state::cl_find(nsid, noff, nlen)
+    if c >= 0 {
+      return c
+    }
+    let p = cpp_state::ns_get(nsid, (cpp_state::NS_PARENT))
+    if p < 0 {
+      more = 0
+    } else {
+      nsid = p
+    }
+  }
+  var i = 0
+  let n = cpp_state::un_count()
+  while i < n {
+    let c = cpp_state::cl_find(cpp_state::un_get(i), noff, nlen)
+    if c >= 0 {
+      return c
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn find_ns_scoped(noff: i64, nlen: i64) -> i64 {
+  var nsid = cpp_state::gl_get((cpp_state::G_CUR_NS))
+  var more = 1
+  while more == 1 {
+    let c = cpp_state::ns_find_child(nsid, noff, nlen)
+    if c >= 0 {
+      return c
+    }
+    let p = cpp_state::ns_get(nsid, (cpp_state::NS_PARENT))
+    if p < 0 {
+      more = 0
+    } else {
+      nsid = p
+    }
+  }
+  return -1
+}
+
+# a qualified class name at token p; returns the class id and stores the token after it in GX_END
+fn scan_class_qname(p: i64) -> i64 {
+  var q = p
+  var global = 0
+  if tk_at_p(q) == cpp_tok::K_DCOLON {
+    global = 1
+    q = wrapping_add(q, 1)
+  }
+  if at_ident_pos(q) == 0 {
+    return -1
+  }
+  let off = cpp_tok::tv_at(q)
+  let len = cpp_tok::tl_at(q)
+  q = wrapping_add(q, 1)
+  if tk_at_p(q) != cpp_tok::K_DCOLON {
+    if global == 1 {
+      let c = cpp_state::cl_find(0, off, len)
+      if c < 0 {
+        return -1
+      }
+      cpp_state::gl_set((GX_END), q)
+      return c
+    }
+    let c = find_class_scoped(off, len)
+    if c < 0 {
+      return -1
+    }
+    cpp_state::gl_set((GX_END), q)
+    return c
+  }
+  var nsid = -1
+  if global == 1 {
+    nsid = cpp_state::ns_find_child(0, off, len)
+  } else {
+    nsid = find_ns_scoped(off, len)
+  }
+  if nsid < 0 {
+    return -1
+  }
+  q = wrapping_add(q, 1)
+  var more = 1
+  while more == 1 {
+    if at_ident_pos(q) == 0 {
+      return -1
+    }
+    let o = cpp_tok::tv_at(q)
+    let l = cpp_tok::tl_at(q)
+    q = wrapping_add(q, 1)
+    if tk_at_p(q) == cpp_tok::K_DCOLON {
+      let child = cpp_state::ns_find_child(nsid, o, l)
+      if child < 0 {
+        return -1
+      }
+      nsid = child
+      q = wrapping_add(q, 1)
+    } else {
+      let c = cpp_state::cl_find(nsid, o, l)
+      if c < 0 {
+        return -1
+      }
+      cpp_state::gl_set((GX_END), q)
+      return c
+    }
+  }
+  return -1
+}
+
+fn parse_class_after_kw() -> i64 {
+  let c = scan_class_qname(cpp_tok::pos())
+  if c >= 0 {
+    cpp_tok::set_pos(cpp_state::gl_get((GX_END)))
+    return c
+  }
+  # an unknown tag: make a forward class in the current namespace
+  if at_ident() == 1 {
+    let off = cpp_tok::cur_tv()
+    let len = cpp_tok::cur_tl()
+    cpp_tok::advance()
+    let nsid = cpp_state::gl_get((cpp_state::G_CUR_NS))
+    let cid = cpp_state::cl_new(nsid, off, len)
+    return cid
+  }
+  cpp_tok::fail(3)
+  return -1
+}
+
+# 1 when the tokens at p form a class name (simple or qualified)
+fn class_at(p: i64) -> i64 {
+  let save = cpp_tok::pos()
+  let c = scan_class_qname(p)
+  cpp_tok::set_pos(save)
+  return c
+}
+
+fn spec_static() -> i64 {
+  return cpp_state::gl_get((GX_STATIC))
+}
+
+fn spec_extern() -> i64 {
+  return cpp_state::gl_get((GX_EXTERN))
+}
+
+fn spec_typedef() -> i64 {
+  return cpp_state::gl_get((GX_TYPEDEF))
+}
+
+fn spec_inline() -> i64 {
+  return cpp_state::gl_get((GX_INLINE))
+}
+
+fn spec_vararg() -> i64 {
+  return cpp_state::gl_get((GX_VARARG))
+}
+
+fn decl_name_off() -> i64 {
+  return cpp_state::gl_get((GX_DNAME_OFF))
+}
+
+fn decl_name_len() -> i64 {
+  return cpp_state::gl_get((GX_DNAME_LEN))
+}
+
+fn reset_spec_flags() -> i64 {
+  cpp_state::gl_set((GX_STATIC), 0)
+  cpp_state::gl_set((GX_EXTERN), 0)
+  cpp_state::gl_set((GX_TYPEDEF), 0)
+  cpp_state::gl_set((GX_INLINE), 0)
+  cpp_state::gl_set((GX_VARARG), 0)
+  return 0
+}
+
+fn is_type_coord(p: i64) -> i64 {
+  let k = kw_at_p(p)
+  if k == (cpp_tok::KW_VOID) || k == (cpp_tok::KW_BOOL) || k == (cpp_tok::KW_CHAR) || k == (cpp_tok::KW_SHORT)
+      || k == (cpp_tok::KW_INT) || k == (cpp_tok::KW_LONG) || k == (cpp_tok::KW_SIGNED) || k == (cpp_tok::KW_UNSIGNED)
+      || k == (cpp_tok::KW_FLOAT) || k == (cpp_tok::KW_DOUBLE) {
+    return 1
+  }
+  return 0
+}
+
+fn is_spec_start(p: i64) -> i64 {
+  if tk_at_p(p) == cpp_tok::K_ID {
+    let k = kw_at_p(p)
+    if k == (cpp_tok::KW_CONST) || k == (cpp_tok::KW_VOLATILE) || k == (cpp_tok::KW_STATIC)
+        || k == (cpp_tok::KW_EXTERN) || k == (cpp_tok::KW_INLINE) || k == (cpp_tok::KW_REGISTER)
+        || k == (cpp_tok::KW_CONSTEXPR) || k == (cpp_tok::KW_TYPEDEF) || k == (cpp_tok::KW_RESTRICT) {
+      return 1
+    }
+    if k == (cpp_tok::KW_STRUCT) || k == (cpp_tok::KW_CLASS) {
+      return 1
+    }
+    if is_type_coord(p) == 1 {
+      return 1
+    }
+    if k < 0 {
+      if class_at(p) >= 0 {
+        return 1
+      }
+    }
+  }
+  return 0
+}
+
+fn is_type_start() -> i64 {
+  return is_spec_start(cpp_tok::pos())
+}
+
+# parse declaration specifiers; flags in GX_* ; returns the base type
+fn parse_specs() -> i64 {
+  reset_spec_flags()
+  var n_void = 0
+  var n_bool = 0
+  var n_char = 0
+  var n_short = 0
+  var n_int = 0
+  var n_long = 0
+  var n_unsigned = 0
+  var n_signed = 0
+  var n_float = 0
+  var n_double = 0
+  var t = -1
+  var more = 1
+  while more == 1 {
+    if cpp_tok::cur_tk() != cpp_tok::K_ID {
+      more = 0
+    } else {
+      let kw = cpp_tok::cur_kw() - 1
+      if kw == (cpp_tok::KW_CONST) || kw == (cpp_tok::KW_VOLATILE) || kw == (cpp_tok::KW_REGISTER)
+          || kw == (cpp_tok::KW_CONSTEXPR) || kw == (cpp_tok::KW_RESTRICT) {
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_STATIC) {
+        cpp_state::gl_set((GX_STATIC), 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_EXTERN) {
+        cpp_state::gl_set((GX_EXTERN), 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_INLINE) {
+        cpp_state::gl_set((GX_INLINE), 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_TYPEDEF) {
+        cpp_state::gl_set((GX_TYPEDEF), 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_STRUCT) || kw == (cpp_tok::KW_CLASS) {
+        if t >= 0 || n_void + n_bool + n_char + n_short + n_int + n_long + n_unsigned + n_signed + n_float + n_double > 0 {
+          cpp_tok::fail(3)
+        }
+        cpp_tok::advance()
+        t = cpp_state::ty_class(parse_class_after_kw())
+      } else if kw == (cpp_tok::KW_VOID) {
+        n_void = wrapping_add(n_void, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_BOOL) {
+        n_bool = wrapping_add(n_bool, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_CHAR) {
+        n_char = wrapping_add(n_char, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_SHORT) {
+        n_short = wrapping_add(n_short, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_INT) {
+        n_int = wrapping_add(n_int, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_LONG) {
+        n_long = wrapping_add(n_long, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_UNSIGNED) {
+        n_unsigned = wrapping_add(n_unsigned, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_SIGNED) {
+        n_signed = wrapping_add(n_signed, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_FLOAT) {
+        n_float = wrapping_add(n_float, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_DOUBLE) {
+        n_double = wrapping_add(n_double, 1)
+        cpp_tok::advance()
+      } else if kw == (cpp_tok::KW_ENUM) || kw == (cpp_tok::KW_UNION) {
+        cpp_tok::fail(3)
+      } else if kw == (cpp_tok::KW_TEMPLATE) || kw == (cpp_tok::KW_TYPENAME) {
+        cpp_tok::fail(3)
+      } else if t < 0 && n_void + n_bool + n_char + n_short + n_int + n_long + n_unsigned + n_signed + n_float + n_double == 0 {
+        let c = scan_class_qname(cpp_tok::pos())
+        if c >= 0 {
+          cpp_tok::set_pos(cpp_state::gl_get((GX_END)))
+          t = cpp_state::ty_class(c)
+        } else {
+          more = 0
+        }
+      } else {
+        more = 0
+      }
+    }
+  }
+  if t >= 0 {
+    return t
+  }
+  let total = n_void + n_bool + n_char + n_short + n_int + n_long + n_unsigned + n_signed + n_float + n_double
+  if total == 0 {
+    cpp_tok::fail(3)
+  }
+  if n_void > 0 {
+    if total != n_void || n_void != 1 {
+      cpp_tok::fail(3)
+    }
+    return cpp_state::TY_VOID
+  }
+  if n_bool > 0 {
+    if total != n_bool || n_bool != 1 {
+      cpp_tok::fail(3)
+    }
+    return cpp_state::TY_BOOL
+  }
+  if n_float > 0 {
+    if total != n_float || n_float != 1 {
+      cpp_tok::fail(3)
+    }
+    return cpp_state::TY_FLOAT
+  }
+  if n_double > 0 {
+    if total != n_double || n_double != 1 {
+      cpp_tok::fail(3)
+    }
+    return cpp_state::TY_DOUBLE
+  }
+  if n_void + n_bool + n_char + n_short + n_int + n_long + n_unsigned + n_signed == 0 {
+    cpp_tok::fail(3)
+  }
+  if n_unsigned > 1 || n_signed > 1 || n_char > 1 || n_short > 1 || n_int > 1 || n_long > 2 {
+    cpp_tok::fail(3)
+  }
+  if n_signed > 0 && n_unsigned > 0 {
+    cpp_tok::fail(3)
+  }
+  if n_char > 0 {
+    if n_unsigned == 1 {
+      return cpp_state::TY_UCHAR
+    }
+    return cpp_state::TY_CHAR
+  }
+  if n_short > 0 {
+    if n_unsigned == 1 {
+      return cpp_state::TY_USHORT
+    }
+    return cpp_state::TY_SHORT
+  }
+  if n_long >= 2 {
+    if n_unsigned == 1 {
+      return cpp_state::TY_ULLONG
+    }
+    return cpp_state::TY_LLONG
+  }
+  if n_long == 1 {
+    if n_unsigned == 1 {
+      return cpp_state::TY_ULONG
+    }
+    return cpp_state::TY_LONG
+  }
+  if n_unsigned == 1 {
+    return cpp_state::TY_UINT
+  }
+  return cpp_state::TY_INT
+}
+
+# consume pointer/reference declarator prefixes; no name
+fn parse_abstract(t0: i64) -> i64 {
+  var t = t0
+  var more = 1
+  while more == 1 {
+    if cpp_tok::cur_tk() == cpp_tok::K_STAR {
+      cpp_tok::advance()
+      while cpp_tok::cur_tk() == cpp_tok::K_ID && (cpp_tok::cur_kw() - 1 == (cpp_tok::KW_CONST)
+          || cpp_tok::cur_kw() - 1 == (cpp_tok::KW_VOLATILE) || cpp_tok::cur_kw() - 1 == (cpp_tok::KW_RESTRICT)) {
+        cpp_tok::advance()
+      }
+      t = cpp_state::ty_ptr(t)
+    } else if cpp_tok::cur_tk() == cpp_tok::K_AMP {
+      cpp_tok::advance()
+      if cpp_tok::cur_tk() == cpp_tok::K_AMP {
+        cpp_tok::fail(3)
+      }
+      while cpp_tok::cur_tk() == cpp_tok::K_ID && (cpp_tok::cur_kw() - 1 == (cpp_tok::KW_CONST)
+          || cpp_tok::cur_kw() - 1 == (cpp_tok::KW_VOLATILE)) {
+        cpp_tok::advance()
+      }
+      t = cpp_state::ty_ref(t)
+    } else {
+      more = 0
+    }
+  }
+  return t
+}
+
+fn parse_array_num() -> i64 {
+  if cpp_tok::cur_tk() != cpp_tok::K_NUM || cpp_tok::cur_sf() != 0 {
+    cpp_tok::fail(3)
+  }
+  let off = cpp_tok::cur_tv()
+  let len = cpp_tok::cur_tl()
+  var i = 0
+  var base = 10
+  if len >= 2 && cpp_tok::src_at(off) == 48 && (cpp_tok::src_at(off + 1) == 120 || cpp_tok::src_at(off + 1) == 88) {
+    base = 16
+    i = 2
+  }
+  var v = 0
+  while i < len {
+    let c = cpp_tok::src_at(off + i)
+    var d = -1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    } else if 97 <= c && c <= 102 {
+      d = c - 87
+    } else if 65 <= c && c <= 70 {
+      d = c - 55
+    }
+    if d < 0 || d >= base {
+      if c == 117 || c == 85 || c == 108 || c == 76 {
+        # suffix
+      } else {
+        cpp_tok::fail(3)
+      }
+    } else {
+      v = v * base + d
+    }
+    i = wrapping_add(i, 1)
+  }
+  cpp_tok::advance()
+  return v
+}
+
+# parse a declarator after the base type; stores its name in GX_DNAME_*; leaves '(' for the caller
+fn parse_declarator(base: i64, allow_abstract: i64) -> i64 {
+  cpp_state::gl_set((GX_DNAME_OFF), 0)
+  cpp_state::gl_set((GX_DNAME_LEN), 0)
+  var t = parse_abstract(base)
+  if at_ident() == 1 {
+    cpp_state::gl_set((GX_DNAME_OFF), cpp_tok::cur_tv())
+    cpp_state::gl_set((GX_DNAME_LEN), cpp_tok::cur_tl())
+    cpp_tok::advance()
+  } else if allow_abstract == 0 {
+    cpp_tok::fail(3)
+  }
+  if cpp_tok::cur_tk() == cpp_tok::K_LBRACKET {
+    cpp_tok::advance()
+    var count = -1
+    if cpp_tok::cur_tk() != cpp_tok::K_RBRACKET {
+      count = parse_array_num()
+    }
+    cpp_tok::expect(cpp_tok::K_RBRACKET)
+    if cpp_tok::cur_tk() == cpp_tok::K_LBRACKET {
+      cpp_tok::fail(3)
+    }
+    t = cpp_state::ty_array(t, count)
+  }
+  return t
+}
+
+# skip default-argument tokens after '=' up to a comma or the closing parenthesis
+fn skip_default_arg() -> i64 {
+  var depth = 0
+  var more = 1
+  while more == 1 {
+    let k = cpp_tok::cur_tk()
+    if k == cpp_tok::K_EOF {
+      cpp_tok::fail(3)
+    }
+    if depth == 0 && (k == cpp_tok::K_COMMA || k == cpp_tok::K_RP) {
+      more = 0
+    } else {
+      if k == cpp_tok::K_LP || k == cpp_tok::K_LBRACKET || k == cpp_tok::K_LBRACE {
+        depth = wrapping_add(depth, 1)
+      } else if k == cpp_tok::K_RP || k == cpp_tok::K_RBRACKET || k == cpp_tok::K_RBRACE {
+        depth = wrapping_sub(depth, 1)
+      }
+      cpp_tok::advance()
+    }
+  }
+  return 0
+}
+
+# parse a parameter list at '(' into cpp_state's temporary params; sets GX_VARARG
+fn parse_params() -> i64 {
+  cpp_tok::expect(cpp_tok::K_LP)
+  cpp_state::tmp_reset()
+  cpp_state::gl_set((GX_VARARG), 0)
+  if cpp_tok::cur_tk() == cpp_tok::K_RP {
+    cpp_tok::advance()
+    return 0
+  }
+  if at_kw(cpp_tok::KW_VOID) == 1 && tk_at_p(wrapping_add(cpp_tok::pos(), 1)) == cpp_tok::K_RP {
+    cpp_tok::advance()
+    cpp_tok::advance()
+    return 0
+  }
+  var more = 1
+  while more == 1 {
+    if cpp_tok::cur_tk() == cpp_tok::K_ELLIPSIS {
+      cpp_tok::advance()
+      cpp_state::gl_set((GX_VARARG), 1)
+      more = 0
+    } else {
+      let base = parse_specs()
+      var pt = parse_declarator(base, 1)
+      if cpp_state::ty_is_array(pt) == 1 {
+        pt = cpp_state::ty_ptr(cpp_state::ty_base(pt))
+      }
+      if cpp_tok::cur_tk() == cpp_tok::K_ASSIGN {
+        cpp_tok::fail(3)
+      }
+      cpp_state::tmp_add(pt, decl_name_off(), decl_name_len())
+      if cpp_tok::cur_tk() == cpp_tok::K_COMMA {
+        cpp_tok::advance()
+      } else {
+        more = 0
+      }
+    }
+  }
+  cpp_tok::expect(cpp_tok::K_RP)
+  return 0
+}
+
+# a type name for a C-style cast or sizeof: specs and abstract declarator
+fn parse_type_name() -> i64 {
+  let base = parse_specs()
+  return parse_abstract(base)
+}
