@@ -107,6 +107,7 @@ with_prog() {
     ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
+    inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
     ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
     p_*)
@@ -327,6 +328,7 @@ ensure_compiler() {
   extra=
   if [ "$OPT_LEVEL" -ge 1 ]; then
     prepare_passes
+    extra=" inline"
     while IFS= read -r p; do
       [ -n "$p" ] || continue
       case " $extra " in
@@ -354,66 +356,25 @@ opt_passes() {
     return 0
   fi
   cat <<'EOF_PASSES'
-ccfn-end_noreturn_blocks
-ccir-constants
 ccir-mem2reg
-ccfn-merge_narrow_stores
-ccfn-lower_builtin_calls
-ccfn-lower_bit_builtins
-ccfn-lower_mem_builtins
-ccfn-fold_unwritten_loads
 ccfn-simplify_cfg
 ccfn-fold_constant_branches
 ccir-branches
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
-ccfn-constant_local_tables
-ccfn-fold_ranged_checks
 ccir-tailrec
-ccfn-thread_constant_branches
 ccfn-widen_counted_extensions
-ccfn-propagate_loop_constants
-ccfn-propagate_equalities
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
-ccfn-combine_sincos
-ccfn-merge_loop_entries
-ccfn-retire_narrow_counters
-ccfn-phi_join_reloads
-ccfn-promote_loop_loads
-ccfn-forward_stores_through_joins
 ccfn-widen_sign_extensions
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
-ccir-jumpthread
-ccfn-fold_loop_bound_compares
-ccfn-fold_ranged_checks
 ccfn-eliminate_dead_stores
-ccfn-fold_dominated_branches
 ccfn-combine_byte_loads
-ccfn-reassociate_loop_chains
 ccfn-reassociate_by_height
-ccfn-split_combined_stores
-ccfn-split_reloaded_copies
-ccfn-reduce_counter_products
-ccfn-rebase_latch_counters
 ccir-extend
-ccfn-fold_three_way_compares
-ccir-jumpthread
-ccfn-sink_increments
-ccfn-merge_select_diamonds
-ccfn-merge_constant_stores
-ccfn-fold_fresh_local_loads
 ccfn-eliminate_dead_code
-ccfn-merge_zero_stores
-ccfn-merge_duplicate_phis
-ccfn-expand_ovf
-ccfn-test_remainders_by_mask
-ccfn-sink_into_arms
-ccfn-narrow_floats
-ccfn-drop_stores_of_loaded_values
 ccfn-sink_single_uses
-ccir-switch
 EOF_PASSES
 }
 
@@ -426,7 +387,7 @@ run_pp() {
     */*) srcdir=${src%/*} ;;
     *) srcdir=. ;;
   esac
-  set --
+  set -- "-D_DEFAULT_SOURCE=1"
   while IFS= read -r a; do
     [ -n "$a" ] || continue
     set -- "$@" "$a"
@@ -436,7 +397,7 @@ run_pp() {
   fi
   "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
     -I "$srcdir" "$@" \
-    -I "$ROOT/rux/ccast/inc" \
+    -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
     -I /usr/include/x86_64-linux-gnu -I /usr/include \
     "$src" > "$out"
 }
@@ -505,6 +466,14 @@ compile_to_asm() {
         IRN=$tmp
       fi
     done < "$WORK/passes"
+  fi
+
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    if "$BUILD/inline" < "$IR" > "$IRN"; then
+      tmp=$IR
+      IR=$IRN
+      IRN=$tmp
+    fi
   fi
 
   "$BUILD/va" < "$IR" > "$IRN" || return $?

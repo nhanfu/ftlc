@@ -185,6 +185,9 @@ that same source. Last run: 86 passed, 0 failed.
   buffer, fixing `33_vfprintf_wrap` in `rux/cctests/BUGS.md`. The name check
   recognizes the four wrappers by length (7 to 9) and prefix (`v` plus
   `p`/`f`/`s`).
+- Positive integer immediates that fit in 32 bits are loaded with `movl`
+  into the destination's 32-bit register (zero-extending), instead of always
+  using a 10-byte `movabsq`.
 - `check.sh` supplies function-id metadata from `rux/pp` and
   `rux/ccdriver/meta.rux`, and the tests include larger programs for prefix
   function names, function-pointer tables and struct members, struct

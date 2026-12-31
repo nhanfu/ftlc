@@ -42,6 +42,11 @@ run_case() {
 run_case arith rux/ccwasm/tests/arith.ir 45
 run_case control rux/ccwasm/tests/control.ir 95
 run_case memory rux/ccwasm/tests/memory.ir 146 8454160 2a000000
+run_case float rux/ccwasm/tests/float.ir 131
+run_case float_plain rux/ccwasm/tests/float_plain.ir 15
+run_case fnptr rux/ccwasm/tests/fnptr.ir 104
+run_case bulk rux/ccwasm/tests/bulk.ir 74
+run_case struct rux/ccwasm/tests/struct.ir 34
 # -o FILE and --wasm32
 "$WORK/ccwasm" --wasm32 -o "$WORK/o.wasm" < rux/ccwasm/tests/arith.ir || {
   echo "FAIL args"; fail=$((fail + 1));

@@ -196,13 +196,13 @@ fn scratch(t: i64) -> i64 {
     if pc >= 256 {
       fail(4)
     }
-    pool[(k * 256 + pc) & 1279] = nl
+    pool[(k * 256 + pc) & 2047] = nl
     st_set(li, pc + 1)
   }
   if d < 0 || d >= 256 {
     fail(4)
   }
-  let r = pool[(k * 256 + d) & 1279]
+  let r = pool[(k * 256 + d) & 2047]
   st_set(di, d + 1)
   return r
 }
@@ -451,17 +451,19 @@ fn resolve_local_const_gidx(fi: i64, idx: i64) -> i64 {
 
 fn emit_get(ref: i64, want: i64) -> i64 {
   if ref < 0 {
-    let v = const_of_ref(ref)
     if want == WT_I32 {
-      i32c(v)
+      i32c(const_of_ref(ref))
       return 0
     }
     if want == WT_I64 {
-      i64c(v)
+      i64c(const_of_ref(ref))
       return 0
     }
-    i64c(v)
-    convert(WT_I64, want)
+    let at = (0 - ref) - 1
+    let off = ir::op_get(at, ir::OP_OFF)
+    let ln = ir::op_get(at, ir::OP_LEN)
+    let single = i64(want == WT_F32)
+    emit_fconst_bits(fb_parse_bits_ty(off, ln, 0), single)
     return 0
   }
   let ii = ref_inst(ref)
@@ -481,7 +483,20 @@ fn emit_get(ref: i64, want: i64) -> i64 {
     return 0
   }
   if op == O_FCONST {
-    fail(3)
+    let have = val_type(e_ty(ii))
+    var single = 0
+    if have == WT_F32 || want == WT_F32 {
+      single = 1
+    }
+    let off = ir::inst_get(ii, ir::IN_CVAL_OFF)
+    let ln = ir::inst_get(ii, ir::IN_CVAL_LEN)
+    emit_fconst_bits(fb_parse_bits_ty(off, ln, 0), single)
+    if single == 1 {
+      convert(WT_F32, want)
+    } else {
+      convert(WT_F64, want)
+    }
+    return 0
   }
   if op == O_ALLOCA {
     let id = e_id(ii)
@@ -509,9 +524,6 @@ fn emit_get(ref: i64, want: i64) -> i64 {
     return 0
   }
   let have = val_type(e_ty(ii))
-  if is_float(have) == 1 || is_float(want) == 1 {
-    fail(3)
-  }
   let l = loc_get(e_id(ii))
   if l < 0 {
     fail(3)
@@ -551,11 +563,7 @@ fn get_cond(ref: i64) -> i64 {
     opc(OP_I32EQZ)
     return 0
   }
-  if t == WT_I32 {
-    emit_get(ref, WT_I32)
-    return 0
-  }
-  fail(3)
+  emit_get(ref, WT_I32)
   return 0
 }
 
@@ -738,7 +746,13 @@ fn emit_load(ii: i64) -> i64 {
     fail(3)
   }
   if mty == TY_F32 || mty == TY_F64 {
-    fail(3)
+    if mty == TY_F32 {
+      mem_op(OP_F32LOAD, 4, st_get(G_ADDR_OFF))
+    } else {
+      mem_op(OP_F64LOAD, 8, st_get(G_ADDR_OFF))
+    }
+    finish_inst(ii, val_type(mty))
+    return 0
   }
   if mty == TY_V128 || mty == TY_V2F64 {
     fail(3)
@@ -772,7 +786,17 @@ fn emit_store(ii: i64) -> i64 {
   if size == 0 {
     fail(3)
   }
-  if mty == TY_F32 || mty == TY_F64 || mty == TY_V128 || mty == TY_V2F64 {
+  if mty == TY_F32 || mty == TY_F64 {
+    if mty == TY_F32 {
+      emit_get(v, WT_F32)
+      mem_op(OP_F32STORE, 4, st_get(G_ADDR_OFF))
+    } else {
+      emit_get(v, WT_F64)
+      mem_op(OP_F64STORE, 8, st_get(G_ADDR_OFF))
+    }
+    return 0
+  }
+  if mty == TY_V128 || mty == TY_V2F64 {
     fail(3)
   }
   var wide = 0
@@ -967,15 +991,58 @@ fn emit_intrinsic(ii: i64, off: i64, n: i64) -> i64 {
   return 0
 }
 
+fn is_table_call(slot: i64) -> i64 {
+  if slot < 1 {
+    return 0
+  }
+  let da = fd_arg[(slot) & 8191]
+  if da < 0 || ft_len[(slot) & 8191] <= 0 {
+    return 0
+  }
+  let fi = fslot[(slot) & 8191]
+  let np = ir::fn_get(fi, ir::FN_NPARAMS)
+  if da >= np {
+    return 0
+  }
+  let pb = ir::fn_get(fi, ir::FN_PARAM_BEGIN)
+  if ir::param_get(pb + da) == TY_I64 {
+    return 1
+  }
+  return 0
+}
+
+fn emit_fnptr_raw(ii: i64) -> i64 {
+  emit_get(op_ref(ii, 0), addr_type())
+  addr_const(65536)
+  int_opc(OP_I32GEU, addr_type(), OP_I64CMP)
+  opc(OP_IF)
+  opc(OP_EMPTY)
+  opc(OP_UNREACHABLE)
+  opc(OP_END)
+  if has_local(ii) == 1 {
+    let t = val_type(e_ty(ii))
+    zero_val(t)
+    finish_inst(ii, t)
+  }
+  return 0
+}
+
 fn emit_call(ii: i64) -> i64 {
   let off = ir::inst_get(ii, ir::IN_CALLEE_OFF)
   let n = ir::inst_get(ii, ir::IN_CALLEE_LEN)
-  if same_in(off, n, "S_WASM_PFX.off", "S_WASM_PFX.len") == 1 {
+  if n >= 11 && same_in(off, 11, "S_WASM_PFX.off", "S_WASM_PFX.len") == 1 {
     return emit_intrinsic(ii, off, n)
+  }
+  if same_in(off, n, "I_FNPTRRAW.off", "I_FNPTRRAW.len") == 1 {
+    return emit_fnptr_raw(ii)
   }
   let slot = find_def_slot(off, n)
   if slot >= 1 {
     let fi = fslot[(slot) & 8191]
+    let bk = bulk_kind(fi)
+    if bk != 0 && e_nops(ii) == 3 {
+      return emit_bulk_call(ii, bk)
+    }
     let np = ir::fn_get(fi, ir::FN_NPARAMS)
     let pb0 = ir::fn_get(fi, ir::FN_PARAM_BEGIN)
     var k = 0
@@ -989,6 +1056,37 @@ fn emit_call(ii: i64) -> i64 {
         zero_val(t)
       }
       k = k + 1
+    }
+    if is_table_call(slot) == 1 {
+      let da = fd_arg[(slot) & 8191]
+      if da >= e_nops(ii) {
+        fail(3)
+      }
+      let idref = op_ref(ii, da)
+      emit_get(idref, WT_I32)
+      if ft_unck[(slot) & 8191] == 0 {
+        i32c(0)
+        emit_get(idref, addr_type())
+        addr_const(ft_len[(slot) & 8191])
+        int_opc(OP_I32LTU, addr_type(), OP_I64CMP)
+        opc(OP_SELECT)
+      }
+      cb_put(OP_I32CONST)
+      fix_emit(FIX_TABLEBASE, slot, 0)
+      opc(OP_I32ADD)
+      opc(OP_CALLINDIRECT)
+      fix_emit(FIX_TYPEF, slot, 0)
+      cb_uleb(0)
+      let rt = ir::fn_get(fi, ir::FN_RET_TY)
+      if rt == TY_VOID {
+        if has_local(ii) == 1 {
+          i64c(0)
+          finish_inst(ii, WT_I64)
+        }
+        return 0
+      }
+      finish_inst(ii, val_type(rt))
+      return 0
     }
     opc(OP_CALL)
     fix_emit(FIX_FUNC, slot, 0)
@@ -1049,6 +1147,18 @@ fn emit_one(ii: i64) -> i64 {
   if 31 <= op && op <= 40 {
     return emit_compare(ii)
   }
+  if op >= O_FADD && op <= O_FGE {
+    if op == O_FFMA || op == O_FMIN || op == O_FMAX {
+      fail(3)
+    }
+    if op >= O_FEQ {
+      return emit_float_cmp(ii)
+    }
+    return emit_float_one(ii)
+  }
+  if op == O_SITOF || op == O_UITOF || op == O_FTOSI || op == O_FROUND32 || op == O_FEXT || op == O_FTRUNC || op == O_BITCAST || op == O_COPY {
+    return emit_float_conv(ii)
+  }
   if (9 <= op && op <= 21) || op == O_ROTL {
     return emit_int_binary(ii)
   }
@@ -1066,6 +1176,9 @@ fn emit_one(ii: i64) -> i64 {
   }
   if op == O_CALL {
     return emit_call(ii)
+  }
+  if op == O_SYSCALL {
+    return emit_asm_op(ii)
   }
   if op == O_BSWAP {
     return emit_bswap(ii)
@@ -1138,18 +1251,6 @@ fn emit_one(ii: i64) -> i64 {
       int_const(t, mask)
       int_opc(OP_I32AND, t, OP_I64ARITH)
     }
-    finish_inst(ii, t)
-    return 0
-  }
-  if op == O_COPY {
-    let a = op_ref(ii, 0)
-    var t = WT_I64
-    if a >= 0 {
-      t = val_type(e_ty(ref_inst(a)))
-    } else {
-      t = val_type(e_ty(ii))
-    }
-    emit_get(a, t)
     finish_inst(ii, t)
     return 0
   }
@@ -1752,7 +1853,7 @@ fn gen_bulk_fn(fi: i64, slot: i64) -> i64 {
     return 0
   }
   st_set(G_CB, 0)
-  st_set(G_FIXN, 0)
+  let fixb = st_get(G_FIXN)
   cb_put(0)
   let pbase = ir::fn_get(fi, ir::FN_PARAM_BEGIN)
   var k = 0
@@ -1793,7 +1894,7 @@ fn gen_bulk_fn(fi: i64, slot: i64) -> i64 {
   }
   fmeta[(slot * 4 + FM_BOFF) & 32767] = boff
   fmeta[(slot * 4 + FM_BLEN) & 32767] = cb_n
-  fmeta[(slot * 4 + FM_FIXB) & 32767] = 0
+  fmeta[(slot * 4 + FM_FIXB) & 32767] = fixb
   fmeta[(slot * 4 + FM_FIXC) & 32767] = 0
   return 1
 }

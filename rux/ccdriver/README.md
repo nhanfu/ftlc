@@ -4,7 +4,7 @@
 
 ```
 C sources -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
-          -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccdriver/va.rux
+          -> rux/ccsema/lower/lower.rux -> (-O1: IR passes, inline.rux) -> rux/ccdriver/va.rux
           -> rux/ccemit -> rux/ccasm -> rux/ccelf
 ```
 
@@ -81,30 +81,28 @@ pipeline runs them. Each pass is a separate Rux program provided by its
 `rux/ccfn-*` or `rux/ccir-*` directory:
 
 ```
-ccfn-end_noreturn_blocks
-ccir-constants ccir-mem2reg ccfn-merge_narrow_stores
-ccfn-lower_builtin_calls ccfn-lower_bit_builtins ccfn-lower_mem_builtins ccfn-fold_unwritten_loads
-ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
-ccfn-fold_known_compares ccfn-eliminate_dead_code ccfn-constant_local_tables ccfn-fold_ranged_checks
-ccir-tailrec ccfn-thread_constant_branches
-ccfn-widen_counted_extensions ccfn-propagate_loop_constants ccfn-propagate_equalities
-ccfn-combine_byte_loads ccfn-combine_byte_stores ccfn-combine_sincos ccfn-merge_loop_entries
-ccfn-retire_narrow_counters ccfn-phi_join_reloads ccfn-promote_loop_loads
-ccfn-forward_stores_through_joins ccfn-widen_sign_extensions
-ccfn-fold_known_compares ccfn-eliminate_dead_code ccir-jumpthread
-ccfn-fold_loop_bound_compares ccfn-fold_ranged_checks
-ccfn-eliminate_dead_stores ccfn-fold_dominated_branches
-ccfn-combine_byte_loads ccfn-reassociate_loop_chains
-ccfn-reassociate_by_height ccfn-split_combined_stores
-ccfn-split_reloaded_copies ccfn-reduce_counter_products
-ccfn-rebase_latch_counters ccir-extend ccfn-fold_three_way_compares
-ccir-jumpthread ccfn-sink_increments ccfn-merge_select_diamonds
-ccfn-merge_constant_stores ccfn-fold_fresh_local_loads
-ccfn-eliminate_dead_code ccfn-merge_zero_stores ccfn-merge_duplicate_phis
-ccfn-expand_ovf ccfn-test_remainders_by_mask ccfn-sink_into_arms
-ccfn-narrow_floats ccfn-drop_stores_of_loaded_values
-ccfn-sink_single_uses ccir-switch
+ccir-mem2reg ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
+ccfn-fold_known_compares ccfn-eliminate_dead_code ccir-tailrec
+ccfn-widen_counted_extensions ccfn-combine_byte_loads ccfn-combine_byte_stores
+ccfn-widen_sign_extensions ccfn-fold_known_compares ccfn-eliminate_dead_code
+ccfn-eliminate_dead_stores ccfn-combine_byte_loads ccfn-reassociate_by_height
+ccir-extend ccfn-eliminate_dead_code ccfn-sink_single_uses
 ```
+
+The list keeps the FTLC pipeline order but drops the passes that either exit
+with status 3 on the plain lowering metadata (many need full-format facts) or
+did not change the IR of the real corpus and benchmarks. This trim cut the
+`-O1` multi-file project compile time roughly in half with essentially the
+same generated code on the benchmarks; the remaining pass count is 19
+entries instead of 60.
+
+After the pass chain, `rux/ccdriver/inline.rux` (built with `irlib.ir`)
+inlines calls to small pure single-block functions defined in the module:
+at most 16 arithmetic/conversion instructions with no loads, stores, calls or
+control flow, with parameters substituted at the call operands.  It removes
+the per-call overhead of helper functions such as `sha256`'s `ror32`.  After
+inlining it folds integer instructions whose operands are both small numeric
+constants, so a constant shift count reaches ccemit as an immediate shift.
 
 Passes whose program reads the plain lowering text get the current IR
 directly. Passes that use `irlib.ir` or the full-format reader get the
@@ -134,9 +132,10 @@ omitted: at `-O1` it miscompiled `64_stdio`, `71_varargs_libc`, `interp` and
 - `#include "local.h"` (the directory of the source file is also passed as
   `-I` so angle includes of local headers work), and standard system headers
   (`stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`,
-  `math.h`): the driver runs `pp` with `rux/ccast/inc/predef-c.txt`,
-  `rux/ccast/inc` before the two x86-64 Linux system include directories, and
-  links with `-lc -lm`.
+  `math.h`): the driver runs `pp` with `rux/ccast/inc/predef-c.txt` and
+  `-D_DEFAULT_SOURCE=1` (before user `-D`/`-U` options, matching the POSIX and
+  misc declarations FTLC's headers expose) with `rux/ccast/inc` before the two
+  x86-64 Linux system include directories, and links with `-lc -lm`.
 - The C subset implemented by `rux/ccsema/lower` (arithmetic including
   `float`/`double`, locals, control flow, functions, pointers/arrays,
   enums/typedef/const/volatile, structs/unions when the lowering provides
@@ -255,8 +254,8 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 75 single-file programs plus the five multi-file projects under `tests/`
-(80 programs x 3 optimisation levels = 240 checks) cover return values,
+The 94 single-file programs plus the five multi-file projects under `tests/`
+(99 programs x 3 optimisation levels = 297 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -277,7 +276,17 @@ variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
 `sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
 `char *` and more than six arguments; the last three exercise a `const int`
 array bound, `argc`/`argv` startup values, and function-pointer dispatch with
-a prefix-named function. Five multi-file projects exercise several translation
+a prefix-named function. Fifteen further programs added in the second round
+cover a JSON parser, stdio file operations, arbitrary-precision decimal
+arithmetic, a backtracking regex matcher, Huffman coding, a chained hash table,
+extended math functions, four sorting algorithms, bit operations/rotates,
+base64 and CRC32, Dijkstra with a binary heap, printf/scanf format edge cases,
+`va_copy`/`vprintf` forwarding, fnmatch/strftime/strtol, and C initializer and
+control-flow shapes. The last four kernels include a faithful SHA-256
+(streaming update/final), a DEFLATE inflate (stored, fixed and dynamic
+Huffman blocks), a CoreMark-like integer kernel (list sort, matrix multiply,
+state machine, CRC16, qsort) and a Dhrystone-like benchmark (records, recursion,
+string compare, switch, pointer chains). Five multi-file projects exercise several translation
 units, shared local headers, `extern` globals/arrays/strings and function
 declarations across files, by-value struct parameters and returns, and colliding
 `static` global/function names in different files, including separate `-c`,
@@ -306,15 +315,21 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/bench/run.sh
 ```
 
-Measured numbers (GNU/Linux x86-64, `BENCH_ROUNDS=5`, ms per run):
+Measured numbers in the current session (GNU/Linux x86-64, `BENCH_ROUNDS=10`,
+ms per run; the same-session baseline before the ccemit changes was 53.17 /
+14.70 / 13.68 / 12.27, total 93.82 ms):
 
 | program | Rux -O0 | Rux -O1 | FTLC -O2 |
 |---|---:|---:|---:|
-| fib     | 123.90 | 18.41 | 9.57 |
-| loops   | 28.50 | 12.56 | 8.48 |
-| matmul  | 67.25 | 10.49 | 4.26 |
-| sieve   | 33.74 | 9.59 | 8.44 |
-| total   | 253.39 | 51.05 | 30.75 |
+| fib     | 123.81 | 50.23 | 9.05 |
+| loops   | 29.99 | 12.81 | 8.90 |
+| matmul  | 67.87 | 10.00 | 4.38 |
+| sieve   | 35.62 | 11.59 | 8.87 |
+| total   | 257.29 | 84.63 | 31.20 |
+
+The new kernel tests are also runnable: `76_sha256` runs in 29 ms at `-O1`
+(FTLC 9 ms), `77_inflate` 3 ms, `78_coremark` 5 ms and `79_dhrystone` 6 ms
+(FTLC 3-4 ms for the last three).
 
 ### Compile time
 
@@ -341,6 +356,24 @@ per full project build, before and after the driver speedups:
 | chess  | -O1 | 2350.0 | 16.3 | 144.2x | 474.3 | 19.5 | 24.3x |
 | chess  | -O2 | 2133.6 | 18.1 | 117.9x | 470.8 | 16.8 | 28.0x |
 
+After trimming the `-O1` pass list to the 19 entries used on the plain lowering
+(same-session `COMPILE_ROUNDS=5` measurement):
+
+| project | -O | Rux ms | FTLC ms | ratio |
+|---|---|---:|---:|---:|
+| interp | -O0 | 95.9 | 11.4 | 8.4x |
+| interp | -O1 | 157.8 | 15.6 | 10.1x |
+| interp | -O2 | 163.6 | 15.0 | 10.9x |
+| ray    | -O0 | 152.8 | 13.0 | 11.8x |
+| ray    | -O1 | 231.8 | 20.9 | 11.1x |
+| ray    | -O2 | 232.5 | 20.7 | 11.2x |
+| lz     | -O0 | 127.6 | 10.5 | 12.2x |
+| lz     | -O1 | 190.1 | 17.6 | 10.8x |
+| lz     | -O2 | 194.0 | 17.8 | 10.9x |
+| chess  | -O0 | 125.8 | 9.1 | 13.8x |
+| chess  | -O1 | 200.1 | 15.8 | 12.7x |
+| chess  | -O2 | 199.8 | 15.4 | 13.0x |
+
 Where the time went (profiling `interp -O1`: 1777 ms total, 321 ms with no
 passes): about 1456 ms was the per-unit pass chain and its shell plumbing.
 `strace -f` saw 1051 successful `execve`s for that one build (4738 execve
@@ -358,6 +391,7 @@ uses shell parameter expansion in place of `dirname`/`basename`, and checks
 stage staleness with shell globs instead of `find`. The four translation
 units of a project are compiled concurrently as bounded background jobs
 (`FTLC_RUX_JOBS`, online CPUs by default); the stage programs are still built
-once in the parent first. The same `interp -O1` build now performs 252
-successful `execve`s and runs in about 400 ms, with the pass chain still
-dominated by the separate Rux pass processes reading and printing the IR.
+once in the parent first. With the trimmed pass list the same `interp -O1`
+build performs far fewer pass-program runs and takes about 160 ms; the
+remaining time is the per-unit preprocessor/header expansion and the pass
+processes reading and printing the IR.
