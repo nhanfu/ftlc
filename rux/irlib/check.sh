@@ -26,7 +26,7 @@ want_cfg='/^func / { fi++; k=0; next }
   print fi-1, k, r, idm, pre, post, d; k++ }'
 con_same=0; con_diff=0; cfg_same=0; cfg_diff=0; edit_same=0; edit_diff=0
 same=0; diff=0; refbad=0; plain_same=0; plain_diff=0
-for dir in "$here/../ccir/tests" "$here/../ccir-ref/tests" "$here/../ccfull/tests"; do
+for dir in "$here/../ccir/tests" "$here/../ccir-ref/tests" "$here/../ccfull/tests" "$here/tests"; do
   for src in "$dir"/*.c; do
     [ -f "$src" ] || continue
     for p in lvn eliminate_dead_code; do
