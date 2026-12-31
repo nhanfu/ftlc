@@ -1,2 +1,2 @@
-struct A { virtual int f() { return 0; } };
+struct A { virtual int f() = 0; };
 int main() { return 0; }

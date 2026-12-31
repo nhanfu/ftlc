@@ -10,6 +10,8 @@ use ccsema.cxx_expr as expr
 use ccsema.cxx_stmt as stmt
 use ccsema.cxx_ops as ops
 use ccsema.cxx_over as over
+use ccsema.cxx_virt as virt
+use ccsema.cxx_disp as disp
 
 data cxxd {
   W = "printf@puts@putchar@__ftl_osb_take@__ftl_put_i32@__ftl_put_char@__ftl_put_str@__ftl_put_i64"
@@ -340,6 +342,20 @@ fn attach_ctor_inits(cls: i64, user_body: i64) -> i64 {
       last = st
     }
   }
+  if state::cls_is_poly(cls) == 1 {
+    let sc = expr::store_cid(cls, obj)
+    if sc >= 0 {
+      let st = ast::new(model::NK_EXPR, model::TK_VOID)
+      ast::set_a(st, sc)
+      ast::set_next(st, -1)
+      if head < 0 {
+        head = st
+      } else {
+        ast::set_next(last, st)
+      }
+      last = st
+    }
+  }
   let cnt = model::ty_field_count(cls)
   var i = bcnt
   while i < cnt {
@@ -456,6 +472,20 @@ fn parse_fn_rest(fd: i64, cls: i64, kind: i64) -> i64 {
     state::fnset(fd, state::F_BODY, body)
     state::fnset(fd, state::F_DEFINED, 1)
     if kind == state::FK_DTOR {
+      if state::cls_is_poly(cls) == 1 {
+        let thisv = expr::var_node(state::g(state::W_THISMSYM), state::ty_ptr(cls))
+        let obj = ast::un(model::NK_DEREF, cls, thisv)
+        let sc = expr::store_cid(cls, obj)
+        if sc >= 0 {
+          let st = ast::new(model::NK_EXPR, model::TK_VOID)
+          ast::set_a(st, sc)
+          ast::set_next(st, body)
+          let wrap = ast::new(model::NK_BLOCK, model::TK_VOID)
+          ast::set_a(wrap, st)
+          body = wrap
+          state::fnset(fd, state::F_BODY, body)
+        }
+      }
       ops::append_member_dtors(fd, cls)
     }
   } else if tok::peek_kind() == tok::K_SEMI {
@@ -484,6 +514,31 @@ fn parse_fn_name() -> i64 {
   let mo = state::mcopy_tok(noff, nlen)
   tok::advance()
   return mo
+}
+
+# scan a class body for the virtual keyword before parsing its members
+fn scan_virtual_at() -> i64 {
+  var p = tok::st_get(tok::S_POS)
+  var depth = 0
+  var found = 0
+  while p < 262143 {
+    let k = tok::tk_get(p)
+    if k == tok::K_EOF {
+      return found
+    }
+    if k == tok::K_LBRACE {
+      depth = wrapping_add(depth, 1)
+    } else if k == tok::K_RBRACE {
+      depth = wrapping_sub(depth, 1)
+      if depth == 0 {
+        return found
+      }
+    } else if depth == 1 && k == tok::K_ID && state::word_at(p) == state::CW_VIRTUAL {
+      found = 1
+    }
+    p = wrapping_add(p, 1)
+  }
+  return found
 }
 
 # parse a class/struct definition
@@ -523,10 +578,31 @@ fn parse_class_def() -> i64 {
   if tok::peek_kind() != tok::K_LBRACE {
     state::fail()
   }
+  let base_poly = i64(base_ty >= 0 && state::cls_is_poly(base_ty) == 1)
+  var declares_v = 0
+  if base_poly == 0 {
+    declares_v = scan_virtual_at()
+  }
+  let poly = i64(base_poly == 1 || declares_v == 1)
   let ty = model::ty_struct_new(0)
   let cls = state::cls_new(ty, state::g(state::W_CURNS), moff, nlen)
   if base_ty >= 0 {
     state::cls_set_base(ty, base_ty)
+  }
+  if poly == 1 {
+    state::cls_set_cid(ty, state::next_cid())
+  }
+  if poly == 1 && base_poly == 0 {
+    let vo = model::text_begin()
+    state::mput_byte(95)
+    state::mput_byte(95)
+    state::mput_byte(118)
+    state::mput_byte(112)
+    state::mput_byte(116)
+    state::mput_byte(114)
+    model::ty_field_add(ty, vo, 6, state::ty_ptr(model::TK_VOID))
+  }
+  if base_ty >= 0 {
     let bcnt = model::ty_field_count(base_ty)
     var bi = 0
     while bi < bcnt {
@@ -565,11 +641,17 @@ fn parse_class_def() -> i64 {
 }
 
 fn parse_class_member(cls: i64) -> i64 {
+  var is_virt = 0
+  let p0 = tok::st_get(tok::S_POS)
+  if tok::tk_get(p0) == tok::K_ID && state::word_at(p0) == state::CW_VIRTUAL {
+    is_virt = 1
+    tok::advance()
+  }
   let p = tok::st_get(tok::S_POS)
   let k = tok::tk_get(p)
   if k == tok::K_ID {
     let cw = state::word_at(p)
-    if cw == state::CW_VIRTUAL || cw == state::CW_TEMPLATE || cw == state::CW_OPERATOR
+    if cw == state::CW_TEMPLATE || cw == state::CW_OPERATOR
         || cw == state::CW_FRIEND || cw == state::CW_TYPENAME {
       state::fail()
     }
@@ -590,6 +672,10 @@ fn parse_class_member(cls: i64) -> i64 {
       state::s(state::W_SH5, model::TK_VOID)
       fd = fn_make_here(coff, clen, cls, state::FK_DTOR)
     }
+    if is_virt == 1 {
+      state::fn_set_virtual(fd)
+    }
+    state::mark_override_virtual(fd, cls)
     return parse_fn_rest(fd, cls, state::FK_DTOR)
   }
   if k == tok::K_ID {
@@ -601,6 +687,9 @@ fn parse_class_member(cls: i64) -> i64 {
       let clen = state::clg(c, state::C_NAME_LEN)
       if state::name_tok_eq(tok::tv_get(p), tok::tl_get(p), coff, clen) == 1
           && tok::tk_get(p + 1) == tok::K_LP {
+        if is_virt == 1 {
+          state::fail()
+        }
         tok::advance()
         typ::params_parse(1, cls)
         let fd0 = fn_match_or_new(coff, clen, cls, state::FK_CTOR)
@@ -628,6 +717,10 @@ fn parse_class_member(cls: i64) -> i64 {
       fd = fn_make_here(mo, nlen, cls, state::FK_METHOD)
     }
     typ::tparams_rename(fd, 0)
+    if is_virt == 1 {
+      state::fn_set_virtual(fd)
+    }
+    state::mark_override_virtual(fd, cls)
     return parse_fn_rest(fd, cls, state::FK_METHOD)
   }
   # fields, comma separated
@@ -680,6 +773,9 @@ fn parse_out_ctor_dtor() -> i64 {
     if fd < 0 {
       state::s(state::W_SH5, model::TK_VOID)
       fd = fn_make_here(coff, clen, cls, state::FK_DTOR)
+    }
+    if state::fng(fd, state::F_AUX) % 4 < 2 {
+      state::mark_override_virtual(fd, cls)
     }
     return parse_fn_rest(fd, cls, state::FK_DTOR)
   }
@@ -1046,5 +1142,6 @@ fn parse_unit() -> i64 {
   while tok::peek_kind() != tok::K_EOF {
     parse_external()
   }
+  disp::build_all()
   return 0
 }
