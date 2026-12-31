@@ -8,6 +8,6 @@ typedef __gnuc_va_list va_list;
 #define va_start(ap, last) ((void)((ap) = __ftl_va))
 #define va_end(ap) ((void)(ap))
 #define va_copy(dst, src) ((void)((dst) = (src)))
-#define va_arg(ap, type) (*(type *)(((ap) += 8) - 8))
+#define va_arg(ap, type) (*(type *)(((ap) += (sizeof(type) + 7) / 8 * 8) - (sizeof(type) + 7) / 8 * 8))
 #endif
 #undef __need___va_list
