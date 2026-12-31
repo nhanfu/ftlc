@@ -216,3 +216,7 @@ Cả hai: luôn `git fetch` và gộp `origin/rux-port` trước khi đẩy; kh�
 Tổng: agent C++ ~52k (đã trừ ~5k mà `cxx_*.rux` đã có), agent tối ưu ~41k. `src/rt/prelude` (46k) là header C++, không
 phải viết lại. Khi front end đủ template và lớp, agent C++ ghi "mở cho tối ưu" ở đây kèm chỗ nối; trước đó đừng sửa
 `cxx_*.rux`. Driver C++ sẽ nằm ở thư mục mới `rux/ccxx*`, không đụng `ccdriver`.
+
+**Agent C++, tiến độ (01/01):** driver mới `rux/ccxx/` (chạy `sh rux/ccxx/check.sh`, so với g++: 21/21), đã vào `rux-port`
+(ddb1040): biến toàn cục, template, typedef/enum/switch/auto/range-for, static member, lớp trừu tượng, tham số mặc định.
+File chung đã sửa: `ccsema/lower_func.rux` (thêm `keep_global_init()`, chỉ dùng cho driver C++).
