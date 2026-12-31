@@ -40,7 +40,7 @@ help line and the closing count.
 
 ## Not covered (status 3)
 
-Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: statement expressions, case ranges, designators of more than one level, functions declared through
+Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: statement expressions, inline asm with operands, functions declared through
 parentheses, attributes that could change a check (`unused`, `format`, `cleanup` ...), C++. Also a program whose check
 needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, a comparison or format
 argument of a bit-field, the size of a packed struct or one with bit-fields, a header's struct or constant that is not
@@ -50,8 +50,9 @@ in the tables of `parse.rux`, and a format argument from a library function that
 
 `va_list`, `va_start`, `va_arg`, `va_end`, `va_copy` and their `__builtin_` names are read as FTLC's header has them.
 `__builtin_name` is the library function `name`, or has a type from the tables `BINT`, `BFLOAT` and the others in
-`parse.rux`; `BATNAME` lists the builtins whose diagnostics FTLC places at the name. `__builtin_offsetof`,
-`__builtin_bit_cast`, `__builtin_types_compatible_p` and `__builtin_choose_expr` are not covered yet.
+`parse.rux`; `BATNAME` lists the builtins whose diagnostics FTLC places at the name. `offsetof`,
+`__builtin_bit_cast`, `__builtin_types_compatible_p`, `__builtin_choose_expr`, `_Alignof` and `_Generic` are read in
+`special_form`.
 
 ## How the preprocessor is used
 
