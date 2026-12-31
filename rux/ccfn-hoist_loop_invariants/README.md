@@ -35,10 +35,11 @@ entered. The corpus agrees with this.
 
 - Verified by `ruxc` without `--allow-unverified`: every index is proved in bounds.
 - `FULL=1 EXTRA=$PWD/rux/ccfn-hoist_loop_invariants/tests sh _run/cmp.sh hoist_loop_invariants <binary>`:
-  `same=53 (of which FTLC changed the IR: 53 of 53) diff=0 unsupported=0`. The corpus is the 48 files of
-  `rux/ccir/tests` and `rux/ccir-ref/tests` plus `tests/l1.c`..`tests/l5.c`.
+  `same=79 (of which FTLC changed the IR: 79 of 79) diff=0 unsupported=0`. The corpus is the 48 files of
+  `rux/ccir/tests` and `rux/ccir-ref/tests` plus `tests/l1.c`..`tests/l5.c` and the 26 `tests/st_*.c` stress tests (loads and aliasing, calls, division, guards, big functions).
 
 ## Files
 
 - `hoist_loop_invariants.rux`: the pass and the reader it is built on.
 - `tests/l1.c`..`tests/l5.c`: loops with invariant multiplications, loads and globals.
+- `tests/st_*.c`: stress tests for the aliasing, call, division, guard and size-limit paths; FTLC changes all of them.

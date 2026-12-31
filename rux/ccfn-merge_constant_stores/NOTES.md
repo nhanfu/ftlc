@@ -17,8 +17,9 @@ FTLC's text format.
 
 - Float stores whose value is a number (`FConst`): `Store.f32`/`Store.f64` of a literal. The printed text does not
   tell `FConst` from `Const`. Seen in `rux/ccir/tests/23_vectors.c`.
-- A merged chunk whose address is not the base or an existing piece's address. FTLC would create a new Add
-  (`IRBuilder::offset`), whose id would need FTLC's numbering.
+- A merged chunk whose address is not the base or an existing piece's address now gets a new Add (`new_add`, the
+  fresh id is above the function's largest id). Its number can differ from FTLC's next_id, so the comparison matches
+  after renumbering only (`st_unaligned_chunk.c`, `st_unaligned_two.c`).
 - Address operands that are not values, and integer operands that are not plain integers.
 
 ## Left out on purpose
@@ -30,3 +31,7 @@ FTLC's text format.
 ## Tests
 
 `tests/t*.c` are small C programs where the pass changes the IR (or leaves it unchanged, t4 and t7).
+
+`tests/st_*.c` add edge cases (negative and high-bit constants, overlapping and negative offsets, overwrites,
+branches, calls between stores, unaligned chunks that need a new Add, 64-bit chunks that cost two). Every one is
+changed by FTLC.

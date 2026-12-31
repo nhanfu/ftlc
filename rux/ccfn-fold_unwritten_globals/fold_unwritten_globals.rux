@@ -15,7 +15,12 @@
 #
 # Not ported (exit 3, no output): a floating-point load that would fold, a vector load (VConst needs a pooled
 # constant), a local-constant address (its bytes are not in the text), a relocation with an addend, a VConst with
-# a negative local index (resolve_local_constants would rename it), and a bit-scan load shape.
+# a negative local index (resolve_local_constants would rename it), and a bit-scan load of FTLC's de Bruijn shape
+# (Add of a GlobalAddr, Shr 27 of a Mul by a magic). Other indexed loads of an unwritten global, such as tab[i] with
+# a plain index, are left alone exactly as FTLC leaves them (bitscan_shape returns 0 before any data is read).
+#
+# Verified in full mode only (cmp.sh with FULL=1): the plain format carries no global data, so a plain input cannot
+# show what the pass folds.
 #
 # Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a case the port
 # does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
@@ -57,6 +62,10 @@ const O_STRADDR = 5
 const O_LOAD = 6
 const O_STORE = 7
 const O_ADD = 9
+const O_MUL = 11
+const O_SHL = 19
+const O_SHR = 21
+const O_ZEXT = 60
 const O_VCONST = 85
 const TY_I8 = 1
 const TY_I16 = 2
@@ -861,6 +870,70 @@ fn fold_int_at(fi: i64, ii: i64) -> i64 {
   return 1
 }
 
+# constant value of an operand known to be a constant (op_is_const == 1): a Const instruction or a literal
+fn cval(oi: i64) -> i64 {
+  let d = op_inst(oi)
+  if 0 <= d && iop(d) == O_CONST {
+    return ir::inst_get(d, ir::IN_IMM)
+  }
+  return op_const(oi)
+}
+
+# FTLC's fold_bitscan_load (src/ir/constants.cpp) returns "no change" before it reads any global data unless the
+# address has the bit-scan shape: i32 result, the index ZExt(Shr(Mul(x, magic), 27)) (through an optional Shl or Mul
+# by the element width). Returns 0 when FTLC certainly leaves the load alone (ordinary indexed table reads), and 1
+# when the shape matches: the caller exits 3, because the port does not fold that pattern.
+fn bitscan_shape(ii: i64, rd: i64) -> i64 {
+  if ity(ii) != TY_I32 {
+    return 0
+  }
+  let a0 = op_inst(op_at(rd, 0))
+  let a1 = op_inst(op_at(rd, 1))
+  var sh = a0
+  if a0 >= 0 && iop(a0) == O_GLOBALADDR {
+    sh = a1
+  }
+  if sh < 0 {
+    return 0
+  }
+  let w = ty_size(ir::inst_get(ii, ir::IN_MEM_TY))
+  if w > 1 {
+    if inops(sh) != 2 || op_is_const(op_at(sh, 1)) == 0 {
+      return 0
+    }
+    let s1 = cval(op_at(sh, 1))
+    var scaled = 0
+    if iop(sh) == O_SHL && s1 >= 0 && s1 < 4 && (1 << s1) == w {
+      scaled = 1
+    }
+    if iop(sh) == O_MUL && s1 == w {
+      scaled = 1
+    }
+    if scaled == 0 {
+      return 0
+    }
+    sh = op_inst(op_at(sh, 0))
+    if sh < 0 {
+      return 0
+    }
+  }
+  if iop(sh) != O_ZEXT {
+    return 0
+  }
+  let idx = op_inst(op_at(sh, 0))
+  if idx < 0 || iop(idx) != O_SHR || ity(idx) != TY_I32 || inops(idx) != 2 {
+    return 0
+  }
+  if op_is_const(op_at(idx, 1)) == 0 || cval(op_at(idx, 1)) != 27 {
+    return 0
+  }
+  let mul = op_inst(op_at(idx, 0))
+  if mul < 0 || iop(mul) != O_MUL || inops(mul) != 2 || op_is_const(op_at(mul, 1)) == 0 {
+    return 0
+  }
+  return 1
+}
+
 fn fold_load(fi: i64, ii: i64) -> i64 {
   let kind = fold_kind(ii)
   if kind == 0 {
@@ -1036,7 +1109,9 @@ fn fold_load(fi: i64, ii: i64) -> i64 {
       let gi = ir::inst_get(ga, ir::IN_IMM)
       if 0 <= gi && gi < NGLOB && gi < st[S_NGLOB] && written_get(gi) == 0 && kind != 2
         && ir::inst_get(ii, ir::IN_MEM_TY) != TY_I64 {
-        fail(3)
+        if bitscan_shape(ii, rd) == 1 {
+          fail(3)
+        }
       }
     }
   }
