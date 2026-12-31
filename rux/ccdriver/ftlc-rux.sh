@@ -482,14 +482,16 @@ compile_to_asm() {
   if [ "$OPT_LEVEL" -ge 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
-  if ! cat "$U/unit.meta" "$IR" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" 2>/dev/null; then
+  cat "$U/unit.meta" "$IR" | awk -f "$ROOT/rux/ccdriver/fpnorm.awk" > "$U/unit.fin.ir" || return 2
+  if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$U/unit.s" 2>/dev/null; then
     if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
       "$BUILD/va" < "$U/unit.orig.ir" > "$IRN" || return $?
-      cat "$U/unit.meta" "$IRN" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
+      cat "$U/unit.meta" "$IRN" | awk -f "$ROOT/rux/ccdriver/fpnorm.awk" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
     else
-      cat "$U/unit.meta" "$IR" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
+      cat "$U/unit.meta" "$IR" | awk -f "$ROOT/rux/ccdriver/fpnorm.awk" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
     fi
   fi
+  awk -f "$ROOT/rux/ccdriver/fntypes.awk" "$U/unit.meta" >> "$U/unit.s" || return 2
   cp "$U/unit.s" "$asm_out" || return 2
   return 0
 }
