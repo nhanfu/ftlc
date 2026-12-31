@@ -28,9 +28,11 @@ switch (on an enum), infinite-recursion, shift-count-overflow, shift-count-negat
 (a returned address of a local), sizeof-pointer, uninitialized, format (printf and scanf families of <stdio.h>), array-bounds, int-division, discarded-qualifiers,
 read-only-assignment.
 
-Not ported: unused-function (needs the whole-program reachability of the lowering), the C++ checks, the warnings that
+Not ported: the C++ checks, the warnings that
 need the preprocessor, attributes or function pointers, `lifetime.cpp`, `-W` options, pragmas, the fix preview under a
 help line and the closing count.
+
+FTLC 0.4.28 reports no unused-function for a `.c` file, so cclint has none.
 
 ## Modules
 
