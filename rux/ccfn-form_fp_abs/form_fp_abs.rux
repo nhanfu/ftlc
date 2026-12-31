@@ -1,0 +1,216 @@
+# rux/ccfn-form_fp_abs: FTLC's form_fp_abs (src/ir/pipeline.cpp) on irlib.ir.
+#   form_fp_abs < IR.txt > IR.txt        (input: the plain format, as the driver gives it; a full-format constant
+#                                        operand "k@%id" is not recognised and its instruction stays)
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-form_fp_abs/form_fp_abs.rux OUT
+#
+# A float made from the masked bits of floats becomes FAbs or FCopySign, and FAbs(x) + 0.0 becomes FAbs(x). The masked
+# instructions are left for eliminate_dead_code. Not done: a constant magnitude (bits | sign of a float) is kept as is.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+
+const O_BITCAST = 72
+const O_AND = 16
+const O_OR = 17
+const O_FADD = 41
+const O_FABS = 51
+const O_FCOPYSIGN = 52
+const MIN64 = 0 - 9223372036854775807 - 1
+const TY_F64 = 5
+const TY_F32 = 7
+
+# the defining instruction of operand oi when it has operation op, else -1
+fn def_as(oi: i64, op: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0 - 1
+  }
+  let d = values::def(ir::op_get(oi, ir::OP_VAL))
+  if d < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(d, ir::IN_OP) != op {
+    return 0 - 1
+  }
+  return d
+}
+
+# 1 when operand oi is the integer constant k
+fn is_const(oi: i64, k: i64) -> i64 {
+  if values::is_int(oi) == 0 {
+    return 0
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var neg = 0
+  var v = 0
+  var i = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    if c == 45 {
+      neg = 1
+    } else {
+      v = wrapping_add(wrapping_mul(v, 10), c - 48)
+    }
+    i += 1
+  }
+  if neg == 1 {
+    v = wrapping_sub(0, v)
+  }
+  return i64(v == k)
+}
+
+# the operand x of v = bitcast(x of type fty) & mask when operand oi reads such a v, else -1
+fn masked(oi: i64, mask: i64, fty: i64) -> i64 {
+  let a = def_as(oi, O_AND)
+  if a < 0 {
+    return 0 - 1
+  }
+  var x = ir::inst_get(a, ir::IN_OP_BEGIN)
+  var m = x + 1
+  if values::is_int(x) == 1 {
+    let t = x
+    x = m
+    m = t
+  }
+  if is_const(m, mask) == 0 {
+    return 0 - 1
+  }
+  let b = def_as(x, O_BITCAST)
+  if b < 0 {
+    return 0 - 1
+  }
+  let src = ir::inst_get(b, ir::IN_OP_BEGIN)
+  if ir::op_get(src, ir::OP_KIND) != ir::K_REF {
+    return 0 - 1
+  }
+  let d = values::def(ir::op_get(src, ir::OP_VAL))
+  if d < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(d, ir::IN_TY) != fty {
+    return 0 - 1
+  }
+  return src
+}
+
+# inst i becomes op over one or two operands copied from the records x and y (x = -1: the constant 0)
+fn become(i: i64, op: i64, x: i64, y: i64) -> i64 {
+  ir::inst_set(i, ir::IN_OP, op)
+  edit::ops_begin(i)
+  if x < 0 {
+    values::op_add_int(i, 0)
+  } else {
+    edit::op_add_copy(i, x)
+  }
+  if y >= 0 {
+    edit::op_add_copy(i, y)
+  }
+  return 1
+}
+
+fn bitcast(i: i64) -> i64 {
+  let ty = ir::inst_get(i, ir::IN_TY)
+  if ty != TY_F64 && ty != TY_F32 {
+    return 0
+  }
+  var sign = MIN64
+  var mag_mask = 9223372036854775807
+  var bits = ir::TY_I64
+  if ty == TY_F32 {
+    sign = 0 - 2147483648
+    mag_mask = 2147483647
+    bits = ir::TY_I32
+  }
+  let o = ir::inst_get(i, ir::IN_OP_BEGIN)
+  let orr = def_as(o, O_OR)
+  if orr >= 0 && ir::inst_get(orr, ir::IN_TY) == bits {
+    var p = ir::inst_get(orr, ir::IN_OP_BEGIN)
+    var q = p + 1
+    var sb = masked(q, sign, ty)
+    if sb < 0 {
+      let t = p
+      p = q
+      q = t
+      sb = masked(q, sign, ty)
+    }
+    if sb >= 0 {
+      let mag = masked(p, mag_mask, ty)
+      if mag >= 0 {
+        return become(i, O_FCOPYSIGN, mag, sb)
+      }
+    }
+    return 0
+  }
+  let sb = masked(o, sign, ty)
+  if sb >= 0 {
+    return become(i, O_FCOPYSIGN, 0 - 1, sb)
+  }
+  let x = masked(o, mag_mask, ty)
+  if x >= 0 {
+    return become(i, O_FABS, x, 0 - 1)
+  }
+  return 0
+}
+
+fn add_zero(i: i64) -> i64 {
+  var a = ir::inst_get(i, ir::IN_OP_BEGIN)
+  var z = a + 1
+  if ir::op_get(a, ir::OP_KIND) == ir::K_NUM {
+    let t = a
+    a = z
+    z = t
+  }
+  let d = def_as(a, O_FABS)
+  if d < 0 || ir::op_get(z, ir::OP_KIND) != ir::K_NUM || ir::op_get(z, ir::OP_LEN) != 1 {
+    return 0
+  }
+  if ir::inb(ir::op_get(z, ir::OP_OFF)) != 48 {
+    return 0
+  }
+  return become(i, O_FABS, ir::inst_get(d, ir::IN_OP_BEGIN), 0 - 1)
+}
+
+# one walk over the live instructions of f with operation op; returns 1 when one changed
+fn walk(f: i64, op: i64) -> i64 {
+  var any = 0
+  var k = 0
+  while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let b = ir::fn_block(f, k)
+    var j = 0
+    while j < ir::blk_get(b, ir::BK_NINSTS) {
+      let i = ir::blk_inst(b, j)
+      if ir::inst_get(i, ir::IN_DEAD) == 0 && ir::inst_get(i, ir::IN_OP) == op {
+        var changed = 0
+        if op == O_BITCAST {
+          changed = bitcast(i)
+        } else {
+          changed = add_zero(i)
+        }
+        if changed == 1 {
+          any = 1
+        }
+      }
+      j += 1
+    }
+    k += 1
+  }
+  return any
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    values::build_defs(f)
+    if walk(f, O_BITCAST) == 1 {
+      walk(f, O_FADD)
+    }
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

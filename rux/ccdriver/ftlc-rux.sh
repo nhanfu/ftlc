@@ -466,6 +466,7 @@ opt_passes() {
   cat <<'EOF_PASSES'
 ccfn-end_noreturn_blocks
 ccfn-lower_builtin_calls
+ccfn-fold_unreachable
 ccfn-simplify_cfg
 ccir-mem2reg
 ccfn-fold_ranged_checks
@@ -508,6 +509,7 @@ ccfn-fold_branch_conditions_one_bit
 ccfn-thread_decided_branches
 ccir-jumpthread
 ccfn-if_convert
+ccfn-fold_branch_selects
 ccfn-fold_dominated_branches
 ccir-branches
 ccfn-search_sorted_tables
@@ -525,6 +527,8 @@ ccir-extend
 ccfn-fold_three_way_compares
 ccfn-sink_increments
 ccfn-narrow_floats
+ccfn-form_fp_abs
+ccfn-eliminate_dead_code
 ccfn-duplicate_small_joins
 ccfn-merge_select_diamonds
 ccfn-prefetch_tree_descents

@@ -679,6 +679,29 @@ static const PassEntry passes[] = {
     {"fold_three_way_compares", "src/ir/branches.cpp", "promote_allocas", irref_prep_ssa,
      [](Module& m) { irref_each(m, [&](Function& f) { fold_three_way_compares(f); }); }},
 
+    {"fold_unreachable", "src/ir/pipeline.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_unreachable(f); }); }},
+    {"fold_double_negations", "src/ir/pipeline.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) {
+         Vec<Inst*> nots;
+         for (Block* b : f.blocks)
+             for (Inst* i : b->insts)
+                 if (double_negation(i)) nots.push_back(i);
+         if (!nots.empty()) fold_double_negations(f, nots);
+     }); }},
+    {"merge_zero_fills", "src/ir/pipeline.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) {
+         Vec<Pair<Block*, u32>> zs;
+         for (Block* b : f.blocks)
+             for (usize k = 0; k < b->insts.size(); ++k)
+                 if (zero_fill_candidate(b->insts[k])) zs.push_back({b, u32(k)});
+         if (!zs.empty()) merge_zero_fills(f, zs);
+     }); }},
+    {"fold_branch_selects", "src/ir/ifconvert.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { fold_branch_selects(f); }); }},
+    {"form_fp_abs", "src/ir/pipeline.cpp", "promote_allocas", irref_prep_ssa,
+     [](Module& m) { irref_each(m, [&](Function& f) { if (form_fp_abs(f)) eliminate_dead_code(f); }); }},
+
     {"end_noreturn_blocks", "src/ir/jumpthread.cpp", "promote_allocas", irref_prep_ssa,
      [](Module& m) { irref_each(m, [&](Function& f) { end_noreturn_blocks(f); }); }},
     {"infer_noreturn", "src/ir/jumpthread.cpp", "none", nullptr,

@@ -127,6 +127,9 @@ The repeated entries are the passes FTLC invokes at more than one stage
 (`eliminate_dead_code`, `widen_sign_extensions`, `merge_constant_stores` and
 `drop_stores_of_loaded_values`).
 
+`ccfn-fold_unreachable`, `ccfn-fold_branch_selects` and `ccfn-form_fp_abs` run after
+`lower_builtin_calls`, `if_convert` and `narrow_floats`; `ccemit` emits the `FAbs`, `FCopySign` and `Bitcast` they use.
+
 Pass programs not in the optimized pipeline are deliberately absent:
 `ccfn-lower_bit_builtins`, `ccfn-lower_mem_builtins` and
 `ccfn-test_remainders_by_mask` are FTLC's `level == 0`-only passes (the

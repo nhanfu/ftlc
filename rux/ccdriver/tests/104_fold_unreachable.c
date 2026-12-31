@@ -1,0 +1,5 @@
+#include <stdlib.h>
+int f(int x) { if (x > 10) abort(); return x + 1; }
+int g(int x, int y) { if (y) { if (x) abort(); else exit(3); } return 2; }
+int h(int x) { int r = 0; while (x--) { if (x == 100) abort(); r += x; } return r; }
+int main(void) { return f(1) + g(0, 0) + h(4); }
