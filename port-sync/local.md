@@ -12,6 +12,7 @@ Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:01. `rux-port` đa
 | `rux/ccfn-` mới: `merge_equality_chains`, `fill_loops_as_memset` | port bước tối ưu | `oc/cw-11` |
 | `rux/ccfn-` mới: `search_sorted_tables`, `load_through_alloca_phis` | port bước tối ưu | `oc/cw-12` |
 | `rux/ccfn-` mới: `register_args`, `return_in_registers` | port bước tối ưu | `oc/cw-14` |
+| `tests/` và sửa lỗi trong các `rux/ccfn-*` đã có | kiểm thử nặng từng bước tối ưu | `oc/cw-t1` đến `oc/cw-t4` |
 
 ## irlib
 
