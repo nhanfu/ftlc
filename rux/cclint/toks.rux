@@ -1,7 +1,10 @@
 # rux/cclint/toks.rux: the module cclint.toks, the tokens with their places. The lexer is ccast.tok (read only):
-# cclint reads the input through it, keeps the original bytes, blanks the comments and #include lines in the lexer's
-# copy, lexes, and then records per token its line, column, end offset, matching bracket and identifier id.
-# A preprocessor line other than #include is refused (status 3).
+# cclint reads the input through it, keeps the original bytes, and records per token its line, column, offset and end
+# offset in them, matching bracket and identifier id. There are two inputs:
+#   the source: comments and #include lines are blanked in the lexer's copy, and any other preprocessor line is
+#     refused (status 3);
+#   the token records of ccpp (rux/cclint/pp) followed by the source: the lexer reads the texts of the records, and
+#     each token has the place of its record.
 
 use ccast.tok
 use cclint.store
@@ -126,8 +129,34 @@ fn len(i: i64) -> i64 {
   return tok::tl_get(i)
 }
 
+# the offset of token i in the source
 fn off(i: i64) -> i64 {
-  return tok::tpos_get(i)
+  return store::toff(i)
+}
+
+# whether token i stands in the source as it is: not from a macro
+fn direct(i: i64) -> i64 {
+  return store::tdirect(i)
+}
+
+# whether no token of a .. b (b excluded) comes from a macro (FTLC's lint_macro_free)
+fn macro_free(a: i64, b: i64) -> i64 {
+  if b <= a || b > store::g(0) {
+    return 0
+  }
+  var k = a
+  while k < b {
+    if direct(k) != 1 {
+      return 0
+    }
+    if k > a {
+      if line(k) < line(k - 1) || (line(k) == line(k - 1) && col(k) <= col(k - 1)) {
+        return 0
+      }
+    }
+    k = k + 1
+  }
+  return 1
 }
 
 # the suffix bits of a number
@@ -167,7 +196,7 @@ fn is_kw(i: i64, w: i64) -> i64 {
 }
 
 fn is_char_lit(i: i64) -> i64 {
-  return i64(kind(i) == tok::K_NUM && out::orig_at(off(i)) == 39)
+  return i64(kind(i) == tok::K_NUM && tok::src_get(tok::tpos_get(i)) == 39)
 }
 
 fn name_byte(id: i64, k: i64) -> i64 {
@@ -226,9 +255,9 @@ fn intern(from: i64, n: i64) -> i64 {
 fn token_end(i: i64, n: i64) -> i64 {
   let k = kind(i)
   if k != tok::K_STR {
-    return off(i) + len(i)
+    return tok::tpos_get(i) + len(i)
   }
-  var e = skip_quoted(off(i), n)
+  var e = skip_quoted(tok::tpos_get(i), n)
   var more = 1
   while more == 1 {
     var j = e
@@ -244,6 +273,30 @@ fn token_end(i: i64, n: i64) -> i64 {
   return e
 }
 
+# the brackets and identifier of token t; depth is the number of brackets open before it, the result after it
+fn link(t: i64, ntok: i64, depth: i64) -> i64 {
+  let k = kind(t)
+  if k == tok::K_ID {
+    store::set_tsym(t, intern(val(t), len(t)))
+  } else {
+    store::set_tsym(t, -1)
+  }
+  store::set_tmatch(t, ntok - 1)
+  if k == tok::K_LP || k == tok::K_LBRACE || k == tok::K_LBRACKET {
+    store::set_scope(depth, t)
+    return depth + 1
+  }
+  if k == tok::K_RP || k == tok::K_RBRACE || k == tok::K_RBRACKET {
+    if depth > 0 {
+      let o2 = store::scope(depth - 1)
+      store::set_tmatch(o2, t)
+      store::set_tmatch(t, o2)
+      return depth - 1
+    }
+  }
+  return depth
+}
+
 fn places(ntok: i64, n: i64) -> i64 {
   var ln = 1
   var ls = 0
@@ -251,7 +304,7 @@ fn places(ntok: i64, n: i64) -> i64 {
   var t = 0
   var depth = 0
   while t < ntok {
-    let o = off(t)
+    let o = tok::tpos_get(t)
     while at < o {
       if tok::src_get(at) == 10 {
         ln = ln + 1
@@ -261,25 +314,174 @@ fn places(ntok: i64, n: i64) -> i64 {
     }
     store::set_tln(t, ln)
     store::set_tcol(t, o - ls + 1)
+    store::set_toff(t, o)
     store::set_tend(t, token_end(t, n))
-    let k = kind(t)
-    if k == tok::K_ID {
-      store::set_tsym(t, intern(val(t), len(t)))
-    } else {
-      store::set_tsym(t, -1)
+    store::set_tdirect(t, 1)
+    depth = link(t, ntok, depth)
+    t = t + 1
+  }
+  return 0
+}
+
+# --- the input of ccpp
+
+fn is_ident(c: i64) -> i64 {
+  let l = c | 32
+  return i64((97 <= l && l <= 122) || (48 <= c && c <= 57) || c == 95)
+}
+
+# the length of record r's token as it stands in the source, -1 when the source does not show it at its place
+fn in_source(r: i64) -> i64 {
+  let at = store::lstart(store::rline(r)) + store::rcol(r) - 1
+  let n = store::rlen(r)
+  let from = store::rtext(r)
+  if at < 0 || at + n > out::orig_len() {
+    return -1
+  }
+  var i = 0
+  while i < n {
+    if out::orig_at(at + i) != tok::src_get(from + i) {
+      return -1
     }
-    store::set_tmatch(t, ntok - 1)
-    if k == tok::K_LP || k == tok::K_LBRACE || k == tok::K_LBRACKET {
-      store::set_scope(depth, t)
-      depth = depth + 1
-    } else if k == tok::K_RP || k == tok::K_RBRACE || k == tok::K_RBRACKET {
-      if depth > 0 {
-        depth = depth - 1
-        let o2 = store::scope(depth)
-        store::set_tmatch(o2, t)
-        store::set_tmatch(t, o2)
+    i = i + 1
+  }
+  if is_ident(tok::src_get(from)) == 1 && at + n < out::orig_len() {
+    if is_ident(out::orig_at(at + n)) == 1 {
+      return -1
+    }
+  }
+  return n
+}
+
+# the decimal number at p, up to the next space
+fn number(p: i64) -> i64 {
+  var v = 0
+  var i = p
+  while tok::src_get(i) >= 48 && tok::src_get(i) <= 57 && v < 100000000 {
+    v = v * 10 + tok::src_get(i) - 48
+    i = i + 1
+  }
+  return v
+}
+
+fn after_space(p: i64) -> i64 {
+  var i = p
+  while i < p + 24 && tok::src_get(i) != 32 {
+    i = i + 1
+  }
+  return i + 1
+}
+
+# reads the records, leaves their texts (one a line) as the lexer's copy and the source as the original; returns the
+# number of records
+fn records(n: i64) -> i64 {
+  var p = 2
+  var w = 0
+  var r = 0
+  while p < n && tok::src_get(p) != 2 {
+    let ln = number(p)
+    p = after_space(p)
+    let cl = number(p)
+    p = after_space(p)
+    let ln_ = number(p)
+    p = after_space(p)
+    if tok::src_get(p) != 48 || r >= MAXTOKS || ln < 1 || ln >= 60000 || ln_ > 4096 {
+      tok::fail(3)
+    }
+    p = p + 2
+    store::set_rline(r, ln)
+    store::set_rcol(r, cl)
+    store::set_rlen(r, ln_)
+    store::set_rtext(r, w)
+    var i = 0
+    while i < ln_ {
+      tok::src_set(w, tok::src_get(p))
+      w = w + 1
+      p = p + 1
+      i = i + 1
+    }
+    tok::src_set(w, 10)
+    w = w + 1
+    p = p + 1
+    r = r + 1
+  }
+  p = p + 2
+  var m = 0
+  var lines = 1
+  store::set_lstart(1, 0)
+  while p < n {
+    let c = tok::src_get(p)
+    out::set_orig(m, c)
+    m = m + 1
+    p = p + 1
+    if c == 10 && lines < 60000 {
+      lines = lines + 1
+      store::set_lstart(lines, m)
+    }
+  }
+  if m >= 262144 {
+    tok::fail(3)
+  }
+  out::set_orig_len(m)
+  tok::st_set(tok::S_N, w)
+  return r
+}
+
+# the places of the tokens lexed from the records: nr records in a lexer copy of n bytes
+fn record_places(ntok: i64, n: i64) -> i64 {
+  var rec = 0
+  var at = 0
+  var t = 0
+  var depth = 0
+  while t < ntok {
+    let o = tok::tpos_get(t)
+    while at < o {
+      if tok::src_get(at) == 10 {
+        rec = rec + 1
+      }
+      at = at + 1
+    }
+    let e = token_end(t, n)
+    # the record where the token ends: adjacent string literals are one token
+    var last = rec
+    var k = o
+    while k < e - 1 {
+      if tok::src_get(k) == 10 {
+        last = last + 1
+      }
+      k = k + 1
+    }
+    if kind(t) == tok::K_EOF || o >= n {
+      let m = out::orig_len()
+      store::set_toff(t, m)
+      store::set_tend(t, m)
+      store::set_tln(t, 60000)
+      store::set_tcol(t, 1)
+      store::set_tdirect(t, 1)
+    } else {
+      let start = store::lstart(store::rline(rec)) + store::rcol(rec) - 1
+      store::set_toff(t, start)
+      store::set_tln(t, store::rline(rec))
+      store::set_tcol(t, store::rcol(rec))
+      let len0 = in_source(rec)
+      let len1 = in_source(last)
+      if len0 >= 0 && len1 >= 0 {
+        store::set_tdirect(t, 1)
+        store::set_tend(t, store::lstart(store::rline(last)) + store::rcol(last) - 1 + len1)
+      } else {
+        # a token of a macro stands for the macro's name
+        store::set_tdirect(t, 0)
+        var q = start
+        while q < out::orig_len() && is_ident(out::orig_at(q)) == 1 {
+          q = q + 1
+        }
+        if q == start {
+          q = start + 1
+        }
+        store::set_tend(t, q)
       }
     }
+    depth = link(t, ntok, depth)
     t = t + 1
   }
   return 0
@@ -294,14 +496,26 @@ fn load() -> i64 {
   tok::st_set(tok::S_POS, 0)
   tok::st_set(tok::S_MODE, 0)
   tok::read_input()
-  let n = tok::st_get(tok::S_N)
-  var i = 0
-  while i < n {
-    out::set_orig(i, tok::src_get(i))
-    i = i + 1
+  let raw = tok::st_get(tok::S_N)
+  var pp = 0
+  if raw >= 2 {
+    if tok::src_get(0) == 1 {
+      pp = 1
+    }
   }
-  out::set_orig_len(n)
-  strip(n)
+  var n = raw
+  if pp == 1 {
+    records(raw)
+    n = tok::st_get(tok::S_N)
+  } else {
+    var i = 0
+    while i < n {
+      out::set_orig(i, tok::src_get(i))
+      i = i + 1
+    }
+    out::set_orig_len(n)
+    strip(n)
+  }
   tok::lex()
   let ntok = tok::st_get(tok::S_TN)
   if ntok >= MAXTOKS {
@@ -309,6 +523,10 @@ fn load() -> i64 {
   }
   store::set_g(0, ntok)
   store::set_g(1, 0)
-  places(ntok, n)
+  if pp == 1 {
+    record_places(ntok, n)
+  } else {
+    places(ntok, n)
+  }
   return 0
 }

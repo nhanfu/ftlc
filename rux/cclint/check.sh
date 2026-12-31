@@ -1,6 +1,8 @@
 #!/bin/sh
 # Tests of cclint against FTLC's own diagnostics.
 #   usage: check.sh [FILE.c...]   (default: tests/*.c)
+# A file with preprocessor lines other than #include is read through ccpp (pp/build.sh), with the macros FTLC
+# predefines when FTLC is set.
 # RUL_LANG is the built Rux checkout. With FTLC set to an ftlc binary, each file is compiled with
 # `ftlc --all-warnings -Wall -Wextra` and the diagnostics of the checks cclint has are compared: first the header
 # lines (place, message, flag), then the whole rendered blocks. ccdiag cannot draw the preview of a fix, so for
@@ -14,6 +16,23 @@ mkdir -p "$scratch" || exit 2
 trap 'rm -rf "$scratch"' EXIT
 timeout 900 "$root/rux/build/ruxc" --lib="$rux" "$here/cclint.rux" "$scratch/cclint" || { echo "FAIL build cclint"; exit 2; }
 timeout 900 "$root/rux/build/ruxc" "$rux/ccdiag/ccdiag.rux" "$scratch/ccdiag" || { echo "FAIL build ccdiag"; exit 2; }
+RUL_LANG="$root" sh "$here/pp/build.sh" "$scratch/ccpp" || { echo "FAIL build ccpp"; exit 2; }
+predef=
+if [ -n "$FTLC" ]; then
+  : > "$scratch/empty.c"
+  # _Noreturn stays a keyword: cclint reads it, but not the attribute FTLC defines it as
+  "$FTLC" -E -dM "$scratch/empty.c" | grep -v '^#define _Noreturn ' > "$scratch/predef.c" && predef="--predef $scratch/predef.c"
+fi
+# the scenario of the file $1, in its directory
+scenario() {
+  if grep -E '^[[:space:]]*#' "$1" | grep -qvE '^[[:space:]]*#[[:space:]]*include'; then
+    # shellcheck disable=SC2086
+    timeout 30 "$scratch/ccpp" $predef "$1" > "$scratch/records" || return 3
+    cat "$scratch/records" "$1" | timeout 30 "$scratch/cclint"
+  else
+    timeout 30 "$scratch/cclint" < "$1"
+  fi
+}
 flags='unused-variable|unused-parameter|return-type|parentheses|self-assign|redundant-expr|duplicated-cond|duplicated-branches|unreachable-code|implicit-fallthrough|sign-compare|type-limits|shift-count-overflow|shift-count-negative|array-compare|infinite-recursion|switch|return-local-addr|sizeof-pointer|uninitialized|format|array-bounds|int-division|discarded-qualifiers|read-only-assignment'
 # the diagnostic blocks of the flags above, one blank line after each
 keep() {
@@ -28,7 +47,7 @@ pass=0; fail=0
 for src in $files; do
   name=$(basename "$src" .c)
   dir=$(dirname "$src")
-  (cd "$dir" && timeout 30 "$scratch/cclint" < "$name.c" > "$scratch/$name.scn" 2>"$scratch/err")
+  (cd "$dir" && scenario "$name.c" > "$scratch/$name.scn" 2>"$scratch/err")
   got=$?
   if [ $got -ne 0 ]; then fail=$((fail + 1)); echo "FAIL $name (status $got) $(cat "$scratch/err")"; continue; fi
   { echo "file $name.c"; cat "$scratch/$name.scn"; } | "$scratch/ccdiag" | keep > "$scratch/$name.ours"

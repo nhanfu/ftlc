@@ -8,6 +8,15 @@ ruxc --lib=$PWD/rux rux/cclint/cclint.rux cclint
 RUL_LANG=/path/to/rul-lang FTLC=/path/to/ftlc sh rux/cclint/check.sh
 ```
 
+A file with preprocessor lines other than `#include` of a standard header is read through `ccpp`, the preprocessor of
+`rux/pp` with the places of the tokens as its output (`rux/cclint/pp`):
+
+```
+RUL_LANG=/path/to/rul-lang sh rux/cclint/pp/build.sh ccpp
+: > empty.c; ftlc -E -dM empty.c | grep -v '^#define _Noreturn ' > predef.h
+./ccpp --predef predef.h a.c > a.rec && cat a.rec a.c | ./cclint
+```
+
 The output is what `ftlc --all-warnings -Wall -Wextra` reports for the checks below, as a ccdiag scenario. Exit status:
 0 done, 3 the input is not covered (nothing printed), 4 a table is full.
 
@@ -31,9 +40,18 @@ help line and the closing count.
 
 ## Not covered (status 3)
 
-Preprocessor lines other than `#include`, bit-fields, anonymous struct members, function pointers, variadic builtins,
-compound literals, designated initializers, attributes, C++. In a format argument, the result of a library function
-that is not in the table of `parse.rux`.
+Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: variadic builtins
+(`va_arg`), statement expressions, case ranges, designators of more than one level, functions declared through
+parentheses, attributes that could change a check (`unused`, `format`, `cleanup` ...), C++. Also a program whose check
+needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, a comparison or format
+argument of a bit-field, the size of a packed struct or one with bit-fields, a header's struct or constant that is not
+in the tables of `parse.rux`, and a format argument from a library function that is not there.
+
+## How the preprocessor is used
+
+`rux/pp` is compiled unchanged, except that `build.sh` puts `cclpos.rux` in the place of its output part. A token of a
+macro has the place of the macro's name, as in FTLC, and cclint knows it from the source not showing its text there.
+The lint checks that FTLC drops for macro code (`lint_macro_free`) drop it too.
 
 ## A ruxc trap met here
 
