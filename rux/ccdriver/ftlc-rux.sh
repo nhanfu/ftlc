@@ -656,7 +656,8 @@ compile_to_asm() {
     *) echo "ftlc-rux.sh: cannot compile $src" >&2; return 2 ;;
   esac
 
-  "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" || return 2
+  "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
+  if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c"; fi
   "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" || return $?
   "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
@@ -775,6 +776,48 @@ assemble_to_obj() {
     as -o "$obj" "$src" || return $?
   else
     "$BUILD/ccasm" < "$src" > "$obj" || return $?
+  fi
+}
+
+# add_ctors SOURCE NAMES UNIT: a global function __rux_ctor_<hash>_<i> per constructor or destructor of the unit, which
+# the linked program calls before main (a destructor registers itself with atexit there)
+add_ctors() {
+  local h i kind name
+  h=$(printf '%s' "$1" | cksum | cut -d' ' -f1)
+  i=0
+  echo "int atexit(void (*)(void));" >> "$3"
+  while read -r kind name; do
+    i=$((i + 1))
+    case $kind in
+      c) echo "void __rux_ctor_${h}_$i(void) { $name(); }" >> "$3" ;;
+      d) echo "void __rux_ctor_${h}_$i(void) { atexit($name); }" >> "$3" ;;
+    esac
+  done < "$2"
+}
+
+# when some object has constructors, a start file that calls them before main replaces the plain one
+ensure_ctor_start() {
+  local names n
+  names=$(tr '\n' '\0' < "$WORK/objects" | xargs -0 -r grep -haoE '__rux_ctor_[0-9]+_[0-9]+' | sort -u)
+  [ -n "$names" ] || return 0
+  {
+    echo '  pushq %rdi'
+    echo '  pushq %rsi'
+    echo '  pushq %rdx'
+    echo '  pushq %rdx'
+    for n in $names; do echo "  call $n"; done
+    echo '  popq %rdx'
+    echo '  popq %rdx'
+    echo '  popq %rsi'
+    echo '  popq %rdi'
+  } > "$WORK/ctorcalls.s"
+  awk -v f="$WORK/ctorcalls.s" '$0 == "  call main" { while ((getline l < f) > 0) print l } { print }' \
+    "$ROOT/rux/ccemit/start.s" > "$WORK/start.s"
+  START_OBJ="$WORK/start.o"
+  if [ "$ASLD" = 1 ]; then
+    as -o "$START_OBJ" "$WORK/start.s" || exit 2
+  else
+    "$BUILD/ccasm" < "$WORK/start.s" > "$START_OBJ" || exit 2
   fi
 }
 
@@ -965,6 +1008,7 @@ while IFS= read -r a; do
   fi
 done < "$WORK/objects"
 
+ensure_ctor_start
 set -- "$START_OBJ"
 while IFS= read -r a; do
   [ -n "$a" ] || continue
