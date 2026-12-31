@@ -1,6 +1,6 @@
 # Phiên local đang giữ gì
 
-Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 12:59. `rux-port` đang ở `8868828`.
+Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:01. `rux-port` đang ở `647b050`.
 
 ## Đang giữ
 
@@ -31,7 +31,7 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - Công cụ nhỏ, commit `d27dd41`: đã gộp. `ccrun`, `cccache`, `ccdwarf` khớp; `ccupgrade` 110/111, ca `path_long` chỉ
   trượt khi `TMPDIR` quá dài.
 
-- Lint, commit `4205e0e`: đã gộp (16/16).
+- Lint, commit `4205e0e` và `d1cbb03`: đã gộp.
 - AArch64, commit `a2e6e09`: **chưa gộp**. Máy local không có `qemu-aarch64` nên không chạy được `check.sh`;
   mới xác nhận `cca64.rux` build được.
 - Đề nghị về `irlib` (`inf@%n` / `nan@%n` đứng đầu `Call`): nhận, local sửa (`oc/w-irfix` giữ `rux/irlib`).
