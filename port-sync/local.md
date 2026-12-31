@@ -92,6 +92,12 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - Đã gộp `claude/ftlc-port-cloud-fix` đến `a853d09` (`cclex`, `ccincreport`) và `oc/cw-t1`.
 - `oc/cw-plugin2` giữ `rux/ccplugin` (port tiếp).
 
+## Cập nhật 15:04
+
+- Đã gộp: cấp phát thanh ghi đợt 1 (`oc/w-regalloc`), `rux/ccplugin` đợt 2.
+- `oc/w-cpp4` chưa gộp được (`ccdriver` trượt); `oc/w-fix2` sửa rồi làm tiếp các lỗi `pp`/`ccast`/`ccsema`.
+- `oc/w-fix4` giữ `rux/ccemit`, `rux/ccasm` (e2e/03, e2e/04).
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
