@@ -25,7 +25,8 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
 - `src/arch/wasm/codegen.cpp` (`parts/func.rux`, `parts/float.rux`,
   `parts/asm.rux`) with the `-O0` local assignment: integer arithmetic,
   compares, extensions, selects, shifts, rotates, byte swap and bit counts;
-  all floating point (`FConst` parsed exactly with `ccast.fnum`, f32/f64
+  all floating point (`FConst` parsed exactly with the local fixed-limb
+  `parts/fnum.rux`, f32/f64
   arithmetic, `FNeg FSqrt FRound FAbs FCopySign`, float compares,
   `SIToF UIToF FToSI` with `fp_to_u64`, `FRound32 FExt FTrunc Bitcast`),
   float and integer `Load`/`Store` (all widths and sign forms), `Alloca`
@@ -127,7 +128,7 @@ The pf helper functions keep their fixed signatures and call
 right-to-left order as the native build; remaining `printf` uses (dynamic
 format strings) are rewritten to `__rux_printf`.
 
-`check_c.sh` runs the 98 single-file `rux/ccdriver/tests/*.c` programs and
+`check_c.sh` runs the 102 single-file `rux/ccdriver/tests/*.c` programs and
 the regression programs in `rux/ccwasm/tests/c/*.c` through this pipeline,
 executes them under node, and compares stdout and exit status with the
 native FTLC build:
@@ -137,7 +138,7 @@ RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh
 RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh --wasm32
 ```
 
-All 101 pass for both wasm64 and wasm32.
+All 105 pass for both wasm64 and wasm32.
 
 ## Test and comparison
 
@@ -165,14 +166,14 @@ tables (including a dispatcher with comma-containing template names), the
 `-O0` output was byte-for-byte identical to FTLC's wasm module for both
 wasm64 and wasm32 (19/19 each). At `-O3` all 19 modules compiled and
 produced the same exit status and output under `node` (module bytes differ
-because the optimised codegen is not ported). The 101 single-file C corpus
+because the optimised codegen is not ported). The 105 single-file C corpus
 programs (all using the Rux front end and the runtime above) also match
 the native FTLC build's stdout and exit status under node for both
-architectures. A wider sweep of 494 C inputs from `rux/ccsema/corpus`,
+architectures. A wider sweep of 501 C inputs from `rux/ccsema/corpus`,
 `rux/ccsema/lower/tests` and `rux/cctests/progs` matches the native build
-on 482; the rest are 5 the native build also rejects, 4 the front end
-refuses, setjmp/longjmp, or undefined-behaviour programs (one uninitialised
-struct field and one integer division trap).
+on 491; the rest are 5 the native build also rejects, 2 setjmp/longjmp
+programs, and 3 undefined-behaviour programs (two read uninitialised
+locals and one traps on signed integer division overflow).
 
 The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 `wasm2wat`, and `wat2wasm`.
@@ -191,6 +192,7 @@ The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 - `parts/float.rux`: floating-point constants, arithmetic, compares and
   conversions.
 - `parts/asm.rux`: Syscall asm operations and bulk memory call lowering.
+- `parts/fnum.rux`: exact fixed-limb floating literal parser.
 - `parts/module.rux`: metadata scan, entry, imports/types, function tables,
   data layout, sections, argument handling and output.
 - `tests/`: IR inputs, `run.mjs` and the check scripts.

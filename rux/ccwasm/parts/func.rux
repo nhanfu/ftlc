@@ -87,14 +87,6 @@ fn ltype_set(i: i64, v: i64) -> i64 {
   return 0
 }
 
-fn folded_get(id: i64) -> i64 {
-  if 0 <= id && id < NID {
-    return folded[(id) & 262143]
-  }
-  fail(4)
-  return 0
-}
-
 fn trunc32(v: i64) -> i64 {
   let x = v & 4294967295
   if x >= 2147483648 {
@@ -433,14 +425,6 @@ fn const_of_ref(ref: i64) -> i64 {
   }
   fail(3)
   return 0
-}
-
-fn ref_valtype(ref: i64, dflt: i64) -> i64 {
-  if ref < 0 {
-    return dflt
-  }
-  let ii = ref_inst(ref)
-  return val_type(e_ty(ii))
 }
 
 fn has_local(ii: i64) -> i64 {
@@ -993,49 +977,6 @@ fn operand_ty(ref: i64) -> i64 {
   return e_ty(ref_inst(ref))
 }
 
-fn undef_create(off: i64, n: i64, ii: i64) -> i64 {
-  let u = st_get(G_UNDEFN)
-  if u < 0 || u >= MAXUNDEF {
-    fail(4)
-  }
-  let b = u * U_STRIDE
-  und[(b + U_NOFF) & 8191] = off
-  und[(b + U_NLEN) & 8191] = n
-  var rt = ir::inst_get(ii, ir::IN_CALLEE_RET)
-  if rt < 0 {
-    rt = e_ty(ii)
-  }
-  if rt < 0 {
-    rt = TY_VOID
-  }
-  und[(b + U_RET) & 8191] = rt
-  let pb = st_get(G_UPARAMN)
-  let np = e_nops(ii)
-  if pb + np > 8192 {
-    fail(4)
-  }
-  und[(b + U_PB) & 8191] = pb
-  und[(b + U_NP) & 8191] = np
-  und[(b + U_IMP) & 8191] = NONE
-  var k = 0
-  while k < np {
-    let ref = op_ref(ii, k)
-    var ty = operand_ty(ref)
-    if ty == TY_I64 {
-      # keep
-    } else if ty == TY_F32 || ty == TY_F64 || ty == TY_I32 {
-      # keep
-    } else {
-      ty = TY_I32
-    }
-    uparams[(pb + k) & 8191] = ty
-    k = k + 1
-  }
-  st_set(G_UPARAMN, pb + np)
-  st_set(G_UNDEFN, u + 1)
-  return u
-}
-
 fn undef_create_typed(off: i64, n: i64, np: i64, rt0: i64) -> i64 {
   let u = st_get(G_UNDEFN)
   if u < 0 || u >= MAXUNDEF {
@@ -1064,6 +1005,23 @@ fn undef_create_typed(off: i64, n: i64, np: i64, rt0: i64) -> i64 {
   st_set(G_UPARAMN, pb + np)
   st_set(G_UNDEFN, u + 1)
   return u
+}
+
+fn undef_create(off: i64, n: i64, ii: i64) -> i64 {
+  var rt = ir::inst_get(ii, ir::IN_CALLEE_RET)
+  if rt < 0 {
+    rt = e_ty(ii)
+  }
+  if rt < 0 {
+    rt = TY_VOID
+  }
+  let np = e_nops(ii)
+  var k = 0
+  while k < np {
+    work[(65000 + k) & 131071] = operand_ty(op_ref(ii, k))
+    k = k + 1
+  }
+  return undef_create_typed(off, n, np, rt)
 }
 
 fn emit_intrinsic(ii: i64, off: i64, n: i64) -> i64 {
@@ -1157,6 +1115,27 @@ fn find_def_slot_hex(hoff: i64, hlen: i64) -> i64 {
   return 0
 }
 
+fn emit_sret(t: i64) -> i64 {
+  lget(st_get(G_FP))
+  let off = st_get(G_SRETOFF)
+  if off != 0 {
+    addr_const(off)
+    int_opc(OP_I32ADD, addr_type(), OP_I64ARITH)
+  }
+  if t == 0 {
+    convert(addr_type(), WT_I64)
+  } else if t == WT_I64 {
+    mem_op(OP_I64LOAD, 8, 0)
+  } else if t == WT_I32 {
+    mem_op(OP_I32LOAD, 4, 0)
+  } else if t == WT_F32 {
+    mem_op(OP_F32LOAD, 4, 0)
+  } else {
+    mem_op(OP_F64LOAD, 8, 0)
+  }
+  return 0
+}
+
 fn fnptr_arg_ty(hoff: i64, hlen: i64, k: i64, ref: i64) -> i64 {
   let co = fsig_find(hoff, hlen)
   if co != NONE && k < st_get(G_FSIGLEN) {
@@ -1172,7 +1151,7 @@ fn fnptr_arg_ty(hoff: i64, hlen: i64, k: i64, ref: i64) -> i64 {
     }
   }
   let ty = operand_ty(ref)
-  if ty == TY_I32 || ty == TY_I64 || ty == TY_F32 || ty == TY_F64 {
+  if ty == TY_I64 || ty == TY_F32 || ty == TY_F64 {
     return ty
   }
   return TY_I32
@@ -1185,69 +1164,20 @@ fn emit_fnptr_dispatch(ii: i64, off: i64, n: i64) -> i64 {
   if nargs < 0 {
     fail(3)
   }
-  let nf = st_get(G_FNIDN)
-  var first = 0
-  var hexno = 0
-  var hexnl = 0
-  var havehex = 0
-  var i = 0
-  while i < nf {
-    let b = FNID_BASE + i * FNID_STRIDE
-    if hex_matches(work[(b + FNID_KOFF) & 131071], work[(b + FNID_KLEN) & 131071],
-                   keyoff, keyn) == 1 {
-      let no = work[(b + FNID_NOFF) & 131071]
-      let nl = work[(b + FNID_NLEN) & 131071]
-      let s = find_def_slot_hex(no, nl)
-      if s >= 1 {
-        let fi = fslot[(s) & 8191]
-        if ir::fn_get(fi, ir::FN_NPARAMS) == nargs && first == 0 {
-          first = s
-        }
-      }
-      if havehex == 0 && find_global_by_hex(no, nl) != NONE {
-        hexno = no
-        hexnl = nl
-        havehex = 1
-      }
-    }
-    i = i + 1
-  }
   let rty = e_ty(ii)
   var t = OP_EMPTY
   if rty > 0 {
     t = val_type(rty)
   }
-  if first == 0 && havehex == 0 {
-    opc(OP_UNREACHABLE)
-    if rty > 0 {
-      zero_val(t)
-      finish_inst(ii, t)
-    }
-    return 0
+  var small_sret = 0
+  if rty > 0 && ir::inb(keyoff) == 40 {
+    small_sret = 1
   }
-  var k = 0
-  if first != 0 {
-    let fi0 = fslot[(first) & 8191]
-    let pb0 = ir::fn_get(fi0, ir::FN_PARAM_BEGIN)
-    while k < nargs {
-      work[(65000 + k) & 131071] = ir::param_get(pb0 + k)
-      k = k + 1
-    }
-  } else {
-    while k < nargs {
-      work[(65000 + k) & 131071] = fnptr_arg_ty(hexno, hexnl, k, op_ref(ii, k))
-      k = k + 1
-    }
+  var want_np = nargs
+  if small_sret == 1 {
+    want_np = nargs + 1
   }
-  k = 0
-  while k < nargs {
-    let t = val_type(work[(65000 + k) & 131071])
-    let a = scratch(t)
-    emit_get(op_ref(ii, k), t)
-    lset(a)
-    work[(60000 + k) & 131071] = a
-    k = k + 1
-  }
+  let nf = st_get(G_FNIDN)
   let idl = scratch(WT_I64)
   emit_get(op_ref(ii, nargs), WT_I64)
   lset(idl)
@@ -1257,7 +1187,7 @@ fn emit_fnptr_dispatch(ii: i64, off: i64, n: i64) -> i64 {
   }
   var opened = 0
   var emitted = 0
-  i = 0
+  var i = 0
   while i < nf {
     let b = FNID_BASE + i * FNID_STRIDE
     if hex_matches(work[(b + FNID_KOFF) & 131071], work[(b + FNID_KLEN) & 131071],
@@ -1265,23 +1195,28 @@ fn emit_fnptr_dispatch(ii: i64, off: i64, n: i64) -> i64 {
       let no = work[(b + FNID_NOFF) & 131071]
       let nl = work[(b + FNID_NLEN) & 131071]
       let s = find_def_slot_hex(no, nl)
-      var is_def = 0
-      if s >= 1 && ir::fn_get(fslot[(s) & 8191], ir::FN_NPARAMS) == nargs {
-        is_def = 1
-      }
       var ext_u = NONE
-      if is_def == 0 && s < 1 {
+      if s < 1 {
         let gi = find_global_by_hex(no, nl)
         if gi != NONE {
-          let raw_off = ir::glob_get(gi, ir::GB_NAME_OFF)
-          let raw_len = ir::glob_get(gi, ir::GB_NAME_LEN)
-          ext_u = undef_find(raw_off, raw_len)
+          let ro = ir::glob_get(gi, ir::GB_NAME_OFF)
+          let rl = ir::glob_get(gi, ir::GB_NAME_LEN)
+          ext_u = undef_find(ro, rl)
           if ext_u == NONE {
-            ext_u = undef_create_typed(raw_off, raw_len, nargs, urt)
+            var k = 0
+            while k < nargs {
+              work[(65000 + k) & 131071] = fnptr_arg_ty(no, nl, k, op_ref(ii, k))
+              k = k + 1
+            }
+            ext_u = undef_create_typed(ro, rl, nargs, urt)
           }
         }
       }
-      if is_def == 1 || ext_u != NONE {
+      var defined = 0
+      if s >= 1 && ir::fn_get(fslot[(s) & 8191], ir::FN_NPARAMS) == want_np {
+        defined = 1
+      }
+      if defined == 1 || ext_u != NONE {
         if emitted > 0 {
           opc(OP_ELSE)
         }
@@ -1290,31 +1225,38 @@ fn emit_fnptr_dispatch(ii: i64, off: i64, n: i64) -> i64 {
         int_opc(OP_I32EQ, WT_I64, OP_I64CMP)
         opc(OP_IF)
         cb_put(t)
+        if defined == 1 && small_sret == 1 {
+          emit_sret(0)
+        }
         var j = 0
         while j < nargs {
-          let st_ty = val_type(work[(65000 + j) & 131071])
-          var tt = st_ty
-          if is_def == 1 {
+          var tt = TY_I32
+          if defined == 1 {
             let fk = fslot[(s) & 8191]
             let pkb = ir::fn_get(fk, ir::FN_PARAM_BEGIN)
-            tt = val_type(ir::param_get(pkb + j))
+            var pidx = j
+            if small_sret == 1 {
+              pidx = j + 1
+            }
+            tt = ir::param_get(pkb + pidx)
+          } else {
+            tt = fnptr_arg_ty(no, nl, j, op_ref(ii, j))
           }
-          lget(work[(60000 + j) & 131071])
-          if st_ty != tt {
-            convert(st_ty, tt)
-          }
+          emit_get(op_ref(ii, j), val_type(tt))
           j = j + 1
         }
         opc(OP_CALL)
         var rt = urt
-        if is_def == 1 {
+        if defined == 1 {
           fix_emit(FIX_FUNC, s, 0)
           rt = ir::fn_get(fslot[(s) & 8191], ir::FN_RET_TY)
         } else {
           fix_emit(FIX_FUNC, 0 - (ext_u + 1), 0)
         }
         if t != OP_EMPTY {
-          if rt == TY_VOID {
+          if defined == 1 && small_sret == 1 {
+            emit_sret(t)
+          } else if rt == TY_VOID {
             zero_val(t)
           } else {
             let wt = val_type(rt)
@@ -1330,7 +1272,12 @@ fn emit_fnptr_dispatch(ii: i64, off: i64, n: i64) -> i64 {
     i = i + 1
   }
   if opened == 0 {
-    fail(3)
+    opc(OP_UNREACHABLE)
+    if rty > 0 {
+      zero_val(t)
+      finish_inst(ii, t)
+    }
+    return 0
   }
   opc(OP_ELSE)
   opc(OP_UNREACHABLE)
@@ -1661,10 +1608,6 @@ fn prologue() -> i64 {
   opc(OP_END)
   lget(st_get(G_FP))
   gset(0)
-  return 0
-}
-
-fn reclassify_locals_only() -> i64 {
   return 0
 }
 
@@ -2123,6 +2066,7 @@ fn assign_locals(fi: i64, nid: i64) -> i64 {
   scan_ids_clear(fi)
   st_set(G_ALIGNV, 16)
   var off = 0
+  var has_small_sret = 0
   let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
   var bi = 0
   while bi < nb {
@@ -2133,6 +2077,13 @@ fn assign_locals(fi: i64, nid: i64) -> i64 {
       let ii = ir::blk_inst(babs, j)
       if e_dead(ii) == 0 {
         let op = e_op(ii)
+        if op == O_CALL && e_ty(ii) > 0 {
+          let co = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+          let cn = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+          if is_fnptr_call(co, cn) == 1 && ir::inb(co + 17) == 40 {
+            has_small_sret = 1
+          }
+        }
         if op == O_ALLOCA {
           var al = inst_key_int(ii, "KN_ALIGN.off", "KN_ALIGN.len", 1)
           if al < 8 {
@@ -2173,6 +2124,11 @@ fn assign_locals(fi: i64, nid: i64) -> i64 {
     }
     k = k + 1
   }
+  let sretoff = ((off + 15) / 16) * 16
+  if has_small_sret == 1 {
+    off = sretoff + 16
+  }
+  st_set(G_SRETOFF, sretoff)
   var frame = ((off + 15) / 16) * 16
   if frame == 0 && key_is1(fi, "KN_CALLS_SETJMP.off", "KN_CALLS_SETJMP.len") == 1 {
     frame = 16
