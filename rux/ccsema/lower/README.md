@@ -53,8 +53,7 @@ module cycles (an operator module does not call the expression walk).
   (`int`, `uint`, `long`, `ulong` by value range); `typedef` chains of scalars and derived types, including local
   typedefs and typedefs of enums; `const` scalar locals with a constant initializer folded at their uses; volatile loads
   and stores through the atomic Syscall, with the truncation and extension of narrower types. Known gaps (ccdifftest
-  e2e 05 and 06): a volatile load of a float or double is refused (status 3), because the emitter keeps a Syscall result
-  in a general register; a store of a double constant goes through `FMul c, 1.0` (the emitter reads a bare `1` as an
+  e2e 05 and 06): a volatile load of a float or double is a Bitcast of the Syscall's general-register result; a store of a double constant goes through `FMul c, 1.0` (the emitter reads a bare `1` as an
   integer); a volatile store of an integer narrower than 64 bits still writes 8 bytes (the emitter has no width).
 - Globals, static locals, initializers and string literals (Task 8): file-scope variables (including `extern`, `static`
   and repeated declarations) and function `static` locals, whose hidden names and global indices follow FTLC's order;
