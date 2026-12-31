@@ -515,7 +515,19 @@ ccir-extend
 ccfn-fold_three_way_compares
 ccfn-sink_increments
 ccfn-narrow_floats
+ccfn-duplicate_small_joins
+ccfn-merge_select_diamonds
+ccfn-prefetch_tree_descents
+ccfn-prefetch_search_probes
+ccfn-merge_constant_stores
+ccfn-fold_fresh_local_loads
+ccfn-merge_constant_stores
+ccfn-merge_zero_stores
+ccfn-merge_duplicate_phis
+ccfn-sink_into_arms
+ccfn-drop_stores_of_loaded_values
 ccfn-sink_single_uses
+ccir-switch
 EOF_PASSES
 }
 
