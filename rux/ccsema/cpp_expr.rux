@@ -1,0 +1,1089 @@
+# rux/ccsema/cpp_expr.rux: expressions of the C++ front end: the expression AST, the grammar, name
+# resolution and overload choice. The C emission is in cpp_emit_expr.rux.
+
+use ccsema.cpp_tok
+use ccsema.cpp_state
+use ccsema.cpp_type
+
+# expression node records: 12 words each, at most 4096 nodes
+arena ex: i64 len 65536
+
+const E_KIND = 0
+const E_TYPE = 1
+const E_A = 2
+const E_B = 3
+const E_C = 4
+const E_NEXT = 5
+const E_TOFF = 6
+const E_TLEN = 7
+const E_FLAGS = 8
+
+const EK_INT = 1
+const EK_FLOAT = 2
+const EK_CHAR = 3
+const EK_STR = 4
+const EK_VAR = 5
+const EK_FIELD = 6
+const EK_THIS = 7
+const EK_CALL = 8
+const EK_UNARY = 9
+const EK_BINARY = 10
+const EK_ASSIGN = 11
+const EK_COND = 12
+const EK_COMMA = 13
+const EK_CAST = 14
+const EK_INC = 15
+const EK_DEREF = 16
+const EK_ADDR = 17
+const EK_SUBSCRIPT = 18
+const EK_NAME = 19
+const EK_BOOL = 20
+const EK_NULL = 21
+const EK_SIZEOF_T = 22
+const EK_SIZEOF_E = 23
+
+const XF_REF = 1
+const XF_ARROW = 2
+const XF_POST = 4
+const XF_GLOBAL = 8
+const XF_REF_RET = 32
+const XF_UNQUAL = 64
+const XF_HASOBJ = 128
+
+const G_ARGC = 33
+
+fn gl_get(g: i64) -> i64 {
+  return cpp_state::gl_get(g)
+}
+
+fn gl_set(g: i64, v: i64) -> i64 {
+  cpp_state::gl_set(g, v)
+  return 0
+}
+
+fn ex_get(id: i64, f: i64) -> i64 {
+  return ex[(wrapping_add(wrapping_mul(id & 4095, 12), f & 15)) & 65535]
+}
+
+fn ex_set(id: i64, f: i64, v: i64) -> i64 {
+  ex[(wrapping_add(wrapping_mul(id & 4095, 12), f & 15)) & 65535] = v
+  return 0
+}
+
+fn ex_new(kind: i64, tyv: i64, a: i64, b: i64) -> i64 {
+  let id = gl_get((cpp_state::G_SYNTH))
+  if id >= 4096 {
+    cpp_tok::fail(3)
+  }
+  ex_set(id, (E_KIND), kind)
+  ex_set(id, (E_TYPE), tyv)
+  ex_set(id, (E_A), a)
+  ex_set(id, (E_B), b)
+  ex_set(id, (E_C), -1)
+  ex_set(id, (E_NEXT), -1)
+  ex_set(id, (E_TOFF), 0)
+  ex_set(id, (E_TLEN), 0)
+  ex_set(id, (E_FLAGS), 0)
+  gl_set((cpp_state::G_SYNTH), id + 1)
+  return id
+}
+
+fn ex_init() -> i64 {
+  gl_set((cpp_state::G_SYNTH), 0)
+  gl_set((G_ARGC), 0)
+  return 0
+}
+
+fn ex_kind(id: i64) -> i64 {
+  return ex_get(id, (E_KIND))
+}
+
+fn ex_type(id: i64) -> i64 {
+  return ex_get(id, (E_TYPE))
+}
+
+fn ex_a(id: i64) -> i64 {
+  return ex_get(id, (E_A))
+}
+
+fn ex_b(id: i64) -> i64 {
+  return ex_get(id, (E_B))
+}
+
+fn ex_c(id: i64) -> i64 {
+  return ex_get(id, (E_C))
+}
+
+fn ex_next(id: i64) -> i64 {
+  return ex_get(id, (E_NEXT))
+}
+
+fn ex_toff(id: i64) -> i64 {
+  return ex_get(id, (E_TOFF))
+}
+
+fn ex_tlen(id: i64) -> i64 {
+  return ex_get(id, (E_TLEN))
+}
+
+fn ex_flags(id: i64) -> i64 {
+  return ex_get(id, (E_FLAGS))
+}
+
+fn ex_set_flags(id: i64, v: i64) -> i64 {
+  ex_set(id, (E_FLAGS), v)
+  return 0
+}
+
+fn ex_set_next(id: i64, v: i64) -> i64 {
+  ex_set(id, (E_NEXT), v)
+  return 0
+}
+
+fn ex_set_text(id: i64, off: i64, len: i64) -> i64 {
+  ex_set(id, (E_TOFF), off)
+  ex_set(id, (E_TLEN), len)
+  return 0
+}
+
+fn arg_count() -> i64 {
+  return gl_get((G_ARGC))
+}
+
+fn is_ident_at(p: i64) -> i64 {
+  if cpp_tok::tk_at(p) == cpp_tok::K_ID && cpp_tok::kw_at(p) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn at_ident() -> i64 {
+  return is_ident_at(cpp_tok::pos())
+}
+
+fn ex_is_lvalue(id: i64) -> i64 {
+  let k = ex_kind(id)
+  if k == (EK_VAR) || k == (EK_FIELD) || k == (EK_DEREF) || k == (EK_SUBSCRIPT) || k == (EK_INC) {
+    return 1
+  }
+  if k == (EK_ASSIGN) || k == (EK_BINARY) || k == (EK_COND) || k == (EK_COMMA) {
+    return 0
+  }
+  return 0
+}
+
+# find a global variable in the current namespace chain and using namespaces
+fn find_gvar_scoped(noff: i64, nlen: i64) -> i64 {
+  var nsid = gl_get((cpp_state::G_CUR_NS))
+  var more = 1
+  while more == 1 {
+    let g = cpp_state::gv_find(nsid, noff, nlen)
+    if g >= 0 {
+      return g
+    }
+    let p = cpp_state::ns_get(nsid, (cpp_state::NS_PARENT))
+    if p < 0 {
+      more = 0
+    } else {
+      nsid = p
+    }
+  }
+  var i = 0
+  let n = cpp_state::un_count()
+  while i < n {
+    let g = cpp_state::gv_find(cpp_state::un_get(i), noff, nlen)
+    if g >= 0 {
+      return g
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn mk_bool(v: i64) -> i64 {
+  return ex_new((EK_BOOL), cpp_state::TY_BOOL, v, -1)
+}
+
+fn mk_null() -> i64 {
+  let t = cpp_state::ty_ptr(cpp_state::TY_VOID)
+  return ex_new((EK_NULL), t, 0, -1)
+}
+
+fn mk_this() -> i64 {
+  let cid = gl_get((cpp_state::G_CUR_CLS))
+  if cid < 0 {
+    cpp_tok::fail(3)
+  }
+  let t = cpp_state::ty_ptr(cpp_state::ty_class(cid))
+  return ex_new((EK_THIS), t, 0, -1)
+}
+
+fn mk_local_var(lid: i64) -> i64 {
+  let st = cpp_state::loc_type(lid)
+  let vt = cpp_state::ty_value(st)
+  let n = ex_new((EK_VAR), vt, lid, -1)
+  if cpp_state::ty_is_ref(st) == 1 {
+    ex_set(n, (E_FLAGS), (XF_REF))
+  }
+  ex_set_text(n, cpp_state::loc_noff(lid), cpp_state::loc_nlen(lid))
+  return n
+}
+
+fn mk_global_var(gid: i64) -> i64 {
+  let st = cpp_state::gv_get(gid, (cpp_state::GV_TYPE))
+  let vt = cpp_state::ty_value(st)
+  let n = ex_new((EK_VAR), vt, gid, -1)
+  var fl = (XF_GLOBAL)
+  if cpp_state::ty_is_ref(st) == 1 {
+    fl = wrapping_add(fl, (XF_REF))
+  }
+  ex_set(n, (E_FLAGS), fl)
+  return n
+}
+
+fn mk_field(base: i64, fid: i64, arrow: i64) -> i64 {
+  let ft = cpp_state::fl_get(fid, (cpp_state::FL_TYPE))
+  let vt = cpp_state::ty_value(ft)
+  let n = ex_new((EK_FIELD), vt, fid, base)
+  var fl = 0
+  if arrow == 1 {
+    fl = (XF_ARROW)
+  }
+  if cpp_state::ty_is_ref(ft) == 1 {
+    fl = wrapping_add(fl, (XF_REF))
+  }
+  ex_set(n, (E_FLAGS), fl)
+  return n
+}
+
+fn mk_name(noff: i64, nlen: i64, target_ns: i64, unqual: i64) -> i64 {
+  let n = ex_new((EK_NAME), cpp_state::TY_INT, target_ns, -1)
+  ex_set_text(n, noff, nlen)
+  if unqual == 1 {
+    ex_set_flags(n, (XF_UNQUAL))
+  }
+  return n
+}
+
+# ---- numeric literal types and conversion scores
+
+fn num_type(off: i64, len: i64, isf: i64) -> i64 {
+  if isf == 1 {
+    var i = len - 1
+    if i >= 0 {
+      let c = cpp_tok::src_at(off + i)
+      if c == 102 || c == 70 {
+        return cpp_state::TY_FLOAT
+      }
+    }
+    return cpp_state::TY_DOUBLE
+  }
+  var i = len - 1
+  var has_u = 0
+  var lcnt = 0
+  while i >= 0 {
+    let c = cpp_tok::src_at(off + i)
+    if c == 117 || c == 85 {
+      has_u = 1
+      i = wrapping_sub(i, 1)
+    } else if c == 108 || c == 76 {
+      lcnt = wrapping_add(lcnt, 1)
+      i = wrapping_sub(i, 1)
+    } else {
+      i = -1
+    }
+  }
+  if lcnt >= 2 {
+    if has_u == 1 {
+      return cpp_state::TY_ULLONG
+    }
+    return cpp_state::TY_LLONG
+  }
+  if lcnt == 1 {
+    if has_u == 1 {
+      return cpp_state::TY_ULONG
+    }
+    return cpp_state::TY_LONG
+  }
+  if has_u == 1 {
+    return cpp_state::TY_UINT
+  }
+  return cpp_state::TY_INT
+}
+
+fn common_arith(ta: i64, tb: i64) -> i64 {
+  if cpp_state::ty_is_float(ta) == 1 || cpp_state::ty_is_float(tb) == 1 {
+    if ta == (cpp_state::TY_DOUBLE) || tb == (cpp_state::TY_DOUBLE) {
+      return cpp_state::TY_DOUBLE
+    }
+    if ta == (cpp_state::TY_FLOAT) || tb == (cpp_state::TY_FLOAT) {
+      return cpp_state::TY_FLOAT
+    }
+    return cpp_state::TY_DOUBLE
+  }
+  let va = cpp_state::ty_value(ta)
+  let vb = cpp_state::ty_value(tb)
+  if va == (cpp_state::TY_ULLONG) || vb == (cpp_state::TY_ULLONG) {
+    return cpp_state::TY_ULLONG
+  }
+  if va == (cpp_state::TY_LLONG) || vb == (cpp_state::TY_LLONG) {
+    return cpp_state::TY_LLONG
+  }
+  if va == (cpp_state::TY_ULONG) || vb == (cpp_state::TY_ULONG) {
+    return cpp_state::TY_ULONG
+  }
+  if va == (cpp_state::TY_LONG) || vb == (cpp_state::TY_LONG) {
+    return cpp_state::TY_LONG
+  }
+  if va == (cpp_state::TY_UINT) || vb == (cpp_state::TY_UINT) {
+    return cpp_state::TY_UINT
+  }
+  return cpp_state::TY_INT
+}
+
+# score of argument node arg of type at for parameter type pt; -1 when not viable
+fn conv_score(pt: i64, at: i64, arg: i64) -> i64 {
+  if cpp_state::ty_is_ref(pt) == 1 {
+    let base = cpp_state::ty_base(pt)
+    if cpp_state::ty_same(base, at) == 1 {
+      if ex_is_lvalue(arg) == 1 {
+        return 0
+      }
+      return -1
+    }
+    return -1
+  }
+  if cpp_state::ty_same(pt, at) == 1 {
+    return 0
+  }
+  if cpp_state::ty_is_ptr(pt) == 1 {
+    if cpp_state::ty_is_ptr(at) == 1 {
+      let pb = cpp_state::ty_base(pt)
+      let ab = cpp_state::ty_base(at)
+      if pb == (cpp_state::TY_VOID) {
+        return 4
+      }
+      if cpp_state::ty_is_ptr(pb) == 1 && cpp_state::ty_is_ptr(ab) == 1 {
+        return -1
+      }
+      return -1
+    }
+    if cpp_state::ty_is_int(at) == 1 && ex_kind(arg) == (EK_INT) {
+      return 4
+    }
+    if ex_kind(arg) == (EK_NULL) {
+      return 1
+    }
+    return -1
+  }
+  if cpp_state::ty_is_arith(pt) == 1 && cpp_state::ty_is_arith(at) == 1 {
+    if pt == (cpp_state::TY_INT) && (at == (cpp_state::TY_CHAR) || at == (cpp_state::TY_UCHAR) || at == (cpp_state::TY_SHORT) || at == (cpp_state::TY_USHORT) || at == (cpp_state::TY_BOOL)) {
+      return 1
+    }
+    if at == (cpp_state::TY_FLOAT) && pt == (cpp_state::TY_DOUBLE) {
+      return 1
+    }
+    if cpp_state::ty_is_float(at) == 1 && cpp_state::ty_is_int(pt) == 1 {
+      return 3
+    }
+    if cpp_state::ty_is_int(at) == 1 && cpp_state::ty_is_float(pt) == 1 {
+      return 3
+    }
+    return 2
+  }
+  return -1
+}
+
+# rank fnid for the argument list; -1 when not viable
+fn rank_fn(fnid: i64, argfirst: i64, argc: i64) -> i64 {
+  let np = cpp_state::fn_param_count(fnid)
+  if argc < np {
+    return -1
+  }
+  if argc > np && cpp_state::fn_get(fnid, (cpp_state::FN_VARARG)) == 0 {
+    return -1
+  }
+  var score = 0
+  var arg = argfirst
+  var i = 0
+  while i < argc {
+    if arg < 0 {
+      return -1
+    }
+    let at = ex_type(arg)
+    if i < np {
+      let pt = cpp_state::fn_param_type(fnid, i)
+      let s = conv_score(pt, at, arg)
+      if s < 0 {
+        return -1
+      }
+      score = wrapping_add(score, s)
+    } else {
+      # a variadic argument: scalar promotions only
+      if cpp_state::ty_is_arith(at) == 0 && cpp_state::ty_is_ptr(at) == 0 {
+        return -1
+      }
+    }
+    arg = ex_next(arg)
+    i = wrapping_add(i, 1)
+  }
+  return score
+}
+
+# pick the best function of the named group. The selection words are in gl:
+# G_PB_MODE 0 free exact ns, 1 free scoped, 2 method, 3 ctor; G_PB_NAME_OFF/LEN, G_PB_TARGET.
+const G_PB_MODE = 34
+const G_PB_NOFF = 35
+const G_PB_NLEN = 36
+const G_PB_TARGET = 37
+
+fn pick_set(noff: i64, nlen: i64, target: i64, mode: i64) -> i64 {
+  gl_set((G_PB_MODE), mode)
+  gl_set((G_PB_NOFF), noff)
+  gl_set((G_PB_NLEN), nlen)
+  gl_set((G_PB_TARGET), target)
+  return 0
+}
+
+fn pick_best(argfirst: i64) -> i64 {
+  let noff = gl_get((G_PB_NOFF))
+  let nlen = gl_get((G_PB_NLEN))
+  let target = gl_get((G_PB_TARGET))
+  let mode = gl_get((G_PB_MODE))
+  let argc = arg_count()
+  var best = -1
+  var best_score = 0
+  var ties = 0
+  var nsid = target
+  var more_levels = 1
+  if mode == 1 {
+    nsid = gl_get((cpp_state::G_CUR_NS))
+  }
+  while more_levels == 1 {
+    var level_found = 0
+    let cnt = cpp_state::fn_count()
+    var i = 0
+    while i < cnt {
+      var ok = 0
+      let kind = cpp_state::fn_get(i, (cpp_state::FN_KIND))
+      if mode == 0 {
+        if cpp_state::fn_get(i, (cpp_state::FN_NS)) == nsid && cpp_state::fn_get(i, (cpp_state::FN_CLS)) < 0
+            && kind == (cpp_state::FK_FREE) {
+          ok = 1
+        }
+      } else if mode == 1 {
+        if cpp_state::fn_get(i, (cpp_state::FN_NS)) == nsid && cpp_state::fn_get(i, (cpp_state::FN_CLS)) < 0
+            && kind == (cpp_state::FK_FREE) {
+          ok = 1
+        }
+      } else if mode == 2 {
+        if cpp_state::fn_get(i, (cpp_state::FN_CLS)) == target && kind == (cpp_state::FK_METHOD) {
+          ok = 1
+        }
+      } else {
+        if cpp_state::fn_get(i, (cpp_state::FN_CLS)) == target && kind == (cpp_state::FK_CTOR) {
+          ok = 1
+        }
+      }
+      if ok == 1 {
+        if mode == 3 || cpp_state::src_same(cpp_state::fn_get(i, (cpp_state::FN_NOFF)),
+            cpp_state::fn_get(i, (cpp_state::FN_NLEN)), noff, nlen) == 1 {
+          level_found = 1
+          let s = rank_fn(i, argfirst, argc)
+          if s >= 0 {
+            if best < 0 || s < best_score {
+              best = i
+              best_score = s
+              ties = 1
+            } else if s == best_score {
+              ties = wrapping_add(ties, 1)
+            }
+          }
+        }
+      }
+      i = wrapping_add(i, 1)
+    }
+    if mode == 1 && level_found == 1 {
+      more_levels = 0
+    } else if mode == 1 {
+      let p = cpp_state::ns_get(nsid, (cpp_state::NS_PARENT))
+      if p < 0 {
+        more_levels = 0
+      } else {
+        nsid = p
+      }
+    } else {
+      more_levels = 0
+    }
+  }
+  if mode == 1 && best < 0 {
+    var ui = 0
+    let un = cpp_state::un_count()
+    while ui < un {
+      let unsid = cpp_state::un_get(ui)
+      let fc = cpp_state::fn_count()
+      var j = 0
+      while j < fc {
+        if cpp_state::fn_get(j, (cpp_state::FN_NS)) == unsid && cpp_state::fn_get(j, (cpp_state::FN_CLS)) < 0
+            && cpp_state::fn_get(j, (cpp_state::FN_KIND)) == (cpp_state::FK_FREE)
+            && cpp_state::src_same(cpp_state::fn_get(j, (cpp_state::FN_NOFF)),
+                cpp_state::fn_get(j, (cpp_state::FN_NLEN)), noff, nlen) == 1 {
+          let s2 = rank_fn(j, argfirst, argc)
+          if s2 >= 0 {
+            if best < 0 || s2 < best_score {
+              best = j
+              best_score = s2
+              ties = 1
+            } else if s2 == best_score {
+              ties = wrapping_add(ties, 1)
+            }
+          }
+        }
+        j = wrapping_add(j, 1)
+      }
+      ui = wrapping_add(ui, 1)
+    }
+  }
+  if best < 0 || ties > 1 {
+    cpp_tok::fail(3)
+  }
+  return best
+}
+
+fn resolve_free_exact(ns: i64, noff: i64, nlen: i64, argfirst: i64) -> i64 {
+  pick_set(noff, nlen, ns, 0)
+  return pick_best(argfirst)
+}
+
+fn resolve_free_scoped(noff: i64, nlen: i64, argfirst: i64) -> i64 {
+  pick_set(noff, nlen, -1, 1)
+  return pick_best(argfirst)
+}
+
+fn resolve_method(cid: i64, noff: i64, nlen: i64, argfirst: i64) -> i64 {
+  pick_set(noff, nlen, cid, 2)
+  return pick_best(argfirst)
+}
+
+fn count_ctors(cid: i64) -> i64 {
+  let n = cpp_state::fn_count()
+  var c = 0
+  var i = 0
+  while i < n {
+    if cpp_state::fn_get(i, (cpp_state::FN_CLS)) == cid && cpp_state::fn_get(i, (cpp_state::FN_KIND)) == (cpp_state::FK_CTOR) {
+      c = wrapping_add(c, 1)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return c
+}
+
+fn resolve_ctor(cid: i64, argfirst: i64, argc: i64) -> i64 {
+  if count_ctors(cid) == 0 {
+    if argc > 0 {
+      cpp_tok::fail(3)
+    }
+    return -1
+  }
+  gl_set((G_ARGC), argc)
+  pick_set(0, 0, cid, 3)
+  return pick_best(argfirst)
+}
+
+fn class_has_method(cid: i64, noff: i64, nlen: i64) -> i64 {
+  let cnt = cpp_state::fn_count()
+  var i = 0
+  while i < cnt {
+    if cpp_state::fn_get(i, (cpp_state::FN_CLS)) == cid && cpp_state::fn_get(i, (cpp_state::FN_KIND)) == (cpp_state::FK_METHOD)
+        && cpp_state::src_same(cpp_state::fn_get(i, (cpp_state::FN_NOFF)), cpp_state::fn_get(i, (cpp_state::FN_NLEN)), noff, nlen) == 1 {
+      return 1
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# ---- the expression grammar
+
+fn parse_arg_list() -> i64 {
+  cpp_tok::expect(cpp_tok::K_LP)
+  var first = -1
+  var last = -1
+  var cnt = 0
+  if cpp_tok::cur_tk() == cpp_tok::K_RP {
+    cpp_tok::advance()
+    gl_set((G_ARGC), 0)
+    return -1
+  }
+  var more = 1
+  while more == 1 {
+    let e = parse_assign()
+    ex_set_next(e, -1)
+    if first < 0 {
+      first = e
+    } else {
+      ex_set_next(last, e)
+    }
+    last = e
+    cnt = wrapping_add(cnt, 1)
+    if cpp_tok::cur_tk() == cpp_tok::K_COMMA {
+      cpp_tok::advance()
+    } else {
+      more = 0
+    }
+  }
+  cpp_tok::expect(cpp_tok::K_RP)
+  gl_set((G_ARGC), cnt)
+  return first
+}
+
+fn parse_call_fn(name_node: i64, args: i64) -> i64 {
+  let noff = ex_toff(name_node)
+  let nlen = ex_tlen(name_node)
+  let target = ex_a(name_node)
+  let unqual = ex_flags(name_node) & (XF_UNQUAL)
+  var fnid = -1
+  var obj = -1
+  if unqual != 0 {
+    let cid = gl_get((cpp_state::G_CUR_CLS))
+    if cid >= 0 && class_has_method(cid, noff, nlen) == 1 {
+      fnid = resolve_method(cid, noff, nlen, args)
+      obj = mk_this()
+    } else {
+      fnid = resolve_free_scoped(noff, nlen, args)
+    }
+  } else {
+    fnid = resolve_free_exact(target, noff, nlen, args)
+  }
+  let rt = cpp_state::fn_get(fnid, (cpp_state::FN_RTY))
+  let vt = cpp_state::ty_value(rt)
+  let n = ex_new((EK_CALL), vt, fnid, args)
+  if cpp_state::ty_is_ref(rt) == 1 {
+    ex_set_flags(n, (XF_REF_RET))
+  }
+  if obj >= 0 {
+    ex_set(n, (E_C), obj)
+    ex_set_flags(n, ex_flags(n) + (XF_HASOBJ))
+  }
+  return n
+}
+
+fn parse_postfix() -> i64 {
+  var e = parse_primary()
+  var more = 1
+  while more == 1 {
+    let k = cpp_tok::cur_tk()
+    if k == cpp_tok::K_LP {
+      if ex_kind(e) != (EK_NAME) {
+        cpp_tok::fail(3)
+      }
+      let args = parse_arg_list()
+      e = parse_call_fn(e, args)
+    } else if k == cpp_tok::K_LBRACKET {
+      cpp_tok::advance()
+      let idx = parse_expr()
+      cpp_tok::expect(cpp_tok::K_RBRACKET)
+      let bt = ex_type(e)
+      var et = -1
+      if cpp_state::ty_is_ptr(bt) == 1 {
+        et = cpp_state::ty_base(bt)
+      } else if cpp_state::ty_is_array(bt) == 1 {
+        et = cpp_state::ty_base(bt)
+      } else {
+        cpp_tok::fail(3)
+      }
+      let n = ex_new((EK_SUBSCRIPT), et, 0, e)
+      ex_set(n, (E_C), idx)
+      e = n
+    } else if k == cpp_tok::K_DOT || k == cpp_tok::K_ARROW {
+      let arrow_tok = k
+      cpp_tok::advance()
+      if at_ident() == 0 {
+        cpp_tok::fail(3)
+      }
+      let mo = cpp_tok::cur_tv()
+      let ml = cpp_tok::cur_tl()
+      cpp_tok::advance()
+      let bt = ex_type(e)
+      var cid = -1
+      var arrow = 0
+      if arrow_tok == cpp_tok::K_ARROW {
+        if cpp_state::ty_is_ptr(bt) == 0 {
+          cpp_tok::fail(3)
+        }
+        let inner = cpp_state::ty_base(bt)
+        if cpp_state::ty_is_class(inner) == 0 {
+          cpp_tok::fail(3)
+        }
+        cid = cpp_state::ty_class_id(inner)
+        arrow = 1
+      } else {
+        if cpp_state::ty_is_class(bt) == 0 {
+          cpp_tok::fail(3)
+        }
+        cid = cpp_state::ty_class_id(bt)
+        arrow = 0
+      }
+      if cpp_tok::cur_tk() == cpp_tok::K_LP && cpp_state::field_find(cid, mo, ml) < 0 {
+        let args = parse_arg_list()
+        let fid = resolve_method(cid, mo, ml, args)
+        let rt = cpp_state::fn_get(fid, (cpp_state::FN_RTY))
+        let vt = cpp_state::ty_value(rt)
+        let n = ex_new((EK_CALL), vt, fid, args)
+        ex_set(n, (E_C), e)
+        var fl = (XF_HASOBJ)
+        if arrow == 1 {
+          fl = wrapping_add(fl, (XF_ARROW))
+        }
+        if cpp_state::ty_is_ref(rt) == 1 {
+          fl = wrapping_add(fl, (XF_REF_RET))
+        }
+        ex_set_flags(n, fl)
+        e = n
+      } else {
+        let fld = cpp_state::field_find(cid, mo, ml)
+        if fld < 0 {
+          cpp_tok::fail(3)
+        }
+        e = mk_field(e, fld, arrow)
+      }
+    } else if k == cpp_tok::K_INC || k == cpp_tok::K_DEC {
+      cpp_tok::advance()
+      let n = ex_new((EK_INC), ex_type(e), k, e)
+      ex_set_flags(n, (XF_POST))
+      e = n
+    } else {
+      more = 0
+    }
+  }
+  return e
+}
+
+fn assign_op(k: i64) -> i64 {
+  if k == cpp_tok::K_ASSIGN || k == cpp_tok::K_PLUSEQ || k == cpp_tok::K_MINUSEQ || k == cpp_tok::K_STAREQ
+      || k == cpp_tok::K_SLASHEQ || k == cpp_tok::K_PERCENTEQ || k == cpp_tok::K_AMPEQ || k == cpp_tok::K_PIPEEQ
+      || k == cpp_tok::K_CARETEQ || k == cpp_tok::K_SHLEQ || k == cpp_tok::K_SHREQ {
+    return 1
+  }
+  return 0
+}
+
+fn parse_primary() -> i64 {
+  let k = cpp_tok::cur_tk()
+  if k == cpp_tok::K_NUM {
+    let off = cpp_tok::cur_tv()
+    let len = cpp_tok::cur_tl()
+    let tyv = num_type(off, len, cpp_tok::cur_sf())
+    var kind = (EK_INT)
+    if cpp_tok::cur_sf() == 1 {
+      kind = (EK_FLOAT)
+    }
+    let n = ex_new(kind, tyv, 0, -1)
+    ex_set_text(n, off, len)
+    cpp_tok::advance()
+    return n
+  }
+  if k == cpp_tok::K_CHAR {
+    let off = cpp_tok::cur_tv()
+    let len = cpp_tok::cur_tl()
+    let n = ex_new((EK_CHAR), cpp_state::TY_CHAR, 0, -1)
+    ex_set_text(n, off, len)
+    cpp_tok::advance()
+    return n
+  }
+  if k == cpp_tok::K_STR {
+    let first = cpp_tok::cur_tv()
+    var end = first + cpp_tok::cur_tl()
+    cpp_tok::advance()
+    while cpp_tok::cur_tk() == cpp_tok::K_STR {
+      let e2 = cpp_tok::cur_tv() + cpp_tok::cur_tl()
+      if e2 > end {
+        end = e2
+      }
+      cpp_tok::advance()
+    }
+    let t = cpp_state::ty_ptr(cpp_state::TY_CHAR)
+    let n = ex_new((EK_STR), t, 0, -1)
+    ex_set_text(n, first, wrapping_sub(end, first))
+    return n
+  }
+  if k == cpp_tok::K_LP {
+    cpp_tok::advance()
+    let e = parse_expr()
+    cpp_tok::expect(cpp_tok::K_RP)
+    return e
+  }
+  if k == cpp_tok::K_ID || k == cpp_tok::K_DCOLON {
+    var lead_global = 0
+    if k == cpp_tok::K_DCOLON {
+      lead_global = 1
+      cpp_tok::advance()
+      if at_ident() == 0 {
+        cpp_tok::fail(3)
+      }
+    } else {
+    let kw = cpp_tok::cur_kw() - 1
+    if kw == (cpp_tok::KW_TRUE) {
+      cpp_tok::advance()
+      return mk_bool(1)
+    }
+    if kw == (cpp_tok::KW_FALSE) {
+      cpp_tok::advance()
+      return mk_bool(0)
+    }
+    if kw == (cpp_tok::KW_NULLPTR) {
+      cpp_tok::advance()
+      return mk_null()
+    }
+    if kw == (cpp_tok::KW_THIS) {
+      cpp_tok::advance()
+      return mk_this()
+    }
+    if kw >= 0 {
+      cpp_tok::fail(3)
+    }
+    }
+    # a qualified or simple name
+    var global = lead_global
+    if cpp_tok::cur_tk() == cpp_tok::K_DCOLON {
+      global = 1
+      cpp_tok::advance()
+    }
+    if at_ident() == 0 {
+      cpp_tok::fail(3)
+    }
+    let first_off = cpp_tok::cur_tv()
+    let first_len = cpp_tok::cur_tl()
+    cpp_tok::advance()
+    if cpp_tok::cur_tk() == cpp_tok::K_DCOLON {
+      # first component names a namespace
+      var nsid = -1
+      if global == 1 {
+        nsid = cpp_state::ns_find_child(0, first_off, first_len)
+      } else {
+        nsid = cpp_type::find_ns_scoped(first_off, first_len)
+      }
+      if nsid < 0 {
+        cpp_tok::fail(3)
+      }
+      cpp_tok::advance()
+      var more = 1
+      while more == 1 {
+        if at_ident() == 0 {
+          cpp_tok::fail(3)
+        }
+        let o = cpp_tok::cur_tv()
+        let l = cpp_tok::cur_tl()
+        cpp_tok::advance()
+        if cpp_tok::cur_tk() == cpp_tok::K_DCOLON {
+          let child = cpp_state::ns_find_child(nsid, o, l)
+          if child < 0 {
+            cpp_tok::fail(3)
+          }
+          nsid = child
+          cpp_tok::advance()
+        } else {
+          let g = cpp_state::gv_find(nsid, o, l)
+          if g >= 0 && cpp_tok::cur_tk() != cpp_tok::K_LP {
+            return mk_global_var(g)
+          }
+          return mk_name(o, l, nsid, 0)
+        }
+      }
+    }
+    if global == 1 {
+      let g = cpp_state::gv_find(0, first_off, first_len)
+      if g >= 0 && cpp_tok::cur_tk() != cpp_tok::K_LP {
+        return mk_global_var(g)
+      }
+      return mk_name(first_off, first_len, 0, 0)
+    }
+    let li = cpp_state::loc_find(first_off, first_len)
+    if li >= 0 {
+      return mk_local_var(li)
+    }
+    let cid = gl_get((cpp_state::G_CUR_CLS))
+    if cid >= 0 {
+      let fi = cpp_state::field_find(cid, first_off, first_len)
+      if fi >= 0 {
+        let th = mk_this()
+        return mk_field(th, fi, 1)
+      }
+    }
+    let g = find_gvar_scoped(first_off, first_len)
+    if g >= 0 && cpp_tok::cur_tk() != cpp_tok::K_LP {
+      return mk_global_var(g)
+    }
+    return mk_name(first_off, first_len, -1, 1)
+  }
+  cpp_tok::fail(3)
+  return -1
+}
+
+fn unary_op(k: i64) -> i64 {
+  if k == cpp_tok::K_PLUS || k == cpp_tok::K_MINUS || k == cpp_tok::K_NOT || k == cpp_tok::K_TILDE
+      || k == cpp_tok::K_STAR || k == cpp_tok::K_AMP || k == cpp_tok::K_INC || k == cpp_tok::K_DEC {
+    return 1
+  }
+  return 0
+}
+
+fn parse_unary() -> i64 {
+  let k = cpp_tok::cur_tk()
+  if k == cpp_tok::K_LP && cpp_type::is_spec_start(cpp_tok::pos() + 1) == 1 {
+    cpp_tok::advance()
+    let t = cpp_type::parse_type_name()
+    cpp_tok::expect(cpp_tok::K_RP)
+    let e = parse_unary()
+    if cpp_state::ty_is_class(t) == 1 {
+      cpp_tok::fail(3)
+    }
+    return ex_new((EK_CAST), t, 0, e)
+  }
+  if k == cpp_tok::K_ID && cpp_tok::cur_kw() - 1 == (cpp_tok::KW_SIZEOF) {
+    cpp_tok::advance()
+    if cpp_tok::cur_tk() == cpp_tok::K_LP && cpp_type::is_spec_start(cpp_tok::pos() + 1) == 1 {
+      cpp_tok::advance()
+      let t = cpp_type::parse_type_name()
+      cpp_tok::expect(cpp_tok::K_RP)
+      return ex_new((EK_SIZEOF_T), cpp_state::TY_ULONG, t, -1)
+    }
+    let e = parse_unary()
+    let n = ex_new((EK_SIZEOF_E), cpp_state::TY_ULONG, 0, e)
+    return n
+  }
+  if k == cpp_tok::K_ID && cpp_tok::cur_kw() - 1 == (cpp_tok::KW_NEW) {
+    cpp_tok::fail(3)
+  }
+  if k == cpp_tok::K_ID && cpp_tok::cur_kw() - 1 == (cpp_tok::KW_DELETE) {
+    cpp_tok::fail(3)
+  }
+  if k == cpp_tok::K_STAR {
+    cpp_tok::advance()
+    let a = parse_unary()
+    let at = ex_type(a)
+    if cpp_state::ty_is_ptr(at) == 0 {
+      cpp_tok::fail(3)
+    }
+    return ex_new((EK_DEREF), cpp_state::ty_base(at), 0, a)
+  }
+  if k == cpp_tok::K_AMP {
+    cpp_tok::advance()
+    let a = parse_unary()
+    let pt = cpp_state::ty_ptr(ex_type(a))
+    return ex_new((EK_ADDR), pt, 0, a)
+  }
+  if k == cpp_tok::K_INC || k == cpp_tok::K_DEC {
+    cpp_tok::advance()
+    let a = parse_unary()
+    return ex_new((EK_INC), ex_type(a), k, a)
+  }
+  if unary_op(k) == 1 {
+    cpp_tok::advance()
+    let a = parse_unary()
+    let at = ex_type(a)
+    var rt = at
+    if k == cpp_tok::K_NOT {
+      rt = cpp_state::TY_BOOL
+    } else if k == cpp_tok::K_TILDE {
+      rt = at
+    } else if k == cpp_tok::K_PLUS || k == cpp_tok::K_MINUS {
+      rt = cpp_state::ty_value(at)
+    }
+    return ex_new((EK_UNARY), rt, k, a)
+  }
+  return parse_postfix()
+}
+
+fn bin_prec(k: i64) -> i64 {
+  if k == cpp_tok::K_OROR { return 1 }
+  if k == cpp_tok::K_ANDAND { return 2 }
+  if k == cpp_tok::K_PIPE { return 3 }
+  if k == cpp_tok::K_CARET { return 4 }
+  if k == cpp_tok::K_AMP { return 5 }
+  if k == cpp_tok::K_EQ || k == cpp_tok::K_NE { return 6 }
+  if k == cpp_tok::K_LT || k == cpp_tok::K_LE || k == cpp_tok::K_GT || k == cpp_tok::K_GE { return 7 }
+  if k == cpp_tok::K_SHL || k == cpp_tok::K_SHR { return 8 }
+  if k == cpp_tok::K_PLUS || k == cpp_tok::K_MINUS { return 9 }
+  if k == cpp_tok::K_STAR || k == cpp_tok::K_SLASH || k == cpp_tok::K_PERCENT { return 10 }
+  return 0
+}
+
+fn bin_type(k: i64, ta: i64, tb: i64) -> i64 {
+  if k == cpp_tok::K_EQ || k == cpp_tok::K_NE || k == cpp_tok::K_LT || k == cpp_tok::K_LE
+      || k == cpp_tok::K_GT || k == cpp_tok::K_GE || k == cpp_tok::K_ANDAND || k == cpp_tok::K_OROR {
+    return cpp_state::TY_BOOL
+  }
+  if k == cpp_tok::K_SHL || k == cpp_tok::K_SHR {
+    return cpp_state::ty_value(ta)
+  }
+  if (k == cpp_tok::K_PLUS || k == cpp_tok::K_MINUS) && (cpp_state::ty_is_ptr(ta) == 1 || cpp_state::ty_is_ptr(tb) == 1) {
+    if cpp_state::ty_is_ptr(ta) == 1 && cpp_state::ty_is_ptr(tb) == 1 {
+      return cpp_state::TY_LONG
+    }
+    if cpp_state::ty_is_ptr(ta) == 1 {
+      return ta
+    }
+    return tb
+  }
+  return common_arith(ta, tb)
+}
+
+fn parse_binary(minprec: i64) -> i64 {
+  var left = parse_unary()
+  var more = 1
+  while more == 1 {
+    let k = cpp_tok::cur_tk()
+    let p = bin_prec(k)
+    if p < minprec || p == 0 {
+      more = 0
+    } else {
+      cpp_tok::advance()
+      let right = parse_binary(wrapping_add(p, 1))
+      let tyv = bin_type(k, ex_type(left), ex_type(right))
+      left = ex_new((EK_BINARY), tyv, k, left)
+      ex_set(left, (E_C), right)
+    }
+  }
+  return left
+}
+
+fn parse_conditional() -> i64 {
+  let c = parse_binary(1)
+  if cpp_tok::cur_tk() == cpp_tok::K_QUEST {
+    cpp_tok::advance()
+    let t = parse_expr()
+    cpp_tok::expect(cpp_tok::K_COLON)
+    let e = parse_assign()
+    let tyv = ex_type(t)
+    let n = ex_new((EK_COND), tyv, c, t)
+    ex_set(n, (E_C), e)
+    return n
+  }
+  return c
+}
+
+fn parse_assign() -> i64 {
+  let left = parse_conditional()
+  if assign_op(cpp_tok::cur_tk()) == 1 {
+    let k = cpp_tok::cur_tk()
+    cpp_tok::advance()
+    let right = parse_assign()
+    let n = ex_new((EK_ASSIGN), ex_type(left), k, left)
+    ex_set(n, (E_C), right)
+    return n
+  }
+  return left
+}
+
+fn parse_expr() -> i64 {
+  var e = parse_assign()
+  while cpp_tok::cur_tk() == cpp_tok::K_COMMA {
+    cpp_tok::advance()
+    let r = parse_assign()
+    let n = ex_new((EK_COMMA), ex_type(r), 0, e)
+    ex_set(n, (E_C), r)
+    e = n
+  }
+  return e
+}

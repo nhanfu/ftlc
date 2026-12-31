@@ -59,3 +59,52 @@ anonymous `__ftl_clitN` global.  The parser change belongs in `rux/ccdriver/part
   keeps only the name and type, not the initializer AST, so the parser needs to retain the
   compound literal's normalized initializer (or expose it from `ccast`) so metadata can write the
   bytes and relocations.
+
+## C++ inputs (`.cpp`)
+
+The C++ front end is the program `rux/ccsema/cpp/cpp.rux`.  It reads preprocessed C++ on stdin and
+writes plain C on stdout; anything outside the supported subset exits 3 before writing anything.
+The rest of the pipeline (`pf`, `meta`, `lower`, `ccemit`, `ccasm`, `ccelf`) is unchanged and sees
+only ordinary C.
+
+`rux/ccdriver/ftlc-rux.sh` needs three small additions:
+
+1. Build `cpp` beside the other stage programs:
+   ```sh
+   with_prog() { ... cpp) "$action" cpp "$ROOT/rux/ccsema/cpp/cpp.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" ;; ... }
+   ```
+   and add `cpp` to the `build_parallel` list in `ensure_compiler`.
+2. Dispatch `.cpp` (and `.cc`/`.cxx` if wanted) like `.c` in `asm`, `compile` and link modes, and
+   in `run_pp` select the C++ predefined macros and the C++ preprocessor mode:
+   ```sh
+   case $src in
+     *.cpp|*.cc|*.cxx)
+       "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-cpp.txt" \
+         -I "$srcdir" "$@" \
+         -I "$ROOT/rux/ccast/inc" \
+         -I /usr/include/x86_64-linux-gnu -I /usr/include \
+         "$src" > "$out" ;;
+   esac
+   ```
+   (`rux/pp` already chooses C++ from the `.cpp` file name and adds the C++ standard macros; the
+   file `rux/ccast/inc/predef-cpp.txt` is the same set as `predef-c.txt` for C++.)
+   For `-E` on a C++ input the same `run_pp` path applies.
+3. In `compile_to_asm`, after `$U/unit.i` is produced, translate it before the existing C steps:
+   ```sh
+   case $src in
+     *.cpp|*.cc|*.cxx)
+       "$BUILD/cpp" < "$U/unit.i" > "$U/unit.c" || return $?
+       ;;
+     *)
+       sed '/^#/d' "$U/unit.i" > "$U/unit.c" || return 2
+       ;;
+   esac
+   ```
+   The translator filters line markers and system-header regions itself, so it must receive the
+   preprocessor output before the `#` lines are stripped.  `pf` and `meta` then run on the
+   generated C as usual.
+
+The C++ corpus check, `rux/ccsema/cpp/check.sh`, builds `cpp` itself, runs `pp` in C++ mode with
+`predef-cpp.txt`, translates, and compiles the generated C through `ftlc-rux.sh` (via a temporary
+`.c` file, which works with the current driver).  Making the driver accept `.cpp` directly is only
+the dispatch/selection change above; C programs keep the existing path byte for byte.
