@@ -52,6 +52,14 @@ const W_RB = 12312
 const W_MATCHN = 12313
 # the function pointer types a request names, which need typedefs in front of it
 const W_NFPL = 12314
+# the pack element being written, plus 1 (0: none), and the function parameter packs in hand
+const W_ELEM = 12315
+const W_NFPK = 12316
+
+# for each function parameter pack: the token of its name and its number of elements
+arena fpk: i64 len 16
+# the types of the pack elements of the deduction in hand
+arena pkt: i64 len 16
 
 arena fpl: i64 len 8
 const FR_BASE = 13000
@@ -83,6 +91,9 @@ const TK_MEMFN = 6
 const T_CNAME = 27
 const T_CLEN = 31
 const T_PAT = 30
+# the parameter that is a pack, plus 1 (0: none); and in a frame, the same
+const T_PACK = 7
+const F_PACK = 19
 # an instance record (4 words): the template, the mangled name, its length
 const I_T = 0
 const I_NAME = 1
@@ -361,6 +372,7 @@ fn read_params(t: i64, i: i64) -> i64 {
   let end = angle_end(i)
   var j = i + 1
   var np = 0
+  tp(t, T_PACK, 0)
   while j < end - 1 {
     if np >= MAXP {
       fail()
@@ -377,7 +389,7 @@ fn read_params(t: i64, i: i64) -> i64 {
     while more == 1 && j < end - 1 {
       let k = kind(j)
       if k == tok::K_ELLIPSIS {
-        fail()
+        tp(t, T_PACK, np + 1)
       }
       if k == tok::K_LT {
         d = wrapping_add(d, 1)
@@ -481,6 +493,7 @@ fn read_patterns(t: i64, i: i64) -> i64 {
   let end = matching(i, tok::K_LP, tok::K_RP) - 1
   var j = i + 1
   var k = 0
+  var pack = 0
   while j < end {
     let s = j
     var d = 0
@@ -497,6 +510,9 @@ fn read_patterns(t: i64, i: i64) -> i64 {
       if q == tok::K_COMMA && d == 0 {
         more = 0
       } else {
+        if q == tok::K_ELLIPSIS {
+          pack = 1
+        }
         j = wrapping_add(j, 1)
       }
     }
@@ -508,7 +524,8 @@ fn read_patterns(t: i64, i: i64) -> i64 {
     k = wrapping_add(k, 1)
     j = wrapping_add(j, 1)
   }
-  tp(t, T_NFP, k)
+  # the last parameter being a pack is noted in the count
+  tp(t, T_NFP, k + pack * 100)
   return 0
 }
 
@@ -765,7 +782,7 @@ fn deduce_member(cls: i64, off: i64, n: i64, nargs: i64) -> i64 {
   let nt = get(W_NT)
   var t = 0
   while t < nt {
-    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_NFP) == nargs && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
+    if tg(t, T_KIND) == TK_MEMFN && takes(t, nargs) == 1 && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
       if class_is_named(cls, t) == 1 {
         try_deduce(t, nargs)
       }
@@ -930,7 +947,7 @@ fn mangle(t: i64, fr: i64) -> i64 {
         tok::name_put(114)
       } else if kk == tok::K_NUM {
         put_number(bv(a + k))
-      } else if kk == tok::K_DCOLON {
+      } else if kk == tok::K_DCOLON || kk == tok::K_COMMA {
         tok::name_put(95)
       } else {
         fail()
@@ -1166,8 +1183,13 @@ fn push_argument_token(i: i64) -> i64 {
   let p = param_of(i)
   if p >= 0 {
     let fr = get(W_FRAME)
-    let a = fg(fr, F_AFIRST + p)
-    let n = fg(fr, F_ACOUNT + p)
+    var a = fg(fr, F_AFIRST + p)
+    var n = fg(fr, F_ACOUNT + p)
+    if get(W_ELEM) > 0 && fg(fr, F_PACK) == p + 1 {
+      let span = element(a, n, get(W_ELEM) - 1)
+      a = span % 1048576
+      n = span / 1048576
+    }
     var k = 0
     while k < n {
       push(bk(a + k), bv(a + k), bl(a + k), bf(a + k))
@@ -1207,9 +1229,15 @@ fn read_args(t: i64, i: i64, fr: i64) -> i64 {
     j = wrapping_add(j, 1)
     more = 0
   }
+  let pack = tg(t, T_PACK) - 1
+  var pack_first = -1
   while more == 1 {
     if na >= MAXP {
       fail()
+    }
+    # the arguments of a pack are kept as one list, separated by commas
+    if pack >= 0 && na > pack {
+      push(tok::K_COMMA, 0, 1, 0)
     }
     let first = get(W_NB)
     var d = 0
@@ -1233,18 +1261,32 @@ fn read_args(t: i64, i: i64, fr: i64) -> i64 {
           # the '>>' that closed the nested list closed this one too
           put(W_CLOSE, 0)
           fold(first)
-          fp(fr, F_AFIRST + na, first)
-          fp(fr, F_ACOUNT + na, get(W_NB) - first)
-          na = wrapping_add(na, 1)
+          if pack >= 0 && na > pack {
+            fp(fr, F_ACOUNT + pack, get(W_NB) - pack_first)
+          } else {
+            fp(fr, F_AFIRST + na, first)
+            fp(fr, F_ACOUNT + na, get(W_NB) - first)
+            if na == pack {
+              pack_first = first
+            }
+            na = wrapping_add(na, 1)
+          }
           finish_args(t, fr, na)
           return j
         }
       }
     }
     fold(first)
-    fp(fr, F_AFIRST + na, first)
-    fp(fr, F_ACOUNT + na, get(W_NB) - first)
-    na = wrapping_add(na, 1)
+    if pack >= 0 && na > pack {
+      fp(fr, F_ACOUNT + pack, get(W_NB) - pack_first)
+    } else {
+      fp(fr, F_AFIRST + na, first)
+      fp(fr, F_ACOUNT + na, get(W_NB) - first)
+      if na == pack {
+        pack_first = first
+      }
+      na = wrapping_add(na, 1)
+    }
     let k = kind(j)
     j = wrapping_add(j, 1)
     if k == tok::K_GT {
@@ -1273,7 +1315,13 @@ fn finish_args(t: i64, fr: i64, na: i64) -> i64 {
     fp(fr, F_PNAME + p, tg(t, T_PNAME + p))
     p = wrapping_add(p, 1)
   }
+  fp(fr, F_PACK, tg(t, T_PACK))
   p = na
+  if tg(t, T_PACK) > 0 && p == tg(t, T_PACK) - 1 {
+    fp(fr, F_AFIRST + p, get(W_NB))
+    fp(fr, F_ACOUNT + p, 0)
+    p = wrapping_add(p, 1)
+  }
   while p < np {
     var j = tg(t, T_PDEF + p)
     if j == 0 {
@@ -1400,6 +1448,8 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
   ns_switch(tg(t, T_NS1), tg(t, T_NS2))
   let saved_frame = get(W_FRAME)
   let saved_args = get(W_ARGS)
+  let saved_fpk = get(W_NFPK)
+  put(W_NFPK, 0)
   var spec = -1
   let nt = get(W_NT)
   var s = 0
@@ -1474,6 +1524,7 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
           p = wrapping_add(p, 1)
         }
         fp(mf, F_NP, tg(t, T_NP))
+        fp(mf, F_PACK, tg(m, T_PACK))
         put(W_FRAME, mf)
         rewrite(tg(m, T_START), tg(m, T_END), t, inst)
         put(W_NFRAME, mf)
@@ -1481,6 +1532,7 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
       m = wrapping_add(m, 1)
     }
   }
+  put(W_NFPK, saved_fpk)
   put(W_FRAME, saved_frame)
   put(W_ARGS, saved_args)
   put(W_DEPTH, depth)
@@ -1586,6 +1638,7 @@ fn match_argument(s: i64, ps: i64, a: i64, pack: i64) -> i64 {
 fn partial_match(s: i64, inst: i64, fr: i64) -> i64 {
   let np = tg(s, T_NP)
   fp(fr, F_NP, np)
+  fp(fr, F_PACK, 0)
   var p = 0
   while p < np {
     fp(fr, F_PNAME + p, tg(s, T_PNAME + p))
@@ -1775,10 +1828,26 @@ fn choose_branch(i: i64, v: i64) -> i64 {
 }
 
 # instantiate what the tokens s..e need (a first walk that emits only instances)
+# 1 when the name at i is what a declaration outside any braces declares (`T name(`), not a use
+fn is_declarator(i: i64) -> i64 {
+  if kind(i + 1) != tok::K_LP || i == 0 {
+    return 0
+  }
+  let prev = kind(i - 1)
+  return i64(prev == tok::K_ID || prev == tok::K_KW || prev == tok::K_STAR || prev == tok::K_AMP
+      || prev == tok::K_GT || prev == tok::K_DCOLON)
+}
+
 fn discover(s: i64, e: i64) -> i64 {
   var i = s
+  var braces = 0
   while i < e {
     let t = template_at(i)
+    if kind(i) == tok::K_LBRACE {
+      braces = wrapping_add(braces, 1)
+    } else if kind(i) == tok::K_RBRACE {
+      braces = wrapping_sub(braces, 1)
+    }
     var v = -1
     if is_if_constexpr(i) == 1 {
       v = condition_value(i + 2)
@@ -1794,11 +1863,24 @@ fn discover(s: i64, e: i64) -> i64 {
       }
       put(W_CLOSE, 0)
     } else {
-      if t >= 0 {
-        run_requests(t)
+      if t >= 0 && i64(braces == 0 && is_declarator(i) == 1) != 1 {
+        run_named_requests(i)
       }
       i = wrapping_add(i, 1)
     }
+  }
+  return 0
+}
+
+# the requested instances of every function template named at token i
+fn run_named_requests(i: i64) -> i64 {
+  let n = get(W_NT)
+  var t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_FUNC && same_text(tok::tv_get(i), tok::tl_get(i), tg(t, T_NAME), tg(t, T_LEN)) == 1 {
+      run_requests(t)
+    }
+    t = wrapping_add(t, 1)
   }
   return 0
 }
@@ -1822,7 +1904,11 @@ fn run_requests(t: i64) -> i64 {
         p = wrapping_add(p, 1)
       }
       fp(fr, F_NP, tg(t, T_NP))
+      fp(fr, F_PACK, tg(t, T_PACK))
+      let elem = get(W_ELEM)
+      put(W_ELEM, 0)
       instantiate(t, fr, -1)
+      put(W_ELEM, elem)
       put(W_NFRAME, fr)
     }
     r = wrapping_add(r, 1)
@@ -1834,8 +1920,13 @@ fn run_requests(t: i64) -> i64 {
 # the tokens bound to parameter p of the current frame go to the output
 fn emit_argument(p: i64) -> i64 {
   let fr = get(W_FRAME)
-  let a = fg(fr, F_AFIRST + p)
-  let n = fg(fr, F_ACOUNT + p)
+  var a = fg(fr, F_AFIRST + p)
+  var n = fg(fr, F_ACOUNT + p)
+  if get(W_ELEM) > 0 && fg(fr, F_PACK) == p + 1 {
+    let span = element(a, n, get(W_ELEM) - 1)
+    a = span % 1048576
+    n = span / 1048576
+  }
   var k = 0
   while k < n {
     emit(bk(a + k), bv(a + k), bl(a + k), bf(a + k))
@@ -1861,10 +1952,341 @@ fn const_of_pointer(i: i64) -> i64 {
   return i64(bk(fg(fr, F_AFIRST + p) + n - 1) == tok::K_STAR)
 }
 
+# ---- parameter packs
+
+# element j of the list of n pushed tokens at a: its start + its length * 1048576 (length 0: past the end)
+fn element(a: i64, n: i64, j: i64) -> i64 {
+  var k = 0
+  var d = 0
+  var seen = 0
+  var start = a
+  while k < n {
+    let q = bk(a + k)
+    if q == tok::K_LT || q == tok::K_LP {
+      d = wrapping_add(d, 1)
+    } else if q == tok::K_GT || q == tok::K_RP {
+      d = wrapping_sub(d, 1)
+    } else if q == tok::K_SHR {
+      d = wrapping_sub(d, 2)
+    } else if q == tok::K_COMMA && d == 0 {
+      if seen == j {
+        return start + (a + k - start) * 1048576
+      }
+      seen = wrapping_add(seen, 1)
+      start = a + k + 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  if seen == j && n > 0 {
+    return start + (a + n - start) * 1048576
+  }
+  return 0
+}
+
+# the number of elements of the current frame's pack
+fn pack_count() -> i64 {
+  let fr = get(W_FRAME)
+  if fr < 0 || fg(fr, F_PACK) == 0 {
+    return 0
+  }
+  let p = fg(fr, F_PACK) - 1
+  var j = 0
+  while element(fg(fr, F_AFIRST + p), fg(fr, F_ACOUNT + p), j) != 0 && j < 64 {
+    j = wrapping_add(j, 1)
+  }
+  return j
+}
+
+fn in_pack_context() -> i64 {
+  let fr = get(W_FRAME)
+  return i64(fr >= 0 && get(W_ELEM) == 0 && fg(fr, F_PACK) > 0)
+}
+
+# the function parameter pack token i names, or -1
+fn fpack_of(i: i64) -> i64 {
+  if get(W_NFPK) == 0 || tok::tk_get(i) != tok::K_ID {
+    return -1
+  }
+  let prev = tok::tk_get(i - 1)
+  if prev == tok::K_DOT || prev == tok::K_ARROW || prev == tok::K_DCOLON {
+    return -1
+  }
+  var k = 0
+  while k < get(W_NFPK) {
+    if same_id(i, fpk[(k * 2) & 15]) == 1 {
+      return k
+    }
+    k = wrapping_add(k, 1)
+  }
+  return -1
+}
+
+# the name `base__j` of element j of a function parameter pack whose name is token i
+fn emit_element_name(i: i64, j: i64) -> i64 {
+  let start = tok::name_begin()
+  put_text(tok::tv_get(i), tok::tl_get(i))
+  tok::name_put(95)
+  tok::name_put(95)
+  put_number(j)
+  emit(tok::K_ID, start, tok::name_len(start), source_word(i))
+  return 0
+}
+
+# the number of elements the tokens s..e expand to; -1 when they name no pack
+fn expansion_count(s: i64, e: i64) -> i64 {
+  var i = s
+  while i < e {
+    let k = fpack_of(i)
+    if k >= 0 {
+      return fpk[(k * 2 + 1) & 15]
+    }
+    let fr = get(W_FRAME)
+    if param_of(i) >= 0 && fg(fr, F_PACK) == param_of(i) + 1 {
+      return pack_count()
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn opens_group(k: i64) -> i64 {
+  return i64(k == tok::K_LP || k == tok::K_LBRACE || k == tok::K_LBRACKET)
+}
+
+fn closes_group(k: i64) -> i64 {
+  return i64(k == tok::K_RP || k == tok::K_RBRACE || k == tok::K_RBRACKET)
+}
+
+# the end of the list item that starts at i: the ',' or closing bracket at its depth
+fn item_end(i: i64, e: i64) -> i64 {
+  var j = i
+  var d = 0
+  while j < e {
+    let k = kind(j)
+    if opens_group(k) == 1 {
+      d = wrapping_add(d, 1)
+    } else if closes_group(k) == 1 {
+      if d == 0 {
+        return j
+      }
+      d = wrapping_sub(d, 1)
+    } else if d == 0 && (k == tok::K_COMMA || k == tok::K_SEMI) {
+      return j
+    }
+    j = wrapping_add(j, 1)
+  }
+  return e
+}
+
+# the item s..end when it is `pattern...` or `type ... name`: written out once per element; returns 1
+fn expand_item(s: i64, end: i64, t: i64, inst: i64) -> i64 {
+  var dots = -1
+  var declares = 0
+  if end - s >= 2 && kind(end - 1) == tok::K_ELLIPSIS {
+    dots = end - 1
+  } else if end - s >= 3 && kind(end - 2) == tok::K_ELLIPSIS && kind(end - 1) == tok::K_ID {
+    dots = end - 2
+    declares = 1
+  }
+  if dots < 0 {
+    return 0
+  }
+  let n = expansion_count(s, dots)
+  if n < 0 {
+    return 0
+  }
+  if declares == 1 {
+    let k = get(W_NFPK)
+    if k >= 8 {
+      fail()
+    }
+    fpk[(k * 2) & 15] = end - 1
+    fpk[(k * 2 + 1) & 15] = n
+    put(W_NFPK, k + 1)
+  }
+  var j = 0
+  while j < n {
+    if j > 0 {
+      emit(tok::K_COMMA, 0, 1, 0)
+    }
+    put(W_ELEM, j + 1)
+    rewrite(s, dots, t, inst)
+    if declares == 1 {
+      emit_element_name(end - 1, j)
+    }
+    put(W_ELEM, 0)
+    j = wrapping_add(j, 1)
+  }
+  if n == 0 && get(W_NOUT) > 0 && oa[O_K + ((get(W_NOUT) - 1) & 262143)] == tok::K_COMMA {
+    put(W_NOUT, get(W_NOUT) - 1)
+  }
+  return 1
+}
+
+fn is_binary_operator(k: i64) -> i64 {
+  return i64((tok::K_PLUS <= k && k <= tok::K_PERCENT) || k == tok::K_COMMA || (tok::K_AMP <= k && k <= tok::K_OROR)
+      || (tok::K_ASSIGN <= k && k <= tok::K_SHREQ))
+}
+
+# the '...' of a fold expression in the parentheses opened at i and closed at close, or -1
+fn fold_dots(i: i64, close: i64) -> i64 {
+  var j = i + 1
+  var d = 0
+  while j < close {
+    let k = kind(j)
+    if opens_group(k) == 1 {
+      d = wrapping_add(d, 1)
+    } else if closes_group(k) == 1 {
+      d = wrapping_sub(d, 1)
+    } else if d == 0 && k == tok::K_ELLIPSIS {
+      if j == i + 1 {
+        return i64(is_binary_operator(kind(j + 1)) == 1) * (j + 1) - 1
+      }
+      if is_binary_operator(kind(j - 1)) == 1 && (j == close - 1 || kind(j + 1) == kind(j - 1)) {
+        return j
+      }
+      return -1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return -1
+}
+
+# one side of a fold: element j of the pattern s..e
+fn fold_element(s: i64, e: i64, j: i64) -> i64 {
+  put(W_ELEM, j + 1)
+  rewrite(s, e, -1, -1)
+  put(W_ELEM, 0)
+  return 0
+}
+
+# the fold expression in the parentheses at i with its '...' at dots
+fn expand_fold(i: i64, dots: i64) -> i64 {
+  let close = matching(i, tok::K_LP, tok::K_RP) - 1
+  var left = 0
+  var op = 0
+  var s = 0
+  var e = 0
+  var init_s = 0
+  var init_e = 0
+  if dots == i + 1 {
+    # (... op pattern)
+    left = 1
+    op = dots + 1
+    s = dots + 2
+    e = close
+  } else if dots == close - 1 {
+    # (pattern op ...)
+    op = dots - 1
+    s = i + 1
+    e = dots - 1
+  } else {
+    op = dots - 1
+    if expansion_count(i + 1, dots - 1) >= 0 {
+      # (pattern op ... op init)
+      s = i + 1
+      e = dots - 1
+      init_s = dots + 2
+      init_e = close
+    } else {
+      # (init op ... op pattern)
+      left = 1
+      s = dots + 2
+      e = close
+      init_s = i + 1
+      init_e = dots - 1
+    }
+  }
+  let n = expansion_count(s, e)
+  if n < 0 {
+    fail()
+  }
+  emit(tok::K_LP, 0, 1, 0)
+  if n == 0 {
+    if init_e > init_s {
+      rewrite(init_s, init_e, -1, -1)
+    } else if kind(op) == tok::K_ANDAND {
+      emit(tok::K_NUM, 1, 1, 0)
+    } else if kind(op) == tok::K_OROR {
+      emit(tok::K_NUM, 0, 1, 0)
+    } else {
+      fail()
+    }
+  } else if left == 1 {
+    var j = 0
+    while j < n {
+      emit(tok::K_LP, 0, 1, 0)
+      j = wrapping_add(j, 1)
+    }
+    if init_e > init_s {
+      rewrite(init_s, init_e, -1, -1)
+      emit_token(op)
+    }
+    j = 0
+    while j < n {
+      if j > 0 {
+        emit_token(op)
+      }
+      fold_element(s, e, j)
+      emit(tok::K_RP, 0, 1, 0)
+      j = wrapping_add(j, 1)
+    }
+  } else {
+    var j = 0
+    while j < n {
+      emit(tok::K_LP, 0, 1, 0)
+      fold_element(s, e, j)
+      if j < n - 1 {
+        emit_token(op)
+      }
+      j = wrapping_add(j, 1)
+    }
+    if init_e > init_s {
+      emit_token(op)
+      rewrite(init_s, init_e, -1, -1)
+    }
+    j = 0
+    while j < n {
+      emit(tok::K_RP, 0, 1, 0)
+      j = wrapping_add(j, 1)
+    }
+  }
+  emit(tok::K_RP, 0, 1, 0)
+  return close + 1
+}
+
 fn rewrite(s: i64, e: i64, t: i64, inst: i64) -> i64 {
   discover(s, e)
   var i = s
   while i < e {
+    if in_pack_context() == 1 {
+      let prev = tok::tk_get(i - 1)
+      if i > s && (prev == tok::K_LP || prev == tok::K_COMMA || prev == tok::K_LBRACE) {
+        let end = item_end(i, e)
+        if expand_item(i, end, t, inst) == 1 {
+          i = end
+          continue
+        }
+      }
+      if kind(i) == tok::K_LP {
+        let dots = fold_dots(i, matching(i, tok::K_LP, tok::K_RP) - 1)
+        if dots >= 0 {
+          i = expand_fold(i, dots)
+          continue
+        }
+      }
+    }
+    if get(W_NFPK) > 0 && get(W_ELEM) > 0 && fpack_of(i) >= 0 {
+      emit_element_name(i, get(W_ELEM) - 1)
+      i = wrapping_add(i, 1)
+      continue
+    }
+    if kind(i) == tok::K_KW && tok::tv_get(i) == tok::KW_SIZEOF && kind(i + 1) == tok::K_ELLIPSIS
+        && kind(i + 2) == tok::K_LP && get(W_FRAME) >= 0 && fg(get(W_FRAME), F_PACK) > 0 {
+      emit(tok::K_NUM, pack_count(), 1, 0)
+      i = i + 5
+      continue
+    }
     let p = param_of(i)
     let u = template_at(i)
     var v = -1
@@ -1957,6 +2379,8 @@ fn say_tokens(a: i64, n: i64) -> i64 {
     } else if q == tok::K_DCOLON {
       say_byte(58)
       say_byte(58)
+    } else if q == tok::K_COMMA {
+      say_byte(44)
     } else {
       fail()
     }
@@ -2273,7 +2697,25 @@ fn deduce(off: i64, n: i64, nargs: i64) -> i64 {
     }
     t = wrapping_add(t, 1)
   }
+  # then the templates with a parameter pack
+  t = 0
+  while t < nt {
+    if tg(t, T_KIND) == TK_FUNC && tg(t, T_NFP) >= 100 && takes(t, nargs) == 1
+        && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
+      try_deduce(t, nargs)
+    }
+    t = wrapping_add(t, 1)
+  }
   return 0
+}
+
+# 1 when function template t can take nargs arguments
+fn takes(t: i64, nargs: i64) -> i64 {
+  let c = tg(t, T_NFP)
+  if c >= 100 {
+    return i64(nargs >= c - 101)
+  }
+  return i64(nargs == c)
 }
 
 fn try_deduce(t: i64, nargs: i64) -> i64 {
@@ -2283,11 +2725,33 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
     da[(DA_KIND + p) & 63] = 0
     p = wrapping_add(p, 1)
   }
+  var fixed = tg(t, T_NFP)
+  if fixed >= 100 {
+    fixed = fixed - 101
+  }
+  if nargs > 16 {
+    return 0
+  }
   var k = 0
-  while k < nargs {
+  while k < nargs && k < fixed {
     if match_parameter(t, k, da[(DA_TY + k) & 63]) == 0 {
       return 0
     }
+    k = wrapping_add(k, 1)
+  }
+  # each further argument binds one element of the pack
+  let pack = tg(t, T_PACK) - 1
+  var count = 0
+  while k < nargs {
+    if pack < 0 {
+      return 0
+    }
+    da[(DA_KIND + pack) & 63] = 0
+    if match_parameter(t, fixed, da[(DA_TY + k) & 63]) == 0 || da[(DA_KIND + pack) & 63] != 1 {
+      return 0
+    }
+    pkt[count & 15] = da[(DA_VAL + pack) & 63]
+    count = wrapping_add(count, 1)
     k = wrapping_add(k, 1)
   }
   let start = tok::name_begin()
@@ -2297,6 +2761,20 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
   say_byte(60)
   p = 0
   while p < np {
+    if p == pack {
+      var j = 0
+      while j < count {
+        if p > 0 || j > 0 {
+          say_byte(44)
+        }
+        if say_type(pkt[j & 15]) == 0 {
+          return 0
+        }
+        j = wrapping_add(j, 1)
+      }
+      p = wrapping_add(p, 1)
+      continue
+    }
     let how = da[(DA_KIND + p) & 63]
     if how == 0 {
       return 0
@@ -2349,6 +2827,43 @@ fn print_request(off: i64, n: i64) -> i64 {
   return 0
 }
 
+# the function template named at token i that a request with its argument list means: among several
+# of the name, one with as many parameters as arguments, else one with a parameter pack
+fn function_for_request(i: i64) -> i64 {
+  var j = i + 2
+  var d = 0
+  var count = 1
+  while kind(j) != tok::K_SEMI && kind(j) != tok::K_EOF {
+    if kind(j) == tok::K_LT || kind(j) == tok::K_LP {
+      d = wrapping_add(d, 1)
+    } else if kind(j) == tok::K_GT || kind(j) == tok::K_RP {
+      d = wrapping_sub(d, 1)
+    } else if kind(j) == tok::K_SHR {
+      d = wrapping_sub(d, 2)
+    } else if kind(j) == tok::K_COMMA && d == 0 {
+      count = wrapping_add(count, 1)
+    }
+    j = wrapping_add(j, 1)
+  }
+  var found = -1
+  let n = get(W_NT)
+  var t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_FUNC && same_text(tok::tv_get(i), tok::tl_get(i), tg(t, T_NAME), tg(t, T_LEN)) == 1 {
+      if tg(t, T_PACK) == 0 && tg(t, T_NP) == count {
+        return t
+      }
+      if tg(t, T_PACK) > 0 && count >= tg(t, T_NP) - 1 {
+        found = t
+      } else if found < 0 {
+        found = t
+      }
+    }
+    t = wrapping_add(t, 1)
+  }
+  return found
+}
+
 # the name a request gives template t: `name`, or `Class::name` for a member template
 fn put_request_name(t: i64) -> i64 {
   if tg(t, T_KIND) == TK_MEMFN {
@@ -2368,10 +2883,7 @@ fn add_request(i: i64) -> i64 {
     t = member_template_at(i + 1, i + 3)
     angle = i + 4
   } else {
-    t = template_at(i + 1)
-    if t >= 0 && tg(t, T_KIND) != TK_FUNC {
-      t = -1
-    }
+    t = function_for_request(i + 1)
   }
   if t < 0 || kind(angle) != tok::K_LT {
     fail()
