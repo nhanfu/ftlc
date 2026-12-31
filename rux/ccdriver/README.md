@@ -51,9 +51,12 @@ Exit status is 0 on success; otherwise the failing stage's status is returned
 (for example 3 when the lowering, `ccemit`, `ccasm` or `ccelf` refuses the
 input, 2 for a bad command line). The preprocessor, lowering and emitter are
 built in separate per-object jobs of the same translation unit, so `-c`
-objects can be linked later by another driver invocation. `-L DIR`/`-LDIR`,
-`-lNAME` and the default `-lc -lm` are passed to `ccelf`, which links libc and
-libm dynamically and accepts `-L` directories (archives are not read).
+objects can be linked later by another driver invocation. `.a` archive inputs
+are expanded with `ar` into temporary member objects in the link; `-lNAME`
+searches the `-L` directories for `libNAME.a` and expands it the same way
+(before falling back to passing the option to `ccelf`). The default `-lc -lm`
+and any other libraries are passed to `ccelf`, which links libc and libm
+dynamically; `ccelf` itself does not read archives.
 
 ## Build caching
 
@@ -231,6 +234,20 @@ drives do not handle these shapes yet:
    the `__ftl_fnptr_call<...>` dispatch that `rux/ccsema` names in calls but
    does not emit as a function definition.
 
+4. Function-pointer values are per-translation-unit ids in the lowering but
+   the external-call ABI uses addresses. Before `ccemit`, `fpnorm.awk` strips
+   the synthetic `main`, renames `__rux_user_main` and `@__rux_pf_N` calls,
+   converts function-id stores/returns/selects/phis and pointer comparisons
+   into symbol addresses, and makes ccsema's id-to-address Select conversion
+   pass existing addresses through. It also writes the `.type NAME,@function`
+   directives needed by `ccasm`/`ccelf` for address-taken functions; `ccasm`
+   then emits `pc32f` relocations and `ccelf` binds function PC32 references
+   through the PLT.
+5. `rux/ccast` discards the `inline` storage class; `meta.rux` notices inline
+   function declarations in the token stream and marks their `fndef` so
+   `ccemit` emits `.weak` instead of `.globl`. Static inline functions stay
+   local, and a strong definition still overrides a weak inline one.
+
 Known failures that belong to the untouched neighboring modules are recorded
 in `LOWER-BUGS.md`.
 
@@ -254,52 +271,36 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 94 single-file programs plus the five multi-file projects under `tests/`
-(99 programs x 3 optimisation levels = 297 checks) cover return values,
-`#define`, local `#include` (macros and a header function), arithmetic,
-branches, loops, calls/recursion, pointers, switch, integer widths,
-`putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
-locals, string literals, `float`/`double`, more than six arguments,
-initializers and `printf` (including a floating-point argument, which exercises
-`%al`), plus 32 programs that print with `printf` over structs, unions,
-bit-fields, nested and designated initializers, arrays, pointers and pointer
-chains, function pointers, floating-point arrays and mixed arguments, globals
-and relocations, volatile locals, and large unsigned conversions; the last
-nine include larger programs for function-pointer tables and struct members,
-16 mixed parameters, 64-bit-wide mixed-function-pointer calls, struct return
-and parameter passing, switch fallthrough, constant-folded integer and
-floating conversions, negative zero, string relocations with addends, and
-float-containing structs; the last seven include and exercise the system
-headers `stdio.h`, `stdlib.h`, `string.h`, `stdint.h`, `stdbool.h`, `ctype.h`
-and `math.h` (including libc globals and `-lm`); the last two exercise
-variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
-`sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
-`char *` and more than six arguments; the last three exercise a `const int`
-array bound, `argc`/`argv` startup values, and function-pointer dispatch with
-a prefix-named function. Fifteen further programs added in the second round
-cover a JSON parser, stdio file operations, arbitrary-precision decimal
-arithmetic, a backtracking regex matcher, Huffman coding, a chained hash table,
-extended math functions, four sorting algorithms, bit operations/rotates,
-base64 and CRC32, Dijkstra with a binary heap, printf/scanf format edge cases,
-`va_copy`/`vprintf` forwarding, fnmatch/strftime/strtol, and C initializer and
-control-flow shapes. The last four kernels include a faithful SHA-256
-(streaming update/final), a DEFLATE inflate (stored, fixed and dynamic
-Huffman blocks), a CoreMark-like integer kernel (list sort, matrix multiply,
-state machine, CRC16, qsort) and a Dhrystone-like benchmark (records, recursion,
-string compare, switch, pointer chains). Five multi-file projects exercise several translation
-units, shared local headers, `extern` globals/arrays/strings and function
-declarations across files, by-value struct parameters and returns, and colliding
-`static` global/function names in different files, including separate `-c`,
-`-S` and `-E` checks at every optimisation level: `project_multi` is the small
-smoke project; `interp` (1500 lines) is a script interpreter with a test script
-covering functions, recursion, loops, operator precedence and global/local
-scopes; `ray` (1366 lines) is a ray tracer producing a deterministic PPM P3
-text image plus probe, bounce and image-statistic reports; `lz` (1119 lines) is
-a bit-packed LZSS compressor/decompressor with pattern generators, boundary
-cases, self checks and corruption checks; `chess` (1527 lines) is a legal chess
-move generator with castling, en passant and promotion plus perft counts for six
-positions and validation suites. Stdout and exit status are compared with FTLC
-at `-O0`, `-O1` and `-O2`.
+The 98 single-file programs plus the eight multi-file projects under `tests/`
+cover return values, `#define`, local `#include` (macros and a header
+function), arithmetic, branches, loops, calls/recursion, pointers, switch,
+integer widths, `putchar`/`abs`/`exit` (including a `void exit` declaration),
+globals, static locals, string literals, `float`/`double`, more than six
+arguments, initializers and `printf` (including a floating-point argument,
+which exercises `%al`), plus 32 programs that print with `printf` over structs,
+unions, bit-fields, nested and designated initializers, arrays, pointers and
+pointer chains, function pointers, floating-point arrays and mixed arguments,
+globals and relocations, volatile locals, and large unsigned conversions; the
+system-header programs (`stdio.h` through `math.h`, libc globals and `-lm`);
+variadic libc calls and user-defined variadic functions; 15 programs added in
+the second round (JSON, stdio files, bignum, regex, Huffman, hash table, math,
+sorting, bit ops, base64/CRC32, Dijkstra, printf/scanf formats, `va_copy`,
+POSIX misc, initializer/control shapes, and the SHA-256, inflate, CoreMark-like
+and Dhrystone-like kernels). The four programs added in this round cover a
+large ABI matrix of small/big structs and unions, variadic stress with ten
+doubles/ints and forwarded `va_list`, deep static-local state and a function
+pointer edge suite (tables, returns, parity, variadic function pointers and
+libc function addresses). The eight multi-file projects are the previous
+`project_multi`, `interp`, `ray`, `lz` and `chess` plus `fnptr_lib` (cross-file
+function pointer tables, returns, callbacks, variadic helpers and libc
+pointers), `inline_multi` (`static inline` and plain `inline` in a shared
+header with static locals) and `bigstruct_multi` (big/mixed structs passed and
+returned across files). Every project is also checked as separate `-c` objects
+linked directly, as an `ar` archive linked directly, via `-L DIR -lNAME`, as
+`-S` assembly linked later, and with `-E` preprocessing. `rux/cctests/reduced`
+adds listed front-end failures for computed goto, `long double`, struct `va_arg`
+and libc variadic function pointers. Stdout and exit status are compared with
+FTLC at `-O0`, `-O1` and `-O2`.
 
 ## Benchmarks
 
@@ -336,62 +337,68 @@ The new kernel tests are also runnable: `76_sha256` runs in 29 ms at `-O1`
 `rux/ccdriver/bench/compile_time.sh` builds each large multi-file test project
 (`interp`, `ray`, `lz`, `chess`, four `.c` files each) at `-O0`, `-O1` and
 `-O2` with the Rux driver and with the FTLC reference (`FTLC_NOCACHE=1`),
-averaging `COMPILE_ROUNDS` builds (3 below). The Rux driver's stage binaries
-were already built by an earlier invocation, so these numbers exclude the
-one-time compiler build; FTLC caching is disabled on every run. Milliseconds
-per full project build, before and after the driver speedups:
+averaging `COMPILE_ROUNDS` builds (5 below). The Rux stage binaries were
+already built by an earlier invocation, so these numbers exclude the one-time
+compiler build; FTLC caching is disabled on every run. Milliseconds per full
+project build (a same-session `COMPILE_ROUNDS=5` run):
 
-| project | -O | Rux before | FTLC before | ratio | Rux after | FTLC after | ratio |
-|---|---|---:|---:|---:|---:|---:|---:|
-| interp | -O0 | 290.0 | 11.7 | 24.8x | 100.1 | 10.8 | 9.3x |
-| interp | -O1 | 1796.5 | 16.5 | 108.9x | 402.0 | 22.1 | 18.2x |
-| interp | -O2 | 1809.1 | 17.5 | 103.4x | 470.5 | 19.3 | 24.4x |
-| ray    | -O0 | 590.7 | 14.6 | 40.5x | 187.7 | 14.6 | 12.9x |
-| ray    | -O1 | 2477.2 | 30.3 | 81.8x | 494.3 | 24.8 | 19.9x |
-| ray    | -O2 | 2484.6 | 24.9 | 99.8x | 557.2 | 22.3 | 25.0x |
-| lz     | -O0 | 406.1 | 15.7 | 25.9x | 120.6 | 11.9 | 10.1x |
-| lz     | -O1 | 2005.0 | 19.9 | 100.8x | 410.9 | 18.2 | 22.6x |
-| lz     | -O2 | 2259.6 | 19.7 | 114.7x | 421.5 | 21.2 | 19.9x |
-| chess  | -O0 | 371.3 | 11.3 | 32.9x | 145.1 | 11.0 | 13.2x |
-| chess  | -O1 | 2350.0 | 16.3 | 144.2x | 474.3 | 19.5 | 24.3x |
-| chess  | -O2 | 2133.6 | 18.1 | 117.9x | 470.8 | 16.8 | 28.0x |
+| project | -O0 Rux | -O0 FTLC | ratio | -O1 Rux | -O1 FTLC | ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| interp | 93.7 | 11.9 | 7.9x | 148.5 | 16.0 | 9.3x |
+| ray    | 164.3 | 12.8 | 12.8x | 224.9 | 19.4 | 11.6x |
+| lz     | 132.2 | 11.4 | 11.6x | 189.0 | 17.3 | 10.9x |
+| chess  | 121.9 | 10.8 | 11.3x | 196.7 | 15.2 | 12.9x |
 
-After trimming the `-O1` pass list to the 19 entries used on the plain lowering
-(same-session `COMPILE_ROUNDS=5` measurement):
+The `-O2` runs in the same session were 149.5 / 285.7 / 175.3 / 189.2 ms
+(10.3x / 12.6x / 10.2x / 12.5x). The remaining ratio is mostly the price of
+the verified Rux stage programs and preprocessing the system headers per
+unit, not shell plumbing.
 
-| project | -O | Rux ms | FTLC ms | ratio |
-|---|---|---:|---:|---:|
-| interp | -O0 | 95.9 | 11.4 | 8.4x |
-| interp | -O1 | 157.8 | 15.6 | 10.1x |
-| interp | -O2 | 163.6 | 15.0 | 10.9x |
-| ray    | -O0 | 152.8 | 13.0 | 11.8x |
-| ray    | -O1 | 231.8 | 20.9 | 11.1x |
-| ray    | -O2 | 232.5 | 20.7 | 11.2x |
-| lz     | -O0 | 127.6 | 10.5 | 12.2x |
-| lz     | -O1 | 190.1 | 17.6 | 10.8x |
-| lz     | -O2 | 194.0 | 17.8 | 10.9x |
-| chess  | -O0 | 125.8 | 9.1 | 13.8x |
-| chess  | -O1 | 200.1 | 15.8 | 12.7x |
-| chess  | -O2 | 199.8 | 15.4 | 13.0x |
+#### Where the time goes
 
-Where the time went (profiling `interp -O1`: 1777 ms total, 321 ms with no
-passes): about 1456 ms was the per-unit pass chain and its shell plumbing.
-`strace -f` saw 1051 successful `execve`s for that one build (4738 execve
-lines including PATH probes), mostly hundreds of `grep`, `cat`, `mv`, `rm`,
-`find`, `dirname` and `basename` helpers around only 240 pass-program runs
-(60 passes x 4 translation units), plus repeated concatenation of `meta.rux`
-metadata before full-format passes because every pass prints plain IR again.
+Profiling one large unit (`interp/parser.c`, 487 lines, 2.1k IR lines) with
+per-command timestamps gives the following representative breakdown (ms; the
+driver's stage binaries are warm, jobs=one for the measurement):
 
-The driver now precomputes the pass list and its full/plain tags once per
-invocation (one `grep` over all pass sources instead of two per pass per
-unit), runs passes over two alternating IR files with no per-pass temp name
-or `mv`, drops the unused metadata/IR fixup intermediates (rename/cleanup in
-one `awk`, `cat meta IR |` directly into full-format passes and `ccemit`),
-uses shell parameter expansion in place of `dirname`/`basename`, and checks
-stage staleness with shell globs instead of `find`. The four translation
-units of a project are compiled concurrently as bounded background jobs
-(`FTLC_RUX_JOBS`, online CPUs by default); the stage programs are still built
-once in the parent first. With the trimmed pass list the same `interp -O1`
-build performs far fewer pass-program runs and takes about 160 ms; the
-remaining time is the per-unit preprocessor/header expansion and the pass
-processes reading and printing the IR.
+| step | -O0 | -O1 |
+|---|---:|---:|
+| driver startup, argument parsing, build freshness check | ~7 | ~8 |
+| `pp` (preprocess source and system headers) | 16-23 | 16-23 |
+| `sed` strip `#` marker lines | 1.5 | 1.5 |
+| `meta` (metadata parse) | 5-6 | 6-8 |
+| shell module-line parse / `synth.c` generation | 1 | 1 |
+| `pf` fed into `lower` through a pipe | 10 | 10 |
+| strip synthetic main / tree passes (19 programs) | (in `fpnorm`) | 2.5 + 55-65 |
+| `inline`, `va` | 0 / 1.7 | 2 / 1.5 |
+| `fpnorm.awk` (normalise function pointers, strip/rename) | 4.5 | 4 |
+| `ccemit` | 3.2 | 3 |
+| append `.type` lines | 2 | 2 |
+| `ccasm` | 8-13 | 6-12 |
+| fork/wait/temp cleanup/remainder | ~8 | ~8 |
+
+The multi-file projects run their four units in parallel (bounded by
+`FTLC_RUX_JOBS`), so the wall time is roughly the slowest unit plus the link,
+about 95-165 ms at `-O0` and 150-225 ms at `-O1` on the projects above.
+
+Cheap costs removed in this round, each visible in the table above:
+
+- The compiler freshness check now uses one `.compiler.stamp` plus a cached
+  `pass.tags` list. When no Rux source is newer than the stamp, the driver
+  checks that the binaries exist and walks the source globs once, then copies
+  the pass tags with shell builtins instead of running recursive staleness
+  checks for all 28 stage programs and grepping all pass sources per
+  invocation.
+- The `-O1` pass list and tags are cached with the compiler build; `-O0`
+  does not run the pass preparation at all.
+- `pf` output is piped directly into `lower`, removing `unit.pf.c` and
+  `lower.c` and the intermediate write/read; `ccemit` writes assembly
+  directly to the final `.s` path instead of `unit.s` plus `cp`.
+- The synthetic-main strip/rename `sed` is only needed before `-O1` passes;
+  at `-O0` `fpnorm.awk` does the strip/rename and emits the `.type` lines in
+  the same pass. `fntypes.awk` is gone, its `.type` output is a side file
+  from `fpnorm.awk`.
+- `fpnorm.awk` runs under `mawk` when available (falling back to the system
+  `awk`), only scans definition lines for the highest value id and uses
+  string prefix/index checks instead of many regex matches per IR line.
+- The module line is parsed for `fndef` names with shell builtins instead of
+  `tr | sed` plus subshell loops.

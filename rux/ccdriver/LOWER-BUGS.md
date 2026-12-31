@@ -31,7 +31,7 @@ and `9223372036854775809`; Rux `lower` emits `4294967295` for all three (and
 `4294967295` also collides with `case 4294967295L`). The program returns 9
 instead of 5, and `ccemit` handles the correct 64-bit IR when given it.
 
-## `rux/ccast`/`rux/ccsema`: more than 16 function parameters are rejected
+## `rux/ccast`/`rux/ccsema`: more than 16 function parameters or call arguments are rejected
 
 Both `lower` and `rux/ccdriver/meta.rux` exit 3 for a function with 17 or more
 parameters, while 16 parameters work:
@@ -42,6 +42,11 @@ int f(int a0, int a1, int a2, int a3, int a4, int a5, int a6, int a7,
       int a16) { return a0 + a16; }
 int main(void) { return f(1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17); }
 ```
+
+The same limit applies to call arguments: a call with 17 arguments (including
+variadic arguments) also makes both `lower` and `meta.rux` exit 3, while 16
+work. `rux/cctests/reduced` and the larger tests keep calls within 16
+arguments.
 
 ## `rux/ccast` parser used by `meta.rux`: compound literal in static/global initializer
 
@@ -284,3 +289,91 @@ int main(void) { atomic_int x = 1; return atomic_load(&x); }
 ```
 
 FTLC builds it; the Rux pipeline exits 3.
+
+
+## `rux/ccast`/`rux/ccsema`: computed goto and label addresses are rejected
+
+GNU label addresses (`&&label`) and computed `goto *ptr` are not parsed by
+`rux/ccast`, so both `lower` and `meta.rux` exit 3 while FTLC builds the
+program:
+
+```c
+int run(const char *p) {
+  static void *tab[] = { &&a, &&b };
+  goto *tab[*p == 'a' ? 0 : 1];
+a: return 1;
+b: return 2;
+}
+int main(void) { return run("a"); }
+```
+
+The reduced program is `rux/cctests/reduced/computed_goto.c`.
+
+## `rux/ccsema`: structs passed through `...` and `va_arg` are refused
+
+Passing a struct through a variadic argument list and retrieving it with
+`va_arg(ap, struct S)` is accepted by FTLC but `lower` exits 3:
+
+```c
+#include <stdarg.h>
+struct S { long a; long b; double c; };
+long take(int n, ...) {
+  va_list ap; va_start(ap, n);
+  struct S x = va_arg(ap, struct S);
+  va_end(ap);
+  return x.a + x.b + (long)x.c;
+}
+int main(void) {
+  struct S x = { 1, 2, 3.5 };
+  return (int)take(1, x);
+}
+```
+
+`rux/cctests/reduced/va_struct.c` covers this.
+
+## `rux/ccsema`: small struct returns across translation units use different ABIs
+
+A function definition returning a struct uses a hidden result pointer
+parameter for every struct size, so its IR looks like
+`func make_tiny(i64, i32) -> void` (hidden pointer first). An external call
+returning a struct of size 8 or less instead takes the C ABI path
+(`is_ext && ty_size <= 8`) and expects the value in `rax`, with no hidden
+pointer: caller IR is `%r:i64 = Call @make_tiny 9`. Linking a caller in one
+file with such a definition in another crashes because the callee stores
+through the integer argument as a pointer. Single-file builds work because
+both sides use the hidden pointer path. Reproduce with two files:
+
+```c
+/* lib.c */
+struct Tiny { char a[3]; };
+struct Tiny make_tiny(int x) {
+  struct Tiny t; t.a[0] = x; t.a[1] = x + 1; t.a[2] = x + 2; return t;
+}
+/* main.c */
+struct Tiny { char a[3]; };
+struct Tiny make_tiny(int);
+int main(void) { struct Tiny t = make_tiny(9); return t.a[2]; }
+```
+
+FTLC links and exits 11; the Rux pipeline segfaults. `rux/ccdriver/tests/95_big_struct_abi.c`
+covers small struct returns within one file and `bigstruct_multi` uses
+structs larger than 8 bytes across files.
+
+## `rux/ccsema`: function pointers to libc variadic functions receive a packed frame
+
+Every variadic call, including a call through a function pointer, is lowered
+with `ccsema`'s packed argument array (a pointer passed as an extra
+argument), and every user variadic function is compiled to expect that
+packed frame. A function pointer to a libc variadic function such as
+`int (*pf)(const char *, ...) = printf;` therefore passes the packed frame
+pointer as the first variadic argument instead of the System V arguments.
+The reverse is also true: libc expects System V arguments while our user
+variadic functions expect the packed frame, so no single call-site ABI can
+serve both targets. `rux/cctests/reduced/fnptr_variadic.c` reproduces the
+wrong output.
+
+## `rux/ccast`/`rux/ccsema`: `long double` (again)
+
+`rux/cctests/reduced/long_double.c` records the `long double` type and
+variadic `va_arg(ap, long double)` failure described above; `sizeof` is 8
+and `%Lf` / long double arithmetic print wrong values.
