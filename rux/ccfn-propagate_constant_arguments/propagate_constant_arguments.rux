@@ -1,0 +1,413 @@
+# rux/ccfn-propagate_constant_arguments/propagate_constant_arguments.rux: FTLC's pass
+# propagate_constant_arguments(Module&) (src/ir/constants.cpp), run on the IR that the module irlib.ir
+# (rux/irlib/ir.rux) reads and prints.  The program reads the module, runs the pass, and prints the module in the
+# plain format.
+#
+#   propagate_constant_arguments < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-propagate_constant_arguments/propagate_constant_arguments.rux OUT
+#
+# For every non-runtime, non-main function with parameters, every call site must pass the same integer constant of
+# the parameter's type (or pass its own Arg unchanged on a self call).  The uses of that Arg in the callee become
+# the constant.  The pointer copy propagation of propagate_constant_copies is not ported.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format; 4 an arena is too
+# small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena f_rt: i64 slot 0 len 4096
+arena pstate: i64 slot 1 len 32768
+arena pval: i64 slot 2 len 32768
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NPARAM = 32768
+const NVAL = 262144
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const OP_KIND = 0
+const OP_VAL = 1
+const OP_OFF = 2
+const OP_LEN = 3
+const OP_PRED = 4
+const OP_CST = 5
+const OP_DEF = 6
+
+const IN_ID = 0
+const IN_TY = 1
+const IN_OP = 2
+const IN_IMM = 6
+const IN_OP_BEGIN = 12
+const IN_NOPS = 13
+const IN_BLK = 21
+const IN_DEAD = 28
+
+const BK_INST_BEGIN = 3
+const BK_NINSTS = 4
+
+const FN_NAME_OFF = 0
+const FN_NAME_LEN = 1
+const FN_PARAM_BEGIN = 2
+const FN_NPARAMS = 3
+const FN_BLOCK_BEGIN = 5
+const FN_NBLOCKS = 6
+
+const TY_I32 = 3
+const TY_I64 = 4
+const O_CONST = 0
+const O_ARG = 2
+const O_CALL = 74
+
+data d0 {
+  L_FUNC = "func "
+  L_RT = "is_runtime=1"
+  L_MAIN = "main"
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn same_text(a: i64, n: i64, b: i64, m: i64) -> i64 {
+  if n != m || n < 0 {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if ir::inb(a + k) != ir::inb(b + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn lit_at(off: i64, n: i64, lo: i64, ll: i64) -> i64 {
+  if off < 0 || n != ll {
+    return 0
+  }
+  var k = 0
+  while k < ll {
+    if ir::inb(off + k) != dch(lo + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# 1 when [s, e) contains literal at loff (length llen)
+fn line_has(s: i64, e: i64, loff: i64, llen: i64) -> i64 {
+  var k = s
+  while k + llen <= e {
+    var same = 1
+    var j = 0
+    while j < llen {
+      if ir::inb(k + j) != dch(loff + j) {
+        same = 0
+      }
+      j = j + 1
+    }
+    if same == 1 {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# read the is_runtime flag of each function header line
+fn scan_flags() -> i64 {
+  var i = 0
+  while i < NFUNC {
+    f_rt[(i) & 4095] = 0
+    i = i + 1
+  }
+  let n = ir::gl_get(ir::G_N)
+  var p = 0
+  var fi = 0
+  while p < n {
+    let s = p
+    var e = p
+    while e < n && ir::inb(e) != 10 {
+      e = e + 1
+    }
+    if e - s >= 5 {
+      if ir::inb(s) == 102 && ir::inb(s + 1) == 117 && ir::inb(s + 2) == 110
+        && ir::inb(s + 3) == 99 && ir::inb(s + 4) == 32 {
+        if 0 <= fi && fi < NFUNC {
+          if line_has(s, e, "L_RT.off", 12) == 1 {
+            f_rt[(fi) & 4095] = 1
+          }
+        }
+        fi = fi + 1
+      }
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+fn fn_named(off: i64, len: i64) -> i64 {
+  var g = 0
+  while g < ir::gl_get(ir::G_NFUNC) {
+    if same_text(ir::fn_get(g, FN_NAME_OFF), ir::fn_get(g, FN_NAME_LEN), off, len) == 1 {
+      return g
+    }
+    g = g + 1
+  }
+  return 0 - 1
+}
+
+fn fn_is_main(g: i64) -> i64 {
+  let off = ir::fn_get(g, FN_NAME_OFF)
+  let len = ir::fn_get(g, FN_NAME_LEN)
+  return lit_at(off, len, "L_MAIN.off", 4)
+}
+
+# index of the defining instruction of an operand, or -1
+fn operand_def(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, OP_KIND)
+  if kind == K_REF {
+    let d = ir::op_get(oi, OP_DEF)
+    if 0 <= d && d < NINST {
+      return d
+    }
+    return 0 - 1
+  }
+  if kind == K_NUM {
+    if ir::op_get(oi, OP_CST) == 1 {
+      let d = ir::op_get(oi, OP_DEF)
+      if 0 <= d && d < NINST {
+        return d
+      }
+    }
+  }
+  return 0 - 1
+}
+
+fn emit_i64(v0: i64) -> i64 {
+  let off = ir::text_begin()
+  var v = v0
+  if v < 0 {
+    ir::text_put(45)
+    if v == 0 - 9223372036854775807 - 1 {
+      ir::text_put(57)
+      ir::text_put(50)
+      ir::text_put(50)
+      ir::text_put(51)
+      ir::text_put(51)
+      ir::text_put(55)
+      ir::text_put(50)
+      ir::text_put(48)
+      ir::text_put(51)
+      ir::text_put(54)
+      ir::text_put(56)
+      ir::text_put(53)
+      ir::text_put(52)
+      ir::text_put(55)
+      ir::text_put(55)
+      ir::text_put(53)
+      ir::text_put(56)
+      ir::text_put(48)
+      ir::text_put(56)
+    } else {
+      v = 0 - v
+    }
+  }
+  if v != 0 - 9223372036854775807 - 1 {
+    var p = 1000000000000000000
+    var started = 0
+    while p > 0 {
+      let d = (v / p) % 10
+      if d != 0 || started == 1 || p == 1 {
+        ir::text_put(48 + d)
+        started = 1
+      }
+      p = p / 10
+    }
+  }
+  return off
+}
+
+# scan all calls and accumulate the constant argument state of every parameter
+fn scan_calls() -> i64 {
+  var k = 0
+  while k < ir::gl_get(ir::G_NFUNC) {
+    let caller = k
+    let fb = ir::fn_get(caller, FN_BLOCK_BEGIN)
+    let nb = ir::fn_get(caller, FN_NBLOCKS)
+    var b = 0
+    while b < nb {
+      let bi = fb + b
+      let ib = ir::blk_get(bi, BK_INST_BEGIN)
+      let ni = ir::blk_get(bi, BK_NINSTS)
+      var j = 0
+      while j < ni {
+        let ii = ib + j
+        if ir::inst_get(ii, IN_OP) == O_CALL {
+          let co = ir::inst_get(ii, 10)
+          let cn = ir::inst_get(ii, 11)
+          let g = fn_named(co, cn)
+          if g >= 0 {
+            if f_rt[(g) & 4095] == 0 && fn_is_main(g) == 0 {
+              let np = ir::fn_get(g, FN_NPARAMS)
+              if np > 0 {
+                let pb = ir::fn_get(g, FN_PARAM_BEGIN)
+                let no = ir::inst_get(ii, IN_NOPS)
+                let ob = ir::inst_get(ii, IN_OP_BEGIN)
+                var a = 0
+                while a < np {
+                  let ps = (pb + a) & 32767
+                  if pstate[ps] != 2 {
+                    var bad = 0
+                    var okv = 0
+                    var val = 0
+                    if a >= no {
+                      bad = 1
+                    } else {
+                      let oi = ob + a
+                      let d = operand_def(oi)
+                      if d >= 0 && ir::inst_get(d, IN_OP) == O_ARG
+                        && ir::inst_get(d, IN_IMM) == a && caller == g {
+                        # self call passing Arg a through: skip this argument
+                        okv = 0
+                      } else if d < 0 {
+                        bad = 1
+                      } else if ir::inst_get(d, IN_OP) != O_CONST {
+                        bad = 1
+                      } else {
+                        let t = ir::inst_get(d, IN_TY)
+                        let pt = ir::param_get(pb + a)
+                        if t != TY_I32 && t != TY_I64 {
+                          bad = 1
+                        } else if t != pt {
+                          bad = 1
+                        } else {
+                          val = ir::inst_get(d, IN_IMM)
+                          okv = 1
+                        }
+                      }
+                    }
+                    if bad == 1 {
+                      pstate[ps] = 2
+                    } else if okv == 1 {
+                      if pstate[ps] == 1 && pval[ps] != val {
+                        pstate[ps] = 2
+                      } else {
+                        pstate[ps] = 1
+                        pval[ps] = val
+                      }
+                    }
+                  }
+                  a = a + 1
+                }
+              }
+            }
+          }
+        }
+        j = j + 1
+      }
+      b = b + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn apply_to_fn(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  let pb = ir::fn_get(fi, FN_PARAM_BEGIN)
+  let np = ir::fn_get(fi, FN_NPARAMS)
+  var any = 0
+  var a = 0
+  while a < np {
+    if pstate[(pb + a) & 32767] == 1 {
+      any = 1
+    }
+    a = a + 1
+  }
+  if any == 0 {
+    return 0
+  }
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      let ob = ir::inst_get(ii, IN_OP_BEGIN)
+      let no = ir::inst_get(ii, IN_NOPS)
+      var o = 0
+      while o < no {
+        let oi = ob + o
+        let d = operand_def(oi)
+        if d >= 0 && ir::inst_get(d, IN_OP) == O_ARG {
+          let im = ir::inst_get(d, IN_IMM)
+          if 0 <= im && im < np {
+            let ps = (pb + im) & 32767
+            if pstate[ps] == 1 {
+              if ir::inst_get(d, IN_TY) == ir::param_get(pb + im) {
+                let off = emit_i64(pval[ps])
+                let ln = ir::text_len(off)
+                let pred = ir::op_get(oi, OP_PRED)
+                ir::op_set(oi, OP_KIND, K_NUM)
+                ir::op_set(oi, OP_VAL, 0)
+                ir::op_set(oi, OP_OFF, off)
+                ir::op_set(oi, OP_LEN, ln)
+                ir::op_set(oi, OP_CST, 0)
+                ir::op_set(oi, OP_DEF, 0 - 1)
+                ir::op_set(oi, OP_PRED, pred)
+              }
+            }
+          }
+        }
+        o = o + 1
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  scan_flags()
+  var i = 0
+  while i < NPARAM {
+    pstate[(i) & 32767] = 0
+    pval[(i) & 32767] = 0
+    i = i + 1
+  }
+  scan_calls()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    apply_to_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

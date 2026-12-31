@@ -127,9 +127,11 @@ for dir in rux/ccdriver/tests/*/; do
       objdir="$WORK/$name.obj"
       mkdir -p "$objdir" || ok=0
       i=0
+      mainobj=
       for src in "$@"; do
         i=$((i + 1))
         sh "$DRIVER" "$opt" -I "${dir}inc" -c "$src" -o "$objdir/$i.o" >> "$WORK/$name.driver.log" 2>&1 || ok=0
+        case ${src##*/} in main.c) mainobj="$objdir/$i.o" ;; esac
       done
       if [ "$ok" -eq 1 ]; then
         sh "$DRIVER" "$opt" -o "$WORK/$name.objs" "$objdir"/*.o >> "$WORK/$name.driver.log" 2>&1 || ok=0
@@ -170,6 +172,43 @@ for dir in rux/ccdriver/tests/*/; do
         fi
       else
         why="-S compile failed"
+      fi
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+      arc="$objdir/libproj.a"
+      if ar rcs "$arc" "$objdir"/*.o 2>/dev/null; then
+        if sh "$DRIVER" "$opt" -o "$WORK/$name.arc" "$arc" >> "$WORK/$name.driver.log" 2>&1; then
+          "$WORK/$name.arc" > "$WORK/$name.arc.got" 2>/dev/null
+          got_rc=$?
+          if [ "$got_rc" -ne "$want_rc" ] || ! cmp -s "$WORK/$name.arc.got" "$want_file"; then
+            ok=0
+            why="archive link output differs"
+          fi
+        else
+          ok=0
+          why="archive link build failed"
+        fi
+      fi
+    fi
+
+    if [ "$ok" -eq 1 ]; then
+      libobjs=
+      for o in "$objdir"/*.o; do
+        [ "$o" = "$mainobj" ] && continue
+        libobjs="$libobjs $o"
+      done
+      ar rcs "$objdir/libproj2.a" $libobjs 2>/dev/null
+      if sh "$DRIVER" "$opt" -L "$objdir" -lproj2 "$mainobj" -o "$WORK/$name.lib" >> "$WORK/$name.driver.log" 2>&1; then
+        "$WORK/$name.lib" > "$WORK/$name.lib.got" 2>/dev/null
+        got_rc=$?
+        if [ "$got_rc" -ne "$want_rc" ] || ! cmp -s "$WORK/$name.lib.got" "$want_file"; then
+          ok=0
+          why="-l library link output differs"
+        fi
+      else
+        ok=0
+        why="-l library link build failed"
       fi
     fi
 

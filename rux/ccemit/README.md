@@ -141,7 +141,10 @@ that same source. Last run: 86 passed, 0 failed.
 - Calls to the lowering's `__ftl_fnptr_call<sig>` names without a definition
   are dispatched by comparing the trailing function id against the
   `fnid=<id>:<hex name>:<hex key>` metadata tokens on the `; module` line and
-  calling the matching defined function with the same signature.
+  calling the matching defined function, or the named external symbol when the
+  function is only declared, with the same signature. A value that matches no
+  id is called indirectly through its address, so function pointers that came
+  from another object or from ccsema's id-to-address conversion work too.
 - Stack frames are 16-byte aligned at calls; `--regalloc` saves and restores
   the callee-saved registers it uses. At `-O1` single-use integer compares are
   fused into `CondBr`, arithmetic and comparisons use immediate operands when
