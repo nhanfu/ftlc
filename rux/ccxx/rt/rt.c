@@ -1,12 +1,14 @@
 /* The C++ runtime of the Rux C++ path: the helpers the front end calls (FTLC's runtime names with __cxxrt_ for __ftl_, which mangle.awk renames), on top of libc. */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 void __cxxrt_osb_take(void) {}
 void __cxxrt_put_i32(int v) { printf("%d", v); }
 void __cxxrt_put_i64(long v) { printf("%ld", v); }
 void __cxxrt_put_char(int c) { putchar(c); }
-void __cxxrt_put_str(const char *s, long n) { fwrite(s, 1, (size_t)n, stdout); }
+/* a length of 0 with a %s argument means "up to the NUL", as in FTLC */
+void __cxxrt_put_str(const char *s, long n) { fwrite(s, 1, n ? (size_t)n : strlen(s), stdout); }
 char *__cxxrt_alloc(long n) { return calloc(1, n > 0 ? (size_t)n : 1); }
 char *__cxxrt_alloc_raw(long n) { return malloc(n > 0 ? (size_t)n : 1); }
 

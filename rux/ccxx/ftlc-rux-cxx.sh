@@ -45,7 +45,19 @@ trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 case $SRC in */*) srcdir=${SRC%/*} ;; *) srcdir=. ;; esac
 "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-cpp.txt" -I "$srcdir" $OPTS -I "$ROOT/rux/ccast/inc" \
   -I /usr/include/x86_64-linux-gnu -I /usr/include "$SRC" > "$WORK/unit.ii" || exit $?
-"$BUILD/ccxx" < "$WORK/unit.ii" > "$WORK/unit.raw" || exit $?
+# a call that needs a new instance of a function template ends the front end with status 10 and the request on its
+# output; it runs again with every request in front of the unit
+: > "$WORK/inst"
+round=0
+while :; do
+  cat "$WORK/inst" "$WORK/unit.ii" | "$BUILD/ccxx" > "$WORK/unit.raw"
+  rc=$?
+  [ "$rc" -eq 10 ] || break
+  round=$((round + 1))
+  [ "$round" -le 200 ] || exit 3
+  cat "$WORK/unit.raw" >> "$WORK/inst"
+done
+[ "$rc" -eq 0 ] || exit "$rc"
 # the C driver's irfin step is not run: it expects main renamed to __rux_user_main
 # qualified names are not assembler symbols
 awk -f "$ROOT/rux/ccxx/mangle.awk" "$WORK/unit.raw" > "$WORK/unit.ir"

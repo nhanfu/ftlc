@@ -1,0 +1,209 @@
+# rux/ccsema/cxx_decl.rux: typedef / using / enum declarations and initializer lists.
+
+use ccast.tok
+use ccsema.model
+use ccsema.cxx_ast as ast
+use ccsema.cxx_state as state
+use ccsema.cxx_type as typ
+use ccsema.cxx_expr as expr
+
+fn expect(k: i64) -> i64 {
+  if tok::peek_kind() != k {
+    state::fail()
+  }
+  tok::advance()
+  return 0
+}
+
+fn take_name() -> i64 {
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  let p = tok::st_get(tok::S_POS)
+  tok::advance()
+  return p
+}
+
+# `typedef T name, *other;` with the cursor on `typedef`
+fn parse_typedef() -> i64 {
+  tok::advance()
+  let base = typ::spec_parse()
+  var more = 1
+  while more == 1 {
+    let ty = typ::declarator(base, 0)
+    state::named_add(state::g(state::W_DNAME_OFF), state::g(state::W_DNAME_LEN), state::SK_TYPE, ty)
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else {
+      more = 0
+    }
+  }
+  expect(tok::K_SEMI)
+  return 0
+}
+
+# `using name = T;` with the cursor on `using`
+fn parse_alias() -> i64 {
+  tok::advance()
+  let p = take_name()
+  expect(tok::K_ASSIGN)
+  let base = typ::spec_parse()
+  let ty = typ::declarator(base, 1)
+  expect(tok::K_SEMI)
+  state::named_add(tok::tv_get(p), tok::tl_get(p), state::SK_TYPE, ty)
+  return 0
+}
+
+fn at_alias() -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  return i64(tok::tk_get(p + 1) == tok::K_ID && tok::tk_get(p + 2) == tok::K_ASSIGN)
+}
+
+# 1 when the cursor is on an enum definition (not `enum E x`)
+fn at_enum_definition() -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  if tok::tk_get(p) != tok::K_KW || tok::tv_get(p) != 35 {
+    return 0
+  }
+  var i = 1
+  while i < 6 {
+    let k = tok::tk_get(p + i)
+    if k == tok::K_LBRACE {
+      return 1
+    }
+    if k == tok::K_SEMI || k == tok::K_ASSIGN || k == tok::K_LP || k == tok::K_EOF {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# `enum [class] [Name] [: type] { a, b = k, ... };`; an enum is int here, its constants are named constants
+fn parse_enum() -> i64 {
+  tok::advance()
+  var p = tok::st_get(tok::S_POS)
+  if state::word_at(p) == state::CW_CLASS || (tok::tk_get(p) == tok::K_KW && tok::tv_get(p) == 24) {
+    tok::advance()
+    p = tok::st_get(tok::S_POS)
+  }
+  if tok::peek_kind() == tok::K_ID {
+    state::named_add(tok::tv_get(p), tok::tl_get(p), state::SK_TYPE, model::TK_INT)
+    tok::advance()
+  }
+  if tok::peek_kind() == tok::K_COLON {
+    tok::advance()
+    typ::spec_parse()
+  }
+  expect(tok::K_LBRACE)
+  var next = 0
+  while tok::peek_kind() != tok::K_RBRACE {
+    let n = take_name()
+    if tok::peek_kind() == tok::K_ASSIGN {
+      tok::advance()
+      next = expr::const_of(expr::parse_cond())
+    }
+    let si = state::named_add(tok::tv_get(n), tok::tl_get(n), state::SK_CONST, model::TK_INT)
+    state::syset(si, state::S_AUX, next)
+    next = wrapping_add(next, 1)
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+  }
+  tok::advance()
+  expect(tok::K_SEMI)
+  return 0
+}
+
+# ---- initializer lists
+
+# the braces at the cursor as the initializer of an object of type ty; an array of unknown length gets its count from
+# the list (the node's type is the completed type)
+fn parse_initlist(ty: i64) -> i64 {
+  expect(tok::K_LBRACE)
+  let isarr = state::is_array(ty)
+  let isrec = state::is_struct(ty)
+  var head = -1
+  var last = -1
+  var n = 0
+  while tok::peek_kind() != tok::K_RBRACE {
+    if tok::peek_kind() == tok::K_DOT || tok::peek_kind() == tok::K_LBRACKET {
+      state::fail()
+    }
+    var et = ty
+    if isarr == 1 {
+      et = model::ty_base(ty)
+    } else if isrec == 1 {
+      if n >= model::ty_field_count(ty) {
+        state::fail()
+      }
+      et = model::ty_field_type(ty, n)
+    } else if n > 0 {
+      state::fail()
+    }
+    var e = -1
+    if tok::peek_kind() == tok::K_LBRACE {
+      e = parse_initlist(et)
+    } else {
+      e = expr::mat(expr::parse_assign())
+      if state::is_struct(et) == 1 {
+        if state::same_type(ast::ty(e), et) == 0 {
+          state::fail()
+        }
+      } else if state::is_array(et) == 1 {
+        state::fail()
+      } else {
+        e = expr::cast_to(expr::decay(e), et)
+      }
+    }
+    ast::set_next(e, -1)
+    if head < 0 {
+      head = e
+    } else {
+      ast::set_next(last, e)
+    }
+    last = e
+    n = wrapping_add(n, 1)
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+  }
+  tok::advance()
+  var full = ty
+  if isarr == 1 {
+    if model::ty_count_of(ty) < 0 {
+      full = state::ty_array(model::ty_base(ty), n)
+    } else if n > model::ty_count_of(ty) {
+      state::fail()
+    }
+  }
+  if isarr == 0 && isrec == 0 {
+    # `T x{}` / `T x{v}`
+    if head < 0 {
+      return expr::cast_to(expr::mk_int(0, model::TK_INT), ty)
+    }
+    return head
+  }
+  let node = ast::new(model::NK_INITLIST, full)
+  ast::set_a(node, head)
+  return node
+}
+
+# `"..."` as the initializer of a char array
+fn parse_string_array(ty: i64) -> i64 {
+  let e = expr::parse_primary()
+  if ast::kind(e) != model::NK_STR {
+    state::fail()
+  }
+  if model::ty_count_of(ty) >= 0 {
+    if model::ty_count_of(ty) + 1 < model::ty_count_of(ast::ty(e)) {
+      state::fail()
+    }
+  }
+  return e
+}
+

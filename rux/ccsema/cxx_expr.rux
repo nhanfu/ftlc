@@ -4,6 +4,8 @@ use ccast.tok
 use ccast.fnum
 use ccsema.model
 use ccsema.cxx_ast as ast
+use ccsema.cxx_tmpl as tmpl
+use ccsema.cxx_libc as libc
 use ccsema.cxx_state as state
 use ccsema.cxx_type as typ
 use ccsema.cxx_over as over
@@ -915,6 +917,37 @@ fn pick_fn_name(toff: i64, tlen: i64, args: i64) -> i64 {
   return pick_fn_ns(-1, toff, tlen, args)
 }
 
+# a call of a function template name that no overload takes exactly may need a new instance (cxx_tmpl)
+fn deduce_template(fd: i64, toff: i64, tlen: i64, args: i64) -> i64 {
+  if tmpl::is_function_template(toff, tlen) == 0 {
+    return 0
+  }
+  var exact = 0
+  if fd >= 0 {
+    exact = 1
+    var p = args
+    var k = 0
+    while p >= 0 && k < state::fng(fd, state::F_PN) {
+      if rank_arg(ast::ty(p), state::fn_param_ty(fd, k)) != 0 {
+        exact = 0
+      }
+      k = wrapping_add(k, 1)
+      p = ast::next(p)
+    }
+  }
+  if exact == 1 {
+    return 0
+  }
+  var n = 0
+  var q = args
+  while q >= 0 {
+    tmpl::set_argument(n, ast::ty(q))
+    n = wrapping_add(n, 1)
+    q = ast::next(q)
+  }
+  return tmpl::deduce(toff, tlen, n)
+}
+
 # pick a method of class type cls for a token name
 fn pick_method(cls: i64, toff: i64, tlen: i64, args: i64) -> i64 {
   state::s(state::W_PKCLS, cls)
@@ -1113,6 +1146,39 @@ fn find_var_qualified(ns: i64, toff: i64, tlen: i64) -> i64 {
 
 # ---- primary expressions
 
+# the value of a constant integer expression; refused when it is not one
+fn const_of(e: i64) -> i64 {
+  let k = ast::kind(e)
+  if k == model::NK_INT {
+    return ast::val(e)
+  }
+  if k == model::NK_NEG {
+    return wrapping_sub(0, const_of(ast::a(e)))
+  }
+  if k == model::NK_CAST {
+    return const_of(ast::a(e))
+  }
+  if k == model::NK_ADD || k == model::NK_SUB || k == model::NK_MUL || k == model::NK_SHL || k == model::NK_BITOR {
+    let a = const_of(ast::a(e))
+    let b = const_of(ast::b(e))
+    if k == model::NK_ADD {
+      return wrapping_add(a, b)
+    }
+    if k == model::NK_SUB {
+      return wrapping_sub(a, b)
+    }
+    if k == model::NK_MUL {
+      return wrapping_mul(a, b)
+    }
+    if k == model::NK_SHL {
+      return a << (b & 63)
+    }
+    return a | b
+  }
+  state::fail()
+  return 0
+}
+
 fn parse_primary() -> i64 {
   let p = tok::st_get(tok::S_POS)
   let k = tok::tk_get(p)
@@ -1191,8 +1257,12 @@ fn parse_primary() -> i64 {
       }
       return var_node(state::g(state::W_THISMSYM), state::ty_ptr(state::g(state::W_CURCLS)))
     }
+    if cw == state::CW_NULLPTR {
+      tok::advance()
+      return mk_int(0, state::ty_ptr(model::TK_VOID))
+    }
     if cw == state::CW_NEW || cw == state::CW_DELETE || cw == state::CW_TRY || cw == state::CW_THROW
-        || cw == state::CW_OPERATOR || cw == state::CW_DECLTYPE || cw == state::CW_NULLPTR {
+        || cw == state::CW_OPERATOR || cw == state::CW_DECLTYPE {
       state::fail()
     }
     if cw >= 0 {
@@ -1200,6 +1270,17 @@ fn parse_primary() -> i64 {
     }
     let toff = tok::tv_get(p)
     let tlen = tok::tl_get(p)
+    # `E::name` of an enum
+    if tok::tk_get(p + 1) == tok::K_DCOLON && state::find_named(toff, tlen, state::SK_TYPE) >= 0
+        && tok::tk_get(p + 2) == tok::K_ID {
+      let cs = state::find_named(tok::tv_get(p + 2), tok::tl_get(p + 2), state::SK_CONST)
+      if cs >= 0 {
+        tok::advance()
+        tok::advance()
+        tok::advance()
+        return mk_int(state::syg(cs, state::S_AUX), state::syg(cs, state::S_TY))
+      }
+    }
     # qualified name?
     if tok::tk_get(p + 1) == tok::K_DCOLON {
       return parse_qname(0)
@@ -1248,7 +1329,11 @@ fn parse_primary() -> i64 {
           return call_method_fd(m, args, obj)
         }
       }
-      let fd = pick_fn_name(toff, tlen, args)
+      var fd = pick_fn_name(toff, tlen, args)
+      deduce_template(fd, toff, tlen, args)
+      if fd < 0 && libc::declare_libc(toff, tlen) >= 0 {
+        fd = pick_fn_name(toff, tlen, args)
+      }
       if fd < 0 {
         state::fail()
       }
@@ -1272,6 +1357,10 @@ fn parse_primary() -> i64 {
         let base = ast::un(model::NK_DEREF, cls, this_var())
         return member_expr(base, cls, fi)
       }
+    }
+    let cs = state::find_named(toff, tlen, state::SK_CONST)
+    if cs >= 0 {
+      return mk_int(state::syg(cs, state::S_AUX), state::syg(cs, state::S_TY))
     }
     let gv = state::find_global_var(toff, tlen)
     if gv >= 0 {
@@ -1382,10 +1471,96 @@ fn postfix(e0: i64) -> i64 {
   return e
 }
 
+# ---- casts and sizeof
+
+# 1 when the identifier token p spells one of the named casts
+fn is_named_cast(p: i64) -> i64 {
+  let w = state::word_at(p)
+  return i64(w == state::CW_STATIC_CAST || w == state::CW_REINTERPRET_CAST || w == state::CW_CONST_CAST)
+}
+
+fn parse_type_name() -> i64 {
+  let base = typ::spec_parse()
+  return typ::declarator(base, 1)
+}
+
+fn expect(k: i64) -> i64 {
+  if tok::peek_kind() != k {
+    state::fail()
+  }
+  tok::advance()
+  return 0
+}
+
+# the value e converted to type t by a cast
+fn parse_type_name_only() -> i64 {
+  return typ::spec_parse()
+}
+
+fn convert_cast(e0: i64, t: i64) -> i64 {
+  let e = mat(e0)
+  if state::is_void(t) == 1 {
+    return ast::un(model::NK_CAST, model::TK_VOID, e)
+  }
+  if state::is_ref(t) == 1 || state::is_struct(t) == 1 || state::is_struct(ast::ty(e)) == 1 {
+    state::fail()
+  }
+  return cast_to(decay(e), t)
+}
+
+fn parse_sizeof() -> i64 {
+  tok::advance()
+  var t = -1
+  let p = tok::st_get(tok::S_POS)
+  if tok::peek_kind() == tok::K_LP && typ::is_type_at(p + 1) == 1 {
+    tok::advance()
+    t = parse_type_name()
+    expect(tok::K_RP)
+  } else {
+    let e = parse_unary()
+    t = ast::ty(e)
+  }
+  if state::is_ref(t) == 1 {
+    t = model::ty_base(t)
+  }
+  return mk_int(model::ty_size(t), model::TK_ULONG)
+}
+
 # ---- unary and binary
 
 fn parse_unary() -> i64 {
   let k = tok::peek_kind()
+  let at = tok::st_get(tok::S_POS)
+  if k == tok::K_KW && tok::tv_get(at) == 0 {
+    return parse_sizeof()
+  }
+  if k == tok::K_LP && typ::is_type_at(at + 1) == 1 {
+    tok::advance()
+    let t = parse_type_name()
+    expect(tok::K_RP)
+    return convert_cast(parse_unary(), t)
+  }
+  if is_named_cast(at) == 1 {
+    tok::advance()
+    expect(tok::K_LT)
+    let t = parse_type_name()
+    expect(tok::K_GT)
+    expect(tok::K_LP)
+    let e = parse_expr()
+    expect(tok::K_RP)
+    return postfix(convert_cast(e, t))
+  }
+  # a functional cast of a built-in type, `int(x)`
+  if k == tok::K_KW && 1 <= tok::tv_get(at) && tok::tv_get(at) <= 11 && tok::tk_get(at + 1) != tok::K_ID {
+    let t = parse_type_name_only()
+    expect(tok::K_LP)
+    var e = mk_int(0, model::TK_INT)
+    if tok::peek_kind() != tok::K_RP {
+      e = parse_expr()
+    }
+    expect(tok::K_RP)
+    return postfix(convert_cast(e, t))
+  }
   if k == tok::K_ID {
     let cw0 = state::word_at(tok::st_get(tok::S_POS))
     if cw0 == state::CW_NEW {
@@ -1420,7 +1595,8 @@ fn parse_unary() -> i64 {
       return e
     }
     if k == tok::K_NOT {
-      return ast::un(model::NK_LOGNOT, model::TK_INT, e)
+      let x = decay(mat(e))
+      return make_bin(model::NK_EQ, x, mk_int(0, ast::ty(x)))
     }
     let t = promote(ast::ty(e))
     let x = cast_to(e, t)
@@ -1631,6 +1807,15 @@ fn make_bin(k: i64, a0: i64, b0: i64) -> i64 {
         if pa == 1 && state::is_int(tb) == 1 {
           return ptr_offset(model::NK_SUB, a, b)
         }
+        if pa == 1 && pb == 1 {
+          # the difference of two pointers, in elements
+          var sz = model::ty_size(model::ty_base(ta))
+          if sz < 1 {
+            sz = 1
+          }
+          let d = ast::bin(model::NK_SUB, model::TK_LONG, cast_to(a, model::TK_LONG), cast_to(b, model::TK_LONG))
+          return ast::bin(model::NK_DIV, model::TK_LONG, d, mk_int(sz, model::TK_LONG))
+        }
       }
       state::fail()
     }
@@ -1696,6 +1881,12 @@ fn parse_cond() -> i64 {
   c = mat(c)
   t = mat(t)
   f = mat(f)
+  if state::is_array(ast::ty(t)) == 1 {
+    t = decay(t)
+  }
+  if state::is_array(ast::ty(f)) == 1 {
+    f = decay(f)
+  }
   var rt = ast::ty(t)
   if state::is_arith(rt) == 1 && state::is_arith(ast::ty(f)) == 1 {
     rt = common_type(rt, ast::ty(f))
