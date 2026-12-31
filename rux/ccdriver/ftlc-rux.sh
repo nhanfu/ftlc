@@ -456,13 +456,10 @@ ccfn-widen_counted_extensions
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
 ccfn-widen_sign_extensions
-ccfn-fold_known_compares
 ccfn-eliminate_dead_code
 ccfn-eliminate_dead_stores
-ccfn-combine_byte_loads
 ccfn-reassociate_by_height
 ccir-extend
-ccfn-eliminate_dead_code
 ccfn-sink_single_uses
 EOF_PASSES
 }
