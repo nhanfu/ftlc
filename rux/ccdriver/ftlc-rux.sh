@@ -49,6 +49,10 @@ has_newer_rux() {
   local bin dir file sub base
   bin=$1
   dir=$2
+  if [ -f "$dir" ]; then
+    [ "$dir" -nt "$bin" ]
+    return $?
+  fi
   [ -d "$dir" ] || return 1
   for file in "$dir"/*.rux; do
     [ -f "$file" ] || continue
