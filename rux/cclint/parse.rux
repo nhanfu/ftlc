@@ -800,6 +800,16 @@ fn call(f: i64) -> i64 {
   store::set_efl(e, store::efl(f) & (node::FL_NORETURN + node::FL_LIBRARY))
   store::set_ev(e, paren)
   store::set_etok(e, paren)
+  if (store::efl(f) & node::FL_LIBRARY) == 0 {
+    # each argument is converted to the type of its parameter
+    var p = store::vval(store::efn(f))
+    var a = first
+    while a >= 0 && p > 0 {
+      lint::convert(a, store::pty(p))
+      a = store::enx(a)
+      p = store::ptnx(p)
+    }
+  }
   if (store::efl(f) & node::FL_LIBRARY) != 0 {
     let s = store::ev(f)
     if in_words(s, "L_ABS.off", "L_ABS.len") >= 0 {
@@ -952,6 +962,7 @@ fn name_expr(p: i64) -> i64 {
   if k == node::VK_FUNC {
     let e = new_node(node::E_FUNC, -1, -1, store::vty(v))
     store::set_ev(e, s)
+    store::set_efn(e, v)
     store::set_etok(e, p)
     if (store::vfl(v) & node::VF_NORETURN) != 0 {
       store::set_efl(e, node::FL_NORETURN)
@@ -1060,6 +1071,7 @@ fn postfix(e0: i64) -> i64 {
       e = call(e)
     } else if k == tok::K_INC || k == tok::K_DEC {
       advance()
+      lint::read_only(e, 2 - i64(k == tok::K_INC))
       e = new_node(node::E_POSTINC, e, -1, store::et(e))
       store::set_ev(e, step_of(k))
     } else {
@@ -1128,6 +1140,7 @@ fn unary() -> i64 {
   if k == tok::K_INC || k == tok::K_DEC {
     advance()
     let a = unary()
+    lint::read_only(a, 2 - i64(k == tok::K_INC))
     let e = new_node(node::E_PREINC, a, -1, store::et(a))
     store::set_ev(e, step_of(k))
     return e
@@ -1397,9 +1410,17 @@ fn finish_binary(op: i64, l: i64, r: i64, l0: i64) -> i64 {
       x = wrap(x, ct)
       y = wrap(y, ct)
     }
-    return placed(int_node(fold(op, x, y, ct), t), l)
+    let folded = placed(int_node(fold(op, x, y, ct), t), l)
+    if op == node::E_DIV {
+      lint::note_division(folded, l, r, l0)
+    }
+    return folded
   }
-  return new_node(op, l, r, t)
+  let e = new_node(op, l, r, t)
+  if op == node::E_DIV {
+    lint::note_division(e, l, r, l0)
+  }
+  return e
 }
 
 fn binary(minp: i64) -> i64 {
@@ -1472,12 +1493,15 @@ fn assignment() -> i64 {
     let r = assignment()
     set_g(node::G_OPAT, op_at)
     lint::self_assign(l, r, l0)
+    lint::read_only(l, 0)
+    lint::convert(r, store::et(l))
     return new_node(node::E_ASSIGN, l, r, store::et(l))
   }
   if is_compound_assign(k) == 1 {
     let op_at = pos()
     advance()
     let r = assignment()
+    lint::read_only(l, 0)
     if k == tok::K_SHLEQ || k == tok::K_SHREQ {
       set_g(node::G_OPAT, op_at)
       shift_check(i64(k == tok::K_SHLEQ), store::et(l), r)
@@ -1524,6 +1548,33 @@ fn initializer() -> i64 {
   return e
 }
 
+# each value of an initializer is converted to the type of what it initializes
+fn convert_initializer(init: i64, t: i64) -> i64 {
+  if store::ek(init) != node::E_INIT {
+    if ty::kind(t) != ty::Y_ARRAY && ty::kind(t) != ty::Y_STRUCT {
+      lint::convert(init, t)
+    }
+    return 0
+  }
+  var e = store::ea(init)
+  if ty::kind(t) == ty::Y_ARRAY {
+    while e >= 0 {
+      convert_initializer(e, ty::base(t))
+      e = store::enx(e)
+    }
+  } else if ty::kind(t) == ty::Y_STRUCT {
+    var m = store::yfirst(t)
+    while e >= 0 && m >= 0 {
+      convert_initializer(e, store::mty(m))
+      e = store::enx(e)
+      m = store::mnext(m)
+    }
+  } else if e >= 0 {
+    convert_initializer(e, t)
+  }
+  return 0
+}
+
 # --- declarations inside a function and at file scope: one declarator; returns the initializer or -1
 fn declare(t0: i64, global: i64) -> i64 {
   let name = g(node::G_DNAME)
@@ -1551,6 +1602,7 @@ fn declare(t0: i64, global: i64) -> i64 {
   var init = -1
   if accept(tok::K_ASSIGN) == 1 {
     init = initializer()
+    convert_initializer(init, t)
     if store::ek(init) == node::E_INIT && ty::kind(t) == ty::Y_ARRAY && ty::size(t) == 0 {
       t = ty::array(ty::base(t), store::ev(init))
       store::set_vty(v, t)
@@ -1590,7 +1642,7 @@ fn local_declaration() -> i64 {
     let t = declarator(base, 1)
     var one = -1
     if g(node::G_ISFUNC) == 1 {
-      bind(g(node::G_DNAME), node::VK_FUNC, t, 0)
+      keep_parameters(bind(g(node::G_DNAME), node::VK_FUNC, t, 0))
     } else {
       set_g(node::G_DVAR, -1)
       let init = declare(t, 0)
@@ -2082,6 +2134,7 @@ fn statement() -> i64 {
         let from = pos()
         let e = expression()
         store::set_se(s, e)
+        lint::convert(e, g(node::G_FUNC))
         check_return(e, from)
       }
       expect(tok::K_SEMI)
@@ -2158,6 +2211,35 @@ fn function_body(name: i64, rt: i64) -> i64 {
   return 0
 }
 
+# the parameter types of the function v just declared: a chain, its head in the binding; 0 ends it
+fn keep_parameters(v: i64) -> i64 {
+  let n = g(node::G_NPAR)
+  var head = 0
+  var last = 0
+  var i = 0
+  while i < n {
+    var c = g(node::G_NPTY)
+    if c == 0 {
+      c = 1
+    }
+    if c >= 60000 {
+      sys_exit(4)
+    }
+    set_g(node::G_NPTY, c + 1)
+    store::set_pty(c, store::items(62000 + i))
+    store::set_ptnx(c, 0)
+    if head == 0 {
+      head = c
+    } else {
+      store::set_ptnx(last, c)
+    }
+    last = c
+    i = i + 1
+  }
+  store::set_vval(v, head)
+  return 0
+}
+
 fn external() -> i64 {
   let base = specs()
   if accept(tok::K_SEMI) == 1 {
@@ -2176,7 +2258,7 @@ fn external() -> i64 {
       if old >= 0 {
         flags = flags | (store::vfl(old) & node::VF_NORETURN)
       }
-      bind(name, node::VK_FUNC, t, flags)
+      keep_parameters(bind(name, node::VK_FUNC, t, flags))
       if cur() == tok::K_LBRACE {
         function_body(name, t)
         return 0
