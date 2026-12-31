@@ -16,22 +16,23 @@ The output is what `ftlc --all-warnings -Wall -Wextra` reports for the checks be
 parentheses (assignment as a condition), self-assign, redundant-expr, duplicated-cond, duplicated-branches,
 unreachable-code, unused-variable, unused-parameter, return-type, implicit-fallthrough, sign-compare, type-limits,
 switch (on an enum), infinite-recursion, shift-count-overflow, shift-count-negative, array-compare, return-local-addr
-(a returned address of a local), sizeof-pointer, uninitialized.
+(a returned address of a local), sizeof-pointer, uninitialized, format (printf and scanf families of <stdio.h>).
 
 Not ported: the other warnings of `src/front` (unused-function needs the whole-program reachability of the lowering;
-format, array-bounds, int-division, enum-compare, discarded-qualifiers, incompatible-pointer-types and
+array-bounds, int-division, enum-compare, discarded-qualifiers, incompatible-pointer-types and
 the C++ checks are not started), `lifetime.cpp`, `-W` options, pragmas, the fix preview under a help line and the closing count.
 
 ## Modules
 
 `toks` (ccast's lexer plus the place of each token), `parse` (a C parser with places and types), `lint` (the checks),
-`ty`, `node`, `store`, `out`. ccast's tree keeps no source places, so cclint walks the tokens itself and reads only
+`fmt` (printf and scanf), `ty`, `node`, `store`, `out`. ccast's tree keeps no source places, so cclint walks the tokens itself and reads only
 `ccast.tok`.
 
 ## Not covered (status 3)
 
 Preprocessor lines other than `#include`, bit-fields, anonymous struct members, function pointers, variadic builtins,
-compound literals, designated initializers, attributes, C++.
+compound literals, designated initializers, attributes, C++. In a format argument, the result of a library function
+that is not in the table of `parse.rux`.
 
 ## A ruxc trap met here
 
