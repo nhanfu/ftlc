@@ -32,6 +32,20 @@ function is_num(s) {
   return s ~ /^[0-9]+$/
 }
 
+function conv_ref(cur,   fid, eq, ad, selv) {
+  for (fid in fgid) {
+    eq = nextid++
+    print "  %" eq ":i32 = Eq " cur ", " fid
+    ad = nextid++
+    print "  %" ad ":i64 = GlobalAddr #" fgid[fid]
+    selv = nextid++
+    print "  %" selv ":i64 = Select %" eq ", %" ad ", " cur
+    cur = "%" selv
+    fpval[selv] = 1
+  }
+  return cur
+}
+
 END {
   # metadata first: fnid names, global names, functions returning function pointers
   for (i = 1; i <= n; i++) {
@@ -134,19 +148,79 @@ END {
         l = substr(l, 1, length(l) - 1) t2h[i]
       }
       # Store of a function id into pointer-typed memory
-      if (l ~ /^  Store\.i64!t6 %[0-9]+, [0-9]+$/) {
+      if (l ~ /^  Store\.i64!t6 %[0-9]+, /) {
         c = index(l, ", ")
         if (c > 0) {
-          val = substr(l, c + 2) + 0
-          if (val in fgid) {
-            nid = nextid++
-            print "  %" nid ":i64 = GlobalAddr #" fgid[val]
-            fpval[nid] = 1
-            l = substr(l, 1, c - 1) ", %" nid
+          val = substr(l, c + 2)
+          if (is_num(val)) {
+            vv = val + 0
+            if (vv in fgid) {
+              nid = nextid++
+              print "  %" nid ":i64 = GlobalAddr #" fgid[vv]
+              fpval[nid] = 1
+              l = substr(l, 1, c - 1) ", %" nid
+            }
+          } else if (substr(val, 1, 1) == "%") {
+            vv = substr(val, 2) + 0
+            if (vv in maybeid) {
+              val = conv_ref(val)
+              l = substr(l, 1, c - 1) ", " val
+            }
+          }
+        }
+      } else if (l ~ /^  Store\.i64 %[0-9]+, /) {
+        c = index(l, ", ")
+        if (c > 0) {
+          pp = index(l, "%")
+          slot = substr(l, pp + 1, c - pp - 1) + 0
+          val = substr(l, c + 2)
+          if (is_num(val)) {
+            vv = val + 0
+            if (vv in fgid) {
+              slotid[slot] = 1
+            } else {
+              slotid[slot] = 0
+            }
           }
         }
       }
-      # Return of a function id from a function that returns a function pointer
+      # Ternary selection of function ids becomes a selection of addresses
+      if (l ~ /^  %[0-9]+:i64 = Select /) {
+        p = index(l, " = ")
+        rest = substr(l, p + 3)
+        rest2 = substr(rest, 8)
+        if (split(rest2, sp, ", ") == 3) {
+          a = sp[2]
+          b = sp[3]
+          changed = 0
+          if (is_num(a)) {
+            va = a + 0
+            if (va in fgid) {
+              n1 = nextid++
+              print "  %" n1 ":i64 = GlobalAddr #" fgid[va]
+              fpval[n1] = 1
+              a = "%" n1
+              changed = 1
+            }
+          }
+          if (is_num(b)) {
+            vb = b + 0
+            if (vb in fgid) {
+              n2 = nextid++
+              print "  %" n2 ":i64 = GlobalAddr #" fgid[vb]
+              fpval[n2] = 1
+              b = "%" n2
+              changed = 1
+            }
+          }
+          if (changed == 1) {
+            l = substr(l, 1, p + 2) "Select " sp[1] ", " a ", " b
+          }
+        }
+      }
+      # Return from a function that returns a function pointer: literal ids
+      # become addresses, other values are passed through a runtime id-to-
+      # address mapping so ids surviving in locals convert too.
       if (currfp && l ~ /^  Ret [0-9]+$/) {
         val = substr(l, 7) + 0
         if (val in fgid) {
@@ -155,6 +229,10 @@ END {
           fpval[nid] = 1
           l = "  Ret %" nid
         }
+      } else if (currfp && l ~ /^  Ret %[0-9]+$/) {
+        cur = substr(l, 7)
+        cur = conv_ref(cur)
+        l = "  Ret " cur
       }
       # Remember pointer-valued calls and loads
       nid = def_id(l)
@@ -168,6 +246,25 @@ END {
             fpval[nid] = 1
           }
         } else if (l ~ /:i64 = Load\.i64!t6 /) {
+          fpval[nid] = 1
+        }
+      }
+      if (l ~ /^  %[0-9]+:i64 = Phi \[/) {
+        nid = def_id(l)
+        for (fid in fgid) {
+          if (index(l, ": " fid "]") > 0) {
+            maybeid[nid] = 1
+            fpval[nid] = 1
+          }
+        }
+      }
+      if (l ~ /^  %[0-9]+:i64 = Load\.s?i64 %[0-9]+$/) {
+        nid = def_id(l)
+        p = index(l, "Load.")
+        k = index(substr(l, p), "%")
+        slot = substr(l, p + k) + 0
+        if (slotid[slot] == 1) {
+          maybeid[nid] = 1
           fpval[nid] = 1
         }
       }
