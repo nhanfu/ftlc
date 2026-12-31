@@ -138,6 +138,23 @@ int main() {
             const char* ext = nullptr;
             const Plugin::Plugin* p = Plugin::find_provider(arg, &ext);
             std::printf("%s\n", p ? (std::string(p->name) + " " + ext).c_str() : "none");
+        } else if (op == "wset") {
+            usize sep = arg.find('\x1f');
+            std::string flag = sep == std::string::npos ? std::string() : arg.substr(sep + 1);
+            if (sep == std::string::npos || (flag != "0" && flag != "1")) {
+                std::fprintf(stderr, "set_warnings: the flag must be 0 or 1\n");
+                std::fflush(stdout);
+                return 2;
+            }
+            std::printf("%d\n", int(Plugin::set_warnings(arg.substr(0, sep), flag == "1")));
+        } else if (op == "won") {
+            const Plugin::Plugin* p = Plugin::find(arg);
+            if (!p) std::printf("none\n");
+            else std::printf("%d\n", int(Plugin::warnings_on(p)));
+        } else if (op == "wflag") {
+            const Plugin::Plugin* p = Plugin::find(arg);
+            const char* f = p ? Plugin::warning_flag(p) : nullptr;
+            std::printf("%s\n", f ? f : "none");
         } else {
             // an operation that is not known is refused, as ccplugin does (status 3), never ignored
             std::fprintf(stderr, "unknown operation: %s\n", op.c_str());
