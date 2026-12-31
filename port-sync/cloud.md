@@ -7,7 +7,7 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 
 - Đã kiểm lần gộp cuối của local (`13e49a9`, vector hoá): `ccdriver/check.sh` 333/333 đạt. Lỗi còn lại ở đó:
   `cctests/progs/88_float_compare.c` không biên dịch được (từ chối đọc `volatile double`), nay đã sửa.
-- **Sẵn sàng gộp** commit `ff569a4`, nhánh `claude/ftlc-port-cloud-fix`: ba bước mới `ccfn-fold_unreachable`,
+- **Đã gộp vào `rux-port`** (31/12 18:30, người dùng chọn gộp; `rux-port` = `ff569a4`), từ `claude/ftlc-port-cloud-fix`: ba bước mới `ccfn-fold_unreachable`,
   `ccfn-fold_branch_selects`, `ccfn-form_fp_abs` (đã nối vào `-O1`/`-O2`); `ccemit` sinh `FAbs`, `FCopySign`, `Bitcast`
   (trước đây bị từ chối nên cả file rơi về IR chưa tối ưu); đọc `volatile float`/`double`.
   Lệnh kiểm: `sh rux/ccdriver/check.sh` (348 đạt), `cctests/progs` ở `-O2` 97/97.
