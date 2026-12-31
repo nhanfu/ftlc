@@ -1,8 +1,8 @@
 # rux/ccfn-unroll_loops: the counted-loop unrolling of FTLC's unroll_loops (Unroller::try_counted, src/ir/unroll.cpp)
 # on irlib.ir.
 #   unroll_loops < IR.txt > IR.txt
-# A counted loop of one block runs 2, 4 or 8 bodies per test while enough trips remain; the old loop finishes.
-# Not ported: full unrolling, loops of several blocks.
+# A loop of constant trip count (a header and straight blocks) is written out; a counted loop of one block runs 2, 4 or
+# 8 bodies per test while enough trips remain, and the old loop finishes. Not ported: the other shapes of both.
 
 cap STDIO|DIVERGE
 
@@ -46,6 +46,7 @@ arena lother: i64 slot 9 len 64
 arena lmerge: i64 slot 10 len 64
 arena old: i64 slot 11 len 4096
 arena g: i64 slot 12 len 16
+arena chain: i64 slot 13 len 16
 
 const G_N = 0
 const G_NPHI = 1
@@ -817,11 +818,416 @@ fn unroll(f: i64, k: i64) -> i64 {
   return 1
 }
 
+# ---- full unrolling: a loop whose trip count is known is written out (FullUnroller, the straight-line case)
+const O_BR = 89
+const MAXTRIP = 16
+const MAXKEPT = 200
+const MAXCHAIN = 8
+
+# 1 when block index bi is one of the loop's blocks
+fn in_chain(bi: i64, n: i64) -> i64 {
+  var k = 0
+  while k < n {
+    if ir::fn_block(g[G_F], chain[k & 15]) == bi {
+      return 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn def_in_chain(oi: i64, n: i64) -> i64 {
+  let d = def_of(oi)
+  if d < 0 || in_chain(ir::inst_get(d, ir::IN_BLK), n) == 0 {
+    return 0 - 1
+  }
+  return d
+}
+
+fn last_inst(f: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n == 0 {
+    return 0 - 1
+  }
+  return ir::blk_inst(bi, n - 1)
+}
+
+# header k and the straight blocks that lead back to it; the number of blocks, or 0
+fn find_chain(f: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  let term = last_inst(f, k)
+  if term < 0 || k == 0 || ir::blk_get(bi, ir::BK_NPREDS) != 2 || ir::inst_get(term, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  let t0 = ir::inst_get(term, ir::IN_TARGET0)
+  let t1 = ir::inst_get(term, ir::IN_TARGET1)
+  if t0 == t1 {
+    return 0
+  }
+  chain[0] = k
+  if t0 == k || t1 == k {
+    return 1
+  }
+  var side = 0
+  while side < 2 {
+    var at = t0
+    if side == 1 {
+      at = t1
+    }
+    var n = 1
+    var more = 1
+    while more == 1 {
+      more = 0
+      if n < MAXCHAIN && at != 0 {
+        let ab = ir::fn_block(f, at)
+        let t = last_inst(f, at)
+        if t >= 0 && ir::blk_get(ab, ir::BK_NPREDS) == 1 && ir::inst_get(t, ir::IN_OP) == O_BR {
+          chain[n & 15] = at
+          n += 1
+          at = ir::inst_get(t, ir::IN_TARGET0)
+          if at == k {
+            return n
+          }
+          more = 1
+        }
+      }
+    }
+    side += 1
+  }
+  return 0
+}
+
+fn holds(op: i64, a: i64, b: i64) -> i64 {
+  if op == 31 {
+    return i64(a == b)
+  }
+  if op == O_NE {
+    return i64(a != b)
+  }
+  if op == O_SLT || op == O_ULT {
+    return i64(a < b)
+  }
+  if op == 34 || op == 38 {
+    return i64(a <= b)
+  }
+  if op == 35 || op == 39 {
+    return i64(a > b)
+  }
+  return i64(a >= b)
+}
+
+# the times the loop's test keeps it going plus one, when its counter and bound are constants; else 0
+fn trip_count(k: i64, n: i64, back: i64, term: i64) -> i64 {
+  let f = g[G_F]
+  let cmp = def_in_chain(ir::inst_get(term, ir::IN_OP_BEGIN), n)
+  if cmp < 0 {
+    return 0
+  }
+  let op = ir::inst_get(cmp, ir::IN_OP)
+  if op < 31 || op > O_UGE {
+    return 0
+  }
+  let cb = ir::inst_get(cmp, ir::IN_OP_BEGIN)
+  if is_num(cb + 1) == 0 {
+    return 0
+  }
+  var x = def_in_chain(cb, n)
+  if x < 0 {
+    return 0
+  }
+  var ahead = 0
+  if ir::inst_get(x, ir::IN_OP) == O_ADD {
+    ahead = 1
+    x = def_in_chain(ir::inst_get(x, ir::IN_OP_BEGIN), n)
+  }
+  if x < 0 || ir::inst_get(x, ir::IN_OP) != O_PHI || ir::inst_get(x, ir::IN_NOPS) != 2 || ir::inst_get(x, ir::IN_BLK) != ir::fn_block(f, k) {
+    return 0
+  }
+  let ib = ir::inst_get(x, ir::IN_OP_BEGIN)
+  if is_num(ib + 1 - back) == 0 {
+    return 0
+  }
+  let next = def_in_chain(ib + back, n)
+  if next < 0 || ir::inst_get(next, ir::IN_OP) != O_ADD {
+    return 0
+  }
+  let nb = ir::inst_get(next, ir::IN_OP_BEGIN)
+  if def_in_chain(nb, n) != x || is_num(nb + 1) == 0 {
+    return 0
+  }
+  let step = loops::int_or(nb + 1, 0)
+  var add = 0
+  if ahead == 1 {
+    # the test reads the phi plus this constant
+    let t = def_in_chain(cb, n)
+    let tb = ir::inst_get(t, ir::IN_OP_BEGIN)
+    if def_in_chain(tb, n) != x || is_num(tb + 1) == 0 {
+      return 0
+    }
+    add = loops::int_or(tb + 1, 0)
+  }
+  var iv = loops::int_or(ib + 1 - back, 0)
+  let bound = loops::int_or(cb + 1, 0)
+  let unsigned = i64(op >= O_ULT)
+  if iv < 0 - 1000000000 || iv > 1000000000 || bound < 0 - 1000000000 || bound > 1000000000 || step < 0 - 1000000 || step > 1000000 || add < 0 - 1000000 || add > 1000000 {
+    return 0
+  }
+  var stay = 1
+  if ir::inst_get(term, ir::IN_TARGET0) == ir::inst_get(term, ir::IN_TARGET1) {
+    return 0
+  }
+  let t0 = ir::inst_get(term, ir::IN_TARGET0)
+  var j = 0
+  var inside = 0
+  while j < n {
+    if chain[j & 15] == t0 {
+      inside = 1
+    }
+    j += 1
+  }
+  if inside == 0 {
+    stay = 0
+  }
+  var u = 1
+  while u <= MAXTRIP {
+    let v = iv + add
+    if unsigned == 1 && (v < 0 || bound < 0) {
+      return 0
+    }
+    if holds(op, v, bound) != stay {
+      return u
+    }
+    iv += step
+    u += 1
+  }
+  return 0
+}
+
+fn full_unroll(f: i64, k: i64) -> i64 {
+  let n = find_chain(f, k)
+  if n == 0 {
+    return 0
+  }
+  values::build_defs(f)
+  let term = last_inst(f, k)
+  let bi = ir::fn_block(f, k)
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var back = 0 - 1
+  if ir::pred_get(pb) == chain[(n - 1) & 15] {
+    back = 0
+  } else if ir::pred_get(pb + 1) == chain[(n - 1) & 15] {
+    back = 1
+  }
+  if back < 0 {
+    return 0
+  }
+  let pre = ir::pred_get(pb + 1 - back)
+  let t0 = ir::inst_get(term, ir::IN_TARGET0)
+  var exit = ir::inst_get(term, ir::IN_TARGET1)
+  var j = 0
+  while j < n {
+    if chain[j & 15] == pre {
+      return 0
+    }
+    if chain[j & 15] == exit {
+      exit = t0
+    }
+    j += 1
+  }
+  let trips = trip_count(k, n, back, term)
+  if trips == 0 {
+    return 0
+  }
+  # the header's phis and instructions, then the other blocks' instructions; nhead of them come from the header
+  var nphi = 0
+  var cnt = 0
+  var nhead = 0
+  var c = 0
+  while c < n {
+    let ob = ir::fn_block(f, chain[c & 15])
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) - 1 {
+      let i = ir::blk_inst(ob, r)
+      r += 1
+      if ir::inst_get(i, ir::IN_DEAD) != 0 {
+        continue
+      }
+      let op = ir::inst_get(i, ir::IN_OP)
+      if op == O_PHI {
+        if c != 0 || nphi >= 60 || ir::inst_get(i, ir::IN_NOPS) != 2 {
+          return 0
+        }
+        phis[nphi & 63] = i
+        nphi += 1
+        continue
+      }
+      if op == 3 || op == O_SYSCALL || (op >= 78 && op <= 85) || cnt >= 190 {
+        return 0
+      }
+      inst[cnt & 255] = i
+      cnt += 1
+    }
+    c += 1
+    if c == 1 {
+      nhead = cnt
+    }
+  }
+  if cnt * trips > MAXKEPT {
+    return 0
+  }
+  # the values read after the loop
+  var nout = 0
+  var o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let ob = ir::fn_block(f, o)
+    o += 1
+    if in_chain(ob, n) == 1 {
+      continue
+    }
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let i = ir::blk_inst(ob, r)
+      r += 1
+      if ir::inst_get(i, ir::IN_DEAD) != 0 {
+        continue
+      }
+      let b = ir::inst_get(i, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(i, ir::IN_NOPS) {
+        if def_in_chain(b + m, n) >= 0 {
+          let id = ir::op_get(b + m, ir::OP_VAL)
+          var q = 0
+          var seen = 0
+          while q < nout {
+            if lv[q & 63] == id {
+              seen = 1
+            }
+            q += 1
+          }
+          if seen == 0 {
+            if nout >= 60 {
+              return 0
+            }
+            lv[nout & 63] = id
+            nout += 1
+          }
+        }
+        m += 1
+      }
+    }
+  }
+  # the straight line: every trip runs the header and, but for the last, the body
+  g[G_NMAP] = 0
+  edit::run_begin()
+  j = 0
+  while j < nphi {
+    let p = phis[j & 63]
+    map_set(ir::inst_get(p, ir::IN_ID), ir::inst_get(p, ir::IN_OP_BEGIN) + 1 - back)
+    j += 1
+  }
+  var u = 0
+  while u < trips {
+    if u > 0 {
+      j = 0
+      while j < nphi {
+        carry[j & 63] = get(ir::inst_get(phis[j & 63], ir::IN_OP_BEGIN) + back)
+        j += 1
+      }
+      j = 0
+      while j < nphi {
+        map_set(ir::inst_get(phis[j & 63], ir::IN_ID), carry[j & 63])
+        j += 1
+      }
+    }
+    var stop = cnt
+    # a header that is not the whole loop runs once more than the body
+    if n > 1 && u == trips - 1 {
+      stop = nhead
+    }
+    j = 0
+    while j < stop {
+      clone(inst[j & 255])
+      j += 1
+    }
+    u += 1
+  }
+  let br = make(kind(O_BR, 0 - 1))
+  ir::inst_set(br, ir::IN_TARGET0, exit)
+  j = 0
+  while j < nout {
+    let q = mapped(lv[j & 63])
+    if q >= 0 {
+      lfin[j & 63] = mval[q & 255]
+    } else {
+      lfin[j & 63] = ref_of(lv[j & 63])
+    }
+    j += 1
+  }
+  edit::run_end(f, k)
+  edit::preds_begin(f, k)
+  edit::pred_push(f, k, pre)
+  # reads outside the loop take the last values
+  o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let at = o
+    let ob = ir::fn_block(f, at)
+    o += 1
+    if at == k || in_chain(ob, n) == 1 {
+      continue
+    }
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let i = ir::blk_inst(ob, r)
+      r += 1
+      let b = ir::inst_get(i, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(i, ir::IN_NOPS) {
+        if ir::op_get(b + m, ir::OP_KIND) == ir::K_REF {
+          var q = 0
+          while q < nout {
+            if lv[q & 63] == ir::op_get(b + m, ir::OP_VAL) {
+              let v = lfin[q & 63]
+              if v >= 0 {
+                let from = ir::op_get(b + m, ir::OP_PRED)
+                values::op_assign(b + m, v)
+                ir::op_set(b + m, ir::OP_PRED, from)
+              } else {
+                ir::op_set(b + m, ir::OP_VAL, 0 - 1 - v)
+                ir::op_set(b + m, ir::OP_DEF, 0 - 1)
+              }
+              q = nout
+            }
+            q += 1
+          }
+        }
+        m += 1
+      }
+    }
+  }
+  return 1
+}
+
 entry fn main() -> i64 {
   ir::read_all()
   var f = 0
   while f < ir::gl_get(ir::G_NFUNC) {
     g[G_F] = f
+    # inner loops first leave their outer loop a straight line of blocks, so a few rounds
+    var round = 0
+    var again = 1
+    while again == 1 && round < 4 {
+      again = 0
+      var h = 1
+      while h < ir::fn_get(f, ir::FN_NBLOCKS) && again == 0 {
+        again = full_unroll(f, h)
+        h += 1
+      }
+      if again == 1 {
+        edit::remove_unreachable(f)
+      }
+      round += 1
+    }
     let n = ir::fn_get(f, ir::FN_NBLOCKS)
     var k = 0
     while k < n {

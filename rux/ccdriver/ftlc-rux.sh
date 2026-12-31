@@ -418,6 +418,10 @@ ensure_compiler() {
   if [ "$b" = fresh ]; then
     sources_newer_than_stamp && b=stale
   fi
+  # a pass list of the caller's own is not the one pass.tags records
+  if [ "$OPT_LEVEL" -ge 1 ] && [ -n "${FTLC_RUX_PASSES+x}" ]; then
+    b=stale
+  fi
   if [ "$b" = fresh ]; then
     if [ "$OPT_LEVEL" -ge 1 ]; then
       : > "$WORK/passes" || exit 2
@@ -442,8 +446,11 @@ ensure_compiler() {
     done < "$WORK/pass.names"
   fi
   build_parallel pp pf lower ccemit meta minify irprep irfin ccasm ccelf $extra
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$OPT_LEVEL" -ge 1 ] && [ -z "${FTLC_RUX_PASSES+x}" ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
+  else
+    # -O0 (or an override list) leaves the passes as they were: the next optimising build must look at them again
+    rm -f "$BUILD/pass.tags"
   fi
   : > "$BUILD/.compiler.stamp" || exit 2
   PROGRAMS_COMPILER=1
