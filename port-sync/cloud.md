@@ -178,3 +178,19 @@ Sinh mã sai, không báo lỗi (`e2e/`, `front/`):
 - **Còn lại:** `__attribute__((cleanup))`, inline asm có toán hạng, `__int128`, `long double`, `_Complex`,
   `vector_size`, builtin GFNI/AVX2; struct truyền theo giá trị không theo ABI SysV nên sai khi gọi thư viện gcc
   (ví dụ `inet_ntoa`); phần còn lại của simplify, lvn, sroa, unroll, vectorize; C++.
+
+## 7. Chia việc giữa 2 agent cloud (người dùng yêu cầu 01/01 ~02:44 giờ VN)
+
+**Agent tối ưu (luồng cũ)** nhận: optimizer và phần C.
+- Giữ: `rux/ccfn-*`, `rux/ccir-*`, `rux/irlib`, `rux/ccemit`, `rux/ccasm`, `rux/ccelf`, `rux/ccdriver`, `rux/pp`,
+  `rux/ccast` (trừ phần dành cho C++ bên dưới), `rux/ccsema/lower_*.rux`.
+- Lúc ghi mục này không có sửa đổi nào đang dở trong `ccast`/`ccsema`/`pp` (đã đẩy hết, `rux-port` = `a17c1b5`).
+- Sắp làm: `__attribute__((cleanup))` (`pp`, `ccast/expr.rux`), rồi phần còn lại của unroll/simplify (`ccfn-*`),
+  inline asm và `__int128`.
+
+**Agent C++ (luồng mới)** nhận: `rux/ccsema/cxx_*.rux`, `rux/ccsema/lower/lower_cxx.rux`, `rux/ccast/cxxsrc.rux`, và phần
+C++ của `rux/ccast/tok.rux`, cùng metadata/runtime cho C++ (file mới).
+- Cần sửa file chung (`ccdriver/ftlc-rux.sh`, `ccsema/lower_*.rux`, `ccsema/model.rux`, `ccast/*`): sửa nhỏ, `git fetch`
+  trước, commit và đẩy ngay, ghi một dòng ở đây.
+
+Cả hai: luôn `git fetch` và gộp `origin/rux-port` trước khi đẩy; không force-push.
