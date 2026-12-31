@@ -69,6 +69,24 @@ int main() {
             usize sep = arg.find('\x1f');
             std::string p = arg.substr(0, sep), n = sep == std::string::npos ? "" : arg.substr(sep + 1);
             std::printf("%d\n", int(component_matches(p, n)));
+        } else if (op == "bind") {
+            usize sep = arg.find('\x1f');
+            std::string key = arg.substr(0, sep);
+            std::vector<std::string> parts;
+            if (sep != std::string::npos) {
+                usize st = sep + 1;
+                while (true) {
+                    usize e = arg.find('\x1f', st);
+                    parts.push_back(arg.substr(st, e == std::string::npos ? std::string::npos : e - st));
+                    if (e == std::string::npos) break;
+                    st = e + 1;
+                }
+            }
+            Vec<StringView> fields;
+            for (const std::string& f : parts) fields.push_back(StringView(f));
+            usize fi = Plugin::bind_field(fields, StringView(key));
+            long long r = fi == ~usize{0} ? -1 : fi == ~usize{1} ? -2 : static_cast<long long>(fi);
+            std::printf("%lld\n", r);
         } else if (op == "number") {
             bool neg = false, isf = false;
             u64 mag = 0;

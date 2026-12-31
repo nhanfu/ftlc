@@ -24,6 +24,7 @@ built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPD
 | `is_load_pattern`, `component_matches` | `load.cpp` | `patmatch.rux` | `glob.scn` |
 | `json_string` | `plugin.cpp`, `diag_render.cpp` (`json_str`) | `jsonstr.rux` | `json.scn` |
 | `scan_number`, `parse_number` (integer side) | `load.h`, `load.cpp` | `numbers.rux` | `number.scn` |
+| `bind_field` | `load.cpp` | `fields.rux` | `bind.scn` |
 
 `ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
 with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
@@ -38,7 +39,7 @@ Rux form yet. In order of what is needed next:
 - **Float values** (`load.cpp` `parse_floating`, `Plugin::parse_double`, `parse_float`): the value must round exactly
   like `strtod`, which needs a big integer. `rux/ccwasm/parts/fnum.rux` has one, but it is outside this folder. The
   syntax and the sign are already in `numbers.rux`; `parse_number` does not need the value.
-- **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), `bind_field`, the
+- **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), the
   JSON, CSV and TOML readers that fill a `Doc`, and `Parser::load_variable`, which needs the compiler's types.
 - **Registry** (`plugin.cpp`): `find`, `find_literal`, `find_loader`, `find_provider`, `find_collect`, `add_uses`,
   `with_hook`, `set_warnings` and the registrar, which depend on the compiled-in plugin table.
