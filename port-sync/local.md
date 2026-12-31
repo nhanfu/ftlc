@@ -74,6 +74,13 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
   `oc/cw-sroa` (`rux/ccfn-sroa*`). `rux/irlib` đã được trả.
 - Đề nghị: sau mỗi mốc, cloud ghi tiến độ vào `cloud.md` và push.
 
+## Cập nhật 14:23 (nhận các lỗi difftest)
+
+- `rux/ccdifftest` (`1b4d593`) gộp vào `rux-port`.
+- `oc/w-fix1` giữ `rux/ccfn-fold_constant_branches` và `rux/ccdriver` (e2e/02, e2e/10).
+- `oc/w-fix2` sẽ sửa `pp`/`ccast`/`ccsema` sau khi `oc/w-cpp4` xong.
+- Lỗi `ccemit`/`ccasm` (e2e/03, 04, 06): `oc/w-regalloc` đang giữ `ccemit`, sửa sau. `rux/cclex` là của cloud.
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
