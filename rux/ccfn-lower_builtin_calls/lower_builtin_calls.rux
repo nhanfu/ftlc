@@ -14,12 +14,14 @@
 #                  a copy, a multiply or a divide; a float base of F32 under an F64 call gets an FExt first.
 #   fma_call       fma/__builtin_fma/fmal (F64) and fmaf/__builtin_fmaf (F32), three operands, when fma_of holds for
 #                  the function (ISA Fma or Avx512, and low_isa if set): becomes FFma.
-#   lower_mem_call memcpy (len <= 128) becomes MemCopy; memmove (len <= 32) and memset (len <= 64) with a constant
-#                  length become loads and stores (memset with a constant byte or a variable byte).
+#   lower_mem_call memcpy (len <= 128) becomes MemCopy; memmove (len <= 32) and memset with a constant length become
+#                  loads and stores: memset up to 64 bytes (a constant byte or a variable byte), or, with loops = true
+#                  (this pass: FTLC's lower_builtin_calls), a constant byte up to 2048 bytes when the block is on a cycle.
 #
 # Not ported (left unchanged; see BUGS.md for the repros): exp2 and pow(2, x) -> bit tricks, strcpy/stpcpy literal
 # -> MemCopy, sprintf/snprintf literal -> MemCopy, fprintf plain -> __ftl_fd_write, memcmp/strcmp/strncmp
-# lowering, strlen/strchr/memchr zero-tested folding, and the loops=true large memset (in a cycle, up to 2048).
+# lowering, strlen/strchr/memchr zero-tested folding. These need the module's string table (base_offset and
+# literal_length_at in FTLC), which irlib does not read.
 # fma_call assumes target_ops().fma is true (the default TargetOps, as the harness builds FTLC).
 #
 # Verified with cmp.sh FULL=1 only. The plain text carries no is_runtime marker, so in plain mode no runtime call is
@@ -53,6 +55,9 @@ arena f_flags: i64 slot 4 len 4096
 arena f_isa: i64 slot 5 len 4096
 arena mstate: i64 slot 6 len 16
 arena f_low: i64 slot 7 len 4096
+# the cycle test of on_cycle: a mark per block index, and the work list of block ids
+arena cyc: i64 slot 8 len 4096
+arena cwl: i64 slot 9 len 4096
 
 const NID = 262144
 const NINST = 131072
@@ -942,7 +947,99 @@ fn kill_call(id: i64) -> i64 {
   return pg[P_AT] + 1
 }
 
-# memcpy, memmove, memset (lower_mem_call with loops = false) for the call at position p; returns the advance (0: none)
+# the terminator of block bk (its last live instruction), or -1
+fn term_of(bk: i64) -> i64 {
+  var j = ir::blk_get(bk, ir::BK_NINSTS) - 1
+  while j >= 0 {
+    let ii = ir::blk_inst(bk, j)
+    if ir::is_live(ii) == 1 {
+      return ii
+    }
+    j = j - 1
+  }
+  return 0 - 1
+}
+
+# append block id t to the work list cwl at position nw; returns the new position
+fn cw_push(t: i64, nw: i64) -> i64 {
+  if nw < 0 || nw >= 4096 {
+    fail(4)
+  }
+  cwl[nw & 4095] = t
+  return nw + 1
+}
+
+# append the ids of the successors of block bk (FTLC's b->succs) at position nw0; returns the new position
+fn push_succs(bk: i64, nw0: i64) -> i64 {
+  var nw = nw0
+  let ti = term_of(bk)
+  if ti < 0 {
+    return nw
+  }
+  let op = ir::inst_get(ti, ir::IN_OP)
+  if op == ir::O_BR {
+    nw = cw_push(ir::inst_get(ti, ir::IN_TARGET0), nw)
+  } else if op == ir::O_CONDBR {
+    nw = cw_push(ir::inst_get(ti, ir::IN_TARGET0), nw)
+    nw = cw_push(ir::inst_get(ti, ir::IN_TARGET1), nw)
+  } else if op == ir::O_SWITCH {
+    nw = cw_push(ir::inst_get(ti, ir::IN_SW_DEFAULT), nw)
+    let cb = ir::inst_get(ti, ir::IN_SW_BEGIN)
+    var j = 0
+    while j < ir::inst_get(ti, ir::IN_NCASE) {
+      nw = cw_push(ir::case_get(cb + j, ir::CS_SUCC), nw)
+      j = j + 1
+    }
+  }
+  return nw
+}
+
+# the index in function fi of the block whose id is id, or -1
+fn blk_index(fi: i64, id: i64) -> i64 {
+  var k = 0
+  let n = ir::fn_get(fi, ir::FN_NBLOCKS)
+  while k < n {
+    if ir::blk_get(ir::fn_block(fi, k), ir::BK_ID) == id {
+      return k
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+# FTLC's on_cycle(b) for block bi of function pg[P_FI]: bi is reachable from its own successors
+fn on_cycle(bi: i64) -> i64 {
+  let fi = pg[P_FI]
+  let n = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if n > 4096 {
+    fail(4)
+  }
+  var k = 0
+  while k < n {
+    cyc[k & 4095] = 0
+    k = k + 1
+  }
+  let me = ir::blk_get(bi, ir::BK_ID)
+  var nw = push_succs(bi, 0)
+  while nw > 0 {
+    nw = nw - 1
+    let t = cwl[nw & 4095]
+    if t == me {
+      return 1
+    }
+    let x = blk_index(fi, t)
+    if x < 0 {
+      fail(3)
+    }
+    if cyc[x & 4095] == 0 {
+      cyc[x & 4095] = 1
+      nw = push_succs(ir::fn_block(fi, x), nw)
+    }
+  }
+  return 0
+}
+
+# memcpy, memmove, memset (lower_mem_call with loops = true) for the call at position p; returns the advance (0: none)
 fn lower_mem_call(p: i64) -> i64 {
   let bi = pg[P_BI]
   let ci = ir::blk_inst(bi, p)
@@ -1012,7 +1109,8 @@ fn lower_mem_call(p: i64) -> i64 {
     }
     return kill_call(id) - p
   }
-  if callee_is(ci, "L_MEMSET.off", "L_MEMSET.len") == 1 && 0 <= ln && ln <= 64 {
+  if callee_is(ci, "L_MEMSET.off", "L_MEMSET.len") == 1 && 0 <= ln
+      && (ln <= 64 || (ln <= 2048 && ir::op_get(oi1, ir::OP_KIND) == K_NUM && on_cycle(bi) == 1)) {
     let d = code_of(oi0)
     let c = code_of(oi1)
     if ir::inst_get(ci, ir::IN_TY) >= 0 {
