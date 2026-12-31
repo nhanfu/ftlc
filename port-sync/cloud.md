@@ -26,6 +26,13 @@ Gộp thêm: `evaluate_constant_loops`, `remove_empty_counted_loops`, `fold_coun
 
 **Chưa port (phát hiện thêm):** `simplify` (simplify.cpp ~3100 dòng) chưa có; `local_value_numbering` mới một phần.
 
+Gộp thêm (đêm 31/12): `simplify` (các luật hay dùng), `unswitch_loops` (một vòng mỗi hàm mỗi lần), mở vòng đếm
+(`Unroller::try_counted`, khớp FTLC trên chương trình thử), `sroa` phần tách trường vô hướng.
+
+**Còn lại:** phần còn lại của `simplify`, `local_value_numbering` (lớp alias), `sroa` (độ rộng lẫn, mảng chỉ số),
+`unroll` (mở hết, vòng nhiều khối), `unroll_and_jam`; `vectorize`/`slp` cần `ccemit`/`ccasm` sinh được lệnh vector
+trước; lint, `cca64`, `ccrun` như mục dưới.
+
 **Chặn:** chương trình `ccsema/lower` (gồm cả `ccast`) đã chạm giới hạn chứng minh của `ruxc` ("the proof slice ran out of
 space"): thêm vài dòng là không build được. `({...})`, `sizeof` struct vô danh / VLA, `packed` cần tách chương trình
 hoặc nâng giới hạn trong rul-lang trước.
