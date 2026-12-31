@@ -51,4 +51,22 @@ for f in "$@"; do
   fi
 done
 echo "same: $same, different: $differ"
-[ $differ = 0 ]
+
+# refuse/*.c: an attribute that changes a layout or a type (packed, aligned, vector_size) is refused with status 3 and no
+# output, when the predefined GNU attribute macro is in effect; the other attributes are dropped by it, with status 0
+rbad=0
+for f in "$D"/refuse/*.c; do
+  [ -f "$f" ] || continue
+  case $(basename "$f") in
+    ok_*) want=0 ;;
+    *) want=3 ;;
+  esac
+  "$P" --predef "$D/../ccast/inc/predef-c.txt" "$f" > "$W/rout" 2> "$W/rerr"
+  rc=$?
+  if [ "$rc" -ne "$want" ] || { [ "$want" -eq 3 ] && [ -s "$W/rout" ]; }; then
+    rbad=$((rbad + 1))
+    echo "FAIL attribute $(basename "$f"): status $rc, want $want"
+  fi
+done
+echo "attributes: $rbad failed"
+[ "$differ" = 0 ] && [ "$rbad" = 0 ]
