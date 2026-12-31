@@ -1,6 +1,6 @@
 # ccfn-divide_by_constants: the constant-divisor rules of FTLC's simplify (src/ir/simplify.cpp, lower_div): a division
 # or remainder by a constant becomes shifts for a power of two and a multiplication by a "magic" reciprocal for the
-# other 32-bit divisors. 64-bit divisions by other constants are left (they need the high half of a 128-bit product).
+# other divisors (the high half of a 128-bit product for 64-bit ones).
 # It runs late, after the passes that read divisions.
 #
 #   divide_by_constants < in.ir > out.ir
@@ -18,6 +18,8 @@ const OP_SDIV = 12
 const OP_UDIV = 13
 const OP_SREM = 14
 const OP_UREM = 15
+const OP_MULHS = 22
+const OP_MULHU = 23
 const OP_AND = 16
 const OP_SAR = 20
 const OP_SHR = 21
@@ -154,6 +156,138 @@ fn exponent(d: i64) -> i64 {
   return 0
 }
 
+# the unsigned quotient of n by d, for 0 < d < 2^62
+fn udiv(n: i64, d: i64) -> i64 {
+  if d <= 0 || d >= 4611686018427387904 {
+    return 0
+  }
+  if n >= 0 {
+    return n / d
+  }
+  var q = 0
+  var r = 0
+  var bit = 63
+  var steps = 0
+  while steps < 64 {
+    r = wrapping_add(wrapping_mul(r, 2), (n >> (bit & 63)) & 1)
+    q = wrapping_mul(q, 2)
+    if !(d >u r) {
+      r = wrapping_sub(r, d)
+      q = wrapping_add(q, 1)
+    }
+    bit = wrapping_sub(bit, 1)
+    steps += 1
+  }
+  return q
+}
+
+# the signed magic number of the 64-bit divisor d (3 <= d <= 2^40), into g[3] and g[4]
+fn signed_magic64(d: i64) -> i64 {
+  if d < 3 || d > 1099511627776 {
+    return 0
+  }
+  # 2^63, compared and divided as an unsigned number
+  let two63 = wrapping_add(9223372036854775807, 1)
+  let rem = wrapping_sub(two63, wrapping_mul(udiv(two63, d), d))
+  let anc = wrapping_sub(9223372036854775807, rem)
+  var p = 63
+  # anc is above 2^62, so 2^63 / anc is 1
+  var q1 = 1
+  var r1 = wrapping_sub(two63, anc)
+  var q2 = udiv(two63, d)
+  var r2 = rem
+  var more = 1
+  while more == 1 && p < 160 {
+    p += 1
+    q1 = wrapping_mul(q1, 2)
+    r1 = wrapping_mul(r1, 2)
+    if !(anc >u r1) {
+      q1 = wrapping_add(q1, 1)
+      r1 = wrapping_sub(r1, anc)
+    }
+    q2 = wrapping_mul(q2, 2)
+    r2 = wrapping_mul(r2, 2)
+    if !(d >u r2) {
+      q2 = wrapping_add(q2, 1)
+      r2 = wrapping_sub(r2, d)
+    }
+    let delta = wrapping_sub(d, r2)
+    if q1 >u delta || (q1 == delta && r1 != 0) {
+      more = 0
+    }
+  }
+  g[3] = wrapping_add(q2, 1)
+  g[4] = wrapping_sub(p, 64)
+  return 0
+}
+
+# the unsigned magic number of the 64-bit divisor d (2 <= d <= 2^40), into g[3] and g[4]: 1 when the multiplier fits
+# in 64 bits, 2 when it needs 65 (then the quotient takes an extra add and shift)
+fn unsigned_magic64(d: i64) -> i64 {
+  if d < 2 || d > 1099511627776 {
+    return 0
+  }
+  let all = 0 - 1
+  var q = udiv(all, d)
+  var r = wrapping_add(wrapping_sub(all, wrapping_mul(q, d)), 1)
+  if r == d {
+    q = wrapping_add(q, 1)
+    r = 0
+  }
+  var sh = 0
+  while sh < 63 {
+    if sh > 0 {
+      # a top bit set means the next multiplier no longer fits in 64 bits
+      if q < 0 {
+        sh = 64
+        continue
+      }
+      q = wrapping_mul(q, 2)
+      r = wrapping_mul(r, 2)
+      if !(d >u r) {
+        q = wrapping_add(q, 1)
+        r = wrapping_sub(r, d)
+      }
+    }
+    var mm = q
+    var err = 0
+    if r != 0 {
+      if q == all {
+        sh = 64
+        continue
+      }
+      mm = wrapping_add(q, 1)
+      err = wrapping_sub(d, r)
+    }
+    if !(err >u 1 << (sh & 63)) {
+      g[3] = mm
+      g[4] = sh
+      return 1
+    }
+    sh += 1
+  }
+  var l = 1
+  while l < 62 && 1 << (l & 63) < d {
+    l += 1
+  }
+  # floor((2^l - d) * 2^64 / d) by long division; the quotient fits in 64 bits since 2^l - d < d
+  var rest = wrapping_sub(1 << (l & 63), d)
+  var quot = 0
+  var bit = 0
+  while bit < 64 {
+    rest = wrapping_mul(rest, 2)
+    quot = wrapping_mul(quot, 2)
+    if !(d >u rest) {
+      rest = wrapping_sub(rest, d)
+      quot = wrapping_add(quot, 1)
+    }
+    bit += 1
+  }
+  g[3] = wrapping_add(quot, 1)
+  g[4] = wrapping_sub(l, 1)
+  return 2
+}
+
 # the divisor of a division or remainder this pass rewrites, or 0
 fn divisor(i: i64) -> i64 {
   if ir::is_live(i) != 1 {
@@ -185,7 +319,10 @@ fn divisor(i: i64) -> i64 {
     return d
   }
   if ty == ir::TY_I64 {
-    return 0
+    if d < 3 {
+      return 0
+    }
+    return d
   }
   if (op == OP_UDIV || op == OP_UREM) && unsigned_magic(d) == 0 {
     return 0
@@ -237,6 +374,47 @@ fn by_long_magic(i: i64, d: i64) -> i64 {
   }
   let q = with_num(OP_SHR, ir::TY_I32, sum, g[4])
   let back = with_num(OP_MUL, ir::TY_I32, q, d)
+  return finish(i, OP_SUB, x, back)
+}
+
+# a 64-bit divisor that is no power of two: the high half of the dividend times the magic number
+fn by_magic64(i: i64, d: i64) -> i64 {
+  let op = ir::inst_get(i, ir::IN_OP)
+  let x = g[0]
+  if op == OP_UDIV || op == OP_UREM {
+    let kind = unsigned_magic64(d)
+    let t = with_num(OP_MULHU, ir::TY_I64, x, g[3])
+    var q = t
+    var shift = g[4]
+    if kind == 2 {
+      let rest = two(OP_SUB, ir::TY_I64, x, t)
+      let half = with_num(OP_SHR, ir::TY_I64, rest, 1)
+      q = two(OP_ADD, ir::TY_I64, t, half)
+    }
+    if op == OP_UDIV {
+      return finish_num(i, OP_SHR, q, shift)
+    }
+    if shift > 0 {
+      q = with_num(OP_SHR, ir::TY_I64, q, shift)
+    }
+    let back = with_num(OP_MUL, ir::TY_I64, q, d)
+    return finish(i, OP_SUB, x, back)
+  }
+  signed_magic64(d)
+  let m = g[3]
+  var h = with_num(OP_MULHS, ir::TY_I64, x, m)
+  if m < 0 {
+    h = two(OP_ADD, ir::TY_I64, h, x)
+  }
+  if g[4] > 0 {
+    h = with_num(OP_SAR, ir::TY_I64, h, g[4])
+  }
+  let sign = with_num(OP_SHR, ir::TY_I64, x, 63)
+  if op == OP_SDIV {
+    return finish(i, OP_ADD, h, sign)
+  }
+  let q = two(OP_ADD, ir::TY_I64, h, sign)
+  let back = with_num(OP_MUL, ir::TY_I64, q, d)
   return finish(i, OP_SUB, x, back)
 }
 
@@ -309,6 +487,8 @@ fn block(f: i64, k: i64) -> i64 {
       let e = exponent(d)
       if e > 0 {
         by_power(i, d, e)
+      } else if ir::inst_get(i, ir::IN_TY) == ir::TY_I64 {
+        by_magic64(i, d)
       } else {
         by_magic(i, d)
       }
