@@ -77,6 +77,11 @@ const TK_SPEC = 3
 const TK_ALIAS = 4
 # `template<class T> struct X<T*> ...`: T_PAT is the '<' of its pattern
 const TK_PARTIAL = 5
+# a function template declared in a class: T_OWNER is the token of the class's name
+const TK_MEMFN = 6
+# the class's name as text (the token stream is rewritten before calls are parsed)
+const T_CNAME = 27
+const T_CLEN = 31
 const T_PAT = 30
 # an instance record (4 words): the template, the mangled name, its length
 const I_T = 0
@@ -602,6 +607,188 @@ fn add_template(i: i64) -> i64 {
   tp(t, T_LEN, tok::tl_get(j - 1))
   read_patterns(t, j)
   return e
+}
+
+# ---- member function templates
+
+# the '{' of the class definition starting at i, or -1
+fn class_open(i: i64) -> i64 {
+  let structured = i64(kind(i) == tok::K_KW && (tok::tv_get(i) == 24 || tok::tv_get(i) == 36))
+  if structured != 1 && is_class_word(i) != 1 {
+    return -1
+  }
+  if kind(i + 1) != tok::K_ID {
+    return -1
+  }
+  var j = i + 2
+  while kind(j) != tok::K_LBRACE {
+    if kind(j) == tok::K_SEMI || kind(j) == tok::K_LP || kind(j) == tok::K_ASSIGN || kind(j) == tok::K_EOF {
+      return -1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return j
+}
+
+# record the function templates declared directly in the class definition starting at i
+fn add_member_templates(i: i64) -> i64 {
+  let b = class_open(i)
+  if b < 0 {
+    return 0
+  }
+  let close = matching(b, tok::K_LBRACE, tok::K_RBRACE) - 1
+  var j = b + 1
+  while j < close {
+    let k = kind(j)
+    if k == tok::K_LBRACE {
+      j = matching(j, tok::K_LBRACE, tok::K_RBRACE)
+    } else if is_word(j, "TEMPLATE.off", "TEMPLATE.len") == 1 {
+      j = add_member_template(j, i + 1)
+    } else {
+      j = wrapping_add(j, 1)
+    }
+  }
+  return 0
+}
+
+fn add_member_template(i: i64, owner: i64) -> i64 {
+  let t = get(W_NT)
+  if t >= 120 || kind(i + 1) != tok::K_LT {
+    fail()
+  }
+  let s = read_params(t, i + 1)
+  var j = s
+  while kind(j) != tok::K_LP {
+    if kind(j) == tok::K_SEMI || kind(j) == tok::K_LBRACE || kind(j) == tok::K_EOF {
+      fail()
+    }
+    j = wrapping_add(j, 1)
+  }
+  if kind(j - 1) != tok::K_ID || tg(t, T_NP) == 0 {
+    fail()
+  }
+  let e = decl_end(s)
+  tp(t, T_KIND, TK_MEMFN)
+  tp(t, T_START, s)
+  tp(t, T_END, e)
+  tp(t, T_OWNER, owner)
+  tp(t, T_CNAME, tok::tv_get(owner))
+  tp(t, T_CLEN, tok::tl_get(owner))
+  tp(t, T_NAME, tok::tv_get(j - 1))
+  tp(t, T_LEN, tok::tl_get(j - 1))
+  tp(t, T_NS1, get(W_NS1))
+  tp(t, T_NS2, get(W_NS2))
+  read_patterns(t, j)
+  put(W_NT, t + 1)
+  return e
+}
+
+# the member template of the class named at token c with the method name at token m, or -1
+fn member_template_at(c: i64, m: i64) -> i64 {
+  let n = get(W_NT)
+  var t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_MEMFN && same_id(c, tg(t, T_OWNER)) == 1
+        && same_text(tok::tv_get(m), tok::tl_get(m), tg(t, T_NAME), tg(t, T_LEN)) == 1 {
+      return t
+    }
+    t = wrapping_add(t, 1)
+  }
+  return -1
+}
+
+# 1 when the class definition at i declares member templates
+fn has_member_templates(i: i64) -> i64 {
+  if class_open(i) < 0 {
+    return 0
+  }
+  let n = get(W_NT)
+  var t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_OWNER) == i + 1 {
+      return 1
+    }
+    t = wrapping_add(t, 1)
+  }
+  return 0
+}
+
+# the class definition i..e: its member templates are left out, their requested instances written before
+# its closing brace
+fn emit_class(i: i64, e: i64) -> i64 {
+  let close = matching(class_open(i), tok::K_LBRACE, tok::K_RBRACE) - 1
+  let n = get(W_NT)
+  var from = i
+  var t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_OWNER) == i + 1 {
+      var start = tg(t, T_START)
+      while start > from && is_word(start, "TEMPLATE.off", "TEMPLATE.len") != 1 {
+        start = wrapping_sub(start, 1)
+      }
+      rewrite(from, start, -1, -1)
+      from = tg(t, T_END)
+    }
+    t = wrapping_add(t, 1)
+  }
+  rewrite(from, close, -1, -1)
+  t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_OWNER) == i + 1 {
+      run_requests(t)
+    }
+    t = wrapping_add(t, 1)
+  }
+  rewrite(close, e, -1, -1)
+  return 0
+}
+
+# 1 when class record cls has the name of the class of member template t
+fn class_is_named(cls: i64, t: i64) -> i64 {
+  let off = state::clg(cls, state::C_NAME_OFF)
+  let n = state::clg(cls, state::C_NAME_LEN)
+  if tg(t, T_CLEN) != n {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if tok::src_get(tg(t, T_CNAME) + i) != model::src_at(off + i) {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# a call of method name (at source word off..off+n) of class cls (its name) that no overload takes exactly
+fn deduce_member(cls: i64, off: i64, n: i64, nargs: i64) -> i64 {
+  let nt = get(W_NT)
+  var t = 0
+  while t < nt {
+    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_NFP) == nargs && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
+      if class_is_named(cls, t) == 1 {
+        try_deduce(t, nargs)
+      }
+    }
+    t = wrapping_add(t, 1)
+  }
+  return 0
+}
+
+# 1 when some member template is called name
+fn is_member_template(off: i64, n: i64) -> i64 {
+  if get(W_ON) == 0 {
+    return 0
+  }
+  let nt = get(W_NT)
+  var t = 0
+  while t < nt {
+    if tg(t, T_KIND) == TK_MEMFN && same_model_name(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
+      return 1
+    }
+    t = wrapping_add(t, 1)
+  }
+  return 0
 }
 
 # ---- output
@@ -1618,7 +1805,7 @@ fn discover(s: i64, e: i64) -> i64 {
 
 # the deduced instances asked for function template t: emitted once, under the template's own name
 fn run_requests(t: i64) -> i64 {
-  if tg(t, T_KIND) != TK_FUNC {
+  if tg(t, T_KIND) != TK_FUNC && tg(t, T_KIND) != TK_MEMFN {
     return 0
   }
   let nr = get(W_NR)
@@ -2106,7 +2293,7 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
   let start = tok::name_begin()
   put(W_WORD, 0)
   put(W_NFPL, 0)
-  put_text(tg(t, T_NAME), tg(t, T_LEN))
+  put_request_name(t)
   say_byte(60)
   p = 0
   while p < np {
@@ -2162,15 +2349,36 @@ fn print_request(off: i64, n: i64) -> i64 {
   return 0
 }
 
+# the name a request gives template t: `name`, or `Class::name` for a member template
+fn put_request_name(t: i64) -> i64 {
+  if tg(t, T_KIND) == TK_MEMFN {
+    put_text(tg(t, T_CNAME), tg(t, T_CLEN))
+    tok::name_put(58)
+    tok::name_put(58)
+  }
+  put_text(tg(t, T_NAME), tg(t, T_LEN))
+  return 0
+}
+
 # `__ftl_inst Name<types>;` at token i: record it; returns the index after it
 fn add_request(i: i64) -> i64 {
-  let t = template_at(i + 1)
-  if t < 0 || tg(t, T_KIND) != TK_FUNC || kind(i + 2) != tok::K_LT {
+  var t = -1
+  var angle = i + 2
+  if kind(i + 2) == tok::K_DCOLON {
+    t = member_template_at(i + 1, i + 3)
+    angle = i + 4
+  } else {
+    t = template_at(i + 1)
+    if t >= 0 && tg(t, T_KIND) != TK_FUNC {
+      t = -1
+    }
+  }
+  if t < 0 || kind(angle) != tok::K_LT {
     fail()
   }
   let fr = new_frame()
   put(W_FRAME, -1)
-  let j = read_args(t, i + 2, fr)
+  let j = read_args(t, angle, fr)
   put(W_CLOSE, 0)
   let r = get(W_NR)
   if r >= 120 {
@@ -2179,7 +2387,7 @@ fn add_request(i: i64) -> i64 {
   # the same canonical text as deduce() prints
   let start = tok::name_begin()
   put(W_WORD, 0)
-  put_text(tg(t, T_NAME), tg(t, T_LEN))
+  put_request_name(t)
   say_byte(60)
   var q = 0
   while q < tg(t, T_NP) {
@@ -2362,6 +2570,7 @@ fn run() -> i64 {
     } else if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
       i = add_template(i)
     } else {
+      add_member_templates(i)
       i = decl_end(i)
     }
   }
@@ -2402,7 +2611,9 @@ fn run() -> i64 {
       e = template_end(i)
     } else {
       e = decl_end(i)
-      if is_word(i, "REQUEST.off", "REQUEST.len") == 0 {
+      if has_member_templates(i) == 1 {
+        emit_class(i, e)
+      } else if is_word(i, "REQUEST.off", "REQUEST.len") == 0 {
         rewrite(i, e, -1, -1)
       }
     }
