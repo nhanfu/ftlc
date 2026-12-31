@@ -28,12 +28,12 @@ scenario() {
   if grep -E '^[[:space:]]*#' "$1" | grep -qvE '^[[:space:]]*#[[:space:]]*include'; then
     # shellcheck disable=SC2086
     timeout 30 "$scratch/ccpp" $predef "$1" > "$scratch/records" || return 3
-    cat "$scratch/records" "$1" | timeout 30 "$scratch/cclint"
+    cat "$scratch/records" "$1" | timeout 30 "$scratch/cclint" "$1"
   else
-    timeout 30 "$scratch/cclint" < "$1"
+    timeout 30 "$scratch/cclint" "$1" < "$1"
   fi
 }
-flags='unused-variable|unused-parameter|return-type|parentheses|self-assign|redundant-expr|duplicated-cond|duplicated-branches|unreachable-code|implicit-fallthrough|sign-compare|type-limits|shift-count-overflow|shift-count-negative|array-compare|infinite-recursion|switch|return-local-addr|sizeof-pointer|uninitialized|format|array-bounds|int-division|discarded-qualifiers|read-only-assignment'
+flags='unused-variable|unused-parameter|return-type|parentheses|self-assign|redundant-expr|duplicated-cond|duplicated-branches|unreachable-code|implicit-fallthrough|sign-compare|type-limits|shift-count-overflow|shift-count-negative|array-compare|infinite-recursion|switch|return-local-addr|sizeof-pointer|uninitialized|format|array-bounds|int-division|discarded-qualifiers|read-only-assignment|padding|unused-result|deprecated-declarations'
 # the diagnostic blocks of the flags above, one blank line after each
 keep() {
   awk -v re="\\\\[-W($flags)\\\\]\$" '
