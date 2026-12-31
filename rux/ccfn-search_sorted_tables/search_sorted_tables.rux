@@ -1,0 +1,971 @@
+# rux/ccfn-search_sorted_tables/search_sorted_tables.rux: FTLC's pass search_sorted_tables (src/ir/constants.cpp), run on
+# the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format. Only this pass is ported.
+#
+#   search_sorted_tables < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1, see FULL=1 in cmp.sh)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-search_sorted_tables/search_sorted_tables.rux OUT
+#
+# The pass, in brief.  A counted loop (a header h with a phi i from 0, a single-predecessor latch that holds i+1, the
+# compare i+1 < n and the branch) scans a read-only global table of n (8..4096) sorted values for a compare of a loaded
+# element with x: the header branches to the found block on equality and to the latch otherwise.  When the table is
+# sorted (signed or unsigned) the search is replaced by a binary search over the table (log2 n loads and selects) that
+# gives the lower bound of x; the loop exit is taken directly from the header and the uses of i become the search result.
+#
+# Not ported (exit 3, no output): the direct-index form (FTLC's dense_index, taken when the table span is small: it
+# needs a new constant table, which the module cannot print); a value operand with no defining instruction in the
+# function (the input is then not the full format this port reads).  The module's own reader exits 3 on input it
+# does not parse.  Relocations are found through their KN_GLOBAL keys (the reloc records are not visible).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a case the port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.edit
+use irlib.cfg
+
+# the pass's own arrays
+arena spv: i64 slot 0 len 524288     # specs, 8 fields each: 0 kind, 1 value id, 2 text offset, 3 text length, 4 const flag
+arena lst: i64 slot 1 len 16         # 0 spec count, 2 cursor (position), 3 cursor block, 4 function index
+arena sh: i64 slot 2 len 64          # the shape of the candidate (SH_*)
+arena vals: i64 slot 3 len 4096      # the table values, by index
+arena reach: i64 slot 4 len 32768    # reachable from the exit block, by label (0 no, 1 yes)
+arena tdo: i64 slot 5 len 32768      # work list of the reachability walk (labels)
+
+const NSPEC = 65536
+const NPHI = 4096
+const NBLK = 32768
+const K_REF = 0
+const K_NUM = 1
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F32 = 7
+# the opcodes (FTLC's enum Op, src/ir/ir.h)
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_MUL = 11
+const O_SHL = 19
+const O_ZEXT = 60
+const O_SEXT = 59
+const O_TRUNC = 61
+const O_GLOBALADDR = 4
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_ULT = 37
+const O_ULE = 38
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+# the fields of sh
+const SH_HB = 0
+const SH_HK = 1
+const SH_PHI = 2
+const SH_LB = 3
+const SH_LK = 4
+const SH_INC = 5
+const SH_LT = 6
+const SH_EB = 7
+const SH_EK = 8
+const SH_N = 9
+const SH_T = 10
+const SH_FOUND = 11
+const SH_VOP = 12
+const SH_XOP = 13
+const SH_VD = 14
+const SH_SOP = 15
+const SH_W = 16
+const SH_GI = 17
+const SH_CASTS = 18
+const SH_SIDX = 19
+const SH_SS = 20
+const SH_SU = 21
+const SH_IT = 22
+const SH_LE = 23
+const SH_CMP = 24
+const SH_EQ = 25
+const SH_LC = 26
+const SH_MINI = 27
+const MINI = 0 - 9223372036854775807 - 1
+const U32M = 4294967295
+
+# ---- the arrays: accessors with the bounds proved
+
+fn sp_get(s: i64, f: i64) -> i64 {
+  if 0 <= s && s < NSPEC && 0 <= f && f < 8 {
+    return spv[s * 8 + f]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn sp_set(s: i64, f: i64, v: i64) -> i64 {
+  if 0 <= s && s < NSPEC && 0 <= f && f < 8 {
+    spv[s * 8 + f] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn ls_get(j: i64) -> i64 {
+  if 0 <= j && j < 16 {
+    return lst[j]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn ls_set(j: i64, v: i64) -> i64 {
+  if 0 <= j && j < 16 {
+    lst[j] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn sh_get(j: i64) -> i64 {
+  if 0 <= j && j < 64 {
+    return sh[j]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn sh_set(j: i64, v: i64) -> i64 {
+  if 0 <= j && j < 64 {
+    sh[j] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn vals_get(k: i64) -> i64 {
+  if 0 <= k && k < NPHI {
+    return vals[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn vals_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NPHI {
+    vals[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn reach_get(k: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return reach[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn reach_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    reach[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn tdo_get(k: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    return tdo[k]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn tdo_set(k: i64, v: i64) -> i64 {
+  if 0 <= k && k < NBLK {
+    tdo[k] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# ---- specs: a value as an operand record (kind, value id, text, const flag)
+
+fn sp_mk(k: i64, c: i64, v: i64) -> i64 {
+  let s = ls_get(0)
+  if s >= NSPEC {
+    ir::fail(4)
+  }
+  ls_set(0, s + 1)
+  sp_set(s, 0, k)
+  sp_set(s, 1, v)
+  sp_set(s, 2, 0)
+  sp_set(s, 3, 0)
+  sp_set(s, 4, c)
+  return s
+}
+
+fn sp_op(oi: i64) -> i64 {
+  let s = sp_mk(ir::op_get(oi, ir::OP_KIND), ir::op_get(oi, ir::OP_CST), ir::op_get(oi, ir::OP_VAL))
+  sp_set(s, 2, ir::op_get(oi, ir::OP_OFF))
+  sp_set(s, 3, ir::op_get(oi, ir::OP_LEN))
+  return s
+}
+
+fn sp_ref(v: i64) -> i64 {
+  return sp_mk(K_REF, 0, v)
+}
+
+# the number v as a spec (a plain number operand: its text is in the text area)
+fn sp_num(v: i64) -> i64 {
+  let s = sp_mk(K_NUM, 0, 0)
+  let off = values::num_text(v)
+  sp_set(s, 2, off)
+  sp_set(s, 3, ir::text_len(off))
+  return s
+}
+
+# 1 when operand oi is a value (a reference, or a constant that is a value of the function)
+fn valop(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  return i64(k == K_REF || (k == K_NUM && ir::op_get(oi, ir::OP_CST) == 1))
+}
+
+# the defining instruction of operand oi (-1 when it is not a value)
+fn opdef(oi: i64) -> i64 {
+  if valop(oi) == 1 {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+# 1 when operand oi is the value defined by instruction ii
+fn opis(oi: i64, ii: i64) -> i64 {
+  return i64(valop(oi) == 1 && ir::op_get(oi, ir::OP_VAL) == ir::inst_get(ii, ir::IN_ID))
+}
+
+# 1 when operand oi is an integer constant (a constant value with a small text)
+fn opconst(oi: i64) -> i64 {
+  return i64(ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 1 && values::is_small(oi) == 1)
+}
+
+# add the spec s as the next operand of instruction ii (its operand list must be the newest)
+fn lt_add(ii: i64, s: i64) -> i64 {
+  let at = ir::op_add_ref(ii, sp_get(s, 1))
+  ir::op_set(at, ir::OP_KIND, sp_get(s, 0))
+  ir::op_set(at, ir::OP_CST, sp_get(s, 4))
+  ir::op_set(at, ir::OP_OFF, sp_get(s, 2))
+  ir::op_set(at, ir::OP_LEN, sp_get(s, 3))
+  return at
+}
+
+# insert an instruction of operation op and type ty at the cursor; it has no operands yet
+fn lt_new(op: i64, ty: i64) -> i64 {
+  let fi = ls_get(4)
+  let ii = ir::insert_inst(fi, ls_get(3), ls_get(2), op)
+  ls_set(2, ls_get(2) + 1)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  edit::ops_begin(ii)
+  values::build_defs(fi)
+  return ii
+}
+
+# ---- helpers of the arithmetic
+
+# 2 to the power k (0 <= k < 63)
+fn pow2(k: i64) -> i64 {
+  var p = 1
+  var j = 0
+  while j < k {
+    p = p * 2
+    j = j + 1
+  }
+  return p
+}
+
+# 1 when u < v as unsigned 64-bit values
+fn ult64(u: i64, v: i64) -> i64 {
+  return i64(wrapping_add(u, MINI) < wrapping_add(v, MINI))
+}
+
+# the low 32 bits of x as a signed i32 (FTLC's i32(u32(x)))
+fn sext32(x: i64) -> i64 {
+  let u = x & U32M
+  if u >= 2147483648 {
+    return u - 4294967296
+  }
+  return u
+}
+
+# byte at offset index of global gi's initial image (FTLC's gl.data, or 0 for a zero or undeclared image)
+fn glob_byte(gi: i64, index: i64) -> i64 {
+  if ir::glob_get(gi, ir::GB_ZERO) == 0 && ir::glob_get(gi, ir::GB_HAS_DATA) == 1 {
+    let hex = ir::glob_get(gi, ir::GB_DATA_HEX_OFF)
+    let hn = ir::glob_get(gi, ir::GB_DATA_HEX_LEN)
+    if index < 0 || index * 2 + 1 >= hn {
+      return 0
+    }
+    let hi = hexd(ir::inb(hex + index * 2))
+    let lo = hexd(ir::inb(hex + index * 2 + 1))
+    if hi < 0 || lo < 0 {
+      ir::fail(3)
+    }
+    return hi * 16 + lo
+  }
+  return 0
+}
+
+fn hexd(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  if 65 <= c && c <= 70 {
+    return c - 55
+  }
+  return 0 - 1
+}
+
+# FTLC's init_value: w bytes at off of global gi, signed when sgn is 1 (sign-extended below 8 bytes)
+fn init_value(gi: i64, off: i64, w: i64, sgn: i64) -> i64 {
+  var v = 0
+  var q = 0
+  while q < w {
+    let b = glob_byte(gi, off + q)
+    if q < 7 {
+      v = v + b * pow2(8 * q)
+    } else if b >= 128 {
+      v = wrapping_add(wrapping_add(v, MINI), (b - 128) * pow2(56))
+    } else {
+      v = v + b * pow2(56)
+    }
+    q = q + 1
+  }
+  if sgn == 1 && w < 8 && w >= 1 {
+    let top = (v >> (8 * w - 1)) & 1
+    if top == 1 {
+      v = v - pow2(8 * w)
+    }
+  }
+  return v
+}
+
+# ---- the candidate
+
+# 1 when the operand's defining instruction is an instruction of the given op (and the operand is a value)
+fn isop(oi: i64, op: i64) -> i64 {
+  let d = opdef(oi)
+  return i64(d >= 0 && ir::inst_get(d, ir::IN_OP) == op)
+}
+
+# the cast of FTLC's `cast`: a Trunc, ZExt or SExt of the phi
+fn is_cast(ii: i64, phi: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_TRUNC || op == O_ZEXT || op == O_SEXT {
+    return i64(opis(ir::inst_get(ii, ir::IN_OP_BEGIN), phi) == 1)
+  }
+  return 0
+}
+
+# FTLC's index: the phi itself, or a 64-bit cast of it
+fn is_index(oi: i64, phi: i64) -> i64 {
+  let d = opdef(oi)
+  if d < 0 {
+    return 0
+  }
+  if d == phi {
+    return 1
+  }
+  return i64(is_cast(d, phi) == 1 && ir::inst_get(d, ir::IN_TY) == TY_I64)
+}
+
+# 1 when the operand is a block label's reference to ii; the labels of the blocks of ii
+fn is_ref_block(oi: i64, b: i64) -> i64 {
+  let d = opdef(oi)
+  return i64(d >= 0 && ir::inst_get(d, ir::IN_BLK) == b)
+}
+
+# the candidate of header label hk: 1 when the shape matches (the FTLC checks up to the table and the uses)
+fn sst_shape(fi: i64, hk: i64) -> i64 {
+  let hb = ir::fn_block(fi, hk)
+  if ir::blk_get(hb, ir::BK_NPREDS) != 2 || ir::blk_get(hb, ir::BK_NINSTS) < 4 {
+    return 0
+  }
+  let phi = ir::blk_inst(hb, 0)
+  if ir::inst_get(phi, ir::IN_OP) != O_PHI || ir::inst_get(ir::blk_inst(hb, 1), ir::IN_OP) == O_PHI {
+    return 0
+  }
+  let it = ir::inst_get(phi, ir::IN_TY)
+  if it != TY_I32 && it != TY_I64 {
+    return 0
+  }
+  if ir::inst_get(phi, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  let hp = ir::blk_get(hb, ir::BK_PRED_BEGIN)
+  var latch = 0 - 1
+  var kk = 0
+  while kk < 2 {
+    let lab = ir::pred_get(hp + kk)
+    let lb = ir::fn_block(fi, lab)
+    if lab != hk && ir::blk_get(lb, ir::BK_NPREDS) == 1 && ir::pred_get(ir::blk_get(lb, ir::BK_PRED_BEGIN)) == hk && ir::blk_get(lb, ir::BK_NINSTS) == 3 {
+      latch = kk
+    }
+    kk = kk + 1
+  }
+  if latch < 0 {
+    return 0
+  }
+  let pob = ir::inst_get(phi, ir::IN_OP_BEGIN)
+  let other = 1 - latch
+  if opconst(pob + other) == 0 {
+    return 0
+  }
+  if values::int_of(pob + other) != 0 {
+    return 0
+  }
+  let lk = ir::pred_get(hp + latch)
+  let lb = ir::fn_block(fi, lk)
+  let inc = ir::blk_inst(lb, 0)
+  let lc = ir::blk_inst(lb, 1)
+  let lt = ir::blk_inst(lb, 2)
+  if opis(pob + latch, inc) == 0 || ir::inst_get(inc, ir::IN_OP) != O_ADD {
+    return 0
+  }
+  let ib = ir::inst_get(inc, ir::IN_OP_BEGIN)
+  if opis(ib, phi) == 0 || opconst(ib + 1) == 0 {
+    return 0
+  }
+  if values::int_of(ib + 1) != 1 {
+    return 0
+  }
+  if ir::inst_get(lt, ir::IN_OP) != O_CONDBR || opis(ir::inst_get(lt, ir::IN_OP_BEGIN), lc) == 0 {
+    return 0
+  }
+  let lop = ir::inst_get(lc, ir::IN_OP)
+  if lop != O_ULT && lop != O_SLT && lop != O_NE {
+    return 0
+  }
+  let lcb = ir::inst_get(lc, ir::IN_OP_BEGIN)
+  if opis(lcb, inc) == 0 || opconst(lcb + 1) == 0 {
+    return 0
+  }
+  if ir::inst_get(lt, ir::IN_TARGET0) != hk {
+    return 0
+  }
+  let ek = ir::inst_get(lt, ir::IN_TARGET1)
+  let eb = ir::fn_block(fi, ek)
+  let n = values::int_of(lcb + 1)
+  if n < 8 || n > 4096 || ek == hk {
+    return 0
+  }
+  let t = cfg::terminator(fi, hk)
+  if t < 0 || ir::inst_get(t, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  let cd = opdef(ir::inst_get(t, ir::IN_OP_BEGIN))
+  if cd < 0 {
+    return 0
+  }
+  let cop = ir::inst_get(cd, ir::IN_OP)
+  if cop != O_EQ && cop != O_NE {
+    return 0
+  }
+  let eq = i64(cop == O_EQ)
+  var found = 0
+  if eq == 1 {
+    if ir::inst_get(t, ir::IN_TARGET1) != lk {
+      return 0
+    }
+    found = ir::inst_get(t, ir::IN_TARGET0)
+  } else {
+    if ir::inst_get(t, ir::IN_TARGET0) != lk {
+      return 0
+    }
+    found = ir::inst_get(t, ir::IN_TARGET1)
+  }
+  if found == ek || found == lk || found == hk {
+    return 0
+  }
+  let cob = ir::inst_get(cd, ir::IN_OP_BEGIN)
+  var vop = cob + 1
+  var xop = cob
+  if isop(cob, O_LOAD) == 1 && is_ref_block(cob, hb) == 1 {
+    vop = cob
+    xop = cob + 1
+  }
+  let vd = opdef(vop)
+  if vd < 0 || ir::inst_get(vd, ir::IN_OP) != O_LOAD || ir::inst_get(vd, ir::IN_BLK) != hb {
+    return 0
+  }
+  let xd = opdef(xop)
+  if xd < 0 {
+    ir::fail(3)
+  }
+  if ir::inst_get(xd, ir::IN_BLK) == hb || ir::inst_get(xd, ir::IN_BLK) == lb {
+    return 0
+  }
+  let ad = opdef(ir::inst_get(vd, ir::IN_OP_BEGIN))
+  if ad < 0 || ir::inst_get(ad, ir::IN_OP) != O_ADD || ir::inst_get(ad, ir::IN_BLK) != hb {
+    return 0
+  }
+  let ab = ir::inst_get(ad, ir::IN_OP_BEGIN)
+  var gop = ab + 1
+  var sop = ab
+  if isop(ab, O_GLOBALADDR) == 1 {
+    gop = ab
+    sop = ab + 1
+  }
+  let gd = opdef(gop)
+  if gd < 0 || ir::inst_get(gd, ir::IN_OP) != O_GLOBALADDR {
+    return 0
+  }
+  let w = ty_size(ir::inst_get(vd, ir::IN_MEM_TY))
+  let sidx = is_index(sop, phi)
+  var scaled = 0
+  if sidx == 1 {
+    scaled = i64(w == 1)
+  } else {
+    let sd = opdef(sop)
+    if sd >= 0 && ir::inst_get(sd, ir::IN_BLK) == hb && ir::inst_get(sd, ir::IN_NOPS) == 2 {
+      let sb = ir::inst_get(sd, ir::IN_OP_BEGIN)
+      if is_index(sb, phi) == 1 && opconst(sb + 1) == 1 {
+        let k = values::int_of(sb + 1)
+        if ir::inst_get(sd, ir::IN_OP) == O_SHL && k < 4 && pow2(k) == w {
+          scaled = 1
+        }
+        if ir::inst_get(sd, ir::IN_OP) == O_MUL && k == w {
+          scaled = 1
+        }
+      }
+    }
+  }
+  let gi = ir::inst_get(gd, ir::IN_IMM)
+  if scaled == 0 || gi < 0 || gi >= ir::gl_get(ir::G_NGLOB) || ir::glob_get(gi, ir::GB_WRITTEN) != 0 {
+    return 0
+  }
+  var casts = 0
+  var j = 0
+  while j < ir::blk_get(hb, ir::BK_NINSTS) {
+    if is_cast(ir::blk_inst(hb, j), phi) == 1 {
+      casts = casts + 1
+    }
+    j = j + 1
+  }
+  let want = ir::blk_get(hb, ir::BK_NINSTS)
+  if want != (6 + casts) - sidx {
+    return 0
+  }
+  if ir::glob_get(gi, ir::GB_TLS) != 0 || ir::glob_get(gi, ir::GB_SIZE) < n * w || has_reloc(gi) == 1 {
+    return 0
+  }
+  if ir::glob_get(gi, ir::GB_WRITTEN) != 0 {
+    return 0
+  }
+  sh_set(SH_HB, hb)
+  sh_set(SH_HK, hk)
+  sh_set(SH_PHI, phi)
+  sh_set(SH_LB, lb)
+  sh_set(SH_LK, lk)
+  sh_set(SH_INC, inc)
+  sh_set(SH_LT, lt)
+  sh_set(SH_EB, eb)
+  sh_set(SH_EK, ek)
+  sh_set(SH_N, n)
+  sh_set(SH_T, t)
+  sh_set(SH_FOUND, found)
+  sh_set(SH_VOP, vop)
+  sh_set(SH_XOP, xop)
+  sh_set(SH_VD, vd)
+  sh_set(SH_SOP, sop)
+  sh_set(SH_W, w)
+  sh_set(SH_GI, gi)
+  sh_set(SH_CASTS, casts)
+  sh_set(SH_SIDX, sidx)
+  sh_set(SH_IT, it)
+  sh_set(SH_LC, lc)
+  sh_set(SH_EQ, eq)
+  sh_set(SH_CMP, cd)
+  return 1
+}
+
+# 1 when some relocation of the module belongs to global gi: a reloc key KN_GLOBAL whose value is gi (the reloc
+# records themselves are not visible to a program; their keys are)
+fn has_reloc(gi: i64) -> i64 {
+  var ki = 0
+  while ki < ir::gl_get(ir::G_NKEY) {
+    if ir::key_get(ki, ir::KY_OWNER) == ir::OW_RELOC && name_is_global(ir::key_get(ki, ir::KY_KOFF), ir::key_get(ki, ir::KY_KLEN)) == 1 {
+      if ir::span_int(ir::key_get(ki, ir::KY_VOFF), ir::key_get(ki, ir::KY_VLEN)) == gi {
+        return 1
+      }
+    }
+    ki = ki + 1
+  }
+  return 0
+}
+
+# 1 when the text at off of length n is KN_GLOBAL
+fn name_is_global(off: i64, n: i64) -> i64 {
+  if n != 9 {
+    return 0
+  }
+  return i64(ir::inb(off) == 75 && ir::inb(off + 1) == 78 && ir::inb(off + 2) == 95 && ir::inb(off + 3) == 71 && ir::inb(off + 4) == 76 && ir::inb(off + 5) == 79 && ir::inb(off + 6) == 66 && ir::inb(off + 7) == 65 && ir::inb(off + 8) == 76)
+}
+
+fn ty_size(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == TY_I32 {
+    return 4
+  }
+  if t == TY_I64 || t == 5 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == TY_F32 {
+    return 4
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+# ---- the table: the values of the n elements (vals), and whether they are sorted (lst 5 signed, lst 6 unsigned)
+
+fn sst_table(gi: i64, w: i64, sgn: i64, n: i64) -> i64 {
+  let it = sh_get(SH_IT)
+  var prev = 0
+  var ss = 1
+  var su = 1
+  var k = 0
+  while k < n {
+    var v = init_value(gi, k * w, w, sgn)
+    if it == TY_I32 {
+      v = sext32(v)
+    }
+    vals_set(k, v)
+    if k > 0 {
+      if prev >= v {
+        ss = 0
+      }
+      if it == TY_I32 {
+        if (prev & U32M) >= (v & U32M) {
+          su = 0
+        }
+      } else if ult64(prev, v) == 0 {
+        su = 0
+      }
+    }
+    prev = v
+    k = k + 1
+  }
+  ls_set(5, ss)
+  ls_set(6, su)
+  return 0
+}
+
+# FTLC's span: the distance from the first to the last value, in the unsigned sense of the sorted order
+fn sst_span(n: i64, it: i64, ss: i64) -> i64 {
+  let first = vals_get(0)
+  let back = vals_get(n - 1)
+  if ss == 1 || it != TY_I32 {
+    return wrapping_add(back, wrapping_mul(first, 0 - 1))
+  }
+  return (back & U32M) - (first & U32M)
+}
+
+# ---- the uses: FTLC's check that the phi, its latch and the compare are used only where the rewrite is exact
+
+# 1 when the reach set (reach, by label) holds the blocks that the exit block e reaches without the header
+fn sst_reach(fi: i64, hk: i64, ek: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    reach_set(k, 0)
+    k = k + 1
+  }
+  reach_set(ek, 1)
+  tdo_set(0, ek)
+  var top = 1
+  while top > 0 {
+    top = top - 1
+    let b = tdo_get(top)
+    let ns = cfg::succs(fi, b)
+    var i = 0
+    while i < ns {
+      let q = cfg::succ_at(i)
+      if q != hk && reach_get(q) == 0 {
+        reach_set(q, 1)
+        tdo_set(top, q)
+        top = top + 1
+      }
+      i = i + 1
+    }
+  }
+  return 0
+}
+
+# 1 when every use of a value of the latch or the header is allowed (FTLC's ok loop)
+fn sst_ok(fi: i64, hk: i64, lk: i64, ek: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  let hb = ir::fn_block(fi, hk)
+  let lb = ir::fn_block(fi, lk)
+  let inc = sh_get(SH_INC)
+  var ok = 1
+  var k = 0
+  while k < nb {
+    if k != lk && k != hk {
+      let bi = ir::fn_block(fi, k)
+      let on_e = reach_get(k)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, j)
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let isphi = i64(ir::inst_get(ii, ir::IN_OP) == O_PHI)
+        var m = 0
+        while m < ir::inst_get(ii, ir::IN_NOPS) {
+          let oi = ob + m
+          if valop(oi) == 1 {
+            let d = opdef(oi)
+            if d < 0 {
+              ir::fail(3)
+            }
+            let ob_blk = ir::inst_get(d, ir::IN_BLK)
+            if ob_blk == lb || ob_blk == hb {
+              if isphi == 1 {
+                let from = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + m)
+                if from == lk {
+                  if !(k == ek && opis(oi, inc) == 1) {
+                    ok = 0
+                  }
+                } else if ob_blk != hb || reach_get(from) != 0 {
+                  ok = 0
+                }
+              } else if ob_blk != hb || on_e != 0 {
+                ok = 0
+              }
+            }
+          }
+          m = m + 1
+        }
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  return ok
+}
+
+# ---- the rewrite
+
+# replace every use of value id `from` by value id `to`, in every block but lb, except in the phi `from` itself
+fn sst_replace(fi: i64, lb: i64, from: i64, to: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    if bi != lb {
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, j)
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        if ir::inst_get(ii, ir::IN_ID) != from {
+          var m = 0
+          while m < ir::inst_get(ii, ir::IN_NOPS) {
+            let oi = ob + m
+            if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) == from {
+              ir::op_set(oi, ir::OP_VAL, to)
+              ir::op_set(oi, ir::OP_DEF, 0 - 1)
+            }
+            m = m + 1
+          }
+        }
+        j = j + 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the binary search of the table: the rewrite of FTLC's search_sorted_tables after its checks (see the header comment)
+fn sst_build(fi: i64) -> i64 {
+  let hb = sh_get(SH_HB)
+  let hk = sh_get(SH_HK)
+  let phi = sh_get(SH_PHI)
+  let lb = sh_get(SH_LB)
+  let lk = sh_get(SH_LK)
+  let inc = sh_get(SH_INC)
+  let ek = sh_get(SH_EK)
+  let n = sh_get(SH_N)
+  let it = sh_get(SH_IT)
+  let w = sh_get(SH_W)
+  let gi = sh_get(SH_GI)
+  let vd = sh_get(SH_VD)
+  let vty = ir::inst_get(vd, ir::IN_TY)
+  let mem = ir::inst_get(vd, ir::IN_MEM_TY)
+  let sgn = ir::inst_get(vd, ir::IN_MEM_SIGNED)
+  let tbaa = ir::inst_get(vd, ir::IN_TBAA)
+  let xop = sh_get(SH_XOP)
+  var le = O_ULE
+  if ls_get(5) == 1 {
+    le = O_SLE
+  }
+  let span = sst_span(n, it, ls_get(5))
+  var lim = 4 * n
+  if lim < 256 {
+    lim = 256
+  }
+  if n <= 65535 && ult64(span, lim) == 1 {
+    ir::fail(3)
+  }
+  ls_set(3, hb)
+  ls_set(2, 1)
+  var base = sp_num(0)
+  var basec = 1
+  var left = n
+  while left > 1 {
+    let half = left / 2
+    var idx = sp_num(half)
+    if basec == 0 {
+      let ad0 = lt_new(O_ADD, it)
+      lt_add(ad0, base)
+      lt_add(ad0, sp_num(half))
+      idx = sp_ref(ir::inst_get(ad0, ir::IN_ID))
+    }
+    var off = idx
+    if it == TY_I32 {
+      let z = lt_new(O_ZEXT, TY_I64)
+      lt_add(z, off)
+      off = sp_ref(ir::inst_get(z, ir::IN_ID))
+    }
+    if w > 1 {
+      let mu = lt_new(O_MUL, TY_I64)
+      lt_add(mu, off)
+      lt_add(mu, sp_num(w))
+      off = sp_ref(ir::inst_get(mu, ir::IN_ID))
+    }
+    let ga = lt_new(O_GLOBALADDR, TY_I64)
+    ir::inst_imm(ga, gi)
+    let gref = sp_ref(ir::inst_get(ga, ir::IN_ID))
+    let ad = lt_new(O_ADD, TY_I64)
+    lt_add(ad, gref)
+    lt_add(ad, off)
+    let aref = sp_ref(ir::inst_get(ad, ir::IN_ID))
+    let ld = lt_new(O_LOAD, vty)
+    ir::inst_set(ld, ir::IN_MEM_TY, mem)
+    ir::inst_set(ld, ir::IN_MEM_SIGNED, sgn)
+    ir::inst_set(ld, ir::IN_TBAA, tbaa)
+    lt_add(ld, aref)
+    let ldref = sp_ref(ir::inst_get(ld, ir::IN_ID))
+    let cm = lt_new(le, TY_I32)
+    lt_add(cm, ldref)
+    lt_add(cm, sp_op(xop))
+    let cref = sp_ref(ir::inst_get(cm, ir::IN_ID))
+    let sel = lt_new(O_SELECT, it)
+    lt_add(sel, cref)
+    lt_add(sel, idx)
+    lt_add(sel, base)
+    base = sp_ref(ir::inst_get(sel, ir::IN_ID))
+    basec = 0
+    left = left - half
+  }
+  let to = sp_get(base, 1)
+  let phiid = ir::inst_get(phi, ir::IN_ID)
+  sst_replace(fi, lb, phiid, to)
+  # the exit block: a phi takes the new predecessor h, with the value of the latch (the count n for inc)
+  let eb = ir::fn_block(fi, ek)
+  let pm = edit::pred_index(fi, ek, lk)
+  var j = 0
+  while j < ir::blk_get(eb, ir::BK_NINSTS) {
+    let p = ir::blk_inst(eb, j)
+    if ir::inst_get(p, ir::IN_OP) == O_PHI {
+      let ob = ir::inst_get(p, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(p, ir::IN_NOPS)
+      var newv = sp_op(ob + pm)
+      if opis(ob + pm, inc) == 1 {
+        newv = sp_num(n)
+      }
+      edit::ops_begin(p)
+      var q = 0
+      while q < nops {
+        edit::op_add_copy(p, ob + q)
+        q = q + 1
+      }
+      let at = lt_add(p, newv)
+      ir::op_set(at, ir::OP_PRED, hk)
+    }
+    j = j + 1
+  }
+  edit::pred_push(fi, ek, hk)
+  edit::retarget(fi, hk, edit::pair(lk, ek))
+  values::build_defs(fi)
+  return 0
+}
+
+fn sst_fn(fi: i64) -> i64 {
+  ls_set(0, 0)
+  ls_set(4, fi)
+  values::build_defs(fi)
+  var changed = 0
+  var k = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  while k < nb {
+    if sst_shape(fi, k) == 1 {
+      sst_table(sh_get(SH_GI), sh_get(SH_W), ir::inst_get(sh_get(SH_VD), ir::IN_MEM_SIGNED), sh_get(SH_N))
+      if ls_get(5) == 1 || ls_get(6) == 1 {
+        sst_reach(fi, k, sh_get(SH_EK))
+        if sst_ok(fi, k, sh_get(SH_LK), sh_get(SH_EK)) == 1 {
+          sst_build(fi)
+          changed = 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  if changed == 1 {
+    edit::remove_unreachable(fi)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var i = 0
+  while i < ir::gl_get(ir::G_NFUNC) {
+    sst_fn(i)
+    i = i + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
