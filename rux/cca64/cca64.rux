@@ -35,6 +35,8 @@ const T_I32 = 3
 const T_I64 = 4
 const T_F64 = 5
 const T_F32 = 7
+const T_V2F64 = 6
+const T_V128 = 8
 
 const O_ARG = 2
 const O_ALLOCA = 3
@@ -81,6 +83,13 @@ const O_FABS = 51
 const O_FCOPYSIGN = 52
 const O_FEQ = 53
 const O_FGE = 58
+const O_VSAD = 79
+const O_VPACK = 80
+const O_VLANE = 81
+const O_VOP = 82
+const O_VTOINT = 83
+const O_VCONST = 85
+const O_SPLAT = 78
 const O_SEXT = 59
 const O_ZEXT = 60
 const O_TRUNC = 61
@@ -361,6 +370,20 @@ data d0 {
   K_ADDEND = "addend="
   K_HEX = "hex="
   S_ERR = "cca64: unsupported input\n"
+  S_INST = "\t.inst 0x"
+  S_LDRQ = "\tldr q3, [x10]\n"
+  S_LDR_B3 = "\tldr b3, [x10]\n"
+  S_LDR_H3 = "\tldr h3, [x10]\n"
+  S_LDR_S3 = "\tldr s3, [x10]\n"
+  S_LDR_D3 = "\tldr d3, [x10]\n"
+  S_STRQ = "\tstr q0, [x10]\n"
+  S_ADDR10 = "\tmov x10, x9\n"
+  S_LDRQ10 = "\tldr q"
+  S_AT_X10 = ", [x10]\n"
+  S_VTOI_W = "\tfmov w9, s0\n"
+  S_VTOI_X = "\tfmov x9, d0\n"
+  S_NEG9 = "\tneg w9, w9\n"
+  K_MEM = "mem"
 }
 
 arena errb: u8 slot 4 len 64
@@ -646,8 +669,11 @@ fn movimm(r: i64, v: i64) -> i64 {
   return 0
 }
 
-# ldr or str of register <kind><r> at sp + off. kind: 0 w, 1 x, 2 s, 3 d
+# ldr or str of register <kind><r> at sp + off. kind: 0 w, 1 x, 2 s, 3 d, 4 q
 fn pkind(kind: i64) -> i64 {
+  if kind == 4 {
+    return pc(113)
+  }
   if kind == 0 {
     return pc(119)
   }
@@ -682,11 +708,20 @@ fn mem_sp(store: i64, kind: i64, r: i64, off: i64) -> i64 {
 }
 
 fn slot_off(id: i64) -> i64 {
-  return st[G_SLOTS] + 8 * id
+  return st[G_SLOTS] + 16 * id
 }
 
 fn is_fp(ty: i64) -> i64 {
   return i64(ty == T_F64 || ty == T_F32)
+}
+
+fn is_vec(ty: i64) -> i64 {
+  return i64(ty == T_V2F64 || ty == T_V128)
+}
+
+# a type this generator has no registers for (v256, v512)
+fn bad_ty(ty: i64) -> i64 {
+  return i64(ty > T_V128)
 }
 
 # 1 when a value of this type uses a 64-bit integer register
@@ -781,6 +816,9 @@ fn ld_fp(oi: i64, r: i64, ty: i64) -> i64 {
 fn st_res(ii: i64) -> i64 {
   let ty = ir::inst_get(ii, ir::IN_TY)
   let off = slot_off(ir::inst_get(ii, ir::IN_ID))
+  if is_vec(ty) == 1 {
+    return mem_sp(1, 4, 3, off)
+  }
   if ty == T_F64 {
     return mem_sp(1, 3, 0, off)
   }
@@ -841,7 +879,7 @@ fn phi_half(bi: i64, to_temp: i64) -> i64 {
     let ii = ir::blk_inst(bi, j)
     if ir::inst_get(ii, ir::IN_OP) == O_PHI && ir::is_live(ii) == 1 {
       let ty = ir::inst_get(ii, ir::IN_TY)
-      if ty > T_F32 || ty == 6 {
+      if bad_ty(ty) == 1 {
         fail(3)
       }
       var p = 0
@@ -849,11 +887,21 @@ fn phi_half(bi: i64, to_temp: i64) -> i64 {
         let oi = op_at(ii, p)
         if ir::op_get(oi, ir::OP_PRED) == st[G_BID] {
           if to_temp == 1 {
-            ld_raw(oi, 9, ty)
-            mem_sp(1, 1, 9, st[G_PHIS] + 8 * k)
+            if is_vec(ty) == 1 {
+              ld_vec(oi, 3)
+              mem_sp(1, 4, 3, st[G_PHIS] + 16 * k)
+            } else {
+              ld_raw(oi, 9, ty)
+              mem_sp(1, 1, 9, st[G_PHIS] + 16 * k)
+            }
           } else {
-            mem_sp(0, 1, 9, st[G_PHIS] + 8 * k)
-            mem_sp(1, 1, 9, slot_off(ir::inst_get(ii, ir::IN_ID)))
+            if is_vec(ty) == 1 {
+              mem_sp(0, 4, 3, st[G_PHIS] + 16 * k)
+              st_res(ii)
+            } else {
+              mem_sp(0, 1, 9, st[G_PHIS] + 16 * k)
+              mem_sp(1, 1, 9, slot_off(ir::inst_get(ii, ir::IN_ID)))
+            }
           }
           p = ir::inst_get(ii, ir::IN_NOPS)
         } else {
@@ -874,6 +922,987 @@ fn edge(bid: i64) -> i64 {
   ps("S_B.off", "S_B.len")
   block_label(bid)
   return nl()
+}
+
+# ---- vectors (NEON). Registers: v0 = x, v1 = y, v2 = scratch, v3 = result, v4 = scratch.
+# The instructions are written as .inst words, built as src/arch/a64/a64_asm.h builds them.
+
+fn inst_word(w: i64) -> i64 {
+  ps("S_INST.off", "S_INST.len")
+  var k = 28
+  while k >= 0 {
+    pc(hexdig((w >> k) & 15))
+    k = k - 4
+  }
+  return nl()
+}
+
+fn reg3(word: i64, d: i64, n: i64, m: i64) -> i64 {
+  return word | (m << 16) | (n << 5) | d
+}
+
+fn same3(u: i64, size: i64, opc: i64) -> i64 {
+  return 0x4E200400 + (u << 29) + (size << 22) + (opc << 11)
+}
+
+fn permute_word(size: i64, opc: i64) -> i64 {
+  return 0x4E000800 | (size << 22) | (opc << 12)
+}
+
+# vlong/vmull: opc on the low (high = 0) or high half
+fn long3(high: i64, u: i64, size: i64, opc: i64) -> i64 {
+  return 0x0E200000 | (high << 30) | (u << 29) | (size << 22) | (opc << 12)
+}
+
+fn misc2(q: i64, u: i64, size: i64, opc: i64) -> i64 {
+  return 0x0E200800 | (q << 30) | (u << 29) | (size << 22) | (opc << 12)
+}
+
+fn shift_word(q: i64, u: i64, opc: i64, immhb: i64) -> i64 {
+  return 0x0F000400 | (q << 30) | (u << 29) | (immhb << 16) | (opc << 11)
+}
+
+fn dup_lane(size: i64, d: i64, n: i64, lane: i64) -> i64 {
+  return 0x4E000400 | ((2 * lane + 1) << (16 + size)) | (n << 5) | d
+}
+
+fn dup_gpr(size: i64, d: i64, n: i64) -> i64 {
+  return 0x4E000C00 | (1 << (16 + size)) | (n << 5) | d
+}
+
+fn ins_lane(size: i64, to: i64, n: i64, from: i64) -> i64 {
+  return 0x6E000400 | ((2 * to + 1) << (16 + size)) | (from << (11 + size)) | (n << 5) | 3
+}
+
+fn vmov(d: i64, n: i64) -> i64 {
+  return inst_word(reg3(0x4EA01C00, d, n, n))
+}
+
+fn vzero(d: i64) -> i64 {
+  return inst_word(0x6F00E400 | d)
+}
+
+fn movi(op: i64, cmode: i64, imm8: i64, d: i64) -> i64 {
+  return inst_word(0x4F000400 | (op << 29) | ((imm8 >> 5) << 16) | (cmode << 12) | ((imm8 & 31) << 5) | d)
+}
+
+fn vext(d: i64, n: i64, m: i64, bytes: i64) -> i64 {
+  return inst_word(reg3(0x6E000000 | (bytes << 11), d, n, m))
+}
+
+# operand oi into q<r>; the only vector constant that appears as a number is zero
+fn ld_vec(oi: i64, r: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    return mem_sp(0, 4, r, slot_off(ir::op_get(oi, ir::OP_VAL)))
+  }
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_NULL {
+    fail(3)
+  }
+  if parse_int(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN)) != 0 {
+    fail(3)
+  }
+  return vzero(r)
+}
+
+fn load_vec(ii: i64, mem: i64) -> i64 {
+  if is_vec(mem) == 1 {
+    ps("S_LDRQ.off", "S_LDRQ.len")
+  } else if mem == 1 {
+    ps("S_LDR_B3.off", "S_LDR_B3.len")
+  } else if mem == 2 {
+    ps("S_LDR_H3.off", "S_LDR_H3.len")
+  } else if mem == T_I32 || mem == T_F32 {
+    ps("S_LDR_S3.off", "S_LDR_S3.len")
+  } else {
+    ps("S_LDR_D3.off", "S_LDR_D3.len")
+  }
+  return st_res(ii)
+}
+
+# log2 of the lane size from the mem=<type> key; -1 without one. st[26] is 1 for a floating point lane.
+fn lane_of(ii: i64) -> i64 {
+  st[26] = 0
+  let ki = ir::inst_key(ii, "K_MEM.off", "K_MEM.len")
+  if ki < 0 {
+    return 0 - 1
+  }
+  let off = ir::kv_off(ki)
+  if ir::inb(off) == 102 {
+    st[26] = 1
+  }
+  let c = ir::inb(off + 1)
+  if c == 56 {
+    return 0
+  }
+  if c == 49 {
+    return 1
+  }
+  if c == 51 {
+    return 2
+  }
+  return 3
+}
+
+fn set_form(kind: i64, lane: i64, to: i64, word: i64) -> i64 {
+  st[20] = kind
+  st[21] = lane
+  st[22] = to
+  st[23] = 0
+  st[24] = word
+  st[25] = 0
+  return kind
+}
+
+fn set_uns(kind: i64, lane: i64, uns: i64) -> i64 {
+  set_form(kind, lane, 0, 0)
+  st[23] = i64(uns != 0)
+  return kind
+}
+
+const F_BIN = 1
+const F_FLIP = 2
+const F_SHR = 3
+const F_SAR = 4
+const F_SHL = 5
+const F_SHIFTVAR = 6
+const F_SHIFTNEG = 7
+const F_MULHIGH = 8
+const F_MULEVEN = 9
+const F_MADD = 10
+const F_PACK = 11
+const F_ABS = 12
+const F_EXTEND = 13
+const F_NARROW = 14
+const F_BYTES = 15
+const F_ALIGN = 16
+const F_SHUFFLE = 17
+const F_FROMINT = 19
+const F_TOINT = 20
+const F_DUPLANE = 21
+const F_REVERSE = 22
+const F_SWAPBYTES = 23
+const F_COUNTBITS = 24
+const F_ACROSS = 25
+const F_LEFTBYTES = 26
+const F_RIGHTBYTES = 27
+const F_PAIRSUMS = 28
+const F_INSERT = 29
+const F_BLEND = 30
+const F_ACCUM = 31
+
+# the forms of a VOp written with the NEON encoding (neon_vop in src/ir/neon_vops.h)
+fn form_neon(enc: i64) -> i64 {
+  let u = (enc >> 7) & 1
+  let size = (enc >> 5) & 3
+  let opc = enc & 31
+  let kind = (enc >> 8) & 3
+  if kind == 0 {
+    set_form(F_BIN, size, 0, same3(u, size, opc))
+    st[23] = u
+    return F_BIN
+  }
+  if kind == 1 {
+    return set_form(F_ACCUM, size, 0, same3(u, size, opc))
+  }
+  if kind == 2 {
+    return set_form(F_ACCUM, size, 1, 0x4E200800 | (u << 29) | (size << 22) | (opc << 12))
+  }
+  if opc == 0 {
+    set_uns(F_EXTEND, size, u)
+    st[22] = size + 1
+    st[25] = 1
+    return F_EXTEND
+  }
+  if opc == 2 {
+    return set_form(F_SWAPBYTES, size, 0, 0)
+  }
+  if opc == 7 {
+    return set_uns(F_FROMINT, size, u)
+  }
+  if opc == 8 {
+    return set_uns(F_SHIFTVAR, size, u)
+  }
+  if opc == 9 {
+    return set_uns(F_SHIFTNEG, size, u)
+  }
+  if opc == 13 {
+    return set_uns(F_MULHIGH, size, u)
+  }
+  if opc == 10 {
+    return set_form(F_DUPLANE, size, 0, 0)
+  }
+  if opc == 11 {
+    return set_form(F_REVERSE, size, 3, 0)
+  }
+  if opc == 12 {
+    return set_form(F_REVERSE, size, 2, 0)
+  }
+  if opc > 16 && opc < 24 {
+    return set_form(F_BIN, size, 0, permute_word(size, opc - 16))
+  }
+  if opc == 6 {
+    return set_uns(F_PAIRSUMS, size, u)
+  }
+  if opc == 3 {
+    return set_form(F_COUNTBITS, size, 0, 0)
+  }
+  if opc == 4 || opc == 5 {
+    set_form(F_ACROSS, size, 0, 0x4E30A800 | (u << 29) | (size << 22) | ((opc - 4) << 16))
+    st[23] = u
+    return F_ACROSS
+  }
+  return set_form(F_BIN, size, 0, permute_word(size, 1))
+}
+
+fn bin_word(word: i64) -> i64 {
+  return set_form(F_BIN, 0, 0, word)
+}
+
+# the forms of the one-byte x86 opcodes of map 0 without a prefix
+fn form_map0(op: i64) -> i64 {
+  if op == 252 || op == 253 || op == 254 {
+    return bin_word(same3(0, op - 252, 16))
+  }
+  if op == 212 {
+    return bin_word(same3(0, 3, 16))
+  }
+  if op >= 248 && op <= 251 {
+    return bin_word(same3(1, op - 248, 16))
+  }
+  if op >= 116 && op <= 118 {
+    return bin_word(same3(1, op - 116, 17))
+  }
+  if op >= 100 && op <= 102 {
+    return bin_word(same3(0, op - 100, 6))
+  }
+  if op == 218 {
+    return bin_word(same3(1, 0, 13))
+  }
+  if op == 222 {
+    return bin_word(same3(1, 0, 12))
+  }
+  if op == 234 {
+    return bin_word(same3(0, 1, 13))
+  }
+  if op == 238 {
+    return bin_word(same3(0, 1, 12))
+  }
+  if op == 236 || op == 237 {
+    return bin_word(same3(0, op - 236, 1))
+  }
+  if op == 220 || op == 221 {
+    return bin_word(same3(1, op - 220, 1))
+  }
+  if op == 232 || op == 233 {
+    return bin_word(same3(0, op - 232, 5))
+  }
+  if op == 216 || op == 217 {
+    return bin_word(same3(1, op - 216, 5))
+  }
+  if op == 224 {
+    return bin_word(same3(1, 0, 2))
+  }
+  if op == 227 {
+    return bin_word(same3(1, 1, 2))
+  }
+  if op == 213 {
+    return bin_word(same3(0, 1, 19))
+  }
+  if op == 219 {
+    return bin_word(same3(0, 0, 3))
+  }
+  if op == 223 {
+    return set_form(F_FLIP, 0, 0, same3(0, 1, 3))
+  }
+  if op == 235 {
+    return bin_word(same3(0, 2, 3))
+  }
+  if op == 239 {
+    return bin_word(same3(1, 0, 3))
+  }
+  if op == 228 {
+    return set_uns(F_MULHIGH, 1, 1)
+  }
+  if op == 229 {
+    return set_uns(F_MULHIGH, 1, 0)
+  }
+  if op == 244 {
+    return set_uns(F_MULEVEN, 2, 1)
+  }
+  if op == 245 {
+    return set_form(F_MADD, 1, 0, 0)
+  }
+  if op >= 96 && op <= 98 {
+    return bin_word(permute_word(op - 96, 3))
+  }
+  if op == 108 {
+    return bin_word(permute_word(3, 3))
+  }
+  if op >= 104 && op <= 106 {
+    return bin_word(permute_word(op - 104, 7))
+  }
+  if op == 109 {
+    return bin_word(permute_word(3, 7))
+  }
+  if op == 99 {
+    return set_uns(F_PACK, 0, 0)
+  }
+  if op == 103 {
+    return set_uns(F_PACK, 0, 1)
+  }
+  if op == 107 {
+    return set_uns(F_PACK, 1, 0)
+  }
+  return 0
+}
+
+fn form_map1(op: i64) -> i64 {
+  if op == 0 {
+    return set_form(F_BYTES, 0, 0, 0)
+  }
+  if op == 40 {
+    return set_uns(F_MULEVEN, 2, 0)
+  }
+  if op == 41 {
+    return bin_word(same3(1, 3, 17))
+  }
+  if op == 55 {
+    return bin_word(same3(0, 3, 6))
+  }
+  if op == 43 {
+    return set_uns(F_PACK, 1, 1)
+  }
+  if op == 64 {
+    return bin_word(same3(0, 2, 19))
+  }
+  if op == 56 {
+    return bin_word(same3(0, 0, 13))
+  }
+  if op == 57 {
+    return bin_word(same3(0, 2, 13))
+  }
+  if op == 58 {
+    return bin_word(same3(1, 1, 13))
+  }
+  if op == 59 {
+    return bin_word(same3(1, 2, 13))
+  }
+  if op == 60 {
+    return bin_word(same3(0, 0, 12))
+  }
+  if op == 61 {
+    return bin_word(same3(0, 2, 12))
+  }
+  if op == 62 {
+    return bin_word(same3(1, 1, 12))
+  }
+  if op == 63 {
+    return bin_word(same3(1, 2, 12))
+  }
+  return 0
+}
+
+# neon_form of src/arch/a64/neon_form.h: fills st[20..25] and gives the kind, 0 for none
+fn neon_form(code: i64) -> i64 {
+  # vop_evex | vop_is4
+  if (code & 0x2400000000) == 0x2400000000 {
+    return form_neon(code)
+  }
+  var enc = code
+  if (enc & 0x200000000) != 0 {
+    enc = enc - 0x200000000
+  }
+  let op = enc & 255
+  let map = (enc >> 8) & 3
+  let pre = (enc >> 10) & 3
+  let imm = (enc >> 16) & 255
+  let ext = (enc >> 24) & 7
+  var flags = (enc >> 12) << 12
+  flags = flags - (flags & 0xFF0000)
+  flags = flags - (flags & 0x7000000)
+  # vop_unary | vop_rev | vop_evex
+  if map == 1 && pre == 2 && flags == 0x2100004000 {
+    if op == 48 {
+      return set_form(F_NARROW, 1, 0, 0)
+    }
+    if op == 49 {
+      return set_form(F_NARROW, 2, 0, 0)
+    }
+    if op == 51 {
+      return set_form(F_NARROW, 2, 1, 0)
+    }
+    if op == 50 {
+      return set_form(F_NARROW, 3, 0, 0)
+    }
+    if op == 52 {
+      return set_form(F_NARROW, 3, 1, 0)
+    }
+    if op == 53 {
+      return set_form(F_NARROW, 3, 2, 0)
+    }
+    return 0
+  }
+  if map == 1 && pre == 0 && (flags == 0 || flags == 0x10000000) && op >= 69 && op <= 71 {
+    var lane = 2
+    if flags != 0 {
+      lane = 3
+    }
+    if op == 71 {
+      return set_uns(F_SHIFTVAR, lane, 1)
+    }
+    return set_uns(F_SHIFTNEG, lane, i64(op == 69))
+  }
+  if flags == 0x400000000 && map == 2 && pre == 0 && op >= 74 && op <= 76 {
+    var lane = 2
+    if op == 76 {
+      lane = 0
+    }
+    if op == 75 {
+      lane = 3
+    }
+    return set_form(F_BLEND, lane, 0, 0)
+  }
+  # vop_ext_form | vop_has_imm
+  if map == 0 && pre == 0 && flags == 0x3000 && op >= 113 && op <= 115 {
+    let lane = op - 112
+    if op == 115 && ext == 3 {
+      return set_form(F_RIGHTBYTES, 0, 0, 0)
+    }
+    if op == 115 && ext == 7 {
+      return set_form(F_LEFTBYTES, 0, 0, 0)
+    }
+    if ext == 2 {
+      return set_uns(F_SHR, lane, 1)
+    }
+    if ext == 6 {
+      return set_form(F_SHL, lane, 0, 0)
+    }
+    if ext == 4 && lane != 3 {
+      return set_form(F_SAR, lane, 0, 0)
+    }
+    return 0
+  }
+  # vop_unary | vop_has_imm
+  if map == 0 && pre == 0 && op == 112 && flags == 0x5000 {
+    return set_form(F_SHUFFLE, 2, 0, 0)
+  }
+  if map == 0 && pre == 3 && op == 198 && flags == 0x1000 {
+    return set_form(F_SHUFFLE, 2, 0, 0)
+  }
+  if map == 0 && op == 91 && flags == 0x4000 && pre >= 2 {
+    if pre == 3 {
+      return set_form(F_FROMINT, 2, 0, 0)
+    }
+    return set_form(F_TOINT, 2, 0, 0)
+  }
+  if map == 2 && pre == 0 && op == 15 && flags == 0x1000 {
+    return set_form(F_ALIGN, 0, 0, 0)
+  }
+  if map == 2 && pre == 0 && op == 14 && flags == 0x1000 {
+    return set_form(F_INSERT, 0, 0, 0)
+  }
+  if map == 1 && pre == 0 && flags == 0x4000 {
+    if op >= 28 && op <= 30 {
+      return set_form(F_ABS, op - 28, 0, 0)
+    }
+    if (op >= 32 && op <= 37) || (op >= 48 && op <= 53) {
+      let k = op & 15
+      var from = 0
+      var to = k + 1
+      if k >= 3 {
+        from = 1
+        to = k - 1
+      }
+      if k == 5 {
+        from = 2
+        to = 3
+      }
+      set_form(F_EXTEND, from, to, 0)
+      st[23] = i64(op >= 48)
+      return F_EXTEND
+    }
+    return 0
+  }
+  if flags != 0 || imm != 0 || ext != 0 {
+    return 0
+  }
+  if map == 0 && (pre == 0 || pre == 3) {
+    var size = 3
+    if pre != 0 {
+      size = 2
+    }
+    if op == 20 {
+      return bin_word(permute_word(size, 3))
+    }
+    if op == 21 {
+      return bin_word(permute_word(size, 7))
+    }
+    if op == 84 {
+      return bin_word(same3(0, 0, 3))
+    }
+    if op == 85 {
+      return set_form(F_FLIP, 0, 0, same3(0, 1, 3))
+    }
+    if op == 86 {
+      return bin_word(same3(0, 2, 3))
+    }
+    if op == 87 {
+      return bin_word(same3(1, 0, 3))
+    }
+  }
+  if pre != 0 {
+    return 0
+  }
+  if map == 0 {
+    return form_map0(op)
+  }
+  if map == 1 {
+    return form_map1(op)
+  }
+  return 0
+}
+
+# shift every lane of v<x> by the constant n into v<d>
+fn shift_imm(lane: i64, left: i64, uns: i64, n: i64) -> i64 {
+  let bits = 8 << (lane & 3)
+  if n == 0 {
+    return vmov(3, 0)
+  }
+  if (n >= bits || n < 0) && (left == 1 || uns == 1) {
+    return vzero(3)
+  }
+  if left == 1 {
+    return inst_word(reg3(shift_word(1, 0, 10, bits + n), 3, 0, 0))
+  }
+  var k = n
+  if k > bits || k < 0 {
+    k = bits
+  }
+  return inst_word(reg3(shift_word(1, uns, 0, 2 * bits - k), 3, 0, 0))
+}
+
+fn extend_chain(from: i64, to: i64) -> i64 {
+  var k = from
+  while k < to {
+    var src = 3
+    if k == from {
+      src = 0
+    }
+    inst_word(reg3(shift_word(st[25], st[23], 20, 8 << (k & 3)), 3, src, 0))
+    k = k + 1
+  }
+  return 0
+}
+
+fn narrow_chain(from: i64, to: i64) -> i64 {
+  var k = from
+  while k > to {
+    var src = 3
+    if k == from {
+      src = 0
+    }
+    inst_word(reg3(misc2(0, 0, k - 1, 18), 3, src, 0))
+    k = k - 1
+  }
+  return 0
+}
+
+fn right_bytes(n: i64) -> i64 {
+  if n >= 16 || n < 0 {
+    return vzero(3)
+  }
+  vzero(2)
+  return vext(3, 0, 2, n)
+}
+
+# the 16-bit units of v1 selected by mask replace those of v3
+fn insert_lanes(mask: i64) -> i64 {
+  var at = 0
+  while at < 8 {
+    if ((mask >> at) & 1) == 0 {
+      at = at + 1
+    } else {
+      var size = 1
+      if at % 2 == 0 && ((mask >> at) & 3) == 3 {
+        size = 2
+      }
+      if at % 4 == 0 && ((mask >> at) & 15) == 15 {
+        size = 3
+      }
+      let to = at >> (size - 1)
+      inst_word(ins_lane(size, to, 1, to))
+      at = at + (1 << (size - 1))
+    }
+  }
+  return 0
+}
+
+fn shuffle(imm: i64, ny: i64) -> i64 {
+  inst_word(dup_lane(2, 2, 0, imm & 3))
+  var k = 1
+  while k < 4 {
+    var src = 0
+    if k >= 2 {
+      src = ny
+    }
+    inst_word(0x6E000400 | ((2 * k + 1) << 18) | (((imm >> (2 * k)) & 3) << 13) | (src << 5) | 2)
+    k = k + 1
+  }
+  return vmov(3, 2)
+}
+
+fn emit_vop(ii: i64) -> i64 {
+  let code = ir::inst_get(ii, ir::IN_HEXIMM)
+  let kind = neon_form(code)
+  if kind == 0 {
+    fail(3)
+  }
+  let lane = st[21]
+  let to = st[22]
+  let uns = st[23]
+  let word = st[24]
+  let imm = (code >> 16) & 255
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  ld_vec(op_at(ii, 0), 0)
+  var ny = 0
+  if n > 1 {
+    ny = 1
+    ld_vec(op_at(ii, 1), 1)
+  }
+  if n > 2 {
+    ld_vec(op_at(ii, 2), 4)
+  }
+  if kind == F_BIN {
+    inst_word(reg3(word, 3, 0, ny))
+  } else if kind == F_FLIP {
+    inst_word(reg3(word, 3, ny, 0))
+  } else if kind == F_ACCUM {
+    vmov(3, 0)
+    if to != 0 {
+      inst_word(word | (ny << 5) | 3)
+    } else {
+      inst_word(reg3(word, 3, ny, 4))
+    }
+  } else if kind == F_SHR || kind == F_SAR || kind == F_SHL {
+    shift_imm(lane, i64(kind == F_SHL), uns, imm)
+  } else if kind == F_SHIFTVAR {
+    inst_word(reg3(same3(1, lane, 8), 3, 0, ny))
+  } else if kind == F_SHIFTNEG {
+    inst_word(reg3(misc2(1, 1, lane, 11), 2, ny, 0))
+    inst_word(reg3(same3(uns, lane, 8), 3, 0, 2))
+  } else if kind == F_MULHIGH {
+    inst_word(reg3(long3(1, uns, lane, 12), 2, 0, ny))
+    inst_word(reg3(long3(0, uns, lane, 12), 3, 0, ny))
+    inst_word(reg3(permute_word(lane, 5), 3, 3, 2))
+  } else if kind == F_MULEVEN {
+    inst_word(reg3(misc2(0, 0, 2, 18), 2, 0, 0))
+    inst_word(reg3(misc2(0, 0, 2, 18), 4, ny, 0))
+    inst_word(reg3(long3(0, uns, 2, 12), 3, 2, 4))
+  } else if kind == F_MADD {
+    inst_word(reg3(long3(0, 0, 1, 12), 2, 0, ny))
+    inst_word(reg3(long3(1, 0, 1, 12), 3, 0, ny))
+    inst_word(reg3(same3(0, 2, 23), 3, 2, 3))
+  } else if kind == F_PACK {
+    var opc = 20
+    if uns == 1 {
+      opc = 18
+    }
+    inst_word(reg3(misc2(0, uns, lane, opc), 3, 0, 0))
+    inst_word(reg3(misc2(1, uns, lane, opc), 3, ny, 0))
+  } else if kind == F_ABS {
+    inst_word(reg3(misc2(1, 0, lane, 11), 3, 0, 0))
+  } else if kind == F_EXTEND {
+    extend_chain(lane, to)
+  } else if kind == F_NARROW {
+    narrow_chain(lane, to)
+  } else if kind == F_BYTES {
+    # movi v2.16b, #0x8f; and v2.16b, v2.16b, v1.16b; tbl v3.16b, {v0.16b}, v2.16b
+    movi(0, 14, 143, 2)
+    inst_word(reg3(same3(0, 0, 3), 2, 2, ny))
+    inst_word(reg3(0x4E000000, 3, 0, 2))
+  } else if kind == F_ALIGN {
+    if imm >= 32 {
+      vzero(3)
+    } else if imm < 16 {
+      vext(3, ny, 0, imm)
+    } else {
+      right_bytes(imm - 16)
+    }
+  } else if kind == F_RIGHTBYTES {
+    right_bytes(imm)
+  } else if kind == F_LEFTBYTES {
+    if imm >= 16 {
+      vzero(3)
+    } else if imm == 0 {
+      vmov(3, 0)
+    } else {
+      vzero(2)
+      vext(3, 2, 0, 16 - imm)
+    }
+  } else if kind == F_DUPLANE {
+    inst_word(dup_lane(lane, 3, 0, imm))
+  } else if kind == F_REVERSE {
+    inst_word(reg3(misc2(1, i64(to == 2), lane, 0), 3, 0, 0))
+  } else if kind == F_SWAPBYTES {
+    if lane == 3 {
+      inst_word(reg3(misc2(1, 0, 0, 0), 3, 0, 0))
+    } else {
+      var opc = 1
+      if lane == 2 {
+        opc = 0
+      }
+      inst_word(reg3(misc2(1, i64(lane == 2), 0, opc), 3, 0, 0))
+    }
+  } else if kind == F_COUNTBITS {
+    inst_word(reg3(misc2(1, 0, 0, 5), 3, 0, 0))
+    var k = 0
+    while k < lane {
+      inst_word(reg3(misc2(1, 1, k, 2), 3, 3, 0))
+      k = k + 1
+    }
+  } else if kind == F_PAIRSUMS {
+    inst_word(reg3(misc2(1, uns, lane, 2), 3, 0, 0))
+  } else if kind == F_ACROSS {
+    inst_word(word | 3)
+  } else if kind == F_FROMINT {
+    # scvtf / ucvtf, 4s or 2d
+    inst_word(0x4E21D800 | (uns << 29) | (i64(lane == 3) << 22) | 3)
+  } else if kind == F_TOINT {
+    # out of range lanes give 0x80000000, as on x86-64
+    # v2 = 2^31 as floats; fcmgt v2, v2, v0; fcvtzs v3, v0; bif v3, v1, v2
+    movi(0, 6, 79, 2)
+    inst_word(reg3(0x6EA0E400, 2, 2, 0))
+    inst_word(reg3(0x4EA1B800, 3, 0, 0))
+    movi(0, 6, 128, 1)
+    inst_word(reg3(same3(1, 3, 3), 3, 1, 2))
+  } else if kind == F_SHUFFLE {
+    shuffle(imm, ny)
+  } else if kind == F_BLEND {
+    # operands: false value, true value, mask (the sign bit of each lane selects)
+    inst_word(reg3(misc2(1, 0, lane, 10), 3, 4, 0))
+    inst_word(reg3(same3(1, 1, 3), 3, ny, 0))
+  } else if kind == F_INSERT {
+    vmov(3, 0)
+    insert_lanes(imm)
+  } else {
+    fail(3)
+  }
+  return st_res(ii)
+}
+
+fn emit_splat(ii: i64) -> i64 {
+  let x = op_at(ii, 0)
+  let xt = op_ty(x)
+  var lane = lane_of(ii)
+  if lane < 0 {
+    lane = 2
+    if xt == 1 {
+      lane = 0
+    }
+    if xt == 2 {
+      lane = 1
+    }
+    if xt == T_I64 || xt == T_F64 {
+      lane = 3
+    }
+  }
+  let low = ir::inst_get(ii, ir::IN_IMM)
+  if is_fp(xt) == 1 {
+    ld_fp(x, 0, xt)
+    if low == 1 {
+      # fmov d3, d0 or fmov s3, s0 clears the rest
+      var w = 0x1E204000
+      if lane == 3 {
+        w = 0x1E604000
+      }
+      inst_word(w | 3)
+    } else if low == 0 {
+      inst_word(dup_lane(lane, 3, 0, 0))
+    } else {
+      vmov(3, 0)
+    }
+    return st_res(ii)
+  }
+  ld_int(x, 9, i64(lane == 3))
+  if low != 0 {
+    var w = 0x1E270000
+    if lane == 3 {
+      w = 0x9E670000
+    }
+    inst_word(w | (9 << 5) | 3)
+  } else {
+    inst_word(dup_gpr(lane, 3, 9))
+  }
+  return st_res(ii)
+}
+
+# Add, Sub, compares, bit operations, shifts and sums of absolute differences on integer lanes
+fn emit_vec_int(ii: i64, op: i64) -> i64 {
+  let lane = lane_of(ii)
+  if lane < 0 {
+    fail(3)
+  }
+  ld_vec(op_at(ii, 0), 0)
+  if op == O_SHL || op == O_SHR || op == O_SAR {
+    let left = i64(op == O_SHL)
+    let uns = i64(op != O_SAR)
+    let y = op_at(ii, 1)
+    if ir::op_get(y, ir::OP_KIND) == ir::K_NUM {
+      shift_imm(lane, left, uns, parse_int(ir::op_get(y, ir::OP_OFF), ir::op_get(y, ir::OP_LEN)))
+    } else {
+      ld_int(y, 9, 0)
+      if left == 0 {
+        ps("S_NEG9.off", "S_NEG9.len")
+      }
+      inst_word(dup_gpr(lane, 1, 9))
+      inst_word(reg3(same3(uns, lane, 8), 3, 0, 1))
+    }
+    return st_res(ii)
+  }
+  ld_vec(op_at(ii, 1), 1)
+  if op == O_ADD {
+    inst_word(reg3(same3(0, lane, 16), 3, 0, 1))
+  } else if op == O_SUB {
+    inst_word(reg3(same3(1, lane, 16), 3, 0, 1))
+  } else if op == O_EQ {
+    inst_word(reg3(same3(1, lane, 17), 3, 0, 1))
+  } else if op == O_EQ + 4 {
+    inst_word(reg3(same3(0, lane, 6), 3, 0, 1))
+  } else if op == O_AND {
+    inst_word(reg3(same3(0, 0, 3), 3, 0, 1))
+  } else if op == O_OR {
+    inst_word(reg3(same3(0, 2, 3), 3, 0, 1))
+  } else if op == O_XOR {
+    inst_word(reg3(same3(1, 0, 3), 3, 0, 1))
+  } else if op == O_VSAD {
+    inst_word(reg3(same3(1, 0, 14), 3, 0, 1))
+    var k = 0
+    while k < 3 {
+      inst_word(reg3(misc2(1, 1, k, 2), 3, 3, 0))
+      k = k + 1
+    }
+  } else {
+    fail(3)
+  }
+  return st_res(ii)
+}
+
+# floating point lanes: two doubles (v2f64) or four floats (v128 with mem=f32)
+fn emit_vec_float(ii: i64, op: i64, dbl: i64) -> i64 {
+  let sz = dbl << 22
+  ld_vec(op_at(ii, 0), 0)
+  if ir::inst_get(ii, ir::IN_NOPS) > 1 {
+    ld_vec(op_at(ii, 1), 1)
+  }
+  if op == O_FADD {
+    inst_word(reg3(0x4E20D400 | sz, 3, 0, 1))
+  } else if op == O_FSUB {
+    inst_word(reg3(0x4EA0D400 | sz, 3, 0, 1))
+  } else if op == O_FMUL {
+    inst_word(reg3(0x6E20DC00 | sz, 3, 0, 1))
+  } else if op == O_FDIV {
+    inst_word(reg3(0x6E20FC00 | sz, 3, 0, 1))
+  } else if op == O_FSQRT {
+    inst_word(reg3(0x6EA1F800 | sz, 3, 0, 0))
+  } else if op == O_FNEG {
+    inst_word(reg3(0x6EA0F800 | sz, 3, 0, 0))
+  } else if op == O_FABS {
+    inst_word(reg3(0x4EA0F800 | sz, 3, 0, 0))
+  } else if op == O_FMIN || op == O_FMAX {
+    # fcmgt v3, b, a (min) or a, b (max); bsl v3, a, b
+    if op == O_FMIN {
+      inst_word(reg3(0x6EA0E400 | sz, 3, 1, 0))
+    } else {
+      inst_word(reg3(0x6EA0E400 | sz, 3, 0, 1))
+    }
+    inst_word(reg3(same3(1, 1, 3), 3, 0, 1))
+  } else if op == O_FFMA {
+    ld_vec(op_at(ii, 2), 3)
+    inst_word(reg3(0x4E20CC00 | sz, 3, 0, 1))
+  } else {
+    fail(3)
+  }
+  return st_res(ii)
+}
+
+fn emit_vector(ii: i64, op: i64) -> i64 {
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let lane = lane_of(ii)
+  let fp_lane = i64(lane == 2 && st[26] == 1)
+  if op == 0 {
+    if ir::inst_get(ii, ir::IN_IMM) != 0 {
+      fail(3)
+    }
+    vzero(3)
+    return st_res(ii)
+  }
+  if op == O_SPLAT {
+    return emit_splat(ii)
+  }
+  if op == O_VCONST {
+    let gi = ir::inst_get(ii, ir::IN_IMM)
+    if gi < 0 {
+      fail(3)
+    }
+    ps("S_ADRP.off", "S_ADRP.len")
+    global_label(gi)
+    nl()
+    ps("S_ADDLO.off", "S_ADDLO.len")
+    global_label(gi)
+    nl()
+    ps("S_ADDR10.off", "S_ADDR10.len")
+    ps("S_LDRQ.off", "S_LDRQ.len")
+    return st_res(ii)
+  }
+  if op == O_VOP {
+    return emit_vop(ii)
+  }
+  if op == O_VPACK {
+    ld_vec(op_at(ii, 0), 0)
+    ld_vec(op_at(ii, 1), 1)
+    inst_word(reg3(permute_word(3, 3), 3, 0, 1))
+    return st_res(ii)
+  }
+  if op == O_COPY || op == O_BITCAST {
+    ld_vec(op_at(ii, 0), 3)
+    return st_res(ii)
+  }
+  if ty == T_V2F64 || fp_lane == 1 {
+    return emit_vec_float(ii, op, i64(ty == T_V2F64))
+  }
+  return emit_vec_int(ii, op)
+}
+
+fn emit_vec_to_int(ii: i64) -> i64 {
+  let imm = ir::inst_get(ii, ir::IN_IMM)
+  let kind = imm & 255
+  let lane = (imm >> 8) & 255
+  let bytes = imm >> 16
+  ld_vec(op_at(ii, 0), 0)
+  if kind == 5 || kind == 6 {
+    return st_res(ii)
+  }
+  if kind == 4 {
+    ps("S_VTOI_W.off", "S_VTOI_W.len")
+  } else if kind == 3 {
+    ps("S_VTOI_X.off", "S_VTOI_X.len")
+  } else if kind == 11 {
+    var size = 0
+    if bytes == 2 {
+      size = 1
+    }
+    if bytes == 4 {
+      size = 2
+    }
+    if bytes == 8 {
+      size = 3
+    }
+    # umov w9/x9, v0.<size>[lane]
+    inst_word(0x0E003C00 | (i64(size == 3) << 30) | ((2 * lane + 1) << (16 + size)) | 9)
+  } else {
+    fail(3)
+  }
+  return st_res(ii)
 }
 
 # ---- instructions
@@ -1230,10 +2259,16 @@ fn emit_load(ii: i64) -> i64 {
   if mem < 0 {
     mem = ty
   }
-  if ty > T_F32 || ty == 6 || mem > T_F32 || mem == 6 {
+  if bad_ty(ty) == 1 || bad_ty(mem) == 1 {
     fail(3)
   }
   ld_addr(op_at(ii, 0))
+  if is_vec(ty) == 1 {
+    return load_vec(ii, mem)
+  }
+  if is_vec(mem) == 1 {
+    fail(3)
+  }
   if is_fp(mem) == 1 {
     if mem == T_F32 {
       ps("S_LDRS.off", "S_LDRS.len")
@@ -1299,10 +2334,17 @@ fn emit_store(ii: i64) -> i64 {
   if mem < 0 {
     mem = vt
   }
-  if vt > T_F32 || vt == 6 || mem > T_F32 || mem == 6 {
+  if bad_ty(vt) == 1 || bad_ty(mem) == 1 {
     fail(3)
   }
   ld_addr(op_at(ii, 0))
+  if is_vec(vt) == 1 {
+    ld_vec(v, 0)
+    return ps("S_STRQ.off", "S_STRQ.len")
+  }
+  if is_vec(mem) == 1 {
+    fail(3)
+  }
   if is_fp(mem) == 1 {
     var from = vt
     if is_fp(from) == 0 {
@@ -1572,6 +2614,9 @@ fn store_result_reg(ii: i64, r: i64) -> i64 {
   if ty == T_F32 {
     kind = 2
   }
+  if is_vec(ty) == 1 {
+    kind = 4
+  }
   return mem_sp(1, kind, r, slot_off(ir::inst_get(ii, ir::IN_ID)))
 }
 
@@ -1582,12 +2627,17 @@ fn emit_call(ii: i64, hi: i64) -> i64 {
   while j < n {
     let oi = op_at(ii, j)
     let ty = op_ty(oi)
-    if ty > T_F32 || ty == 6 {
+    if bad_ty(ty) == 1 {
       fail(3)
     }
-    let r = next_arg(is_fp(ty))
+    let r = next_arg(i64(is_fp(ty) == 1 || is_vec(ty) == 1))
+    if r < 0 && is_vec(ty) == 1 {
+      fail(3)
+    }
     if r >= 0 {
-      if is_fp(ty) == 1 {
+      if is_vec(ty) == 1 {
+        ld_vec(oi, r)
+      } else if is_fp(ty) == 1 {
         ld_fp(oi, r, ty)
       } else {
         ld_raw(oi, r, ty)
@@ -1609,7 +2659,7 @@ fn emit_call(ii: i64, hi: i64) -> i64 {
   }
   nl()
   let ty = ir::inst_get(ii, ir::IN_TY)
-  if ty > T_F32 || ty == 6 {
+  if bad_ty(ty) == 1 {
     fail(3)
   }
   if ty > 0 {
@@ -1634,7 +2684,9 @@ fn emit_ret(ii: i64) -> i64 {
     if n == 1 && is_fp(rt) == 1 {
       ty = rt
     }
-    if is_fp(ty) == 1 {
+    if is_vec(ty) == 1 {
+      ld_vec(a, 0)
+    } else if is_fp(ty) == 1 {
       ld_fp(a, 0, ty)
     } else {
       ld_raw(a, 0, ty)
@@ -1692,8 +2744,21 @@ fn string_label(si: i64) -> i64 {
 fn emit_inst(bi: i64, pos: i64, ii: i64) -> i64 {
   let op = ir::inst_get(ii, ir::IN_OP)
   let ty = ir::inst_get(ii, ir::IN_TY)
-  if ty == 6 || ty > T_F32 {
+  if bad_ty(ty) == 1 {
     fail(3)
+  }
+  if is_vec(ty) == 1 && op != O_LOAD && op != O_PHI && op != O_ARG && op != O_CALL && op != O_CALLHI {
+    return emit_vector(ii, op)
+  }
+  if op == O_VTOINT {
+    return emit_vec_to_int(ii)
+  }
+  if op == O_VLANE {
+    ld_vec(op_at(ii, 0), 0)
+    if ir::inst_get(ii, ir::IN_IMM) != 0 {
+      inst_word(dup_lane(3, 0, 0, 1))
+    }
+    return st_res(ii)
   }
   if op == 0 {
     movimm(9, ir::inst_get(ii, ir::IN_IMM))
@@ -1713,7 +2778,11 @@ fn emit_inst(bi: i64, pos: i64, ii: i64) -> i64 {
   }
   if op == O_ARG {
     let k = ir::inst_get(ii, ir::IN_IMM)
-    mem_sp(0, 1, 9, st[G_PARS] + 8 * k)
+    if is_vec(ty) == 1 {
+      mem_sp(0, 4, 3, st[G_PARS] + 16 * k)
+      return st_res(ii)
+    }
+    mem_sp(0, 1, 9, st[G_PARS] + 16 * k)
     return mem_sp(1, 1, 9, slot_off(ir::inst_get(ii, ir::IN_ID)))
   }
   if op == O_ALLOCA {
@@ -1891,10 +2960,10 @@ fn layout(fi: i64) -> i64 {
     fail(4)
   }
   let np = ir::fn_get(fi, ir::FN_NPARAMS)
-  st[G_SLOTS] = 8 * maxargs
-  st[G_PHIS] = st[G_SLOTS] + 8 * (maxid + 1)
-  st[G_PARS] = st[G_PHIS] + 8 * maxphi
-  st[G_ALLOC] = (st[G_PARS] + 8 * np + 15) / 16 * 16
+  st[G_SLOTS] = (8 * maxargs + 15) / 16 * 16
+  st[G_PHIS] = st[G_SLOTS] + 16 * (maxid + 1)
+  st[G_PARS] = st[G_PHIS] + 16 * maxphi
+  st[G_ALLOC] = st[G_PARS] + 16 * np
   st[G_FRAME] = (st[G_ALLOC] + alloc + 15) / 16 * 16
   return 0
 }
@@ -1906,13 +2975,19 @@ fn emit_params(fi: i64) -> i64 {
   var k = 0
   while k < np {
     let ty = ir::param_get(pb + k)
-    if ty > T_F32 || ty == 6 {
+    if bad_ty(ty) == 1 {
       fail(3)
     }
-    let r = next_arg(is_fp(ty))
-    let dst = st[G_PARS] + 8 * k
+    let r = next_arg(i64(is_fp(ty) == 1 || is_vec(ty) == 1))
+    if r < 0 && is_vec(ty) == 1 {
+      fail(3)
+    }
+    let dst = st[G_PARS] + 16 * k
     if r >= 0 {
       var kind = 1
+      if is_vec(ty) == 1 {
+        kind = 4
+      }
       if ty == T_F64 {
         kind = 3
       }
