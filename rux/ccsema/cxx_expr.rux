@@ -104,14 +104,46 @@ fn common_type(a: i64, b: i64) -> i64 {
   return s
 }
 
+# the value v as integer type t holds it
+fn truncated(v: i64, t: i64) -> i64 {
+  let size = model::ty_size(t)
+  if size == 1 {
+    if is_unsigned_ty(t) == 1 {
+      return v & 255
+    }
+    return ((v & 255) ^ 128) - 128
+  }
+  if size == 2 {
+    if is_unsigned_ty(t) == 1 {
+      return v & 65535
+    }
+    return ((v & 65535) ^ 32768) - 32768
+  }
+  if size == 4 {
+    if is_unsigned_ty(t) == 1 {
+      return v & 4294967295
+    }
+    return ((v & 4294967295) ^ 2147483648) - 2147483648
+  }
+  return v
+}
+
 fn cast_to(e: i64, t: i64) -> i64 {
   let from = ast::ty(e)
   if state::same_type(from, t) == 1 {
     return e
   }
   let k = ast::kind(e)
+  if model::ty_kind(t) == model::TK_BOOL && state::is_struct(from) == 0 && k != model::NK_FLOAT {
+    # to bool is "not zero", never the low byte
+    if k == model::NK_INT {
+      return mk_int(i64(ast::val(e) != 0), t)
+    }
+    let value = decay(e)
+    return make_bin(model::NK_NE, value, mk_int(0, ast::ty(value)))
+  }
   if state::is_int(t) == 1 && k == model::NK_INT {
-    let n = mk_int(ast::val(e), t)
+    let n = mk_int(truncated(ast::val(e), t), t)
     return n
   }
   if state::is_float(t) == 1 && k == model::NK_INT {
@@ -130,7 +162,7 @@ fn cast_to(e: i64, t: i64) -> i64 {
     let v = fnum::fp_to_int(bits, nb, is_unsigned_ty(t))
     return mk_int(v, t)
   }
-  if state::is_float(t) == 1 && state::is_float(from) == 1 {
+  if state::is_float(t) == 1 && k == model::NK_FLOAT {
     var bits = ast::val(e)
     if model::ty_kind(t) == model::TK_FLOAT && model::ty_kind(from) != model::TK_FLOAT {
       bits = fnum::round_f32(bits)
@@ -708,6 +740,32 @@ fn materialize_ctor(n: i64) -> i64 {
   return v
 }
 
+# a class value returned by a call, kept in a temporary that is destroyed with the statement
+fn kept_result(e: i64) -> i64 {
+  if ast::kind(e) != model::NK_CALL || state::is_struct(ast::ty(e)) != 1 {
+    return e
+  }
+  if state::cls_has_dtor(ast::ty(e)) != 1 {
+    return e
+  }
+  return deref(bind_ref(e, state::ty_ref(ast::ty(e))))
+}
+
+# the value of an expression statement: a class object built by it still lives to the `;`
+fn discarded(e0: i64) -> i64 {
+  var e = mat(e0)
+  if is_ctor_expr(e0) != 1 {
+    e = kept_result(e)
+  }
+  if state::is_struct(ast::ty(e)) == 1 {
+    let k = ast::kind(e)
+    if k == model::NK_VAR || k == model::NK_DEREF {
+      return addr_of(e)
+    }
+  }
+  return e
+}
+
 fn mat(n: i64) -> i64 {
   if is_ctor_expr(n) == 1 {
     return materialize_ctor(n)
@@ -1054,10 +1112,21 @@ fn rank_arg(arg_ty0: i64, param_ty: i64) -> i64 {
     if state::is_void(model::ty_base(param_ty)) == 1 {
       return 1
     }
-    if state::same_type(model::ty_base(param_ty), model::ty_base(at)) == 1 {
+    let want = model::ty_base(param_ty)
+    let have = model::ty_base(at)
+    if state::same_type(want, have) == 1 {
       return 0
     }
-    return 1
+    # other than to `void*`, only a pointer to a derived class converts (and `nullptr`, typed `void*`)
+    if state::is_void(have) == 1 {
+      return 1
+    }
+    if state::is_struct(want) == 1 && state::is_struct(have) == 1 {
+      if state::derives_from(have, want) == 1 {
+        return 1
+      }
+    }
+    return -1
   }
   if state::is_arith(at) == 1 && state::is_arith(param_ty) == 1 {
     if at == param_ty {
@@ -1118,7 +1187,17 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
       let pt = state::fn_param_ty(fd, hidden + k)
       var r = rank_arg(ast::ty(p), pt)
       if r < 0 {
-        return -1
+        var cls = pt
+        if state::is_ref(pt) == 1 {
+          cls = model::ty_base(pt)
+        }
+        if state::is_struct(cls) != 1 {
+          return -1
+        }
+        if state::converting_ctor(cls, ast::ty(p)) < 0 {
+          return -1
+        }
+        r = 8
       }
       # `T&&` takes only rvalues and takes them ahead of `const T&`
       if state::param_is_rref(state::fng(fd, state::F_PFIRST) + hidden + k) == 1 {
@@ -1326,6 +1405,37 @@ fn brace_arg(marker: i64, pt: i64) -> i64 {
   return v
 }
 
+# the argument p for a parameter of type pt: an object made by a converting constructor when pt is
+# a class (or a reference to one) and p is not an object
+fn converted(p: i64, pt: i64) -> i64 {
+  var cls = pt
+  if state::is_ref(pt) == 1 {
+    cls = model::ty_base(pt)
+  }
+  if state::is_struct(cls) != 1 || state::is_struct(ast::ty(p)) == 1 || state::is_ref(ast::ty(p)) == 1 {
+    return p
+  }
+  let v = constructed(cls, p)
+  if state::is_ref(pt) == 1 {
+    return mat(v)
+  }
+  return v
+}
+
+# the constructor call that converts value p to class cls
+fn constructed(cls: i64, p: i64) -> i64 {
+  ast::set_next(p, -1)
+  let fd = state::converting_ctor(cls, ast::ty(p))
+  if fd < 0 {
+    state::fail()
+  }
+  let n = ast::new(model::NK_CALL, cls)
+  ast::set_fn(n, fd)
+  ast::set_a(n, p)
+  ast::set_aux(n, 2)
+  return n
+}
+
 fn parse_args() -> i64 {
   if tok::peek_kind() != tok::K_LP {
     state::fail()
@@ -1391,6 +1501,8 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
       var v = p
       if ast::kind(p) == model::NK_INITLIST {
         v = brace_arg(p, pt)
+      } else {
+        v = converted(p, pt)
       }
       if state::is_ref(pt) == 1 {
         arg = bind_ref(v, pt)
@@ -1700,6 +1812,11 @@ fn parse_primary() -> i64 {
       }
     } else if v > 2147483647 {
       ty = model::TK_LONG
+    }
+    # `'a'` is a char in C++ (a multi-character constant stays int)
+    let at = tok::tpos_get(p)
+    if tok::src_get(at) == 39 && v >= -128 && v <= 127 {
+      ty = model::TK_CHAR
     }
     return mk_int(v, ty)
   }
@@ -2281,7 +2398,7 @@ fn postfix(e0: i64) -> i64 {
         state::fail()
       }
     } else if k == tok::K_DOT || k == tok::K_ARROW {
-      e = mat(e)
+      e = kept_result(mat(e))
       var arrow = 0
       if k == tok::K_ARROW {
         arrow = 1
@@ -2290,7 +2407,22 @@ fn postfix(e0: i64) -> i64 {
       if tok::peek_kind() != tok::K_ID {
         state::fail()
       }
-      let p = tok::st_get(tok::S_POS)
+      var p = tok::st_get(tok::S_POS)
+      # `x.Base::m` names the member of a base class (and calls it without dispatch)
+      var qualified = -1
+      if tok::tk_get(p + 1) == tok::K_DCOLON {
+        let q = state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p), tok::tl_get(p), 0)
+        if q < 0 {
+          state::fail()
+        }
+        qualified = state::clg(q, state::C_TY)
+        tok::advance()
+        tok::advance()
+        if tok::peek_kind() != tok::K_ID {
+          state::fail()
+        }
+        p = tok::st_get(tok::S_POS)
+      }
       let noff = tok::tv_get(p)
       let nlen = tok::tl_get(p)
       tok::advance()
@@ -2307,9 +2439,17 @@ fn postfix(e0: i64) -> i64 {
         }
         base = deref(e)
       }
-      let cls = ast::ty(base)
+      var cls = ast::ty(base)
       if state::is_struct(cls) == 0 {
         state::fail()
+      }
+      if qualified >= 0 && state::same_type(qualified, cls) == 0 {
+        if state::derives_from(cls, qualified) != 1 {
+          state::fail()
+        }
+        # the base sits at the start of the object
+        base = deref(ast::un(model::NK_ADDROF, state::ty_ptr(qualified), base))
+        cls = qualified
       }
       var fpf = -1
       if tok::peek_kind() == tok::K_LP {
@@ -2331,6 +2471,9 @@ fn postfix(e0: i64) -> i64 {
             state::fail()
           }
           e = call_fd(sfd, args, -1)
+        } else if qualified >= 0 {
+          let obj = addr_of(base)
+          e = call_fd(fd, args, obj)
         } else {
           let obj = addr_of(base)
           e = call_method_fd(fd, args, obj)
@@ -2914,7 +3057,7 @@ fn assign_node(k: i64, lhs: i64, rhs: i64) -> i64 {
       r = bind_ref(rhs, lt)
     } else if state::is_struct(lt) == 1 {
       if state::same_type(ast::ty(rhs), lt) == 0 {
-        state::fail()
+        r = mat(constructed(lt, rhs))
       }
     } else {
       r = cast_to(decay(rhs), lt)
