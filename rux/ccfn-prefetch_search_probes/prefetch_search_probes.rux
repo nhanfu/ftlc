@@ -1,0 +1,1242 @@
+# rux/ccfn-prefetch_search_probes/prefetch_search_probes.rux: FTLC's pass prefetch_search_probes(Function&)
+# (src/ir/ifconvert.cpp), on the IR that irlib.ir reads and prints. The program reads the module, runs the pass on
+# every function, and prints the module in the plain format.
+#
+#   prefetch_search_probes < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-prefetch_search_probes/prefetch_search_probes.rux OUT
+#
+# Port of the pass: a function with a Select and a halving Shr of a phi (the phi's latch is the Shr) gets, for each
+# single-entry loop of at most 8 blocks whose header has a Load with a cheap address that the Select condition
+# reads, two prefetches (VMem [3]) of the address with the search phis replaced by their two candidate values. The
+# blocks are assumed to be in reverse postorder with ids equal to positions (what the reference prints with --before);
+# other inputs exit 3. Dominators and loop entries are recomputed (the same tree as FTLC's).
+#
+# Exit status: 0 the input was parsed and printed; 3 unsupported (the input is not IR in the supported format, the
+# block order is not reverse postorder, or the loop has more than 16 phis); 4 an arena is too small; 1 a read or
+# write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays (value id -> instruction, dominators, loop body, worklist, candidate lists, memo tables)
+arena vmap: i64 slot 0 len 262144
+arena idomA: i64 slot 1 len 4096
+arena inbA: i64 slot 2 len 4096
+arena wk: i64 slot 3 len 65536
+arena seenA: i64 slot 4 len 4096
+arena latA: i64 slot 5 len 64
+arena outA: i64 slot 6 len 64
+arena mtg: i64 slot 7 len 262144
+arena mti: i64 slot 8 len 262144
+arena mag: i64 slot 9 len 262144
+arena mai: i64 slot 10 len 262144
+arena cv: i64 slot 11 len 128
+arena cn: i64 slot 12 len 64
+arena tv: i64 slot 13 len 64
+arena pv: i64 slot 14 len 64
+arena pw: i64 slot 15 len 64
+arena hpl: i64 slot 16 len 64
+arena phl: i64 slot 17 len 64
+arena there: i64 slot 18 len 64
+arena pfv: i64 slot 19 len 4
+arena gs: i64 slot 20 len 128
+arena stk: i64 slot 21 len 4096
+arena sidx: i64 slot 22 len 4096
+arena po: i64 slot 23 len 4096
+arena swl: i64 slot 24 len 4096
+
+const NPOS = 4096
+const NVAL = 262144
+const MPH = 16
+const P_SUB = 10
+const P_MUL = 11
+const P_AND = 16
+const P_SHL = 19
+const P_SHR = 21
+const P_SEXT = 59
+const P_ZEXT = 60
+const P_TRUNC = 61
+const P_SELECT = 73
+const G_H = 0
+const G_HBI = 1
+const G_FI = 2
+const G_NHP = 3
+const G_NPH = 4
+const G_CSET = 5
+const G_CV = 6
+const G_CUR = 7
+const G_GTOP = 8
+const G_GADR = 9
+const G_LATCH_AT = 10
+const G_TCNT = 11
+const G_NB = 12
+const G_INS = 13
+
+# ---- values: an operand value is encoded as id * 2 (a value %id) or oi * 2 + 1 (the number operand oi of OPS)
+
+fn is_num(v: i64) -> i64 {
+  return v - (v / 2) * 2
+}
+
+fn vx(v: i64) -> i64 {
+  return v / 2
+}
+
+fn enc_ref(id: i64) -> i64 {
+  return id * 2
+}
+
+fn op_enc(oi: i64) -> i64 {
+  let kd = ir::op_get(oi, ir::OP_KIND)
+  if kd == ir::K_REF {
+    return enc_ref(ir::op_get(oi, ir::OP_VAL))
+  }
+  if kd == ir::K_NUM {
+    return oi * 2 + 1
+  }
+  ir::fail(3)
+  return 0
+}
+
+# operand k of instruction ii, encoded
+fn ins_enc(ii: i64, k: i64) -> i64 {
+  return op_enc(ir::inst_get(ii, ir::IN_OP_BEGIN) + k)
+}
+
+# the instruction that defines the value v (-1 for a number)
+fn v_inst(v: i64) -> i64 {
+  if is_num(v) == 1 {
+    return -1
+  }
+  let id = vx(v)
+  if id < 0 || id >= NVAL {
+    ir::fail(4)
+  }
+  let ii = vmap[(id) & 262143]
+  if ii < 0 {
+    ir::fail(3)
+  }
+  return ii
+}
+
+# the position (= id) of the block of instruction ii, or -1
+fn i_pos(ii: i64) -> i64 {
+  let bi = ir::inst_get(ii, ir::IN_BLK)
+  if bi < 0 {
+    return -1
+  }
+  return ir::blk_get(bi, ir::BK_ID)
+}
+
+fn in_body(pos: i64) -> i64 {
+  if pos < 0 {
+    return 0
+  }
+  return inbA[(pos) & 4095]
+}
+
+# the text of number operand a equals the text of number operand b (or the same Const value)
+fn val_eq(a: i64, b: i64) -> i64 {
+  if a == b {
+    return 1
+  }
+  if is_num(a) == 0 || is_num(b) == 0 {
+    return 0
+  }
+  let oa = vx(a)
+  let ob = vx(b)
+  let ca = ir::op_get(oa, ir::OP_CST)
+  let cb = ir::op_get(ob, ir::OP_CST)
+  if ca != cb {
+    return 0
+  }
+  if ca == 1 {
+    if ir::op_get(oa, ir::OP_VAL) == ir::op_get(ob, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  let la = ir::op_get(oa, ir::OP_LEN)
+  if la != ir::op_get(ob, ir::OP_LEN) {
+    return 0
+  }
+  var t = 0
+  while t < la {
+    if ir::inb(ir::op_get(oa, ir::OP_OFF) + t) != ir::inb(ir::op_get(ob, ir::OP_OFF) + t) {
+      return 0
+    }
+    t = t + 1
+  }
+  return 1
+}
+
+# value v is the constant 1 (a number 1, or a Const whose value is 1)
+fn is_const1(v: i64) -> i64 {
+  if is_num(v) == 1 {
+    let oi = vx(v)
+    if ir::op_get(oi, ir::OP_CST) == 0 {
+      if ir::op_get(oi, ir::OP_LEN) == 1 {
+        if ir::inb(ir::op_get(oi, ir::OP_OFF)) == 49 {
+          return 1
+        }
+      }
+      return 0
+    }
+    let id = ir::op_get(oi, ir::OP_VAL)
+    if id < 0 || id >= NVAL {
+      ir::fail(4)
+    }
+    let ci = vmap[(id) & 262143]
+    if ci < 0 {
+      return 0
+    }
+    if ir::inst_get(ci, ir::IN_OP) == ir::O_CONST && ir::inst_get(ci, ir::IN_IMM) == 1 {
+      return 1
+    }
+    return 0
+  }
+  let ii = v_inst(v)
+  if ir::inst_get(ii, ir::IN_OP) == ir::O_CONST && ir::inst_get(ii, ir::IN_IMM) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# ---- the function: value map, dominators, RPO check
+
+# the value map of the current function: every value id -> its instruction index
+fn build_vmap(fi: i64, nb: i64) -> i64 {
+  var p = 0
+  while p < nb {
+    let bi = ir::fn_block(fi, p)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var j = 0
+    while j < n {
+      let id = ir::inst_get(b0 + j, ir::IN_ID)
+      if ir::inst_get(b0 + j, ir::IN_TY) >= 0 {
+        if id >= NVAL {
+          ir::fail(4)
+        }
+        vmap[(id) & 262143] = 0 - 1
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  p = 0
+  while p < nb {
+    let bi = ir::fn_block(fi, p)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var j = 0
+    while j < n {
+      let id = ir::inst_get(b0 + j, ir::IN_ID)
+      if ir::inst_get(b0 + j, ir::IN_TY) >= 0 {
+        vmap[(id) & 262143] = b0 + j
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+# the successors of the switch terminator t: the default, then each case target not yet listed (into swl)
+fn switch_fill(t: i64) -> i64 {
+  let dflt = ir::inst_get(t, ir::IN_SW_DEFAULT)
+  swl[(0) & 4095] = dflt
+  var cnt = 1
+  let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(t, ir::IN_NCASE)
+  var j = 0
+  while j < nc {
+    let tg = ir::case_get(cb + j, ir::CS_SUCC)
+    var dup = 0
+    if tg == dflt {
+      dup = 1
+    }
+    var q = 0
+    while q < j {
+      if ir::case_get(cb + q, ir::CS_SUCC) == tg {
+        dup = 1
+      }
+      q = q + 1
+    }
+    if dup == 0 {
+      swl[(cnt) & 4095] = tg
+      cnt = cnt + 1
+    }
+    j = j + 1
+  }
+  return cnt
+}
+
+# the terminator of block position x
+fn term_of(x: i64) -> i64 {
+  let bi = ir::fn_block(gs[G_FI], x)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n < 1 {
+    ir::fail(3)
+  }
+  return ir::blk_inst(bi, n - 1)
+}
+
+fn succ_count(x: i64) -> i64 {
+  let t = term_of(x)
+  let op = ir::inst_get(t, ir::IN_OP)
+  if op == ir::O_BR {
+    return 1
+  }
+  if op == ir::O_CONDBR {
+    return 2
+  }
+  if op == ir::O_SWITCH {
+    return switch_fill(t)
+  }
+  return 0
+}
+
+fn succ_get(x: i64, s: i64) -> i64 {
+  let t = term_of(x)
+  let op = ir::inst_get(t, ir::IN_OP)
+  var y = 0
+  if op == ir::O_BR {
+    y = ir::inst_get(t, ir::IN_TARGET0)
+  } else if op == ir::O_CONDBR {
+    if s == 0 {
+      y = ir::inst_get(t, ir::IN_TARGET0)
+    } else {
+      y = ir::inst_get(t, ir::IN_TARGET1)
+    }
+  } else {
+    switch_fill(t)
+    y = swl[(s) & 4095]
+  }
+  if y < 0 || y >= gs[G_NB] {
+    ir::fail(3)
+  }
+  return y
+}
+
+# the block order must be reverse postorder with ids equal to positions (FTLC's compute_rpo would not move it)
+fn check_rpo(fi: i64, nb: i64) -> i64 {
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    if ir::blk_get(bi, ir::BK_ID) != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  k = 0
+  while k < nb {
+    seenA[(k) & 4095] = 0
+    k = k + 1
+  }
+  stk[(0) & 4095] = 0
+  sidx[(0) & 4095] = 0
+  seenA[(0) & 4095] = 1
+  var sp = 1
+  var pc = 0
+  while sp > 0 {
+    let x = stk[(sp - 1) & 4095]
+    let s = sidx[(sp - 1) & 4095]
+    if s < succ_count(x) {
+      sidx[(sp - 1) & 4095] = s + 1
+      let y = succ_get(x, s)
+      if seenA[(y) & 4095] == 0 {
+        seenA[(y) & 4095] = 1
+        if sp >= NPOS {
+          ir::fail(4)
+        }
+        stk[(sp) & 4095] = y
+        sidx[(sp) & 4095] = 0
+        sp = sp + 1
+      }
+    } else {
+      po[(pc) & 4095] = x
+      pc = pc + 1
+      sp = sp - 1
+    }
+  }
+  if pc != nb {
+    ir::fail(3)
+  }
+  k = 0
+  while k < nb {
+    if po[(nb - 1 - k) & 4095] != k {
+      ir::fail(3)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the common dominator of a and b on the current immediate dominators (positions are reverse postorder numbers)
+fn intersect(a: i64, b: i64) -> i64 {
+  var x = a
+  var y = b
+  var n = 0
+  while x != y {
+    while x > y {
+      x = idomA[(x) & 4095]
+      if x < 0 {
+        ir::fail(3)
+      }
+      n = n + 1
+      if n > 4 * NPOS {
+        ir::fail(3)
+      }
+    }
+    while y > x {
+      y = idomA[(y) & 4095]
+      if y < 0 {
+        ir::fail(3)
+      }
+      n = n + 1
+      if n > 4 * NPOS {
+        ir::fail(3)
+      }
+    }
+  }
+  return x
+}
+
+# immediate dominators (iterative, on the positions in reverse postorder)
+fn compute_idom(nb: i64) -> i64 {
+  var p = 0
+  while p < nb {
+    idomA[(p) & 4095] = 0 - 1
+    p = p + 1
+  }
+  idomA[(0) & 4095] = 0
+  var changed = 1
+  var rounds = 0
+  while changed == 1 {
+    changed = 0
+    rounds = rounds + 1
+    if rounds > 2 * NPOS {
+      ir::fail(3)
+    }
+    p = 1
+    while p < nb {
+      let bi = ir::fn_block(gs[G_FI], p)
+      let np = ir::blk_get(bi, ir::BK_NPREDS)
+      let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+      var nd = 0 - 1
+      var k = 0
+      while k < np {
+        let q = ir::pred_get(pb + k)
+        if q < 0 || q >= nb {
+          ir::fail(3)
+        }
+        if idomA[(q) & 4095] >= 0 {
+          if nd < 0 {
+            nd = q
+          } else {
+            nd = intersect(q, nd)
+          }
+        }
+        k = k + 1
+      }
+      if nd != idomA[(p) & 4095] {
+        idomA[(p) & 4095] = nd
+        changed = 1
+      }
+      p = p + 1
+    }
+  }
+  p = 1
+  while p < nb {
+    if idomA[(p) & 4095] < 0 {
+      ir::fail(3)
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+# dominates(a, b): a is on the idom chain of b
+fn dom(a: i64, b: i64) -> i64 {
+  var x = b
+  var n = 0
+  while x != a {
+    let d = idomA[(x) & 4095]
+    if d < 0 || d == x {
+      return 0
+    }
+    x = d
+    n = n + 1
+    if n > NPOS {
+      ir::fail(3)
+    }
+  }
+  return 1
+}
+
+# is_back_edge(h, p) of FTLC's cfg.cpp (the positions are the reverse postorder numbers)
+fn is_back_edge(h: i64, p: i64) -> i64 {
+  if p == h || p > h {
+    return dom(h, p)
+  }
+  return 0
+}
+
+# ---- the pass
+
+fn cheap_op(op: i64) -> i64 {
+  if op == ir::O_ADD || op == P_SUB || op == P_MUL || op == P_SHL || op == P_SHR || op == P_AND {
+    return 1
+  }
+  if op == P_SEXT || op == P_ZEXT || op == P_TRUNC {
+    return 1
+  }
+  return 0
+}
+
+# cheap(v, depth) of FTLC: a constant, a header phi, a value outside the loop (a phi only if it dominates the header),
+# or a cheap arithmetic value of the loop of at most depth levels
+fn cheap(v: i64, d: i64) -> i64 {
+  if is_num(v) == 1 {
+    return 1
+  }
+  let ii = v_inst(v)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == ir::O_CONST || op == ir::O_FCONST {
+    return 1
+  }
+  let pos = i_pos(ii)
+  if op == ir::O_PHI {
+    if pos == gs[G_H] {
+      return 1
+    }
+  }
+  if in_body(pos) == 0 {
+    if op != ir::O_PHI {
+      return 1
+    }
+    if pos < 0 {
+      return 0
+    }
+    return dom(pos, gs[G_H])
+  }
+  if d == 0 {
+    return 0
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if ty != 3 && ty != 4 {
+    return 0
+  }
+  if cheap_op(op) == 0 {
+    return 0
+  }
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  var k = 0
+  while k < nops {
+    if cheap(ins_enc(ii, k), d - 1) == 0 {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# the candidate lists of the phi being tested: list gs[G_CUR] (cv holds 3 per list, cn its count)
+fn cand_push(v: i64) -> i64 {
+  let cur = gs[G_CUR]
+  let n = cn[(cur) & 63]
+  var c = 0
+  while c < n {
+    if val_eq(cv[(cur * 3 + c) & 127], v) == 1 {
+      if n <= 2 {
+        return 1
+      }
+      return 0
+    }
+    c = c + 1
+  }
+  cv[(cur * 3 + n) & 127] = v
+  cn[(cur) & 63] = n + 1
+  if n + 1 > 2 {
+    return 0
+  }
+  return 1
+}
+
+# candidates(v, k, cond, out, depth) of FTLC: the values v can take on arm k of a select chain; the condition of
+# the selects is shared (gs[G_CSET], gs[G_CV])
+fn cands(v: i64, k: i64, d: i64) -> i64 {
+  if cheap(v, 6) == 1 {
+    return cand_push(v)
+  }
+  if d == 0 {
+    return 0
+  }
+  if is_num(v) == 1 {
+    return 0
+  }
+  let ii = v_inst(v)
+  let pos = i_pos(ii)
+  if in_body(pos) == 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_OP) == ir::O_PHI {
+    if pos == gs[G_H] {
+      return 0
+    }
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == P_SELECT {
+    let s0 = ins_enc(ii, 0)
+    if gs[G_CSET] == 0 {
+      gs[G_CSET] = 1
+      gs[G_CV] = s0
+    }
+    if val_eq(s0, gs[G_CV]) == 0 {
+      return 0
+    }
+    if k == 0 {
+      return cands(ins_enc(ii, 1), k, d - 1)
+    }
+    return cands(ins_enc(ii, 2), k, d - 1)
+  }
+  if op == ir::O_PHI {
+    let nops = ir::inst_get(ii, ir::IN_NOPS)
+    var j = 0
+    while j < nops {
+      if cands(ins_enc(ii, j), k, d - 1) == 0 {
+        return 0
+      }
+      j = j + 1
+    }
+    return 1
+  }
+  return 0
+}
+
+# uses(v, p, depth) of FTLC: v is the phi with id pid, or uses it within the loop
+fn uses(v: i64, pid: i64, d: i64) -> i64 {
+  if is_num(v) == 1 {
+    return 0
+  }
+  if vx(v) == pid {
+    return 1
+  }
+  if d == 0 {
+    return 0
+  }
+  let ii = v_inst(v)
+  let pos = i_pos(ii)
+  if ir::inst_get(ii, ir::IN_OP) == ir::O_PHI {
+    if pos == gs[G_H] {
+      return 0
+    }
+  }
+  if in_body(pos) == 0 {
+    return 0
+  }
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  var j = 0
+  while j < nops {
+    if uses(ins_enc(ii, j), pid, d - 1) == 1 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# reads(v, ld, depth) of FTLC: v is the load with id ldid, or reads it within the loop
+fn reads(v: i64, ldid: i64, d: i64) -> i64 {
+  if is_num(v) == 1 {
+    return 0
+  }
+  if vx(v) == ldid {
+    return 1
+  }
+  if d == 0 {
+    return 0
+  }
+  let ii = v_inst(v)
+  let pos = i_pos(ii)
+  if in_body(pos) == 0 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_OP) == ir::O_PHI {
+    return 0
+  }
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  var j = 0
+  while j < nops {
+    if reads(ins_enc(ii, j), ldid, d - 1) == 1 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# the new instruction of operation op and type ty, placed before the terminator of the header; the value map is
+# updated for the block (insert_inst moves the block's instructions)
+fn reindex_h() -> i64 {
+  let hbi = gs[G_HBI]
+  let n = ir::blk_get(hbi, ir::BK_NINSTS)
+  let b0 = ir::blk_get(hbi, ir::BK_INST_BEGIN)
+  var j = 0
+  while j < n {
+    let id = ir::inst_get(b0 + j, ir::IN_ID)
+    if ir::inst_get(b0 + j, ir::IN_TY) >= 0 {
+      if id >= NVAL {
+        ir::fail(4)
+      }
+      vmap[(id) & 262143] = b0 + j
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn new_inst_h(op: i64, ty: i64) -> i64 {
+  let hbi = gs[G_HBI]
+  let n = ir::blk_get(hbi, ir::BK_NINSTS)
+  let pos = gs[G_NHP] + gs[G_INS]
+  if pos < 0 || pos > n {
+    ir::fail(3)
+  }
+  let ii = ir::insert_inst(gs[G_FI], hbi, pos, op)
+  gs[G_INS] = gs[G_INS] + 1
+  ir::inst_set(ii, ir::IN_TY, ty)
+  reindex_h()
+  return ii
+}
+
+# add operand v to instruction ii (a value reference, or a copy of a number operand)
+fn add_val(ii: i64, v: i64) -> i64 {
+  if is_num(v) == 1 {
+    let src = vx(v)
+    let oi = ir::op_add_num(ii, ir::op_get(src, ir::OP_OFF), ir::op_get(src, ir::OP_LEN))
+    ir::op_set(oi, ir::OP_CST, ir::op_get(src, ir::OP_CST))
+    ir::op_set(oi, ir::OP_VAL, ir::op_get(src, ir::OP_VAL))
+    return 0
+  }
+  ir::op_add_ref(ii, vx(v))
+  return 0
+}
+
+# the value of the phi p's operand at the latch index (the operand whose predecessor is the latch)
+fn latch_enc(p: i64) -> i64 {
+  let la = gs[G_LATCH_AT]
+  let nops = ir::inst_get(p, ir::IN_NOPS)
+  if la < 0 || la >= nops {
+    ir::fail(3)
+  }
+  return ins_enc(p, la)
+}
+
+# the header phi phl[(j) & 63] with id ii -> there[(j) & 63]; -1 when the phi is not one of the accepted ones
+fn phi_there(ii: i64) -> i64 {
+  var j = 0
+  while j < gs[G_NPH] {
+    if phl[(j) & 63] == ir::inst_get(ii, ir::IN_ID) {
+      return there[(j) & 63]
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+# clone(v, memo) of FTLC: mode 0 (the tuples) maps the header phis to themselves; mode 1 (the address) maps them to
+# there[() & 63]. Clones the cheap instructions of the loop into the header; -1 when a header phi is not mapped.
+fn clone_v(v: i64, mode: i64) -> i64 {
+  if is_num(v) == 1 {
+    return v
+  }
+  let ii = v_inst(v)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == ir::O_CONST || op == ir::O_FCONST {
+    return v
+  }
+  let pos = i_pos(ii)
+  if op == ir::O_PHI {
+    if pos == gs[G_H] {
+      if mode == 0 {
+        return v
+      }
+      return phi_there(ii)
+    }
+  }
+  if in_body(pos) == 0 {
+    return v
+  }
+  let id = ir::inst_get(ii, ir::IN_ID)
+  if mode == 0 {
+    if mtg[(id) & 262143] == gs[G_GTOP] {
+      return enc_ref(mti[(id) & 262143])
+    }
+  } else {
+    if mag[(id) & 262143] == gs[G_GADR] {
+      return enc_ref(mai[(id) & 262143])
+    }
+  }
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  if nops < 1 {
+    ir::fail(3)
+  }
+  let a = clone_v(ins_enc(ii, 0), mode)
+  if a < 0 {
+    return 0 - 1
+  }
+  var b = 0
+  if nops >= 2 {
+    b = clone_v(ins_enc(ii, 1), mode)
+    if b < 0 {
+      return 0 - 1
+    }
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let nw = new_inst_h(op, ty)
+  add_val(nw, a)
+  if nops >= 2 {
+    add_val(nw, b)
+  }
+  ir::inst_set(nw, ir::IN_IMM, ir::inst_get(ii, ir::IN_IMM))
+  let nid = ir::inst_get(nw, ir::IN_ID)
+  if nid < 0 || nid >= NVAL {
+    ir::fail(4)
+  }
+  if mode == 0 {
+    mtg[(id) & 262143] = gs[G_GTOP]
+    mti[(id) & 262143] = nid
+  } else {
+    mag[(id) & 262143] = gs[G_GADR]
+    mai[(id) & 262143] = nid
+  }
+  return enc_ref(nid)
+}
+
+# the tuples of the candidates: for each arm k, the product of the phi candidates (at most two tuples in all).
+# Returns 1 when exactly two tuples come out (tv[(t * MPH + j) & 63]).
+fn build_tuples(nph: i64) -> i64 {
+  gs[G_TCNT] = 0
+  var k = 0
+  while k < 2 {
+    var pc = 1
+    var j = 0
+    while j < nph {
+      let cur = k * MPH + j
+      let nc = cn[(cur) & 63]
+      if pc * nc > 2 {
+        return 0
+      }
+      var g = 0
+      var t = 0
+      while t < pc {
+        var c = 0
+        while c < nc {
+          var i = 0
+          while i < j {
+            pw[(g * MPH + i) & 63] = pv[(t * MPH + i) & 63]
+            i = i + 1
+          }
+          pw[(g * MPH + j) & 63] = cv[(cur * 3 + c) & 127]
+          g = g + 1
+          c = c + 1
+        }
+        t = t + 1
+      }
+      pc = g
+      var q = 0
+      while q < pc {
+        var i2 = 0
+        while i2 <= j {
+          pv[(q * MPH + i2) & 63] = pw[(q * MPH + i2) & 63]
+          i2 = i2 + 1
+        }
+        q = q + 1
+      }
+      j = j + 1
+    }
+    var t2 = 0
+    while t2 < pc {
+      var dup = 0
+      var tt = 0
+      while tt < gs[G_TCNT] {
+        var same = 1
+        var i3 = 0
+        while i3 < nph {
+          if val_eq(tv[(tt * MPH + i3) & 63], pv[(t2 * MPH + i3) & 63]) == 0 {
+            same = 0
+          }
+          i3 = i3 + 1
+        }
+        if same == 1 {
+          dup = 1
+        }
+        tt = tt + 1
+      }
+      if dup == 0 {
+        let tc = gs[G_TCNT]
+        if tc >= 2 {
+          return 0
+        }
+        var i4 = 0
+        while i4 < nph {
+          tv[(tc * MPH + i4) & 63] = pv[(t2 * MPH + i4) & 63]
+          i4 = i4 + 1
+        }
+        gs[G_TCNT] = tc + 1
+      }
+      t2 = t2 + 1
+    }
+    k = k + 1
+  }
+  if gs[G_TCNT] != 2 {
+    return 0
+  }
+  return 1
+}
+
+# the Shr of a phi (the latch of the phi) with a constant 1: ops[0] a phi whose operand is this Shr, ops[1] is 1
+fn shr_halving(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != P_SHR {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_NOPS) < 2 {
+    return 0
+  }
+  let v0 = ins_enc(ii, 0)
+  if is_num(v0) == 1 {
+    return 0
+  }
+  let pi = v_inst(v0)
+  if ir::inst_get(pi, ir::IN_OP) != ir::O_PHI {
+    return 0
+  }
+  if is_const1(ins_enc(ii, 1)) == 0 {
+    return 0
+  }
+  let id = ir::inst_get(ii, ir::IN_ID)
+  let nops = ir::inst_get(pi, ir::IN_NOPS)
+  var k = 0
+  while k < nops {
+    let v = ins_enc(pi, k)
+    if is_num(v) == 0 {
+      if vx(v) == id {
+        return 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the function has a Select and a halving Shr of a phi
+fn sel_halving(fi: i64, nb: i64) -> i64 {
+  var sel = 0
+  var hv = 0
+  var p = 0
+  while p < nb {
+    let bi = ir::fn_block(fi, p)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    var j = 0
+    while j < n {
+      let ii = b0 + j
+      if ir::inst_get(ii, ir::IN_OP) == P_SELECT {
+        sel = 1
+      }
+      if shr_halving(ii) == 1 {
+        hv = 1
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  if sel == 1 && hv == 1 {
+    return 1
+  }
+  return 0
+}
+
+# one load ld of the loop header: the test of FTLC's loop body (returns 1 when it changed the loop, 2 when the
+# loop is abandoned after new instructions, 0 when it is not a candidate)
+fn try_load(ld: i64) -> i64 {
+  if ir::inst_get(ld, ir::IN_NOPS) < 1 {
+    return 0
+  }
+  let addr = ins_enc(ld, 0)
+  if cheap(addr, 6) == 0 {
+    return 0
+  }
+  let ldid = ir::inst_get(ld, ir::IN_ID)
+  let nhp = gs[G_NHP]
+  gs[G_CSET] = 0
+  gs[G_CV] = 0
+  var nph = 0
+  var j = 0
+  while j < nhp {
+    let p = hpl[(j) & 63]
+    let s_set = gs[G_CSET]
+    let s_v = gs[G_CV]
+    let lat = latch_enc(p)
+    var okp = 1
+    var k = 0
+    while k < 2 && okp == 1 {
+      gs[G_CUR] = k * MPH + nph
+      cn[(k * MPH + nph) & 63] = 0
+      okp = cands(lat, k, 6)
+      k = k + 1
+    }
+    if okp == 1 {
+      phl[(nph) & 63] = ir::inst_get(p, ir::IN_ID)
+      nph = nph + 1
+    } else {
+      gs[G_CSET] = s_set
+      gs[G_CV] = s_v
+    }
+    j = j + 1
+  }
+  gs[G_NPH] = nph
+  if gs[G_CSET] == 0 {
+    return 0
+  }
+  if reads(gs[G_CV], ldid, 6) == 0 {
+    return 0
+  }
+  if build_tuples(nph) == 0 {
+    return 0
+  }
+  var differ = 0
+  var rd = 0
+  j = 0
+  while j < nph {
+    if val_eq(tv[(j) & 63], tv[(MPH + j) & 63]) == 0 {
+      differ = differ + 1
+      rd = uses(addr, phl[(j) & 63], 7)
+    }
+    j = j + 1
+  }
+  if differ != 1 || rd == 0 {
+    return 0
+  }
+  var halves = 0
+  j = 0
+  while j < nph {
+    let pid = phl[(j) & 63]
+    let nv = latch_enc(vmap[(pid) & 262143])
+    if is_num(nv) == 0 {
+      let nvi = v_inst(nv)
+      if ir::inst_get(nvi, ir::IN_OP) == P_SHR {
+        if ir::inst_get(nvi, ir::IN_NOPS) >= 2 {
+          let n0 = ins_enc(nvi, 0)
+          if is_num(n0) == 0 {
+            if vx(n0) == pid {
+              if is_const1(ins_enc(nvi, 1)) == 1 {
+                if uses(addr, pid, 7) == 1 {
+                  halves = 1
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    j = j + 1
+  }
+  if halves == 0 {
+    return 0
+  }
+  # the clones: for each of the two tuples, the address with the phis replaced; then the two prefetches
+  gs[G_GTOP] = gs[G_GTOP] + 1
+  gs[G_INS] = 0
+  var ok = 1
+  var t = 0
+  while t < 2 && ok == 1 {
+    gs[G_GADR] = gs[G_GADR] + 1
+    var jj = 0
+    while jj < nph {
+      there[(jj) & 63] = clone_v(tv[(t * MPH + jj) & 63], 0)
+      jj = jj + 1
+    }
+    pfv[(t) & 3] = clone_v(addr, 1)
+    if pfv[(t) & 3] < 0 {
+      ok = 0
+    }
+    t = t + 1
+  }
+  if ok == 0 {
+    return 2
+  }
+  t = 0
+  while t < 2 {
+    let pf = new_inst_h(ir::O_VMEM, 0 - 1)
+    add_val(pf, pfv[(t) & 3])
+    ir::inst_set(pf, ir::IN_HEXIMM, 3)
+    ir::inst_set(pf, ir::IN_HAS_HEX, 1)
+    t = t + 1
+  }
+  return 1
+}
+
+# one loop: the header h (position) with one latch and one entry, a body of at most 8 blocks
+fn process_loop(fi: i64, h: i64, nb: i64) -> i64 {
+  gs[G_H] = h
+  let hbi = ir::fn_block(fi, h)
+  gs[G_HBI] = hbi
+  let np = ir::blk_get(hbi, ir::BK_NPREDS)
+  let pb = ir::blk_get(hbi, ir::BK_PRED_BEGIN)
+  var nl = 0
+  var no = 0
+  var k = 0
+  while k < np {
+    let p = ir::pred_get(pb + k)
+    if is_back_edge(h, p) == 1 {
+      if nl >= 64 {
+        ir::fail(3)
+      }
+      latA[(nl) & 63] = p
+      nl = nl + 1
+    } else {
+      if no >= 64 {
+        ir::fail(3)
+      }
+      outA[(no) & 63] = p
+      no = no + 1
+    }
+    k = k + 1
+  }
+  if nl != 1 || no != 1 {
+    return 0
+  }
+  let latch = latA[(0) & 63]
+  var la = 0 - 1
+  k = 0
+  while k < np {
+    if ir::pred_get(pb + k) == latch {
+      if la < 0 {
+        la = k
+      }
+    }
+    k = k + 1
+  }
+  if la < 0 {
+    ir::fail(3)
+  }
+  # the body: the blocks that reach the latch without passing the header (at most 8 with the header)
+  var q = 0
+  while q < nb {
+    inbA[(q) & 4095] = 0
+    q = q + 1
+  }
+  inbA[(h) & 4095] = 1
+  var cnt = 1
+  wk[(0) & 65535] = latch
+  var nw = 1
+  while nw > 0 && cnt <= 8 {
+    nw = nw - 1
+    let x = wk[(nw) & 65535]
+    if inbA[(x) & 4095] == 0 {
+      inbA[(x) & 4095] = 1
+      cnt = cnt + 1
+      let bx = ir::fn_block(fi, x)
+      let nx = ir::blk_get(bx, ir::BK_NPREDS)
+      let px = ir::blk_get(bx, ir::BK_PRED_BEGIN)
+      var m = 0
+      while m < nx {
+        if nw >= 65536 {
+          ir::fail(4)
+        }
+        wk[(nw) & 65535] = ir::pred_get(px + m)
+        nw = nw + 1
+        m = m + 1
+      }
+    }
+  }
+  if cnt > 8 {
+    return 0
+  }
+  # the header phis (the leading phis of the header)
+  let n = ir::blk_get(hbi, ir::BK_NINSTS)
+  let b0 = ir::blk_get(hbi, ir::BK_INST_BEGIN)
+  var nhp = 0
+  var j = 0
+  while j < n && ir::inst_get(b0 + j, ir::IN_OP) == ir::O_PHI {
+    if nhp >= MPH {
+      ir::fail(3)
+    }
+    hpl[(nhp) & 63] = b0 + j
+    nhp = nhp + 1
+    j = j + 1
+  }
+  gs[G_NHP] = nhp
+  gs[G_LATCH_AT] = la
+  # the loads of the body, in block order
+  var p2 = 0
+  while p2 < nb {
+    if inbA[(p2) & 4095] == 1 {
+      let bi = ir::fn_block(fi, p2)
+      let nin = ir::blk_get(bi, ir::BK_NINSTS)
+      let bb = ir::blk_get(bi, ir::BK_INST_BEGIN)
+      var jj = 0
+      while jj < nin {
+        let ld = bb + jj
+        if ir::inst_get(ld, ir::IN_OP) == ir::O_LOAD {
+          let r = try_load(ld)
+          if r == 1 {
+            return 1
+          }
+          if r == 2 {
+            return 0
+          }
+        }
+        jj = jj + 1
+      }
+    }
+    p2 = p2 + 1
+  }
+  return 0
+}
+
+fn process_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb > NPOS {
+    ir::fail(4)
+  }
+  if nb < 1 {
+    return 0
+  }
+  gs[G_FI] = fi
+  gs[G_NB] = nb
+  build_vmap(fi, nb)
+  if sel_halving(fi, nb) == 0 {
+    return 0
+  }
+  check_rpo(fi, nb)
+  compute_idom(nb)
+  var changed = 0
+  var h = 0
+  while h < nb {
+    if process_loop(fi, h, nb) == 1 {
+      changed = 1
+    }
+    h = h + 1
+  }
+  return changed
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  gs[G_GTOP] = 1
+  gs[G_GADR] = 1
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    process_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

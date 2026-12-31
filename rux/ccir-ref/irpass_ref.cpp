@@ -283,7 +283,7 @@ struct IrrefKeys {
 // Prints a list as [a,b,c] for key k.  The caller checks that v is not empty
 // when the key is only printed for non-empty lists.
 template <class T, class F>
-static void irref_list(IrrefKeys& k, const char* key, const Vec<T>& v, F item) {
+static void irref_list(IrrefKeys& k, const char* key, const T& v, F item) {
     k.key(key);
     std::fputc('[', k.out);
     for (usize n = 0; n < v.size(); ++n) {
@@ -484,6 +484,16 @@ static void irref_func_full(const Function& f, FILE* out) {
     if (f.dispatch_arg != -1) k.num("dispatch_arg", f.dispatch_arg);
     if (f.dispatch_targets) k.unum("dispatch_targets", f.dispatch_targets);
     if (f.byval_plan != -1) k.num("byval_plan", f.byval_plan);
+    // The ABI piece lists: offset:mem:sign, and param:align:offset:mem:sign (mem is the type number, Ty's order).
+    if (!f.ret_pieces.empty())
+        irref_list(k, "ret_pieces", f.ret_pieces, [](FILE* o, const Function::RetPiece& p) {
+            std::fprintf(o, "%u:%u:%u", unsigned(p.offset), unsigned(p.mem), unsigned(p.sign));
+        });
+    if (!f.arg_pieces.empty())
+        irref_list(k, "arg_pieces", f.arg_pieces, [](FILE* o, const Function::ArgPiece& a) {
+            std::fprintf(o, "%u:%u:%u:%u:%u", unsigned(a.param), unsigned(a.align), unsigned(a.p.offset),
+                         unsigned(a.p.mem), unsigned(a.p.sign));
+        });
     if (f.inline_id != ~0u) k.unum("inline_id", f.inline_id);
     if (f.lowered_scan) k.unum("lowered_scan", f.lowered_scan);
     if (f.target_isa) k.hex("target_isa", f.target_isa);

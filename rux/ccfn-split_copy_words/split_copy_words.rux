@@ -1,0 +1,799 @@
+# rux/ccfn-split_copy_words/split_copy_words.rux: FTLC's pass split_copy_words(Function&) (src/ir/memory.cpp), run on the
+# IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format.
+#
+#   split_copy_words < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-split_copy_words/split_copy_words.rux OUT
+#
+# What the pass does (FTLC): an 8-byte local (alloca of at most 64 bytes, a multiple of 4, in the entry block) that is
+# written by a 64-bit store and read only by 32-bit accesses is split. Each 64-bit store into the local becomes two
+# 32-bit stores. The value is the two halves of an Or of zero-extended i32 values (halves), a constant (the two halves of
+# the constant, only when the local has a non-constant 64-bit store), or a 64-bit load of another place (the load is
+# split into two i32 loads placed before it). The stored value is also dead then, and dead code is removed.
+#
+# Port notes:
+#   - Constants are K_NUM operands: their value is parsed from the text (decimal, or 0x hex).
+#   - The new constants, addresses and loads are added to the instruction arena with insert_inst (irlib), which moves
+#     the instructions of the block; the port keeps no instruction indices across an insertion. Each instruction is
+#     found again by its operand index (IN_OP_BEGIN), which the insertion keeps.
+#   - The dead-code pass (FTLC's eliminate_dead_code) is the one of rux/ccfn-eliminate_dead_code, copied here
+#     (irlib has no shared pass library). Like that port, every Call is kept.
+#   - A zero-extended operand that is a constant is not an i32 (its type is not in the text), so it is not split;
+#     FTLC splits it when the constant's type is i32. Such a shape is not in the corpus.
+#
+# Exit status: 0 parsed and printed; 3 input not IR / an unsupported shape; 4 an arena is too small; 1 I/O error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# the pass's own arrays (all indices are value ids, instruction indices, or candidate records)
+arena vmap: i64 slot 0 len 262144     # value id -> instruction index (-1 none)
+arena bse: i64 slot 1 len 262144      # value id -> value id of the local alloca it addresses (-1 none)
+arena boff: i64 slot 2 len 262144     # value id -> byte offset within that local
+arena uses: i64 slot 3 len 262144     # value id -> number of value operands naming it
+arena stt: i64 slot 4 len 262144      # local's value id -> 0 unseen, 1 fits, 2 refused
+arena words: i64 slot 5 len 262144    # local's value id -> 1 when a non-constant 64-bit store writes it
+arena dmap: i64 slot 6 len 262144     # value id -> instruction index, for the dead-code pass (-1 none)
+arena fl: i64 slot 7 len 131072       # the instructions of the function being passed, in order
+arena wl: i64 slot 8 len 131072       # Add instructions waiting for their base
+arena cf: i64 slot 9 len 262144       # candidate stores, CF_STRIDE fields each (at most 16384)
+arena live: i64 slot 10 len 131072    # dead-code pass: marks
+arena stk: i64 slot 11 len 131072     # dead-code pass: worklist
+arena pgl: i64 slot 12 len 64         # the scalars of the program (P_*)
+arena digs: i64 slot 13 len 32        # the digits of a number written by put_dec
+
+const NVAL = 262144
+const NCAND = 16384
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_OR = 17
+const O_SHL = 19
+const O_ZEXT = 60
+const O_ARG = 2
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F32 = 7
+
+# candidate record fields
+const CF_STRIDE = 16
+const CF_OB = 0        # the store's operand begin (its address operand; the value is the next one)
+const CF_BI = 1        # the store's block
+const CF_TBAA = 2      # the store's tbaa
+const CF_KIND = 3      # 1 constant, 2 halves of an Or, 3 a 64-bit load
+const CF_W = 4         # the constant
+const CF_LOB = 5       # kind 3: the load's operand begin (its address operand)
+const CF_LTBAA = 6     # kind 3: the load's tbaa
+const CF_HOI0 = 7      # kind 2: the operand of the zero-extension of the low half
+const CF_HOI1 = 8      # kind 2: the operand of the zero-extension of the high half
+const CF_A = 9         # the local (value id of its alloca)
+
+# scalars of the program
+const P_FI = 0         # the function being passed
+const P_NF = 1         # the number of instructions in fl
+const P_NW = 2         # the number of entries in wl
+const P_NC = 3         # the number of candidates
+const P_LO = 4         # halves_of: the operands of the two zero-extensions
+const P_HI = 5
+const P_LOB = 6        # store_kind: the load's address operand (kind 3)
+const P_LTB = 7        # store_kind: the load's tbaa (kind 3)
+const P_AID = 8        # half_addr: the value id of the address made
+const P_HID = 9        # the value ids of the two halves of a load (kind 3): P_HID, P_HID + 1
+const P_STK = 12       # dead-code pass: stack top
+const P_CHG = 13       # 1 when a function changed
+
+# ---- small helpers
+
+# the value of the constant operand oi (K_NUM): an optional '-', then decimal digits or 0x hex digits
+fn num_val(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_NUM {
+    ir::fail(3)
+  }
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  var neg = 0
+  if 0 < n && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var base = 10
+  if i + 1 < n && ir::inb(off + i) == 48 && ir::inb(off + i + 1) == 120 {
+    base = 16
+    i = i + 2
+  }
+  if i >= n {
+    ir::fail(3)
+  }
+  var v = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    var d = 0 - 1
+    if 48 <= c && c <= 57 {
+      d = c - 48
+    }
+    if base == 16 {
+      if 97 <= c && c <= 102 {
+        d = c - 87
+      }
+      if 65 <= c && c <= 70 {
+        d = c - 55
+      }
+    }
+    if d < 0 {
+      ir::fail(3)
+    }
+    v = wrapping_add(wrapping_mul(v, base), d)
+    i = i + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+# the i32 half h (0 low, 1 high) of the constant w, as FTLC's i32(w >> 32 h): a signed value
+fn i32_part(w: i64, h: i64) -> i64 {
+  var u = w
+  if h == 1 {
+    u = w >> 32
+  }
+  u = u & 4294967295
+  if u >= 2147483648 {
+    u = u - 4294967296
+  }
+  return u
+}
+
+# write the decimal text of v into the text area; returns its offset (the length is ir::text_len)
+fn put_dec(v: i64) -> i64 {
+  let off = ir::text_begin()
+  var x = v
+  if x < 0 {
+    ir::text_put(45)
+    x = 0 - x
+  }
+  # the digits, least significant first (at most 19 for an i64)
+  var nd = 0
+  var y = x
+  digs[nd & 31] = y % 10
+  nd = nd + 1
+  y = y / 10
+  while y > 0 {
+    digs[nd & 31] = y % 10
+    nd = nd + 1
+    y = y / 10
+  }
+  var k = nd - 1
+  while k >= 0 {
+    ir::text_put(48 + digs[k & 31])
+    k = k - 1
+  }
+  return off
+}
+
+# the instruction that defines value id v, -1 when none
+fn def_of_val(v: i64) -> i64 {
+  if 0 <= v && v < NVAL {
+    return vmap[(v) & 262143]
+  }
+  return 0 - 1
+}
+
+# the defining instruction of the value operand oi, -1 when oi is not a value
+fn def_of_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != K_REF {
+    return 0 - 1
+  }
+  return def_of_val(ir::op_get(oi, ir::OP_VAL))
+}
+
+# append operand copies: a value (K_REF) by its id, a constant (K_NUM) by its text, to instruction ii (the last made)
+fn add_copy(ii: i64, oi: i64) -> i64 {
+  let kd = ir::op_get(oi, ir::OP_KIND)
+  if kd == K_REF {
+    ir::op_add_ref(ii, ir::op_get(oi, ir::OP_VAL))
+  } else if kd == K_NUM {
+    ir::op_add_num(ii, ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+  } else {
+    ir::fail(3)
+  }
+  return 0
+}
+
+# append the constant v as an operand to instruction ii (the last made)
+fn add_num(ii: i64, v: i64) -> i64 {
+  let off = put_dec(v)
+  ir::op_add_num(ii, off, ir::text_len(off))
+  return 0
+}
+
+# ---- the analysis of one function
+
+# collect the instructions of function fi in order into fl; returns their number
+fn collect(fi: i64) -> i64 {
+  var n = 0
+  var k = 0
+  while k < fn_nblocks(fi) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      fl[(n) & 131071] = ir::blk_inst(bi, j)
+      n = n + 1
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return n
+}
+
+fn fn_nblocks(fi: i64) -> i64 {
+  return ir::fn_get(fi, ir::FN_NBLOCKS)
+}
+
+# 1 when the Add ii is an offset candidate: an i64 Add of two operands, the second a constant, with no base yet
+fn off_cand(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if ir::inst_get(ii, ir::IN_OP) != O_ADD || ir::inst_get(ii, ir::IN_TY) != TY_I64 {
+    return 0
+  }
+  if ir::inst_get(ii, ir::IN_NOPS) != 2 || ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0
+  }
+  if bse[(ir::inst_get(ii, ir::IN_ID)) & 262143] != 0 - 1 {
+    return 0
+  }
+  return 1
+}
+
+# base and offset of the Add ii (its first operand is a value with a base)
+fn off_take(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  let v0 = ir::op_get(ob, ir::OP_VAL)
+  bse[(id) & 262143] = bse[(v0) & 262143]
+  boff[(id) & 262143] = boff[(v0) & 262143] + num_val(ob + 1)
+  return 0
+}
+
+# FTLC's offsets_from_bases: the base and offset of every Add of a local
+fn offsets(nf: i64) -> i64 {
+  pgl[(P_NW) & 63] = 0
+  var t = 0
+  while t < nf {
+    let ii = fl[(t) & 131071]
+    if off_cand(ii) == 1 {
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let v0 = ir::op_get(ob, ir::OP_VAL)
+      if ir::op_get(ob, ir::OP_KIND) == K_REF && bse[(v0) & 262143] != 0 - 1 {
+        off_take(ii)
+      } else if def_of_op(ob) >= 0 && ir::inst_get(def_of_op(ob), ir::IN_OP) == O_ADD {
+        wl[(pgl[P_NW]) & 131071] = ii
+        pgl[(P_NW) & 63] = pgl[(P_NW) & 63] + 1
+      }
+    }
+    t = t + 1
+  }
+  var more = 1
+  while more == 1 {
+    more = 0
+    var w = 0
+    var e = 0
+    while e < pgl[(P_NW) & 63] {
+      let ii = wl[(e) & 131071]
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      if ir::op_get(ob, ir::OP_KIND) == K_REF && bse[(ir::op_get(ob, ir::OP_VAL)) & 262143] != 0 - 1 {
+        off_take(ii)
+        more = 1
+      } else {
+        wl[(w) & 131071] = ii
+        w = w + 1
+      }
+      e = e + 1
+    }
+    pgl[(P_NW) & 63] = w
+  }
+  return 0
+}
+
+# the zero-extension of the value at operand oi: the operand of the zero-extension (its i32 operand), or -1
+fn low_of(oi: i64) -> i64 {
+  let d = def_of_op(oi)
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_ZEXT || ir::inst_get(d, ir::IN_NOPS) < 1 {
+    return 0 - 1
+  }
+  let z0 = ir::inst_get(d, ir::IN_OP_BEGIN)
+  let e = def_of_op(z0)
+  if e < 0 || ir::inst_get(e, ir::IN_TY) != TY_I32 {
+    return 0 - 1
+  }
+  return z0
+}
+
+# the high half of the value at operand oi: a shift left by 32 of a zero-extension, or -1
+fn high_of(oi: i64) -> i64 {
+  let d = def_of_op(oi)
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_SHL || ir::inst_get(d, ir::IN_NOPS) < 2 {
+    return 0 - 1
+  }
+  let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+  if ir::op_get(ob + 1, ir::OP_KIND) != K_NUM {
+    return 0 - 1
+  }
+  if num_val(ob + 1) != 32 {
+    return 0 - 1
+  }
+  return low_of(ob)
+}
+
+# halves of the Or at operand oi: sets P_LO and P_HI to the two zero-extension operands; 1 when found
+fn halves_of(oi: i64) -> i64 {
+  let d = def_of_op(oi)
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_OR || ir::inst_get(d, ir::IN_NOPS) < 2 {
+    return 0
+  }
+  let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+  var k = 0
+  while k < 2 {
+    let lo = low_of(ob + k)
+    let hi = high_of(ob + (1 - k))
+    if lo >= 0 && hi >= 0 {
+      pgl[(P_LO) & 63] = lo
+      pgl[(P_HI) & 63] = hi
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the kind of a 64-bit store ii (its value at ob + 1): 1 a constant, 2 halves, 3 a 64-bit load of the same block
+# that no other instruction uses; 0 none. Sets P_LO, P_HI (kind 2) or P_LOB, P_LTB (kind 3).
+fn store_kind(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let v1 = ob + 1
+  if ir::op_get(v1, ir::OP_KIND) == K_NUM {
+    return 1
+  }
+  if ir::op_get(v1, ir::OP_KIND) != K_REF {
+    return 0
+  }
+  if halves_of(v1) == 1 {
+    return 2
+  }
+  let d = def_of_op(v1)
+  if d < 0 {
+    return 0
+  }
+  if ir::inst_get(d, ir::IN_OP) == O_LOAD && ir::inst_get(d, ir::IN_MEM_TY) == TY_I64
+      && ir::inst_get(d, ir::IN_BLK) == ir::inst_get(ii, ir::IN_BLK)
+      && uses[(ir::op_get(v1, ir::OP_VAL)) & 262143] == 1 {
+    pgl[(P_LOB) & 63] = ir::inst_get(d, ir::IN_OP_BEGIN)
+    pgl[(P_LTB) & 63] = ir::inst_get(d, ir::IN_TBAA)
+    return 3
+  }
+  return 0
+}
+
+# the scan of one function (FTLC's split_copy_words before its rewrite): the local allocas, the offsets, the uses, and
+# the candidate stores with the state of each local. Returns 0 when the function has no local (nothing to do), else 1.
+fn analyze(fi: i64) -> i64 {
+  let nf = collect(fi)
+  pgl[(P_NF) & 63] = nf
+  var nid = 0
+  var t = 0
+  while t < nf {
+    let ii = fl[(t) & 131071]
+    if ir::inst_get(ii, ir::IN_TY) >= 0 && ir::inst_get(ii, ir::IN_ID) + 1 > nid {
+      nid = ir::inst_get(ii, ir::IN_ID) + 1
+    }
+    var m = 0
+    while m < ir::inst_get(ii, ir::IN_NOPS) {
+      let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+      if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) + 1 > nid {
+        nid = ir::op_get(oi, ir::OP_VAL) + 1
+      }
+      m = m + 1
+    }
+    t = t + 1
+  }
+  if nid > NVAL {
+    ir::fail(4)
+  }
+  var id = 0
+  while id < nid {
+    vmap[(id) & 262143] = 0 - 1
+    bse[(id) & 262143] = 0 - 1
+    boff[(id) & 262143] = 0
+    uses[(id) & 262143] = 0
+    stt[(id) & 262143] = 0
+    words[(id) & 262143] = 0
+    id = id + 1
+  }
+  let bb = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
+  var any_local = 0
+  t = 0
+  while t < nf {
+    let ii = fl[(t) & 131071]
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      vmap[(ir::inst_get(ii, ir::IN_ID)) & 262143] = ii
+    }
+    if ir::inst_get(ii, ir::IN_OP) == O_ALLOCA && ir::inst_get(ii, ir::IN_BLK) == bb
+        && ir::inst_get(ii, ir::IN_IMM) <= 64 && ir::inst_get(ii, ir::IN_IMM) % 4 == 0 {
+      bse[(ir::inst_get(ii, ir::IN_ID)) & 262143] = ir::inst_get(ii, ir::IN_ID)
+      any_local = 1
+    }
+    t = t + 1
+  }
+  if any_local == 0 {
+    return 0
+  }
+  offsets(nf)
+  t = 0
+  while t < nf {
+    let ii = fl[(t) & 131071]
+    var m = 0
+    while m < ir::inst_get(ii, ir::IN_NOPS) {
+      let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+      if ir::op_get(oi, ir::OP_KIND) == K_REF {
+        uses[(ir::op_get(oi, ir::OP_VAL)) & 262143] = uses[(ir::op_get(oi, ir::OP_VAL)) & 262143] + 1
+      }
+      m = m + 1
+    }
+    t = t + 1
+  }
+  pgl[(P_NC) & 63] = 0
+  t = 0
+  while t < nf {
+    scan_inst(fl[(t) & 131071])
+    t = t + 1
+  }
+  return 1
+}
+
+# one instruction of the scan: its operands that address a local, and the candidate stores
+fn scan_inst(ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var selfbase = 0 - 1
+  if ir::inst_get(ii, ir::IN_TY) >= 0 {
+    selfbase = bse[(ir::inst_get(ii, ir::IN_ID)) & 262143]
+  }
+  var k = 0
+  while k < ir::inst_get(ii, ir::IN_NOPS) {
+    let oi = ob + k
+    if ir::op_get(oi, ir::OP_KIND) == K_REF {
+      let a = bse[(ir::op_get(oi, ir::OP_VAL)) & 262143]
+      if a != 0 - 1 {
+        let addr = op == O_ADD && k == 0 && selfbase == a
+        let access = (op == O_LOAD || op == O_STORE) && k == 0
+        if !addr && !access {
+          stt[(a) & 262143] = 2
+        } else if !addr {
+          let o = boff[(ir::op_get(oi, ir::OP_VAL)) & 262143]
+          let mt = ir::inst_get(ii, ir::IN_MEM_TY)
+          if o - (o / 4) * 4 != 0 {
+            stt[(a) & 262143] = 2
+          } else if mt == TY_I32 || mt == TY_F32 {
+            if stt[(a) & 262143] == 0 {
+              stt[(a) & 262143] = 1
+            }
+          } else if op != O_STORE || mt != TY_I64 {
+            stt[(a) & 262143] = 2
+          } else {
+            let kind = store_kind(ii)
+            if kind == 0 {
+              stt[(a) & 262143] = 2
+            } else {
+              if stt[(a) & 262143] == 0 {
+                stt[(a) & 262143] = 1
+              }
+              if kind != 1 {
+                words[(a) & 262143] = 1
+              }
+              push_cand(ii, a, kind)
+            }
+          }
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# record a candidate store ii into local a of kind k (P_LO, P_HI, P_LOB, P_LTB are those of store_kind)
+fn push_cand(ii: i64, a: i64, kind: i64) -> i64 {
+  let c = pgl[(P_NC) & 63]
+  if c < 0 || NCAND <= c {
+    ir::fail(4)
+  }
+  let r = c * CF_STRIDE
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  cf[(r + CF_OB) & 262143] = ob
+  cf[(r + CF_BI) & 262143] = ir::inst_get(ii, ir::IN_BLK)
+  cf[(r + CF_TBAA) & 262143] = ir::inst_get(ii, ir::IN_TBAA)
+  cf[(r + CF_KIND) & 262143] = kind
+  cf[(r + CF_W) & 262143] = 0
+  if kind == 1 {
+    cf[(r + CF_W) & 262143] = num_val(ob + 1)
+  }
+  cf[(r + CF_LOB) & 262143] = pgl[(P_LOB) & 63]
+  cf[(r + CF_LTBAA) & 262143] = pgl[(P_LTB) & 63]
+  cf[(r + CF_HOI0) & 262143] = pgl[(P_LO) & 63]
+  cf[(r + CF_HOI1) & 262143] = pgl[(P_HI) & 63]
+  cf[(r + CF_A) & 262143] = a
+  pgl[(P_NC) & 63] = c + 1
+  return 0
+}
+
+# ---- the rewrite
+
+# the position of the instruction whose first operand is at ob, in block bi (the instruction is found again after
+# each insertion, since an insertion moves the instructions of the block)
+fn pos_of(bi: i64, ob: i64) -> i64 {
+  var j = 0
+  var r = 0 - 1
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    if r < 0 && ir::inst_get(ii, ir::IN_NOPS) > 0 && ir::inst_get(ii, ir::IN_OP_BEGIN) == ob
+        && ir::inst_get(ii, ir::IN_DEAD) == 0 {
+      r = j
+    }
+    j = j + 1
+  }
+  if r < 0 {
+    ir::fail(4)
+  }
+  return r
+}
+
+# insert an instruction with operation op and value type ty (-1 none) at position pos of block bi of the function
+# pgl[(P_FI) & 63]; returns its index. Its operands are added at once, before any other instruction is made.
+fn ins(bi: i64, pos: i64, op: i64, ty: i64) -> i64 {
+  let ii = ir::insert_inst(pgl[(P_FI) & 63], bi, pos, op)
+  ir::inst_set(ii, ir::IN_TY, ty)
+  return ii
+}
+
+# the address of the h-th half of the local at operand oi: for h 0 it is oi itself; for h > 0 an Add is inserted at
+# pos of block bi, its id in P_AID. Returns the number of instructions inserted.
+fn half_addr(bi: i64, pos: i64, oi: i64, h: i64) -> i64 {
+  if h == 0 {
+    return 0
+  }
+  let aii = ins(bi, pos, O_ADD, TY_I64)
+  add_copy(aii, oi)
+  add_num(aii, 4 * h)
+  pgl[(P_AID) & 63] = ir::inst_get(aii, ir::IN_ID)
+  return 1
+}
+
+# the address operand of the instruction ii for the h-th half: oi for h 0, else the Add made by half_addr
+fn add_addr(ii: i64, oi: i64, h: i64) -> i64 {
+  if h == 0 {
+    add_copy(ii, oi)
+  } else {
+    ir::op_add_ref(ii, pgl[(P_AID) & 63])
+  }
+  return 0
+}
+
+# the candidate c: its 64-bit store becomes two 32-bit stores (FTLC's split of the store, in the order FTLC makes them)
+fn rw_cand(c: i64) -> i64 {
+  let r = c * CF_STRIDE
+  let ob = cf[(r + CF_OB) & 262143]
+  let bi = cf[(r + CF_BI) & 262143]
+  let tb = cf[(r + CF_TBAA) & 262143]
+  let kind = cf[(r + CF_KIND) & 262143]
+  if kind == 3 {
+    let lob = cf[(r + CF_LOB) & 262143]
+    var lp = pos_of(bi, lob)
+    var h = 0
+    while h < 2 {
+      lp = lp + half_addr(bi, lp, lob, h)
+      let lii = ins(bi, lp, O_LOAD, TY_I32)
+      ir::inst_mem(lii, TY_I32, 0, cf[(r + CF_LTBAA) & 262143])
+      add_addr(lii, lob, h)
+      pgl[(P_HID + h) & 63] = ir::inst_get(lii, ir::IN_ID)
+      lp = lp + 1
+      h = h + 1
+    }
+  }
+  var h = 0
+  while h < 2 {
+    var sp = pos_of(bi, ob)
+    sp = sp + half_addr(bi, sp, ob, h)
+    let sii = ins(bi, sp, O_STORE, 0 - 1)
+    ir::inst_mem(sii, TY_I32, 0, tb)
+    add_addr(sii, ob, h)
+    if kind == 3 {
+      ir::op_add_ref(sii, pgl[(P_HID + h) & 63])
+    } else if kind == 2 {
+      add_copy(sii, cf[(r + CF_HOI0 + h) & 262143])
+    } else {
+      add_num(sii, i32_part(cf[(r + CF_W) & 262143], h))
+    }
+    h = h + 1
+  }
+  ir::kill_inst(ir::blk_inst(bi, pos_of(bi, ob)))
+  return 0
+}
+
+# ---- eliminate_dead_code (the port of rux/ccfn-eliminate_dead_code, see the header), on the instructions of fi
+
+# a root: an instruction with side effects, or an Arg
+fn dce_is_root(op: i64) -> i64 {
+  if op == O_ARG || op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM {
+    return 1
+  }
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn dce_push(ii: i64) -> i64 {
+  let t = pgl[(P_STK) & 63]
+  if 0 <= t && t < 131072 {
+    stk[(t) & 131071] = ii
+    pgl[(P_STK) & 63] = t + 1
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn dce_use(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF {
+    let v = ir::op_get(oi, ir::OP_VAL)
+    if 0 <= v && v < NVAL {
+      let j = dmap[(v) & 262143]
+      if 0 <= j && j < 131072 {
+        if live[(j) & 131071] == 0 {
+          live[(j) & 131071] = 1
+          if ir::inst_get(j, ir::IN_NOPS) > 0 {
+            dce_push(j)
+          }
+        }
+      } else {
+        ir::fail(3)
+      }
+    } else {
+      ir::fail(3)
+    }
+  }
+  return 0
+}
+
+fn dce_use_ops(ii: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var k = 0
+  while k < ir::inst_get(ii, ir::IN_NOPS) {
+    dce_use(ob + k)
+    k = k + 1
+  }
+  return 0
+}
+
+# one step over instruction ii: mode 0 maps its value id, 1 clears its mark, 2 marks roots, 3 flags an unmarked
+# instruction as dead, 4 unmaps its value id. A dead instruction (IN_DEAD) is not in the function.
+fn dce_inst(ii: i64, mode: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_DEAD) == 1 && mode != 1 {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if mode == 0 {
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      dmap[(ir::inst_get(ii, ir::IN_ID)) & 262143] = ii
+    }
+  } else if mode == 1 {
+    live[(ii) & 131071] = 0
+  } else if mode == 2 {
+    if dce_is_root(op) == 1 {
+      live[(ii) & 131071] = 1
+      dce_use_ops(ii)
+    }
+  } else if mode == 3 {
+    if live[(ii) & 131071] == 0 {
+      ir::inst_set(ii, ir::IN_DEAD, 1)
+    }
+  } else {
+    if ir::inst_get(ii, ir::IN_TY) >= 0 {
+      dmap[(ir::inst_get(ii, ir::IN_ID)) & 262143] = 0 - 1
+    }
+  }
+  return 0
+}
+
+# FTLC's eliminate_dead_code(f): the modes in order (map, clear, mark roots and drain, flag dead, unmap)
+fn dce_fn(fi: i64) -> i64 {
+  dce_each(fi, 0)
+  dce_each(fi, 1)
+  dce_drain_all(fi, 2)
+  dce_each(fi, 3)
+  dce_each(fi, 4)
+  return 0
+}
+
+# one mode over the instructions of fi
+fn dce_each(fi: i64, mode: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      dce_inst(ir::blk_inst(bi, j), mode)
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn dce_drain_all(fi: i64, mode: i64) -> i64 {
+  dce_each(fi, mode)
+  while pgl[(P_STK) & 63] > 0 {
+    let t = pgl[(P_STK) & 63] - 1
+    let ii = stk[(t) & 131071]
+    pgl[(P_STK) & 63] = t
+    dce_use_ops(ii)
+  }
+  return 0
+}
+
+# the rewrite of one function: returns 1 when a store was split
+fn sb_fn(fi: i64) -> i64 {
+  pgl[(P_FI) & 63] = fi
+  if analyze(fi) == 0 {
+    return 0
+  }
+  var changed = 0
+  var c = 0
+  while c < pgl[(P_NC) & 63] {
+    let r = c * CF_STRIDE
+    let a = cf[(r + CF_A) & 262143]
+    let kind = cf[(r + CF_KIND) & 262143]
+    if stt[(a) & 262143] == 1 && !(kind == 1 && words[(a) & 262143] == 0) {
+      rw_cand(c)
+      changed = 1
+    }
+    c = c + 1
+  }
+  if changed == 1 {
+    dce_fn(fi)
+  }
+  return changed
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var v = 0
+  while v < NVAL {
+    dmap[(v) & 262143] = 0 - 1
+    v = v + 1
+  }
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    sb_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
