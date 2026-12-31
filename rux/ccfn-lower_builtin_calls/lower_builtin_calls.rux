@@ -12,12 +12,18 @@
 #                  popcount/ctz/clz (i32, or i32 result of i64 argument via a new op + Trunc) -> Popcnt/Ctz/Clz.
 #   fold_pow       pow/powf with an exponent 0, 1, 2 or -1 (FConst or an integer constant 0, 1, 2): becomes a constant,
 #                  a copy, a multiply or a divide; a float base of F32 under an F64 call gets an FExt first.
+#   fma_call       fma/__builtin_fma/fmal (F64) and fmaf/__builtin_fmaf (F32), three operands, when fma_of holds for
+#                  the function (ISA Fma or Avx512, and low_isa if set): becomes FFma.
 #   lower_mem_call memcpy (len <= 128) becomes MemCopy; memmove (len <= 32) and memset (len <= 64) with a constant
 #                  length become loads and stores (memset with a constant byte or a variable byte).
 #
-# Not ported (left unchanged): fma/fmaf -> FFma, exp2/pow(2, x) -> bit tricks, strcpy/stpcpy literal -> MemCopy,
-# fprintf/sprintf/snprintf plain -> __ftl_fd_write/MemCopy, memcmp/strcmp/strncmp lowering, strlen/strchr/memchr
-# zero-tested folding, and the loops=true large memset (in a cycle, up to 2048).
+# Not ported (left unchanged; see BUGS.md for the repros): exp2 and pow(2, x) -> bit tricks, strcpy/stpcpy literal
+# -> MemCopy, sprintf/snprintf literal -> MemCopy, fprintf plain -> __ftl_fd_write, memcmp/strcmp/strncmp
+# lowering, strlen/strchr/memchr zero-tested folding, and the loops=true large memset (in a cycle, up to 2048).
+# fma_call assumes target_ops().fma is true (the default TargetOps, as the harness builds FTLC).
+#
+# Verified with cmp.sh FULL=1 only. The plain text carries no is_runtime marker, so in plain mode no runtime call is
+# recognised and every changed file differs.
 #
 # Constants are operands with their number text (FTLC prints Const and FConst instructions as numbers, so the
 # constants this pass makes are operands, not instructions). A value is a code: an id (>= 0) of a value, or -(k+1)
@@ -46,6 +52,7 @@ arena lds: i64 slot 3 len 256
 arena f_flags: i64 slot 4 len 4096
 arena f_isa: i64 slot 5 len 4096
 arena mstate: i64 slot 6 len 16
+arena f_low: i64 slot 7 len 4096
 
 const NID = 262144
 const NINST = 131072
@@ -61,6 +68,9 @@ const OP_MULHU = 23
 const OP_CLZ = 26
 const OP_CTZ = 27
 const OP_POPCNT = 28
+const OP_FFMA = 47
+const ISA_FMA = 512
+const ISA_AVX512 = 4398046511104
 
 const P_NNT = 0
 const P_FI = 1
@@ -114,6 +124,12 @@ data d0 {
   K_NO_POPCNT = "no_popcnt"
   K_RAISES_ISA = "raises_isa"
   K_TARGET_ISA = "target_isa"
+  K_LOW_ISA = "low_isa"
+  F_FMA = "fma"
+  F_FMAL = "fmal"
+  F_FMAF = "fmaf"
+  F_BFMA = "__builtin_fma"
+  F_BFMAF = "__builtin_fmaf"
   MULHI_U64 = "__builtin_ftl_mulhi_u64"
   MULHI_S64 = "__builtin_ftl_mulhi_s64"
   AVX2 = "__builtin_ftl_avx2"
@@ -312,6 +328,7 @@ fn scan_attrs() -> i64 {
   while i < NFUNC {
     f_flags[i] = 0
     f_isa[i] = 0
+    f_low[i] = 0
     i = i + 1
   }
   let n = ir::gl_get(ir::G_N)
@@ -351,8 +368,14 @@ fn scan_attrs() -> i64 {
         if vt >= 0 {
           tisa = parse_val(vt, e)
         }
+        var low = 0
+        let vl = find_key(ls, e, "K_LOW_ISA.off", 7)
+        if vl >= 0 {
+          low = parse_val(vl, e)
+        }
         f_flags[fi] = flags
         f_isa[fi] = tisa
+        f_low[fi] = low
       }
       fi = fi + 1
     }
@@ -371,6 +394,46 @@ fn fn_isa(fi: i64) -> i64 {
     }
   }
   return mstate[0]
+}
+
+# fma_of(module.isa, function fi): the function's ISA has Fma or Avx512, and its low_isa (when set) has one too
+fn fn_fma(fi: i64) -> i64 {
+  if (fn_isa(fi) & (ISA_FMA | ISA_AVX512)) == 0 {
+    return 0
+  }
+  var low = 0
+  if 0 <= fi && fi < NFUNC {
+    low = f_low[fi]
+  }
+  if low != 0 && (low & (ISA_FMA | ISA_AVX512)) == 0 {
+    return 0
+  }
+  return 1
+}
+
+# 1 when call ii is fma/fmal/__builtin_fma (F64) or fmaf/__builtin_fmaf (F32) with three operands, lowered to FFma
+fn fma_call(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_NOPS) != 3 {
+    return 0
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  var named = 0
+  if ty == TY_F64 {
+    if callee_is(ii, "F_FMA.off", "F_FMA.len") == 1 || callee_is(ii, "F_FMAL.off", "F_FMAL.len") == 1 {
+      named = 1
+    }
+    if callee_is(ii, "F_BFMA.off", "F_BFMA.len") == 1 {
+      named = 1
+    }
+  } else if ty == TY_F32 {
+    if callee_is(ii, "F_FMAF.off", "F_FMAF.len") == 1 || callee_is(ii, "F_BFMAF.off", "F_BFMAF.len") == 1 {
+      named = 1
+    }
+  }
+  if named == 0 {
+    return 0
+  }
+  return fn_fma(pg[P_FI])
 }
 
 fn fn_no_popcnt(fi: i64) -> i64 {
@@ -1035,6 +1098,12 @@ fn call_site(p: i64) -> i64 {
   pg[P_AT] = p
   pg[P_NNT] = 0
   if lower_bit_call(pg[P_BI], p, ci) > 0 {
+    return p + 1
+  }
+  pg[P_AT] = p
+  pg[P_NNT] = 0
+  if fma_call(ci) == 1 {
+    set_call_op(ci, OP_FFMA)
     return p + 1
   }
   pg[P_AT] = p

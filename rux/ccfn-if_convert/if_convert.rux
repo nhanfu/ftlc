@@ -1,7 +1,12 @@
 # rux/ccfn-if_convert/if_convert.rux: FTLC's pass if_convert(Function&, bool wide)
 # (src/ir/ifconvert.cpp), wide = true, floats = false, extremes = false, on the IR that irlib.ir reads and prints.
 #
-#   if_convert < IR.txt > IR.txt
+#   if_convert < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1 --before; the plain format
+#                                        exits 3 on the files FTLC changes, so verify with cmp.sh FULL=1)
+#
+# The CondBr's `unpredictable` flag (full format) selects FTLC's larger arm and select limits.
+# Verified: cmp.sh FULL=1 over the corpus and tests/st_*.c (the stress tests FTLC changes, plus two that exposed
+# the loop-depth and on_cycle fixes).
 #
 # Build: ruxc --lib=<worktree>/rux rux/ccfn-if_convert/if_convert.rux OUT
 #
@@ -1301,7 +1306,9 @@ fn compute_loop_depth() -> i64 {
         let x = rq[head & MNB]
         head = head + 1
         loopd[x & MNB] = loopd[x & MNB] + 1
-        let xpn = pred_n[x & MNB]
+        # the header is marked and never expanded (FTLC's loop_body(h, latches, ...)): its predecessors are outside
+        var xpn = pred_n[x & MNB]
+        if x == h { xpn = 0 }
         var q = 0
         while q < xpn {
           let p = pred_buf[(pred_off[x & MNB] + q) & MP]
@@ -1561,6 +1568,8 @@ fn rseen_add(m0: i64, x: i64, arith: i64) -> i64 {
 }
 
 fn on_cycle(phi: i64, v: i64, other: i64, arith: i64) -> i64 {
+  # phi is a node (the join's phi, as list_at returns); rseen holds value ids, so compare by its id
+  let pid = id_at(phi)
   var m = 0
   m = rseen_add(m, other, arith)
   if v >= 0 {
@@ -1572,7 +1581,7 @@ fn on_cycle(phi: i64, v: i64, other: i64, arith: i64) -> i64 {
   var q = 0
   while q < m {
     let s = rseen[q & 63]
-    if s == phi { return 1 }
+    if s == pid { return 1 }
     let sn = vnode(s)
     let sno = nops_at(sn)
     var k = 0
@@ -1754,8 +1763,30 @@ fn f64_choice(c: i64, vt: i64, ve: i64) -> i64 {
   return O_BR
 }
 
-fn is_arm(b: i64, a: i64) -> i64 {
-  let max_insts = 5
+# the CondBr's `unpredictable` flag (full format: "; unpredictable=1"), 1 or 0
+data dk {
+  KN_UNPRED = "unpredictable"
+}
+
+fn unpred_of(br: i64) -> i64 {
+  let ki = ir::inst_key(br, "KN_UNPRED.off", "KN_UNPRED.len")
+  if ki < 0 { return 0 }
+  if ir::kv_int(ki, 0) == 1 { return 1 }
+  return 0
+}
+
+# FTLC's arm_limits / unpredictable_limits (arm insts, total insts, selects): {5, 8, 4} or {16, 24, 8}
+fn arm_max(unp: i64) -> i64 {
+  if unp == 1 { return 16 }
+  return 5
+}
+
+fn sel_max(unp: i64) -> i64 {
+  if unp == 1 { return 8 }
+  return 4
+}
+
+fn is_arm(b: i64, a: i64, max_insts: i64) -> i64 {
   let floats = 0
   let wide = st[ST_WIDE & 63]
   st[ST_FP & 63] = 0
@@ -2060,9 +2091,10 @@ fn if_convert_fn() -> i64 {
           let t = succ_slot(a, 0)
           let e = succ_slot(a, 1)
           if t != e {
-            let arm_t = is_arm(t, a)
+            let unp = unpred_of(br)
+            let arm_t = is_arm(t, a, arm_max(unp))
             let nt = st[ST_FP & 63]
-            let arm_e = is_arm(e, a)
+            let arm_e = is_arm(e, a, arm_max(unp))
             let ne = st[ST_FP & 63]
             var j = 0 - 1
             var from_t = 0 - 1
@@ -2097,7 +2129,8 @@ fn if_convert_fn() -> i64 {
               }
             }
             if shaped == 1 && j != a {
-              let lim_total = 8
+              var lim_total = 8
+              if unp == 1 { lim_total = 24 }
               var tot = 0
               if at == 1 { tot = tot + nt }
               if ae == 1 { tot = tot + ne }
@@ -2107,9 +2140,9 @@ fn if_convert_fn() -> i64 {
                 if k_t >= 0 && k_e >= 0 && k_t != k_e {
                   let c = opnd(br, 0)
                   var skip = 0
-                  if retested(a, c) == 1 { skip = 1 }
+                  if unp == 0 && retested(a, c) == 1 { skip = 1 }
                   if skip == 0 {
-                    if depths == 0 {
+                    if depths == 0 && unp == 0 {
                       var trig = 0
                       if at == 1 && nt > 0 { trig = 1 }
                       if ae == 1 && ne > 0 { trig = 1 }
@@ -2141,10 +2174,10 @@ fn if_convert_fn() -> i64 {
                       # (rare side checks needed only for reductions/eq-ne; implement)
                       var rt = 0
                       var re = 0
-                      if at == 1 && nt > 0 {
+                      if unp == 0 && at == 1 && nt > 0 {
                         if rare_side(c, 1, a) == 1 { rt = 1 }
                       }
-                      if ae == 1 && ne > 0 {
+                      if unp == 0 && ae == 1 && ne > 0 {
                         if rare_side(c, 0, a) == 1 { re = 1 }
                       }
                       let nphi = leading_phis(j)
@@ -2182,7 +2215,7 @@ fn if_convert_fn() -> i64 {
                         }
                         pi = pi + 1
                       }
-                      if ok == 1 && selects >= 2 {
+                      if ok == 1 && selects >= 2 && unp == 0 {
                         var pi2 = 0
                         while pi2 < nphi && ok == 1 {
                           let phi = list_at(j, pi2)
@@ -2209,7 +2242,7 @@ fn if_convert_fn() -> i64 {
                           pi2 = pi2 + 1
                         }
                       }
-                      if ok == 1 && selects >= 2 {
+                      if ok == 1 && selects >= 2 && unp == 0 {
                         var pi3 = 0
                         while pi3 < nphi && ok == 1 {
                           let phi = list_at(j, pi3)
@@ -2229,7 +2262,7 @@ fn if_convert_fn() -> i64 {
                           pi3 = pi3 + 1
                         }
                       }
-                      if ok == 1 && selects > 4 { ok = 0 }
+                      if ok == 1 && selects > sel_max(unp) { ok = 0 }
                       if ok == 1 && selects == 0 && at == 0 && ae == 0 { ok = 0 }
                       if ok == 1 {
                         let cond0 = opnd(br, 0)

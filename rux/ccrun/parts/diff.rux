@@ -1,0 +1,323 @@
+# rux/ccrun/parts/diff.rux: ftlc --diff-opt.
+
+# ---------------------------------------------------------------- --diff-opt
+
+fn fd_size(fd: i64) -> i64 {
+  sta[6] = 0
+  fstat(fd, mut(sta, 0, 32))
+  return sta[6]
+}
+
+# moves a descriptor of the parent out of the way, so that the second program sees the descriptors that the first saw
+fn put_away(fd: i64) -> i64 {
+  var d = ci(fcntl(fd, 1030, 64))
+  if d < 0 {
+    d = ci(fcntl(fd, 1030, 3))
+  }
+  close(fd)
+  return d
+}
+
+# one run of --diff-opt: its status; its outputs are in G_FD_OUT and G_FD_ERR, their lengths in G_LEN_OUT and G_LEN_ERR
+fn diff_run(exe: i64, timeout: i64) -> i64 {
+  av_program()
+  let o = temp_fd()
+  if o < 0 {
+    # the C++ makes both files before it looks; the second fails too, or its errno stays
+    let e1 = errno()
+    let x = temp_fd()
+    if x < 0 {
+      no_temp(errno())
+    }
+    no_temp(e1)
+  }
+  let e = temp_fd()
+  if e < 0 {
+    no_temp(errno())
+  }
+  lseek(g(G_IN), 0, 0)
+  gset(G_TIMEOUT, timeout)
+  let ws = spawn(exe, g(G_IN), o, e)
+  gset(G_LEN_OUT, fd_size(o))
+  gset(G_LEN_ERR, fd_size(e))
+  gset(G_FD_OUT, put_away(o))
+  gset(G_FD_ERR, put_away(e))
+  return ws
+}
+
+fn cat_describe(ws: i64) -> i64 {
+  if ws < 0 {
+    return lit("M_NOT_RUN.off", "M_NOT_RUN.len")
+  }
+  if (ws & 127) == 0 {
+    lit("M_EXIT.off", "M_EXIT.len")
+    return dec((ws >> 8) & 255)
+  }
+  if (ws & 127) == 14 {
+    return lit("M_TIMED_OUT.off", "M_TIMED_OUT.len")
+  }
+  lit("M_SIGNAL.off", "M_SIGNAL.len")
+  return dec(ws & 127)
+}
+
+# n bytes of fd at offset `at` into ioa (w 0) or iob (w 1); the number of bytes read
+fn load(w: i64, fd: i64, at: i64, n: i64) -> i64 {
+  var got = 0
+  while got < n {
+    var k = 0
+    if 0 <= got && got < IO_CAP {
+      let want = n - got
+      if 0 < want && want <= IO_CAP - got {
+        if w == 0 {
+          k = pread(fd, mut(ioa, got, want), want, at + got)
+        } else {
+          k = pread(fd, mut(iob, got, want), want, at + got)
+        }
+      }
+    }
+    if k <= 0 {
+      return got
+    }
+    got += k
+  }
+  return got
+}
+
+# "    <label>: <the line that starts at ls>\n"
+fn cat_line_at(label: i64, fd: i64, size: i64, ls: i64) -> i64 {
+  lit("M_INDENT.off", "M_INDENT.len")
+  cat(label)
+  lit("M_COLON.off", "M_COLON.len")
+  if ls >= size {
+    lit("M_END_OUT.off", "M_END_OUT.len")
+  } else {
+    var n = size - ls
+    if n > 201 {
+      n = 201
+    }
+    let got = load(0, fd, ls, n)
+    var i = 0
+    while i < got {
+      let c = i64(ioa[i & IO_MASK])
+      if c == 10 {
+        break
+      }
+      if i == 200 {
+        lit("M_DOTS.off", "M_DOTS.len")
+        break
+      }
+      put(c)
+      i += 1
+    }
+  }
+  put(10)
+  return 0
+}
+
+# compares two outputs; the first difference goes to the report. The position is in gl: line in 40, line start in 41
+fn same_output(fa: i64, na: i64, fb: i64, nb: i64) -> i64 {
+  var at = 0
+  var line = 1
+  var ls = 0
+  var end = na
+  if nb < end {
+    end = nb
+  }
+  var stop = 0
+  while at < end && stop == 0 {
+    var n = end - at
+    if n > IO_CAP {
+      n = IO_CAP
+    }
+    let ga = load(0, fa, at, n)
+    let gb = load(1, fb, at, n)
+    if ga < n {
+      n = ga
+    }
+    if gb < n {
+      n = gb
+    }
+    if n <= 0 {
+      stop = 1
+    }
+    var i = 0
+    while i < n {
+      let c = i64(ioa[i & IO_MASK])
+      if c != i64(iob[i & IO_MASK]) {
+        stop = 1
+        break
+      }
+      if c == 10 {
+        line += 1
+        ls = at + i + 1
+      }
+      i += 1
+    }
+    at += n
+  }
+  gset(40, line)
+  gset(41, ls)
+  if stop == 0 && na == nb {
+    return 1
+  }
+  return 0
+}
+
+# first_difference after "  standard output"
+fn cat_difference(na: i64, nb: i64) -> i64 {
+  lit("M_DIFF_AT.off", "M_DIFF_AT.len")
+  dec(g(40))
+  put(32)
+  put(40)
+  dec(na)
+  lit("M_VS.off", "M_VS.len")
+  dec(nb)
+  lit("M_BYTES.off", "M_BYTES.len")
+  return 0
+}
+
+fn read_stdin(fd: i64) -> i64 {
+  if ci(isatty(0)) != 0 {
+    return 0
+  }
+  while 1 == 1 {
+    let got = read(0, mut(ioa, 0, IO_CAP), IO_CAP)
+    if got <= 0 {
+      break
+    }
+    let p = memchr_base()
+    if write(fd, p, got) != got {
+      break
+    }
+  }
+  return 0
+}
+
+# the address of ioa: memchr finds its first byte at its start
+fn memchr_base() -> i64 {
+  return memchr(ro(ioa, 0, 1), i64(ioa[0]), 1)
+}
+
+# atoi of FTLC_DIFF_TIMEOUT when it is positive, or 10
+fn diff_timeout() -> i64 {
+  let t = env("E_TIMEOUT.off", "E_TIMEOUT.len")
+  if t >= 0 {
+    let v = ci(strtol(adr(t), mut(num, 3, 1), 10))
+    if v > 0 {
+      return v
+    }
+  }
+  return 10
+}
+
+fn diff_opt() -> i64 {
+  let dir = temp_dir("M_TEMPLATE_DIFF.off", "M_TEMPLATE_DIFF.len")
+  gset(G_DIR, dir)
+  let e0 = str_cat_lit(dir, "M_NAME_O0.off", "M_NAME_O0.len")
+  let e1 = str_cat_lit(dir, "M_NAME_OPT.off", "M_NAME_OPT.len")
+  gset(G_E0, e0)
+  gset(G_E1, e1)
+  let la = str_lit("W_O0.off", "W_O0.len")
+  let lb = g(G_LEVEL)
+  let s0 = compile(la, -1, e0, 0)
+  if s0 != 0 {
+    diff_cleanup()
+    return s0
+  }
+  let s1 = compile(lb, str_lit("W_W.off", "W_W.len"), e1, 0)
+  if s1 != 0 {
+    diff_cleanup()
+    return s1
+  }
+  if ci(access(adr(e0), 1)) != 0 || ci(access(adr(e1), 1)) != 0 {
+    diff_cleanup()
+    let m = top()
+    lit("M_NOEXE.off", "M_NOEXE.len")
+    fatal(m)
+  }
+  let input = temp_fd()
+  if input < 0 {
+    no_temp(errno())
+  }
+  gset(G_IN, input)
+  read_stdin(input)
+  let timeout = diff_timeout()
+  let wa = diff_run(e0, timeout)
+  let oa = g(G_FD_OUT)
+  let ea = g(G_FD_ERR)
+  let noa = g(G_LEN_OUT)
+  let nea = g(G_LEN_ERR)
+  let wb = diff_run(e1, timeout)
+  let ob = g(G_FD_OUT)
+  let eb = g(G_FD_ERR)
+  let nob = g(G_LEN_OUT)
+  let neb = g(G_LEN_ERR)
+  close(input)
+  diff_cleanup()
+  if (wa >= 0 && (wa & 127) == 14) || (wb >= 0 && (wb & 127) == 14) {
+    let m = top()
+    lit("M_TO_A.off", "M_TO_A.len")
+    dec(timeout)
+    lit("M_TO_B.off", "M_TO_B.len")
+    driver_error(m, top() - m)
+    return 2
+  }
+  # the first line of the message, then the report
+  let msg = top()
+  lit("M_DIFFOPT.off", "M_DIFFOPT.len")
+  cat(la)
+  lit("M_AND.off", "M_AND.len")
+  cat(lb)
+  lit("M_DIFFER.off", "M_DIFFER.len")
+  put(10)
+  let report = top()
+  if wa != wb {
+    lit("M_STATUS.off", "M_STATUS.len")
+    cat(la)
+    lit("M_COLON.off", "M_COLON.len")
+    cat_describe(wa)
+    lit("M_COMMA.off", "M_COMMA.len")
+    cat(lb)
+    lit("M_COLON.off", "M_COLON.len")
+    cat_describe(wb)
+    put(10)
+  }
+  if same_output(oa, noa, ob, nob) == 0 {
+    lit("M_STDOUT.off", "M_STDOUT.len")
+    cat_difference(noa, nob)
+    cat_line_at(la, oa, noa, g(41))
+    cat_line_at(lb, ob, nob, g(41))
+  }
+  if same_output(ea, nea, eb, neb) == 0 {
+    lit("M_STDERR.off", "M_STDERR.len")
+    cat_difference(nea, neb)
+    cat_line_at(la, ea, nea, g(41))
+    cat_line_at(lb, eb, neb, g(41))
+  }
+  let end = top()
+  if end == report {
+    if g(G_JSON) == 1 {
+      return 0
+    }
+    lit("M_DIFFOPT.off", "M_DIFFOPT.len")
+    cat(la)
+    lit("M_AND.off", "M_AND.len")
+    cat(lb)
+    lit("M_AGREE.off", "M_AGREE.len")
+    dec(noa + nea)
+    lit("M_AGREE_B.off", "M_AGREE_B.len")
+    cat_describe(wa)
+    put(41)
+    put(10)
+    flush_err(end)
+    return 0
+  }
+  if g(G_JSON) == 1 {
+    driver_error(msg, end - msg)
+  } else {
+    # fprintf's %s: a NUL in an output ends the report
+    fin(end)
+    write_all(2, msg, slen(msg))
+  }
+  return 1
+}

@@ -1,0 +1,620 @@
+# rux/ccfn-fill_loops_as_memset/fill_loops_as_memset.rux: FTLC's pass fill_loops_as_memset (src/ir/unroll.cpp), run on
+# the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on
+# every function, and prints the module in the plain format. Only this pass is ported.
+#
+#   fill_loops_as_memset < IR.txt > IR.txt         (the input must be full-format IR: IRREF_FULL=1, FULL=1 in cmp.sh)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-fill_loops_as_memset/fill_loops_as_memset.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is
+# written); 4 an arena is too small; 1 a read or write error.
+#
+# Target: FTLC's target_fills_any_counter_loop is false on x64, the reference target, so the pass takes only a loop
+# whose counter is an i64 and whose store is a single byte (the narrow forms are not ported). The memset and memmove
+# runtime functions are the module's own functions named memset and memmove with three parameters, which the module
+# marks as runtime (N_RUNTIME, full-format input). FTLC's user_body test is not ported: a user function with that
+# name would be taken as the runtime one.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+use irlib.edit
+use irlib.calls
+
+# ox: the outputs of indexed() (base operand, constant offset, stripped flag)
+arena ox: i64 slot 0 len 8
+# cl: the counted loop (its blocks, phi, compare, operands) and the store of the block being filled
+arena cl: i64 slot 1 len 64
+# pl: the predecessor list of a block being extended
+arena pl: i64 slot 2 len 1024
+# nm: the names memset and memmove, as bytes (memset at 0, memmove at 8)
+arena nm: i64 slot 3 len 16
+
+const TY_NONE = 0
+const TY_I8 = 1
+const TY_I32 = 3
+const TY_I64 = 4
+const O_SUB = 10
+const O_SLT = 33
+const O_ULT = 37
+const O_UGE = 40
+const O_SELECT = 73
+const O_TRUNC = 61
+
+const CL_PRE = 0
+const CL_EXIT = 1
+const CL_IV = 2
+const CL_START = 3
+const CL_BOUND = 4
+const CL_CMP = 5
+const CL_CMPOP = 6
+const CL_PIDX = 7
+const CL_BACK = 8
+const CL_ST = 9
+const CL_BASE = 10
+const CL_KOFF = 11
+const CL_VO = 12
+const CL_SRC = 13
+const CL_KS = 14
+const CL_MEMMOVE = 15
+const CL_MS = 16
+const CL_MM = 17
+const CL_N = 18
+const CL_VTY = 19
+
+# ---- helpers
+
+fn init_names() -> i64 {
+  nm[0] = 109
+  nm[1] = 101
+  nm[2] = 109
+  nm[3] = 115
+  nm[4] = 101
+  nm[5] = 116
+  nm[8] = 109
+  nm[9] = 101
+  nm[10] = 109
+  nm[11] = 109
+  nm[12] = 111
+  nm[13] = 118
+  nm[14] = 101
+  return 0
+}
+
+# 1 when the text at off with n bytes is the name stored at nm[base..base+len)
+fn name_is(off: i64, n: i64, base: i64, len: i64) -> i64 {
+  if n != len {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if ir::inb(off + i) != nm[(base + i) & 15] {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# 1 when function fi is a runtime function with three parameters and the name at nm[base..)
+fn runtime3(fi: i64, base: i64, len: i64) -> i64 {
+  if calls::is_runtime(fi) != 1 || ir::fn_get(fi, ir::FN_NPARAMS) != 3 {
+    return 0
+  }
+  return name_is(ir::fn_get(fi, ir::FN_NAME_OFF), ir::fn_get(fi, ir::FN_NAME_LEN), base, len)
+}
+
+# the defining instruction of operand oi, or -1 when oi is not a value
+fn defof(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+fn npreds(fi: i64, k: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fi, k), ir::BK_NPREDS)
+}
+
+# the i-th predecessor of block k (its list is in order)
+fn pred_at(fi: i64, k: i64, i: i64) -> i64 {
+  return ir::pred_get(ir::blk_get(ir::fn_block(fi, k), ir::BK_PRED_BEGIN) + i)
+}
+
+fn ninsts(fi: i64, k: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fi, k), ir::BK_NINSTS)
+}
+
+# the instruction at position j of block k
+fn at_inst(fi: i64, k: i64, j: i64) -> i64 {
+  return ir::blk_inst(ir::fn_block(fi, k), j)
+}
+
+# the number of leading phis of block k
+fn leading_phis(fi: i64, k: i64) -> i64 {
+  let n = ninsts(fi, k)
+  var j = 0
+  while j < n {
+    if ir::inst_get(at_inst(fi, k, j), ir::IN_OP) != ir::O_PHI {
+      return j
+    }
+    j = j + 1
+  }
+  return n
+}
+
+# 1 when operand oi is the value of id
+fn is_value(oi: i64, id: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF && ir::op_get(oi, ir::OP_VAL) == id {
+    return 1
+  }
+  return 0
+}
+
+# FTLC's indexed(addr, b, k, a): the address addr is base + iv (+ a constant offset), with base defined outside block k.
+# Sets ox: the base operand, the offset, and 1 when the constant add was stripped. Returns 1 when the address has
+# that form.
+fn indexed(fi: i64, k: i64, iv: i64, addr: i64) -> i64 {
+  var cur = addr
+  var off = 0
+  var strip = 0
+  let ai = defof(cur)
+  if ai >= 0 {
+    if ir::inst_get(ai, ir::IN_OP) == ir::O_ADD && values::is_int(ir::inst_get(ai, ir::IN_OP_BEGIN) + 1) == 1 {
+      if ir::inst_get(ai, ir::IN_BLK) == ir::fn_block(fi, k) && values::is_small(ir::inst_get(ai, ir::IN_OP_BEGIN) + 1) == 1 {
+        off = values::int_of(ir::inst_get(ai, ir::IN_OP_BEGIN) + 1)
+        cur = ir::inst_get(ai, ir::IN_OP_BEGIN)
+        strip = 1
+      }
+    }
+  }
+  let a = defof(cur)
+  if a < 0 {
+    return 0
+  }
+  if ir::inst_get(a, ir::IN_OP) != ir::O_ADD || ir::inst_get(a, ir::IN_BLK) != ir::fn_block(fi, k) {
+    return 0
+  }
+  let o0 = ir::inst_get(a, ir::IN_OP_BEGIN)
+  let e0 = is_value(o0, iv)
+  let e1 = is_value(o0 + 1, iv)
+  if e0 == 0 && e1 == 0 {
+    return 0
+  }
+  var base = o0
+  if e0 == 1 {
+    base = o0 + 1
+  }
+  let bd = defof(base)
+  if bd >= 0 && ir::inst_get(bd, ir::IN_BLK) == ir::fn_block(fi, k) {
+    return 0
+  }
+  ox[0] = base
+  ox[1] = off
+  ox[2] = strip
+  return 1
+}
+
+# 1 when a value defined in block k is used by an instruction outside block k
+fn used_after(fi: i64, k: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var x = 0
+  while x < nb {
+    if x != k {
+      let n = ninsts(fi, x)
+      var j = 0
+      while j < n {
+        let ii = at_inst(fi, x, j)
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        var m = 0
+        while m < ir::inst_get(ii, ir::IN_NOPS) {
+          let d = defof(ob + m)
+          if d >= 0 && ir::inst_get(d, ir::IN_BLK) == ir::fn_block(fi, k) {
+            return 1
+          }
+          m = m + 1
+        }
+        j = j + 1
+      }
+    }
+    x = x + 1
+  }
+  return 0
+}
+
+# ---- the counted loop of block k (FTLC's counted_loop with cmps = Slt, Ult, Ne, and the wide-counter rules).
+# Sets cl; returns 1 when block k is one.
+fn counted(fi: i64, k: i64) -> i64 {
+  if ninsts(fi, k) < 1 {
+    return 0
+  }
+  let t = at_inst(fi, k, ninsts(fi, k) - 1)
+  if ir::inst_get(t, ir::IN_OP) != ir::O_CONDBR {
+    return 0
+  }
+  if ir::inst_get(t, ir::IN_TARGET0) != k || ir::inst_get(t, ir::IN_TARGET1) == k {
+    return 0
+  }
+  if npreds(fi, k) != 2 {
+    return 0
+  }
+  var back = 1
+  if pred_at(fi, k, 0) == k {
+    back = 0
+  }
+  let pidx = 1 - back
+  let pre = pred_at(fi, k, pidx)
+  if pre == k {
+    return 0
+  }
+  if cfg::succs(fi, pre) != 1 {
+    return 0
+  }
+  let cmp = defof(ir::inst_get(t, ir::IN_OP_BEGIN))
+  if cmp < 0 || ir::inst_get(cmp, ir::IN_BLK) != ir::fn_block(fi, k) {
+    return 0
+  }
+  let cop = ir::inst_get(cmp, ir::IN_OP)
+  if cop != O_SLT && cop != O_ULT {
+    return 0
+  }
+  let cb = ir::inst_get(cmp, ir::IN_OP_BEGIN)
+  let nx = defof(cb)
+  if nx < 0 || ir::inst_get(nx, ir::IN_OP) != ir::O_ADD {
+    return 0
+  }
+  let nb0 = ir::inst_get(nx, ir::IN_OP_BEGIN)
+  if values::is_int(nb0 + 1) == 0 || values::is_small(nb0 + 1) == 0 {
+    return 0
+  }
+  if values::int_of(nb0 + 1) != 1 {
+    return 0
+  }
+  let iv = defof(nb0)
+  if iv < 0 || ir::inst_get(iv, ir::IN_OP) != ir::O_PHI || ir::inst_get(iv, ir::IN_BLK) != ir::fn_block(fi, k) {
+    return 0
+  }
+  let ivo = ir::inst_get(iv, ir::IN_OP_BEGIN)
+  if is_value(ivo + back, ir::inst_get(nx, ir::IN_ID)) == 0 {
+    return 0
+  }
+  let bnd = defof(cb + 1)
+  if ir::op_get(cb + 1, ir::OP_KIND) == ir::K_REF {
+    if bnd < 0 || ir::inst_get(bnd, ir::IN_BLK) == ir::fn_block(fi, k) {
+      return 0
+    }
+  }
+  if leading_phis(fi, k) != 1 {
+    return 0
+  }
+  if ir::inst_get(iv, ir::IN_TY) != TY_I64 {
+    return 0
+  }
+  cl[CL_PRE] = pre
+  cl[CL_EXIT] = ir::inst_get(t, ir::IN_TARGET1)
+  cl[CL_IV] = iv
+  cl[CL_START] = ivo + pidx
+  cl[CL_BOUND] = cb + 1
+  cl[CL_CMP] = cmp
+  cl[CL_CMPOP] = cop
+  cl[CL_PIDX] = pidx
+  cl[CL_BACK] = back
+  return 1
+}
+
+# ---- the rewrite. cl holds the loop and the store; mk and gk are the new blocks (gk only for memmove).
+
+# the phis of block blk gain one operand: a copy of its operand src with predecessor pred
+fn extend_phis(fi: i64, blk: i64, src: i64, pred: i64) -> i64 {
+  let n = ninsts(fi, blk)
+  edit::run_begin()
+  var j = 0
+  while j < n {
+    let ii = at_inst(fi, blk, j)
+    if ir::inst_get(ii, ir::IN_OP) == ir::O_PHI {
+      let nn = edit::run_copy(ii)
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let cnt = ir::inst_get(ii, ir::IN_NOPS)
+      edit::ops_begin(nn)
+      var m = 0
+      while m < cnt {
+        edit::op_add_copy(nn, ob + m)
+        m = m + 1
+      }
+      let at = edit::op_add_copy(nn, ob + src)
+      ir::op_set(at, ir::OP_PRED, pred)
+    } else {
+      edit::run_copy(ii)
+    }
+    j = j + 1
+  }
+  return edit::run_end(fi, blk)
+}
+
+# fill_block: the loop of block k becomes a memset (or memmove) of the bytes it fills, guarded by a size test in
+# its preheader. Returns 1 when block k was changed.
+fn fill_block(fi: i64, k: i64, ms: i64, mm: i64) -> i64 {
+  if counted(fi, k) == 0 {
+    return 0
+  }
+  let iv = ir::inst_get(cl[CL_IV], ir::IN_ID)
+  let n = ninsts(fi, k)
+  var st = 0 - 1
+  var j = 0
+  while j < n {
+    if ir::inst_get(at_inst(fi, k, j), ir::IN_OP) == ir::O_STORE {
+      st = at_inst(fi, k, j)
+    }
+    j = j + 1
+  }
+  if st < 0 {
+    return 0
+  }
+  let smem = ir::inst_get(st, ir::IN_MEM_TY)
+  if smem != TY_I8 {
+    return 0
+  }
+  let sob = ir::inst_get(st, ir::IN_OP_BEGIN)
+  if indexed(fi, k, iv, sob) == 0 {
+    return 0
+  }
+  let want0 = 6 + ox[2]
+  cl[CL_BASE] = ox[0]
+  cl[CL_KOFF] = ox[1]
+  var want = want0
+  cl[CL_VO] = sob + 1
+  cl[CL_SRC] = 0 - 1
+  cl[CL_KS] = 0
+  cl[CL_MEMMOVE] = 0
+  let vo = sob + 1
+  let vi = defof(vo)
+  if vi >= 0 && ir::inst_get(vi, ir::IN_OP) == ir::O_LOAD && ir::inst_get(vi, ir::IN_BLK) == ir::fn_block(fi, k)
+      && ir::inst_get(vi, ir::IN_MEM_TY) == smem {
+    if indexed(fi, k, iv, ir::inst_get(vi, ir::IN_OP_BEGIN)) == 0 {
+      return 0
+    }
+    cl[CL_SRC] = ox[0]
+    cl[CL_KS] = ox[1]
+    want = want + 2 + ox[2]
+    cl[CL_MEMMOVE] = 1
+  } else if vi >= 0 && ir::inst_get(vi, ir::IN_BLK) == ir::fn_block(fi, k) && ir::inst_get(vi, ir::IN_OP) != ir::O_CONST
+      && ir::inst_get(vi, ir::IN_OP) != ir::O_FCONST {
+    return 0
+  }
+  var consts = 0
+  j = 0
+  while j < n {
+    let op = ir::inst_get(at_inst(fi, k, j), ir::IN_OP)
+    if op == ir::O_CONST || op == ir::O_FCONST {
+      consts = consts + 1
+    }
+    j = j + 1
+  }
+  if n - consts != want {
+    return 0
+  }
+  if used_after(fi, k) == 1 {
+    return 0
+  }
+  if ms < 0 {
+    return 0
+  }
+  if cl[CL_MEMMOVE] == 1 && mm < 0 {
+    return 0
+  }
+  cl[CL_ST] = st
+  cl[CL_MS] = ms
+  cl[CL_MM] = mm
+  cl[CL_N] = n
+  if vi >= 0 {
+    cl[CL_VTY] = ir::inst_get(vi, ir::IN_TY)
+  } else {
+    cl[CL_VTY] = TY_NONE
+  }
+  transform(fi, k)
+  return 1
+}
+
+# the rewrite itself (FTLC's fill_loops_as_memset after the checks)
+fn transform(fi: i64, k: i64) -> i64 {
+  let pre = cl[CL_PRE]
+  let ex = cl[CL_EXIT]
+  let iv = cl[CL_IV]
+  let start = cl[CL_START]
+  let bound = cl[CL_BOUND]
+  let memmove = cl[CL_MEMMOVE]
+  let newm = edit::new_block(fi)
+  var gk = 0 - 1
+  if memmove == 1 {
+    gk = edit::new_block(fi)
+  }
+  # the guard in the preheader: one = 1; more = start + 1 cmp bound; n = more ? bound - start : 1; n >= 8 (unsigned)
+  let pn = ninsts(fi, pre)
+  edit::run_begin()
+  var j = 0
+  while j < pn - 1 {
+    edit::run_copy(at_inst(fi, pre, j))
+    j = j + 1
+  }
+  let a1 = edit::run_new(fi, ir::O_ADD, TY_I64)
+  edit::op_add_copy(a1, start)
+  values::op_add_int(a1, 1)
+  let a2 = edit::run_new(fi, cl[CL_CMPOP], TY_I32)
+  ir::op_add_ref(a2, ir::inst_get(a1, ir::IN_ID))
+  edit::op_add_copy(a2, bound)
+  let a3 = edit::run_new(fi, O_SUB, TY_I64)
+  edit::op_add_copy(a3, bound)
+  edit::op_add_copy(a3, start)
+  let a4 = edit::run_new(fi, O_SELECT, TY_I64)
+  ir::op_add_ref(a4, ir::inst_get(a2, ir::IN_ID))
+  ir::op_add_ref(a4, ir::inst_get(a3, ir::IN_ID))
+  values::op_add_int(a4, 1)
+  let a5 = edit::run_new(fi, O_UGE, TY_I32)
+  ir::op_add_ref(a5, ir::inst_get(a4, ir::IN_ID))
+  values::op_add_int(a5, 8)
+  let br = edit::run_new(fi, ir::O_CONDBR, 0 - 1)
+  ir::op_add_ref(br, ir::inst_get(a5, ir::IN_ID))
+  if memmove == 1 {
+    ir::inst_set(br, ir::IN_TARGET0, gk)
+  } else {
+    ir::inst_set(br, ir::IN_TARGET0, newm)
+  }
+  ir::inst_set(br, ir::IN_TARGET1, k)
+  edit::run_end(fi, pre)
+  let nid = ir::inst_get(a4, ir::IN_ID)
+  var fromid = 0
+  # memmove: the guard g of block k: src and dst do not overlap, then the call
+  var d0id = 0
+  var s0id = 0
+  if memmove == 1 {
+    edit::preds_begin(fi, gk)
+    edit::pred_push(fi, gk, pre)
+    edit::run_begin()
+    let d1 = edit::run_new(fi, ir::O_ADD, TY_I64)
+    edit::op_add_copy(d1, cl[CL_BASE])
+    edit::op_add_copy(d1, start)
+    d0id = ir::inst_get(d1, ir::IN_ID)
+    if cl[CL_KOFF] != 0 {
+      let d2 = edit::run_new(fi, ir::O_ADD, TY_I64)
+      ir::op_add_ref(d2, d0id)
+      values::op_add_int(d2, cl[CL_KOFF])
+      d0id = ir::inst_get(d2, ir::IN_ID)
+    }
+    let s1 = edit::run_new(fi, ir::O_ADD, TY_I64)
+    edit::op_add_copy(s1, cl[CL_SRC])
+    edit::op_add_copy(s1, start)
+    s0id = ir::inst_get(s1, ir::IN_ID)
+    if cl[CL_KS] != 0 {
+      let s2 = edit::run_new(fi, ir::O_ADD, TY_I64)
+      ir::op_add_ref(s2, s0id)
+      values::op_add_int(s2, cl[CL_KS])
+      s0id = ir::inst_get(s2, ir::IN_ID)
+    }
+    let sb = edit::run_new(fi, O_SUB, TY_I64)
+    ir::op_add_ref(sb, d0id)
+    ir::op_add_ref(sb, s0id)
+    let ug = edit::run_new(fi, O_UGE, TY_I32)
+    ir::op_add_ref(ug, ir::inst_get(sb, ir::IN_ID))
+    ir::op_add_ref(ug, nid)
+    let cg = edit::run_new(fi, ir::O_CONDBR, 0 - 1)
+    ir::op_add_ref(cg, ir::inst_get(ug, ir::IN_ID))
+    ir::inst_set(cg, ir::IN_TARGET0, newm)
+    ir::inst_set(cg, ir::IN_TARGET1, k)
+    edit::run_end(fi, gk)
+    fromid = gk
+  } else {
+    fromid = pre
+  }
+  # the fill block m
+  edit::preds_begin(fi, newm)
+  edit::pred_push(fi, newm, fromid)
+  edit::run_begin()
+  if memmove == 1 {
+    let c = edit::run_new(fi, ir::O_CALL, TY_I64)
+    ir::op_add_ref(c, d0id)
+    ir::op_add_ref(c, s0id)
+    ir::op_add_ref(c, nid)
+    ir::inst_callee(c, ir::fn_get(cl[CL_MM], ir::FN_NAME_OFF), ir::fn_get(cl[CL_MM], ir::FN_NAME_LEN))
+  } else {
+    let p0 = edit::run_new(fi, ir::O_ADD, TY_I64)
+    edit::op_add_copy(p0, cl[CL_BASE])
+    edit::op_add_copy(p0, start)
+    var pid = ir::inst_get(p0, ir::IN_ID)
+    if cl[CL_KOFF] != 0 {
+      let p1 = edit::run_new(fi, ir::O_ADD, TY_I64)
+      ir::op_add_ref(p1, pid)
+      values::op_add_int(p1, cl[CL_KOFF])
+      pid = ir::inst_get(p1, ir::IN_ID)
+    }
+    let vo = cl[CL_VO]
+    var tid = 0 - 1
+    if ir::op_get(vo, ir::OP_KIND) != ir::K_NUM && cl[CL_VTY] != TY_I32 {
+      let tr = edit::run_new(fi, O_TRUNC, TY_I32)
+      edit::op_add_copy(tr, vo)
+      tid = ir::inst_get(tr, ir::IN_ID)
+    }
+    let c = edit::run_new(fi, ir::O_CALL, TY_I64)
+    ir::op_add_ref(c, pid)
+    if tid >= 0 {
+      ir::op_add_ref(c, tid)
+    } else {
+      edit::op_add_copy(c, vo)
+    }
+    ir::op_add_ref(c, nid)
+    ir::inst_callee(c, ir::fn_get(cl[CL_MS], ir::FN_NAME_OFF), ir::fn_get(cl[CL_MS], ir::FN_NAME_LEN))
+  }
+  let br = edit::run_new(fi, ir::O_BR, 0 - 1)
+  ir::inst_set(br, ir::IN_TARGET0, ex)
+  edit::run_end(fi, newm)
+  # the loop: a memmove path adds the guard as a predecessor with the start value
+  if memmove == 1 {
+    extend_phis(fi, k, cl[CL_PIDX], gk)
+    pl[0] = pred_at(fi, k, 0)
+    pl[1] = pred_at(fi, k, 1)
+    edit::preds_begin(fi, k)
+    edit::pred_push(fi, k, pl[0])
+    edit::pred_push(fi, k, pl[1])
+    edit::pred_push(fi, k, gk)
+  }
+  # the exit block: the fill block is a new predecessor, with the phi operand of the loop block
+  let at = edit::pred_index(fi, ex, k)
+  let np = npreds(fi, ex)
+  var q = 0
+  while q < np {
+    pl[q & 1023] = pred_at(fi, ex, q)
+    q = q + 1
+  }
+  extend_phis(fi, ex, at, newm)
+  edit::preds_begin(fi, ex)
+  q = 0
+  while q < np {
+    edit::pred_push(fi, ex, pl[q & 1023])
+    q = q + 1
+  }
+  edit::pred_push(fi, ex, newm)
+  return 0
+}
+
+# the pass on function fi
+fn fill_fn(fi: i64, ms: i64, mm: i64) -> i64 {
+  if fi == ms || fi == mm {
+    return 0
+  }
+  values::build_defs(fi)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    if fill_block(fi, k, ms, mm) == 1 {
+      values::build_defs(fi)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  init_names()
+  var ms = 0 - 1
+  var mm = 0 - 1
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    if runtime3(fi, 0, 6) == 1 {
+      ms = fi
+    }
+    if runtime3(fi, 8, 7) == 1 {
+      mm = fi
+    }
+    fi = fi + 1
+  }
+  fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    fill_fn(fi, ms, mm)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

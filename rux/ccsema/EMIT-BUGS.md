@@ -182,3 +182,96 @@ int main(void) { fp("hi"); return 0; }
 FTLC prints `hi`; Rux prints nothing and exits 0.  The same limitation applies
 to any function pointer whose target is not defined in the same translation
 unit.
+
+## `ccelf` symbol table runs out of space linking the Lua interpreter
+
+Linking the 33 Lua 5.4 objects with `ccelf` exits 4 with `ccelf: out of space`.
+The objects carry 12364 symbols (the `.LfN_bM` labels of every block are local
+symbols too), while `NSYMMAX` in `rux/ccelf/ccelf.rux` is 8192 and the `symf`
+arena is sized for that limit; `parse_symbols` also rejects an object with more
+than 8000 symbols.  Raising `NSYMMAX` to 32768 and enlarging `symf` to
+163840 words makes the link succeed and the interpreter run.  (The exact
+number is not Lua-specific: any link whose combined symbol table passes 8192
+entries hits the same diagnostic.)
+
+## `fpnorm.awk` leaks per-function value state between functions
+
+`fpval`, `maybeid` and `slotid` in `rux/ccdriver/fpnorm.awk` are keyed by IR
+value ids, which restart at 0 in every function, but they are never cleared at
+a `func` line.  In Lua's `lstrlib.c`, an earlier function marks `fpval[42]`;
+then in `str_format` the comparison
+
+```c
+if (*strfrmt != '%')
+```
+
+has IR `%42:i32 = Load.si8 %41; %43:i32 = Ne %42, 37`.  Because 37 is the
+metadata `fnid` of `str_reverse` (a function id in `fgid`), the stale `fpval`
+state makes `fpnorm` rewrite the constant 37 to `GlobalAddr` of `str_reverse`,
+so the comparison never matches `'%'`.  The Lua program
+
+```lua
+print(string.format("%d", 42))
+```
+
+prints `%d` instead of `42` (and `string.format(123)` returns `"123"`).  The
+three sets should be reset at each `func` line.
+
+## `fpnorm.awk` compares function ids against function addresses in id-to-address chains
+
+A conditional function pointer passed to an external function is stored in a
+no-TBAA temp by the lowering (`Store.i64 %slot, 16`/`17`, `Load.si64 %slot`),
+and `fid_to_addr` then emits an id-to-address chain such as
+
+```
+%11:i64 = Load.si64 %2
+%12:i32 = Eq %11, 21
+%13:i64 = GlobalAddr #13
+%14:i64 = Select %12, %13, 0
+```
+
+The `Eq` tests the id value 21, while the `Select` arm is already an address.
+`fpnorm` marks `%11` as `fpval` (because it is a `Load.si64` from a slot that
+stored a function id) and rewrites 21 to `GlobalAddr #13`; every comparison in
+the chain is then id-vs-address and fails, so the chain returns 0.  Lua's
+`utf8.codes("aé")` crashes jumping to id 0x11, and the equivalent C program
+
+```c
+#include <stdio.h>
+#include <stdlib.h>
+static int up(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static int down(const void *a, const void *b) { return *(const int *)b - *(const int *)a; }
+int main(int argc, char **argv) {
+  int a[4] = {3, 1, 4, 2};
+  qsort(a, 4, sizeof(int), argc > 1 ? up : down);
+  printf("%d %d %d %d\n", a[0], a[1], a[2], a[3]);
+  return 0;
+}
+```
+
+segfaults (FTLC prints `4 3 2 1` and exits 0).  Values loaded from an id temp
+must be kept as ids when compared with numeric ids (or both sides converted
+consistently).
+
+## `ccemit` writes 8 bytes for a 32-bit volatile local
+
+`volatile int u = strlen(buf);` is lowered as `Syscall 0, %slot, %value` with
+a 4-byte `Alloca`.  `ccemit` emits the atomic store as a full 8-byte `movq` to
+the slot, overwriting the next 4 bytes of an adjacent `char` array:
+
+```c
+#include <stdio.h>
+#include <string.h>
+int main(void) {
+  const char *zs = "hello hello hello zlib world";
+  char ubuf[256];
+  strcpy(ubuf, zs);
+  volatile int u = (int)strlen(ubuf);
+  int d = strcmp(ubuf, zs);
+  printf("u=%d d=%d\n", u, d);
+  return 0;
+}
+```
+
+FTLC prints `u=28 d=0`; Rux prints `u=28 d=-104` because the qword store to
+`u` zeroes the first bytes of `ubuf`.

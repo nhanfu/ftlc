@@ -1,0 +1,599 @@
+# rux/ccfn-return_in_registers/return_in_registers.rux: FTLC's pass return_in_registers (src/ir/register_args.cpp),
+# run on the IR that the module irlib.ir reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format. Only this pass is ported; the rest of the optimiser is not.
+#
+#   return_in_registers < IR.txt > IR.txt       (the input must be the full format: IRREF_FULL=1 irpass-ref ...)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-return_in_registers/return_in_registers.rux OUT
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or it has a case
+# this port does not do (a return word made of two floats, FTLC's x86 pair); no output is written; 4 an arena is too
+# small; 1 a read or write error.
+#
+# What the pass does, in FTLC's order: a function whose reg_ret is set (and not Pure or Const) returns its small
+# struct in registers. Its first parameter, the hidden return pointer, is removed; the entry block gets a 16-byte slot
+# after the leading Args (Arg k becomes Arg k-1, Arg 0 becomes the slot); each Ret stores the struct in the slot and
+# returns its words (loads and shifts, FTLC's pack_words). Each Call to such a function loses its first argument,
+# takes the first word as its result and, for a second word, a CallHi; the words are stored into the pointer the
+# call was given (unpack_words).
+#
+# Not kept: the alignment of the slot (ret_align; the plain format does not print it), and the dispatch_arg and
+# has_call_hi facts (no effect on the printed IR).
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.calls
+use irlib.edit
+use irlib.values
+
+# A value is a code: 2*v is the value with id v, 2*n+1 is the number n. The pass's own arrays:
+arena ev: i64 slot 0 len 8          # operand codes of the instruction being made
+arena vty: i64 slot 1 len 131072    # the type of each value id this pass made (ids are per function)
+arena regret: i64 slot 2 len 4096   # reg_ret of each function, with Pure and Const cleared
+arena rp: i64 slot 3 len 64         # pieces of set s at s*32: (offset, mem, sign) per piece, count at s*32+24
+arena rw: i64 slot 4 len 16         # word types of set s at s*8 (0..3); words are FTLC's reg_words
+arena ww: i64 slot 5 len 8          # the words being packed or unpacked (codes, -1 none)
+arena rc: i64 slot 6 len 32         # reg_words counters
+arena sc: i64 slot 7 len 8          # 0 slot id, 1 id of Arg 0 (-1 none), 2 number of return words, 4 rf of this function
+
+const TY_VOID = 0
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+const TY_V128 = 8
+const NFUNC = 4096
+
+const O_ARG = 2
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_OR = 17
+const O_SHL = 19
+const O_SHR = 21
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const O_FEXT = 70
+const O_FTRUNC = 71
+const O_BITCAST = 72
+const O_CALL = 74
+const O_CALLHI = 88
+const O_RET = 92
+
+# the size in bytes of a memory type (FTLC's ty_size)
+fn size_of(m: i64) -> i64 {
+  if m == 1 || m == 2 {
+    return m
+  }
+  if m == 3 || m == 7 {
+    return 4
+  }
+  if m == 4 || m == 5 {
+    return 8
+  }
+  if m == 6 || m == 8 {
+    return 16
+  }
+  if m == 9 {
+    return 32
+  }
+  if m == 10 {
+    return 64
+  }
+  return 0
+}
+
+fn num_code(v: i64) -> i64 {
+  return v * 2 + 1
+}
+
+fn cof(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_ID) * 2
+}
+
+# the type of a code; only the values this pass made are asked for
+fn tyof(c: i64) -> i64 {
+  if c % 2 == 1 {
+    return 0 - 1
+  }
+  return vty[(c / 2) & 131071]
+}
+
+# make an instruction with operation op, type ty (-1 none) and the n operands ev[0..n-1], at the end of the open run
+fn mk(fi: i64, op: i64, ty: i64, n: i64) -> i64 {
+  let ii = edit::run_new(fi, op, ty)
+  var j = 0
+  while j < n {
+    let c = ev[(j & 7) & 7]
+    if c % 2 == 1 {
+      values::op_add_int(ii, c / 2)
+    } else {
+      ir::op_add_ref(ii, c / 2)
+    }
+    j = j + 1
+  }
+  if ty >= 0 {
+    vty[ir::inst_get(ii, ir::IN_ID) & 131071] = ty
+  }
+  return ii
+}
+
+# a load of type lt from the address ev[0], with memory type mem and sign sg
+fn ld(fi: i64, lt: i64, mem: i64, sg: i64) -> i64 {
+  let ii = mk(fi, O_LOAD, lt, 1)
+  ir::inst_mem(ii, mem, sg, 0)
+  return cof(ii)
+}
+
+# a store of ev[1] to the address ev[0], with memory type mem
+fn st(fi: i64, mem: i64) -> i64 {
+  let ii = mk(fi, O_STORE, 0 - 1, 2)
+  ir::inst_mem(ii, mem, 0, 0)
+  return 0
+}
+
+# the address base + off, or base itself when off is 0 (FTLC's IRBuilder::offset)
+fn offset(fi: i64, base: i64, off: i64) -> i64 {
+  if off == 0 {
+    return base
+  }
+  ev[0] = base
+  ev[1] = num_code(off)
+  return cof(mk(fi, O_ADD, TY_I64, 2))
+}
+
+# an operation of one operand a, or of two operands ev[0] and ev[1] (set by the caller), giving a value of type ty
+fn un(fi: i64, op: i64, ty: i64, a: i64) -> i64 {
+  ev[0] = a
+  return cof(mk(fi, op, ty, 1))
+}
+
+fn bin(fi: i64, op: i64, ty: i64) -> i64 {
+  return cof(mk(fi, op, ty, 2))
+}
+
+# FTLC's reg_words for the pieces of set s: sets the word types of set s, returns the number of words
+fn reg_words(s: i64) -> i64 {
+  let base = s * 32
+  let cnt = rp[(base + 24) & 63]
+  var w = 0
+  while w < 4 {
+    rw[(s * 8 + w) & 15] = TY_VOID
+    w = w + 1
+  }
+  if cnt == 1 && rp[(base + 1) & 63] == TY_V128 {
+    rw[(s * 8) & 15] = TY_V128
+    return 1
+  }
+  # rc: 0..3 f32 pieces per word, 4..7 f64, 8..11 others, 12..15 wide, 16..19 an f32 at an odd offset
+  w = 0
+  while w < 20 {
+    rc[(w) & 31] = 0
+    w = w + 1
+  }
+  var n = 0
+  var p = 0
+  while p < cnt {
+    let off = rp[(base + 3 * p) & 63]
+    let mem = rp[(base + 3 * p + 1) & 63]
+    let k = off / 8
+    if k >= 4 {
+      ir::fail(3)
+    }
+    if k + 1 > n {
+      n = k + 1
+    }
+    if mem == TY_F32 {
+      rc[(k) & 31] = rc[(k) & 31] + 1
+      if off % 8 != 0 {
+        rc[(16 + k) & 31] = 1
+      }
+    } else if mem == TY_F64 {
+      rc[(4 + k) & 31] = rc[(4 + k) & 31] + 1
+    } else {
+      rc[(8 + k) & 31] = rc[(8 + k) & 31] + 1
+    }
+    if off % 8 + size_of(mem) > 4 {
+      rc[(12 + k) & 31] = 1
+    }
+    p = p + 1
+  }
+  w = 0
+  while w < n {
+    let nf32 = rc[(w) & 31]
+    let nf64 = rc[(4 + w) & 31]
+    let nint = rc[(8 + w) & 31]
+    var t = TY_I32
+    if nint == 0 && nf64 == 1 && nf32 == 0 {
+      t = TY_F64
+    } else if nint == 0 && nf64 == 0 && nf32 == 1 && rc[(16 + w) & 31] == 0 {
+      t = TY_F32
+    } else if nint == 0 && nf64 == 0 && nf32 == 2 {
+      ir::fail(3)
+    } else if nf32 == 0 && nf64 == 0 && nint == 0 {
+      t = TY_I64
+    } else if rc[(12 + w) & 31] == 1 {
+      t = TY_I64
+    }
+    rw[(s * 8 + w) & 15] = t
+    w = w + 1
+  }
+  return n
+}
+
+# the return pieces of function g into set s; returns their number
+fn load_pieces(s: i64, g: i64) -> i64 {
+  let base = s * 32
+  let n = calls::npieces(g, 0)
+  if n > 8 {
+    ir::fail(3)
+  }
+  var p = 0
+  while p < n {
+    let off = calls::piece(g, p, 0)
+    let mem = calls::piece(g, p, 1)
+    let sg = calls::piece(g, p, 2)
+    if off < 0 || off >= 32 || mem < 0 || mem > 10 || sg < 0 {
+      ir::fail(3)
+    }
+    rp[(base + 3 * p) & 63] = off
+    rp[(base + 3 * p + 1) & 63] = mem
+    rp[(base + 3 * p + 2) & 63] = sg
+    p = p + 1
+  }
+  rp[(base + 24) & 63] = n
+  return n
+}
+
+# FTLC's pack_words with no values: the words of the struct at the address slot go to ww (set 0)
+fn pack_ret(fi: i64, slot: i64) -> i64 {
+  var k = 0
+  while k < 4 {
+    ww[(k) & 7] = 0 - 1
+    k = k + 1
+  }
+  let cnt = rp[(24) & 63]
+  var p = 0
+  while p < cnt {
+    let off = rp[(3 * p) & 63]
+    let mem = rp[(3 * p + 1) & 63]
+    let sg = rp[(3 * p + 2) & 63]
+    k = off / 8
+    if mem == TY_V128 {
+      ev[0] = slot
+      ww[(k) & 7] = ld(fi, TY_V128, TY_V128, 0)
+    } else {
+      let wk = rw[(k) & 15]
+      let sse = wk == TY_F32 || wk == TY_F64
+      var lt = TY_I32
+      if mem == TY_I64 || mem == TY_F64 {
+        lt = mem
+      } else if mem == TY_F32 {
+        lt = TY_F64
+      }
+      ev[0] = offset(fi, slot, off)
+      var l = ld(fi, lt, mem, sg)
+      if mem == TY_F32 {
+        l = un(fi, O_FTRUNC, TY_F32, l)
+      }
+      if sse {
+        ww[(k) & 7] = l
+      } else {
+        if tyof(l) == TY_F32 {
+          l = un(fi, O_BITCAST, TY_I32, l)
+        }
+        if tyof(l) == TY_F64 {
+          l = un(fi, O_BITCAST, TY_I64, l)
+        }
+        if mem == TY_I8 && sg == 1 {
+          l = un(fi, O_ZEXT8, TY_I32, l)
+        }
+        if mem == TY_I16 && sg == 1 {
+          l = un(fi, O_ZEXT16, TY_I32, l)
+        }
+        if wk == TY_I64 && tyof(l) == TY_I32 {
+          l = un(fi, O_ZEXT, TY_I64, l)
+        }
+        if off % 8 != 0 {
+          ev[0] = l
+          ev[1] = num_code(off % 8 * 8)
+          l = bin(fi, O_SHL, wk)
+        }
+        if ww[(k) & 7] == 0 - 1 {
+          ww[(k) & 7] = l
+        } else {
+          ev[0] = ww[(k) & 7]
+          ev[1] = l
+          ww[(k) & 7] = bin(fi, O_OR, wk)
+        }
+      }
+    }
+    p = p + 1
+  }
+  k = 0
+  while k < 4 {
+    if ww[(k) & 7] == 0 - 1 && rw[(k) & 15] != TY_VOID {
+      ww[(k) & 7] = num_code(0)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# FTLC's unpack_words: store the words in ww (of set s, the callee's return) at the address base
+fn unpack(fi: i64, base: i64, s: i64) -> i64 {
+  let cnt = rp[(s * 32 + 24) & 63]
+  var p = 0
+  while p < cnt {
+    let off = rp[(s * 32 + 3 * p) & 63]
+    let mem = rp[(s * 32 + 3 * p + 1) & 63]
+    let sg = rp[(s * 32 + 3 * p + 2) & 63]
+    let j = off / 8
+    var v = ww[(j) & 7]
+    let wt = rw[(s * 8 + j) & 15]
+    if mem == TY_V128 {
+      ev[0] = base
+      ev[1] = v
+      st(fi, TY_V128)
+    } else {
+      if wt != TY_F32 {
+        if off % 8 != 0 {
+          ev[0] = v
+          ev[1] = num_code(off % 8 * 8)
+          v = bin(fi, O_SHR, wt)
+        }
+        if mem == TY_F64 && tyof(v) != TY_F64 {
+          v = un(fi, O_BITCAST, TY_F64, v)
+        } else if mem != TY_I64 && tyof(v) == TY_I64 {
+          v = un(fi, O_TRUNC, TY_I32, v)
+        }
+        if mem == TY_F32 {
+          v = un(fi, O_BITCAST, TY_F32, v)
+        }
+        if mem == TY_I8 {
+          if sg == 1 {
+            v = un(fi, O_SEXT8, TY_I32, v)
+          } else {
+            v = un(fi, O_ZEXT8, TY_I32, v)
+          }
+        }
+        if mem == TY_I16 {
+          if sg == 1 {
+            v = un(fi, O_SEXT16, TY_I32, v)
+          } else {
+            v = un(fi, O_ZEXT16, TY_I32, v)
+          }
+        }
+      }
+      if mem == TY_F32 {
+        v = un(fi, O_FEXT, TY_F64, v)
+      }
+      let addr = offset(fi, base, off)
+      ev[0] = addr
+      ev[1] = v
+      st(fi, mem)
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+# the function that call ii calls, when it returns in registers and has an argument; else -1
+fn reg_callee(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != O_CALL {
+    return 0 - 1
+  }
+  if ir::inst_get(ii, ir::IN_NOPS) == 0 {
+    return 0 - 1
+  }
+  let g = calls::callee(ii)
+  if g < 0 || g >= NFUNC {
+    return 0 - 1
+  }
+  if regret[(g) & 4095] == 1 {
+    return g
+  }
+  return 0 - 1
+}
+
+# does block bi need the pass? (the entry of a function that returns in registers, a Ret or an Arg of one, a call
+# to one)
+fn needs_block(bi: i64, entry: i64) -> i64 {
+  let rf = sc[(4) & 7]
+  if rf == 1 && entry == 1 {
+    return 1
+  }
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if rf == 1 && (op == O_RET || op == O_ARG) {
+      return 1
+    }
+    if reg_callee(ii) >= 0 {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# the slot that receives the struct a function returns in registers: a 16-byte Alloca, made once per function
+fn make_slot(fi: i64) -> i64 {
+  let ii = mk(fi, O_ALLOCA, TY_I64, 0)
+  ir::inst_imm(ii, 16)
+  sc[(0) & 7] = ir::inst_get(ii, ir::IN_ID)
+  return 0
+}
+
+# a call to a function g that returns in registers: the copy without its first argument, its result is the first
+# word, a CallHi is the second word when there is one, and the words are stored where the pointer argument points
+fn rewrite_call(fi: i64, ii: i64, g: i64) -> i64 {
+  load_pieces(1, g)
+  let n = reg_words(1)
+  if n == 0 {
+    ir::fail(3)
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if ir::op_get(ob, ir::OP_KIND) != ir::K_REF {
+    ir::fail(3)
+  }
+  let base = ir::op_get(ob, ir::OP_VAL) * 2
+  let nc = edit::run_copy(ii)
+  edit::erase_operand(nc, 0)
+  ir::inst_set(nc, ir::IN_TY, rw[(8) & 15])
+  if ir::inst_get(ii, ir::IN_TY) <= 0 {
+    ir::inst_set(nc, ir::IN_ID, ir::new_id(fi))
+  }
+  let cid = ir::inst_get(nc, ir::IN_ID)
+  vty[cid & 131071] = rw[(8) & 15]
+  ww[(0) & 7] = cid * 2
+  if n == 2 {
+    ev[0] = cid * 2
+    ww[(1) & 7] = cof(mk(fi, O_CALLHI, rw[(9) & 15], 1))
+  }
+  unpack(fi, base, 1)
+  return 0
+}
+
+# the block at position k of function fi, rebuilt as one run
+fn rewrite_block(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let rf = sc[(4) & 7]
+  var entry = 0
+  if k == 0 {
+    entry = 1
+  }
+  let nb = ir::blk_get(bi, ir::BK_NINSTS)
+  edit::run_begin()
+  var slot_done = 0
+  var j = 0
+  while j < nb {
+    let ii = ir::blk_inst(bi, j)
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if entry == 1 && slot_done == 0 && op != O_ARG {
+      if rf == 1 {
+        make_slot(fi)
+      }
+      slot_done = 1
+    }
+    if op == O_ARG && rf == 1 {
+      let imm = ir::inst_get(ii, ir::IN_IMM)
+      if imm == 0 {
+        sc[(1) & 7] = ir::inst_get(ii, ir::IN_ID)
+      } else {
+        let nc = edit::run_copy(ii)
+        ir::inst_set(nc, ir::IN_IMM, imm - 1)
+      }
+    } else if op == O_RET && rf == 1 {
+      pack_ret(fi, sc[(0) & 7] * 2)
+      var m = 0
+      while m < sc[(2) & 7] {
+        ev[(m) & 7] = ww[(m) & 7]
+        m = m + 1
+      }
+      mk(fi, O_RET, 0 - 1, sc[(2) & 7])
+    } else if reg_callee(ii) >= 0 {
+      rewrite_call(fi, ii, reg_callee(ii))
+    } else {
+      edit::run_copy(ii)
+    }
+    j = j + 1
+  }
+  if entry == 1 && slot_done == 0 && rf == 1 {
+    make_slot(fi)
+  }
+  return edit::run_end(fi, k)
+}
+
+# the signature of fi: the first parameter goes, the return type is the first word (rw of set 0)
+fn set_sig(fi: i64) -> i64 {
+  let np = ir::fn_get(fi, ir::FN_NPARAMS)
+  if np < 1 {
+    ir::fail(3)
+  }
+  let pb = ir::fn_get(fi, ir::FN_PARAM_BEGIN)
+  let nb = ir::gl_get(ir::G_NPARAM)
+  var k = 1
+  let ptys = pb + 1
+  ir::fn_set(fi, ir::FN_PARAM_BEGIN, nb)
+  ir::fn_set(fi, ir::FN_NPARAMS, 0)
+  while k < np {
+    ir::fn_param(fi, ir::param_get(ptys + k - 1))
+    k = k + 1
+  }
+  ir::fn_set(fi, ir::FN_RET_TY, rw[(0) & 15])
+  return 0
+}
+
+fn do_fn(fi: i64) -> i64 {
+  let nbk = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var rf = regret[(fi) & 4095]
+  if nbk == 0 {
+    rf = 0
+  }
+  sc[(4) & 7] = rf
+  sc[(1) & 7] = 0 - 1
+  if rf == 1 {
+    load_pieces(0, fi)
+    let n = reg_words(0)
+    if n == 0 {
+      ir::fail(3)
+    }
+    sc[(2) & 7] = n
+    set_sig(fi)
+  }
+  var k = 0
+  while k < nbk {
+    let bi = ir::fn_block(fi, k)
+    var entry = 0
+    if k == 0 {
+      entry = 1
+    }
+    if needs_block(bi, entry) == 1 {
+      rewrite_block(fi, k)
+    }
+    k = k + 1
+  }
+  if rf == 1 && sc[(1) & 7] >= 0 {
+    ir::replace_uses(fi, sc[(1) & 7], sc[(0) & 7])
+  }
+  return 0
+}
+
+fn init_regret() -> i64 {
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    var r = 0
+    if calls::reg_ret(fi) != 0 {
+      r = 1
+    }
+    if (calls::attrs(fi) & 24) != 0 {
+      r = 0
+    }
+    regret[(fi & 4095) & 4095] = r
+    fi = fi + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  init_regret()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    do_fn(fi)
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

@@ -1,0 +1,3112 @@
+# rux/cccache/cccache.rux: FTLC's build cache (src/driver/cache.cpp, namespace Ftl::BuildCache) as a standalone program.
+#
+#   cccache [OPTION]... --cache=stats|--cache=clear    the two cache commands, as `ftlc` prints them
+#   cccache COMMAND [ARG]...                           one function of the cache (README.md lists the commands)
+#
+# The files it reads and writes are FTLC's own: the sealed manifests (m/), results (r/) and packs (p/), the build id
+# (id/), the tag, and the hit/miss counters. ref/cache_ref.cpp has the same commands on FTLC's unchanged sources.
+#
+# Mapping of the C++ to the Rux:
+#   A string is a span: (offset << 32) | length, in the region mem. mem only grows (bump allocation); a file that is
+#   read only to be hashed is given back.  There are no maps: what lookup observed is kept in a list.
+#   u64 values are i64; ult, udiv10 and u2f give the unsigned comparison, division and conversion.
+#   The system calls are those of libc, as in the C++, so errno and the atomic write behave the same.
+#
+# Exit status of a COMMAND: 0 done, 1 a miss or a malformed file, 2 a malformed command line or record, 3 a limit of
+# this program (the region sizes below).
+
+cap STDIO|FFI|DIVERGE
+
+const MEM_CAP = 134217728
+const MEM_MASK = 16777215
+const RAW_CAP = 65536
+const PCAP = 8192
+const M32 = 4294967295
+const MAX_NAMES = 1048576
+const MAX_ENT = 262144
+const MAX_DEP = 262144
+const MAX_CAND = 16384
+const MAX_OUT = 65536
+const MAX_CANDIDATES = 8
+const STATS_FOLD = 65536
+const OUT_CAP = 65536
+
+# globals
+const G_TOP = 0
+const G_OUT = 1
+const G_HA = 2
+const G_HB = 3
+const G_HLEN = 4
+const G_HFILL = 5
+const G_HLO = 6
+const G_HHI = 7
+const G_NNAME = 8
+const G_NENT = 9
+const G_NDEP = 10
+const G_NCAND = 11
+const G_NOUT = 12
+const G_NMEMO = 13
+const G_ROFF = 14
+const G_RLEN = 15
+const G_ROK = 16
+const G_ON = 17
+const G_DIR = 18
+const G_MAX = 19
+const G_KLO = 20
+const G_KHI = 21
+const G_V0 = 22
+const G_V1 = 23
+const G_V2 = 24
+const G_EMIT = 25
+const G_ERRS = 26
+const G_PDIR = 27
+const G_END = 28
+const G_NARG = 29
+const G_LPOS = 30
+const G_TPOS = 31
+const G_LEND = 32
+const G_TOK = 33
+const G_REC = 34
+const G_FD = 35
+const G_NFN = 36
+
+# the strings: bytes packed in little endian words (a region of more than 16777216 elements cannot be proved)
+arena mem: i64 slot 0 len 16777216
+arena outb: u8 slot 1 len 65536
+arena pathb: u8 slot 2 len 8192
+arena pathc: u8 slot 3 len 8192
+arena keyb: u8 slot 4 len 64
+arena stb: u8 slot 5 len 256
+arena sml: u8 slot 6 len 64
+arena hb: u8 slot 7 len 16
+arena gl: i64 slot 8 len 64
+arena rawb: u8 slot 22 len 65536
+arena argv: i64 slot 9 len 4096
+# spans: the names of a directory (a stack), the sorted order of a table
+arena names: i64 slot 10 len 1048576
+arena idx: i64 slot 11 len 1048576
+arena idy: i64 slot 12 len 1048576
+# directory entries: kind, name, path, mode, seconds, nanoseconds, size, unused
+arena ent: i64 slot 13 len 2097152
+# dependencies: kind, path, value, unused
+arena dep: i64 slot 14 len 1048576
+# candidates: first dependency, number of dependencies, result lo, result hi
+arena cand: i64 slot 15 len 65536
+# outputs of a result: kind, path, bytes, plugin
+arena outp: i64 slot 16 len 262144
+# what lookup observed: kind (S: a stat signature), path, value, unused
+arena memo: i64 slot 17 len 1048576
+
+extern "libc.so.6" fn getenv(nul) -> i64
+extern "libc.so.6" fn strlen(i64) -> i64
+extern "libc.so.6" fn memcpy(mut, i64, i64) -> i64
+extern "libc.so.6" fn __errno_location() -> i64
+extern "libc.so.6" fn getpid() -> i64
+extern "libc.so.6" fn open(nul, i64, i64) -> i64
+extern "libc.so.6" fn read(i64, mut, i64) -> i64
+extern "libc.so.6" fn pread(i64, mut, i64, i64) -> i64
+extern "libc.so.6" fn write(i64, ro, i64) -> i64
+extern "libc.so.6" fn close(i64) -> i64
+extern "libc.so.6" fn stat(nul, mut) -> i64
+extern "libc.so.6" fn lstat(nul, mut) -> i64
+extern "libc.so.6" fn fstat(i64, mut) -> i64
+extern "libc.so.6" fn access(nul, i64) -> i64
+extern "libc.so.6" fn mkdir(nul, i64) -> i64
+extern "libc.so.6" fn rmdir(nul) -> i64
+extern "libc.so.6" fn unlink(nul) -> i64
+extern "libc.so.6" fn rename(nul, nul) -> i64
+extern "libc.so.6" fn opendir(nul) -> i64
+extern "libc.so.6" fn readdir(i64) -> i64
+extern "libc.so.6" fn closedir(i64) -> i64
+extern "libc.so.6" fn realpath(nul, mut) -> i64
+extern "libc.so.6" fn utimensat(i64, nul, i64, i64) -> i64
+extern "libc.so.6" fn fcntl(i64, i64, mut) -> i64
+extern "libc.so.6" fn ftruncate(i64, i64) -> i64
+extern "libc.so.6" fn time(i64) -> i64
+extern "libc.so.6" fn clock_gettime(i64, mut) -> i64
+extern "libc.so.6" fn strfromd(mut, i64, nul, f64) -> i64
+
+data dat {
+  E_CACHE = "FTLC_CACHE"
+  E_NOCACHE = "FTLC_NOCACHE"
+  E_DIR = "FTLC_CACHE_DIR"
+  E_XDG = "XDG_CACHE_HOME"
+  E_HOME = "HOME"
+  E_SIZE = "FTLC_CACHE_SIZE"
+  V_ONE = "1"
+  V_ON = "on"
+  V_ZERO = "0"
+  P_XDG = "/ftlc"
+  P_HOME = "/.cache/ftlc"
+  P_TAG = "/CACHEDIR.TAG"
+  P_ID = "/id/"
+  P_STATS = "/stats"
+  P_TOTAL = "/stats-total"
+  P_TMP = ".ftlc-tmp."
+  P_SELF = "/proc/self/exe"
+  P_ENV = "/proc/self/environ"
+  P_ARGS = "/proc/self/cmdline"
+  T_TAG = "Signature: 8a477f597d28d172789f06886806bc55\n# A cache directory made by ftlc.\n"
+  MAGIC_M = "FTLC-M1\n"
+  MAGIC_R = "FTLC-R1\n"
+  MAGIC_P = "FTLC-P1\n"
+  X_LOCK = ".lock"
+  X_BUILD = ".build"
+  N_M = "m"
+  N_R = "r"
+  N_P = "p"
+  N_ID = "id"
+  N_RUN = "run"
+  S_NODIR = "ftlc: error: no cache directory: set FTLC_CACHE_DIR, XDG_CACHE_HOME or HOME\n"
+  S_ERR = "ftlc: error: "
+  S_NOTAG = " has no CACHEDIR.TAG: not a cache directory ftlc made; nothing removed\n"
+  S_CLEARED = "cache cleared: "
+  S_DIR = "cache directory  "
+  S_ON = "on"
+  S_OFF = "off: --cache=on or FTLC_CACHE=1"
+  S_UNUSED = "not used now     "
+  S_ISSET = " is set: no compile is cached while it is\n"
+  S_RESULTS = "results          "
+  S_DISTINCT = " distinct commands)\n"
+  S_SIZE = "size             "
+  S_OF = " of "
+  S_CODE = "function code    "
+  S_FILES = " files, "
+  S_HITS = "hits             "
+  S_LOOKUPS = " lookups ("
+  S_PCT = "%)\n"
+  S_NOTC = "not cacheable    "
+  S_KB = " KB"
+  S_MB = " MB"
+  S_EXPECT = "': expected on, off, stats or clear\n"
+  F_ONE = "%.1f\0"
+  U_PRE = "FTLC_"
+  U_SAME = "FTLC_CACHE= FTLC_CACHE_DIR= FTLC_CACHE_SIZE= FTLC_CACHE_VERIFY= FTLC_NOCACHE= FTLC_JOBS= FTLC_UNIT_JOBS= FTLC_MIN_PARALLEL_WORK= FTLC_VERIFY_IR= FTLC_RUN_CACHE_MAX= FTLC_DIFF_TIMEOUT= FTLC_REQUIRE_LEVEL= FTLC_LINK_AGAIN= "
+  O_TAKES = " -o -x -I -j -l -L -MF -MT -MQ -isystem -iquote -idirafter -D -U -include --color --colour -Xlinker -Xassembler --param --pgo-train --embed-directory "
+  O_CACHE = "--cache"
+  O_CON = "--cache=on"
+  O_COFF = "--cache=off"
+  O_CSTATS = "--cache=stats"
+  O_CCLEAR = "--cache=clear"
+  O_CEQ = "--cache="
+  C_ALL = "config hash entry mark put encode-result decode-result encode-manifest decode-manifest encode-pack decode-pack result-key observe sig read-value lookup store evict count totals build-id "
+  C_CONFIG = "config"
+  C_HASH = "hash"
+  C_ENTRY = "entry"
+  C_MARK = "mark"
+  C_PUT = "put"
+  C_ENCR = "encode-result"
+  C_DECR = "decode-result"
+  C_ENCM = "encode-manifest"
+  C_DECM = "decode-manifest"
+  C_ENCP = "encode-pack"
+  C_DECP = "decode-pack"
+  C_KEY = "result-key"
+  C_OBS = "observe"
+  C_SIG = "sig"
+  C_READV = "read-value"
+  C_LOOKUP = "lookup"
+  C_STORE = "store"
+  C_EVICT = "evict"
+  C_COUNT = "count"
+  C_TOTALS = "totals"
+  C_BUILD = "build-id"
+  R_ERR = "err"
+  R_PDIR = "plugin_dir"
+  R_EMIT = "emitters"
+  R_OUT = "output"
+  R_DEP = "dep"
+  R_CAND = "candidate"
+  R_FUNC = "func"
+  D_BAD = "bad\n"
+  D_MISS = "miss\n"
+}
+
+# ---------------------------------------------------------------- strings and memory
+
+fn die(code: i64) -> noreturn {
+  sys_exit(code)
+}
+
+fn g(i: i64) -> i64 {
+  return gl[i & 63]
+}
+
+fn gs(i: i64, v: i64) -> i64 {
+  gl[i & 63] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(dat) {
+    return i64(dat[i])
+  }
+  return 0
+}
+
+fn m(i: i64) -> i64 {
+  return (mem[(i >> 3) & MEM_MASK] >> ((i & 7) * 8)) & 255
+}
+
+# the 8 bytes at i
+fn word(i: i64) -> i64 {
+  let sh = (i & 7) * 8
+  let w = mem[(i >> 3) & MEM_MASK]
+  if sh == 0 {
+    return w
+  }
+  return (w >> sh) | (mem[((i >> 3) + 1) & MEM_MASK] << (64 - sh))
+}
+
+fn put(c: i64) -> i64 {
+  let n = g(G_TOP)
+  if n >= MEM_CAP {
+    die(3)
+  }
+  let sh = (n & 7) * 8
+  let w = (n >> 3) & MEM_MASK
+  mem[w] = (mem[w] & ((255 << sh) ^ (0 - 1))) | ((c & 255) << sh)
+  gs(G_TOP, n + 1)
+  return 0
+}
+
+# 8 bytes at once, when the top is at a word
+fn put_word(v: i64) -> i64 {
+  let n = g(G_TOP)
+  if n > MEM_CAP - 8 {
+    die(3)
+  }
+  mem[(n >> 3) & MEM_MASK] = v
+  gs(G_TOP, n + 8)
+  return 0
+}
+
+fn span(off: i64, n: i64) -> i64 {
+  return (off << 32) | n
+}
+
+fn so(s: i64) -> i64 {
+  return s >> 32
+}
+
+fn sl(s: i64) -> i64 {
+  return s & M32
+}
+
+fn here() -> i64 {
+  return g(G_TOP)
+}
+
+# the string of the bytes put since `start`
+fn since(start: i64) -> i64 {
+  return span(start, here() - start)
+}
+
+fn puts(s: i64) -> i64 {
+  let o = so(s)
+  let n = sl(s)
+  var i = 0
+  while i < n {
+    if (here() & 7) == 0 && i + 8 <= n {
+      put_word(word(o + i))
+      i += 8
+    } else {
+      put(m(o + i))
+      i += 1
+    }
+  }
+  return 0
+}
+
+fn putk(ko: i64, kl: i64) -> i64 {
+  var i = 0
+  while i < kl {
+    put(dch(ko + i))
+    i += 1
+  }
+  return 0
+}
+
+fn konst(ko: i64, kl: i64) -> i64 {
+  let s = here()
+  putk(ko, kl)
+  return since(s)
+}
+
+fn sub(s: i64, from: i64, n: i64) -> i64 {
+  return span(so(s) + from, n)
+}
+
+# a + the constant
+fn catk(a: i64, ko: i64, kl: i64) -> i64 {
+  let s = here()
+  puts(a)
+  putk(ko, kl)
+  return since(s)
+}
+
+# a + "/" + b
+fn join(a: i64, b: i64) -> i64 {
+  let s = here()
+  puts(a)
+  put(47)
+  puts(b)
+  return since(s)
+}
+
+fn same(a: i64, b: i64) -> i64 {
+  let n = sl(a)
+  if n != sl(b) {
+    return 0
+  }
+  let x = so(a)
+  let y = so(b)
+  var i = 0
+  while i < n {
+    if m(x + i) != m(y + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn starts(s: i64, ko: i64, kl: i64) -> i64 {
+  if sl(s) < kl {
+    return 0
+  }
+  let x = so(s)
+  var i = 0
+  while i < kl {
+    if m(x + i) != dch(ko + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn is(s: i64, ko: i64, kl: i64) -> i64 {
+  if sl(s) != kl {
+    return 0
+  }
+  return starts(s, ko, kl)
+}
+
+fn ends(s: i64, ko: i64, kl: i64) -> i64 {
+  let n = sl(s)
+  if n < kl {
+    return 0
+  }
+  return starts(sub(s, n - kl, kl), ko, kl)
+}
+
+# -1, 0, 1: the order of std::string (bytes, then the length)
+fn order(a: i64, b: i64) -> i64 {
+  let na = sl(a)
+  let nb = sl(b)
+  let x = so(a)
+  let y = so(b)
+  var n = na
+  if nb < n {
+    n = nb
+  }
+  var i = 0
+  while i < n {
+    let p = m(x + i)
+    let q = m(y + i)
+    if p < q {
+      return 0 - 1
+    }
+    if p > q {
+      return 1
+    }
+    i += 1
+  }
+  if na < nb {
+    return 0 - 1
+  }
+  if na > nb {
+    return 1
+  }
+  return 0
+}
+
+# the first position of c in s, or -1
+fn find(s: i64, c: i64) -> i64 {
+  let n = sl(s)
+  let o = so(s)
+  var i = 0
+  while i < n {
+    if m(o + i) == c {
+      return i
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+# ---------------------------------------------------------------- unsigned and decimal
+
+fn ult(a: i64, b: i64) -> i64 {
+  if a < 0 && b >= 0 {
+    return 0
+  }
+  if a >= 0 && b < 0 {
+    return 1
+  }
+  if a < b {
+    return 1
+  }
+  return 0
+}
+
+fn udiv10(v: i64) -> i64 {
+  return (v >> 1) / 5
+}
+
+fn u2f(v: i64) -> f64 {
+  if v >= 0 {
+    return f64(v)
+  }
+  return f64((v >> 1) | (v & 1)) * 2.0
+}
+
+fn udec(v: i64) -> i64 {
+  let q = udiv10(v)
+  if q != 0 {
+    udec(q)
+  }
+  put(48 + (v - q * 10))
+  return 0
+}
+
+fn sdec(v: i64) -> i64 {
+  if v < 0 {
+    put(45)
+    udec(0 - v)
+  } else {
+    udec(v)
+  }
+  return 0
+}
+
+fn space(c: i64) -> i64 {
+  if c == 32 {
+    return 1
+  }
+  if c >= 9 && c <= 13 {
+    return 1
+  }
+  return 0
+}
+
+# strtoull(s + from, &end, 10): the value; G_END is the position after the digits, or -1 when there are none
+fn strtoull(s: i64, from: i64) -> i64 {
+  let n = sl(s)
+  let o = so(s)
+  var i = from
+  while i < n && space(m(o + i)) == 1 {
+    i += 1
+  }
+  var neg = 0
+  if i < n {
+    let c = m(o + i)
+    if c == 45 {
+      neg = 1
+    }
+    if c == 45 || c == 43 {
+      i += 1
+    }
+  }
+  let first = i
+  var v = 0
+  var over = 0
+  while i < n {
+    let d = m(o + i) - 48
+    if d < 0 || d > 9 {
+      break
+    }
+    # 1844674407370955161 is ~0 / 10
+    if ult(1844674407370955161, v) == 1 {
+      over = 1
+    }
+    if v == 1844674407370955161 && d > 5 {
+      over = 1
+    }
+    v = v * 10 + d
+    i += 1
+  }
+  if i == first {
+    gs(G_END, 0 - 1)
+    return 0
+  }
+  gs(G_END, i)
+  if over == 1 {
+    return 0 - 1
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+# ---------------------------------------------------------------- output
+
+fn flush() -> i64 {
+  let fd = g(G_FD)
+  let n = g(G_OUT)
+  var at = 0
+  while at < n {
+    if 0 <= at && at < OUT_CAP {
+      let k = n - at
+      if 0 < k && k <= OUT_CAP - at {
+        let w = write(fd, ro(outb, at, k), k)
+        if w <= 0 {
+          die(3)
+        }
+        at += w
+      } else {
+        die(3)
+      }
+    } else {
+      die(3)
+    }
+  }
+  gs(G_OUT, 0)
+  return 0
+}
+
+fn ob(c: i64) -> i64 {
+  var n = g(G_OUT)
+  if n >= OUT_CAP {
+    flush()
+    n = 0
+  }
+  outb[n & 65535] = truncate_u8(c)
+  gs(G_OUT, n + 1)
+  return 0
+}
+
+fn os(s: i64) -> i64 {
+  let o = so(s)
+  let n = sl(s)
+  var i = 0
+  while i < n {
+    ob(m(o + i))
+    i += 1
+  }
+  return 0
+}
+
+# printf("%s") of the string: it stops at a zero byte
+fn oz(s: i64) -> i64 {
+  let z = find(s, 0)
+  if z >= 0 {
+    os(sub(s, 0, z))
+  } else {
+    os(s)
+  }
+  return 0
+}
+
+fn ok(ko: i64, kl: i64) -> i64 {
+  var i = 0
+  while i < kl {
+    ob(dch(ko + i))
+    i += 1
+  }
+  return 0
+}
+
+fn ou(v: i64) -> i64 {
+  let s = here()
+  udec(v)
+  os(since(s))
+  return 0
+}
+
+fn hexd(v: i64) -> i64 {
+  if v < 10 {
+    return 48 + v
+  }
+  return 87 + v
+}
+
+# a string of the record format: quoted, every byte that is not plain ASCII as \xHH
+fn oq(s: i64) -> i64 {
+  let o = so(s)
+  let n = sl(s)
+  ob(34)
+  var i = 0
+  while i < n {
+    let c = m(o + i)
+    if c == 34 || c == 92 {
+      ob(92)
+      ob(c)
+    } else if c < 32 || c > 126 {
+      ob(92)
+      ob(120)
+      ob(hexd(c >> 4))
+      ob(hexd(c & 15))
+    } else {
+      ob(c)
+    }
+    i += 1
+  }
+  ob(34)
+  return 0
+}
+
+# printf("%.1f")
+fn of1(v: f64) -> i64 {
+  var i = 0
+  while i < 5 {
+    keyb[i & 63] = truncate_u8(dch("F_ONE.off" + i))
+    i += 1
+  }
+  let n = strfromd(mut(sml, 0, 64), 64, nul(keyb, 0, 5), v)
+  i = 0
+  while i < n && i < 63 {
+    ob(i64(sml[i & 63]))
+    i += 1
+  }
+  return 0
+}
+
+fn osize(b: i64) -> i64 {
+  if ult(b, 1000000) == 1 {
+    of1(u2f(b) / 1000.0)
+    ok("S_KB.off", "S_KB.len")
+  } else {
+    of1(u2f(b) / 1000000.0)
+    ok("S_MB.off", "S_MB.len")
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------- the 128 bit hash (src/support/hash.h)
+
+fn h_reset() -> i64 {
+  gs(G_HA, 2611923443488327891)
+  gs(G_HB, 1376283091369227076)
+  gs(G_HLEN, 0)
+  gs(G_HFILL, 0)
+  return 0
+}
+
+fn h_mix(x: i64, y: i64) -> i64 {
+  let s = g(G_HA) ^ x
+  let t = g(G_HB) ^ y
+  gs(G_HA, (s * t) + ((t << 23) | (t >> 41)))
+  gs(G_HB, mul_high_u(s, t) + ((s << 37) | (s >> 27)))
+  return 0
+}
+
+fn h_byte(c: i64) -> i64 {
+  let f = g(G_HFILL)
+  hb[f & 15] = truncate_u8(c)
+  if f >= 15 {
+    h_mix(load_le64(hb, 0), load_le64(hb, 8))
+    gs(G_HFILL, 0)
+  } else {
+    gs(G_HFILL, f + 1)
+  }
+  gs(G_HLEN, g(G_HLEN) + 1)
+  return 0
+}
+
+fn h_add(s: i64) -> i64 {
+  let o = so(s)
+  let n = sl(s)
+  var i = 0
+  while i < n && g(G_HFILL) != 0 {
+    h_byte(m(o + i))
+    i += 1
+  }
+  while i + 16 <= n {
+    h_mix(word(o + i), word(o + i + 8))
+    gs(G_HLEN, g(G_HLEN) + 16)
+    i += 16
+  }
+  while i < n {
+    h_byte(m(o + i))
+    i += 1
+  }
+  return 0
+}
+
+fn h_u64(v: i64) -> i64 {
+  var k = 0
+  while k < 64 {
+    h_byte((v >> k) & 255)
+    k += 8
+  }
+  return 0
+}
+
+fn h_field(s: i64) -> i64 {
+  h_u64(sl(s))
+  h_add(s)
+  var r = sl(s) & 7
+  while r != 0 && r < 8 {
+    h_byte(0)
+    r += 1
+  }
+  return 0
+}
+
+fn mum(x: i64, y: i64) -> i64 {
+  return (x * y) ^ mul_high_u(x, y)
+}
+
+# Hasher::finish: the hash in G_HLO, G_HHI
+fn h_finish() -> i64 {
+  let k0 = 0 - 6884282663029611473
+  let k1 = 0 - 1800455987208640293
+  let k2 = 0 - 8161530843051276573
+  let k3 = 6384245875588680899
+  var i = g(G_HFILL)
+  while i < 16 {
+    hb[i & 15] = u8(0)
+    i += 1
+  }
+  let x = load_le64(hb, 0)
+  let y = load_le64(hb, 8)
+  let n = g(G_HLEN)
+  let a = mum(g(G_HA) ^ x ^ k2, y ^ n ^ k3)
+  let b = mum(g(G_HB) ^ y ^ k0, x ^ (n << 1) ^ k1)
+  let lo = mum(a ^ k1, b ^ k2)
+  gs(G_HLO, lo)
+  gs(G_HHI, mum(b ^ k3, a ^ lo ^ k0))
+  return 0
+}
+
+fn h_str(s: i64) -> i64 {
+  h_reset()
+  h_add(s)
+  h_finish()
+  return 0
+}
+
+fn puthex(v: i64) -> i64 {
+  var k = 60
+  while k >= 0 {
+    put(hexd((v >> k) & 15))
+    k -= 4
+  }
+  return 0
+}
+
+# Hash128::hex
+fn hex(lo: i64, hi: i64) -> i64 {
+  let s = here()
+  puthex(hi)
+  puthex(lo)
+  return since(s)
+}
+
+fn h_hex() -> i64 {
+  return hex(g(G_HLO), g(G_HHI))
+}
+
+# ---------------------------------------------------------------- libc
+
+fn sx32(v: i64) -> i64 {
+  let x = v & M32
+  if x >= 2147483648 {
+    return x - 4294967296
+  }
+  return x
+}
+
+fn errno() -> i64 {
+  let p = __errno_location()
+  let r = memcpy(mut(sml, 0, 8), p, 4)
+  return load_le64(sml, 0) & M32
+}
+
+# the path as a C string in pathb (or pathc), up to a zero byte; the result counts the zero, as nul(..) needs it.
+# A path that is too long is cut to 8191 bytes, still too long for the kernel.
+fn cpath(s: i64) -> i64
+  ensures 1 <= result && result <= 8192
+{
+  let o = so(s)
+  let n = sl(s)
+  var i = 0
+  while i < n && i < PCAP - 1 {
+    let c = m(o + i)
+    if c == 0 {
+      break
+    }
+    pathb[i & 8191] = truncate_u8(c)
+    i += 1
+  }
+  pathb[i & 8191] = u8(0)
+  if 0 <= i && i < PCAP {
+    return i + 1
+  }
+  return 1
+}
+
+fn cpath2(s: i64) -> i64
+  ensures 1 <= result && result <= 8192
+{
+  let o = so(s)
+  let n = sl(s)
+  var i = 0
+  while i < n && i < PCAP - 1 {
+    let c = m(o + i)
+    if c == 0 {
+      break
+    }
+    pathc[i & 8191] = truncate_u8(c)
+    i += 1
+  }
+  pathc[i & 8191] = u8(0)
+  if 0 <= i && i < PCAP {
+    return i + 1
+  }
+  return 1
+}
+
+# the bytes rawb[0 .. n) go to the memory
+fn put_raw(n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    if (here() & 7) == 0 && i + 8 <= n {
+      if 0 <= i && i <= RAW_CAP - 8 {
+        put_word(load_le64(rawb, i))
+      }
+      i += 8
+    } else {
+      put(i64(rawb[i & 65535]))
+      i += 1
+    }
+  }
+  return 0
+}
+
+# the C string at p, copied
+fn cstr(p: i64) -> i64 {
+  let n = strlen(p)
+  let s = here()
+  var i = 0
+  while i < n {
+    var k = n - i
+    if k > RAW_CAP {
+      k = RAW_CAP
+    }
+    if 0 < k && k <= RAW_CAP {
+      let r = memcpy(mut(rawb, 0, RAW_CAP), p + i, k)
+    }
+    put_raw(k)
+    i += k
+  }
+  return since(s)
+}
+
+# getenv: the value, or -1
+fn env(ko: i64, kl: i64) -> i64 {
+  var i = 0
+  while i < kl && i < 63 {
+    keyb[i & 63] = truncate_u8(dch(ko + i))
+    i += 1
+  }
+  keyb[i & 63] = u8(0)
+  var p = 0
+  if 0 <= i && i < 64 {
+    p = getenv(nul(keyb, 0, i + 1))
+  }
+  if p == 0 {
+    return 0 - 1
+  }
+  return cstr(p)
+}
+
+fn openf(path: i64, flags: i64, mode: i64) -> i64 {
+  let k = cpath(path)
+  return sx32(open(nul(pathb, 0, k), flags, mode))
+}
+
+fn statf(path: i64) -> i64 {
+  let k = cpath(path)
+  return sx32(stat(nul(pathb, 0, k), mut(stb, 0, 256)))
+}
+
+fn lstatf(path: i64) -> i64 {
+  let k = cpath(path)
+  return sx32(lstat(nul(pathb, 0, k), mut(stb, 0, 256)))
+}
+
+fn fstatf(fd: i64) -> i64 {
+  return sx32(fstat(fd, mut(stb, 0, 256)))
+}
+
+fn st_dev() -> i64 {
+  return load_le64(stb, 0)
+}
+
+fn st_ino() -> i64 {
+  return load_le64(stb, 8)
+}
+
+fn st_type() -> i64 {
+  return load_le64(stb, 24) & 61440
+}
+
+fn st_size() -> i64 {
+  return load_le64(stb, 48)
+}
+
+fn st_msec() -> i64 {
+  return load_le64(stb, 88)
+}
+
+fn st_mnsec() -> i64 {
+  return load_le64(stb, 96)
+}
+
+fn st_csec() -> i64 {
+  return load_le64(stb, 104)
+}
+
+fn st_cnsec() -> i64 {
+  return load_le64(stb, 112)
+}
+
+fn unlinkf(path: i64) -> i64 {
+  let k = cpath(path)
+  return sx32(unlink(nul(pathb, 0, k)))
+}
+
+fn rmdirf(path: i64) -> i64 {
+  let k = cpath(path)
+  return sx32(rmdir(nul(pathb, 0, k)))
+}
+
+fn mkdirf(path: i64) -> i64 {
+  let k = cpath(path)
+  return sx32(mkdir(nul(pathb, 0, k), 511))
+}
+
+fn exists(path: i64) -> i64 {
+  let k = cpath(path)
+  if sx32(access(nul(pathb, 0, k), 0)) == 0 {
+    return 1
+  }
+  return 0
+}
+
+fn touch(path: i64) -> i64 {
+  let k = cpath(path)
+  let r = utimensat(0 - 100, nul(pathb, 0, k), 0, 0)
+  return 0
+}
+
+# read(fd) to the end, into new memory: 1, or 0 for a read error
+fn read_all(fd: i64) -> i64 {
+  while 1 == 1 {
+    let n = read(fd, mut(rawb, 0, RAW_CAP), RAW_CAP)
+    if n == 0 {
+      return 1
+    }
+    if n > 0 {
+      put_raw(n)
+    } else if errno() != 4 {
+      return 0
+    }
+  }
+  return 0
+}
+
+# read_regular_file: the bytes, or -1
+fn slurp(path: i64) -> i64 {
+  let fd = openf(path, 524288, 0)
+  if fd < 0 {
+    return 0 - 1
+  }
+  let s = here()
+  var good = 0
+  if fstatf(fd) == 0 && st_type() == 32768 {
+    good = read_all(fd)
+  }
+  let c = close(fd)
+  if good == 0 {
+    gs(G_TOP, s)
+    return 0 - 1
+  }
+  return since(s)
+}
+
+# write_all: 0 or an errno
+fn write_all(fd: i64, s: i64) -> i64 {
+  let o = so(s)
+  let n = sl(s)
+  var at = 0
+  while at < n {
+    let p = o + at
+    var k = n - at
+    if k > RAW_CAP {
+      k = RAW_CAP
+    }
+    var i = 0
+    while i < k {
+      rawb[i & 65535] = truncate_u8(m(p + i))
+      i += 1
+    }
+    let w = write(fd, ro(rawb, 0, RAW_CAP), k)
+    if w > 0 {
+      at += w
+    } else if w == 0 {
+      return 28
+    } else {
+      let e = errno()
+      if e != 4 {
+        return e
+      }
+    }
+  }
+  return 0
+}
+
+# open_temp(base, ".ftlc-tmp", 0666): the descriptor; G_TOK is the name
+fn open_temp(base: i64) -> i64 {
+  var n = 0
+  while 1 == 1 {
+    let s = here()
+    puts(base)
+    putk("P_TMP.off", "P_TMP.len")
+    sdec(sx32(getpid()))
+    put(46)
+    sdec(n)
+    let name = since(s)
+    # O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC
+    let fd = openf(name, 524481, 438)
+    gs(G_TOK, name)
+    if fd >= 0 || n == 99 {
+      return fd
+    }
+    if errno() != 17 {
+      return fd
+    }
+    n += 1
+  }
+  return 0
+}
+
+# write_file_atomically(path, bytes, true) == 0
+fn put_atomic(path: i64, bytes: i64) -> i64 {
+  let o = so(path)
+  var slash = sl(path) - 1
+  while slash >= 0 && m(o + slash) != 47 {
+    slash -= 1
+  }
+  let dir = sub(path, 0, slash + 1)
+  var fd = open_temp(dir)
+  if fd < 0 && errno() == 2 && slash >= 0 {
+    var at = 1
+    while at <= slash {
+      if at == slash || m(o + at) == 47 {
+        mkdirf(sub(path, 0, at))
+      }
+      at += 1
+    }
+    fd = open_temp(dir)
+  }
+  if fd < 0 {
+    return 0
+  }
+  let tmp = g(G_TOK)
+  var bad = write_all(fd, bytes)
+  if sx32(close(fd)) != 0 {
+    bad = 1
+  }
+  if bad == 0 {
+    let k = cpath(tmp)
+    let k2 = cpath2(path)
+    if sx32(rename(nul(pathb, 0, k), nul(pathc, 0, k2))) != 0 {
+      bad = 1
+    }
+  }
+  if bad != 0 {
+    unlinkf(tmp)
+    return 0
+  }
+  return 1
+}
+
+# the names in a directory go to the stack of names: 1, or 0 when it cannot be opened
+fn list_dir(path: i64) -> i64 {
+  let k = cpath(path)
+  let d = opendir(nul(pathb, 0, k))
+  if d == 0 {
+    return 0
+  }
+  while 1 == 1 {
+    let e = readdir(d)
+    if e == 0 {
+      break
+    }
+    let n = g(G_NNAME)
+    if n >= MAX_NAMES {
+      die(3)
+    }
+    # struct dirent: d_name is at 19
+    names[n & 1048575] = cstr(e + 19)
+    gs(G_NNAME, n + 1)
+  }
+  let c = closedir(d)
+  return 1
+}
+
+fn dots(name: i64) -> i64 {
+  let n = sl(name)
+  if n == 1 && m(so(name)) == 46 {
+    return 1
+  }
+  if n == 2 && m(so(name)) == 46 && m(so(name) + 1) == 46 {
+    return 1
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------- sorting
+
+# what comes first of the elements a, b of the table: 0 names, 1 files (by age), 2 dependencies, 3 memo (by path)
+fn before(what: i64, a: i64, b: i64) -> i64 {
+  if what == 0 {
+    return order(names[a & 1048575], names[b & 1048575])
+  }
+  if what == 1 {
+    let ma = ent[(a * 8 + 4) & 2097151] * 1000000000 + ent[(a * 8 + 5) & 2097151]
+    let mb = ent[(b * 8 + 4) & 2097151] * 1000000000 + ent[(b * 8 + 5) & 2097151]
+    if ma != mb {
+      if ma < mb {
+        return 0 - 1
+      }
+      return 1
+    }
+    return order(ent[(a * 8 + 2) & 2097151], ent[(b * 8 + 2) & 2097151])
+  }
+  if what == 2 {
+    let c = order(dep[(a * 4 + 1) & 1048575], dep[(b * 4 + 1) & 1048575])
+    if c != 0 {
+      return c
+    }
+    # Track::Kind is a char: signed
+    let ka = (dep[(a * 4) & 1048575] ^ 128) - 128
+    let kb = (dep[(b * 4) & 1048575] ^ 128) - 128
+    if ka < kb {
+      return 0 - 1
+    }
+    if ka > kb {
+      return 1
+    }
+    return 0
+  }
+  return order(memo[(a * 4 + 1) & 1048575], memo[(b * 4 + 1) & 1048575])
+}
+
+# sorts idx[from .. to) by merging, stable
+fn sort(what: i64, from: i64, to: i64) -> i64 {
+  var w = 1
+  while w < to - from {
+    var a = from
+    while a < to {
+      var mid = a + w
+      if mid > to {
+        mid = to
+      }
+      var end = mid + w
+      if end > to {
+        end = to
+      }
+      var i = a
+      var j = mid
+      var k = a
+      while k < end {
+        var left = 0
+        if i < mid {
+          if j >= end {
+            left = 1
+          } else if before(what, idx[i & 1048575], idx[j & 1048575]) <= 0 {
+            left = 1
+          }
+        }
+        if left == 1 {
+          idy[k & 1048575] = idx[i & 1048575]
+          i += 1
+        } else {
+          idy[k & 1048575] = idx[j & 1048575]
+          j += 1
+        }
+        k += 1
+      }
+      a = end
+    }
+    a = from
+    while a < to {
+      idx[a & 1048575] = idy[a & 1048575]
+      a += 1
+    }
+    w = w * 2
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------- src/support/track.h
+
+fn stat_sig(path: i64, settled: i64) -> i64 {
+  if statf(path) != 0 || st_type() != 32768 {
+    return 0
+  }
+  let mt = st_msec() * 1000000000 + st_mnsec()
+  let ct = st_csec() * 1000000000 + st_cnsec()
+  if settled == 1 {
+    let r = clock_gettime(0, mut(sml, 0, 16))
+    let n = load_le64(sml, 0) * 1000000000 + load_le64(sml, 8)
+    if mt > n - 1000000000 || ct > n - 1000000000 {
+      return 0
+    }
+  }
+  let s = here()
+  udec(st_dev())
+  put(58)
+  udec(st_ino())
+  put(58)
+  sdec(st_size())
+  put(58)
+  sdec(mt)
+  put(58)
+  sdec(ct)
+  return since(s)
+}
+
+fn one(c: i64) -> i64 {
+  let s = here()
+  put(c)
+  return since(s)
+}
+
+fn probe_value(path: i64) -> i64 {
+  if statf(path) != 0 {
+    return one(45)
+  }
+  let t = st_type()
+  if t == 16384 {
+    return one(100)
+  }
+  if t != 32768 {
+    return one(111)
+  }
+  let s = here()
+  put(102)
+  udec(st_size())
+  return since(s)
+}
+
+fn dir_value(path: i64) -> i64 {
+  let base = g(G_NNAME)
+  if list_dir(path) == 0 {
+    return one(45)
+  }
+  let top = g(G_NNAME)
+  var i = base
+  while i < top {
+    idx[i & 1048575] = i
+    i += 1
+  }
+  sort(0, base, top)
+  h_reset()
+  i = base
+  while i < top {
+    let n = names[idx[i & 1048575] & 1048575]
+    var kind = 102
+    if lstatf(join(path, n)) != 0 {
+      kind = 45
+    } else if st_type() == 16384 {
+      kind = 100
+    } else if st_type() == 40960 {
+      kind = 108
+    }
+    h_field(n)
+    h_byte(kind)
+    i += 1
+  }
+  h_finish()
+  gs(G_NNAME, base)
+  return h_hex()
+}
+
+fn real_path(path: i64) -> i64 {
+  let k = cpath(path)
+  if realpath(nul(pathb, 0, k), mut(pathc, 0, PCAP)) == 0 {
+    return 0
+  }
+  let s = here()
+  var i = 0
+  while i < PCAP {
+    let c = i64(pathc[i & 8191])
+    if c == 0 {
+      break
+    }
+    put(c)
+    i += 1
+  }
+  return since(s)
+}
+
+fn read_value(path: i64, bytes: i64) -> i64 {
+  h_str(bytes)
+  let v = h_hex()
+  let sig = stat_sig(path, 1)
+  if sl(sig) == 0 {
+    return v
+  }
+  let s = here()
+  puts(v)
+  put(64)
+  puts(sig)
+  return since(s)
+}
+
+# BuildCache::observe
+fn observe(kind: i64, path: i64) -> i64 {
+  if kind == 82 {
+    let s = here()
+    let b = slurp(path)
+    if b == 0 - 1 {
+      return one(45)
+    }
+    h_str(b)
+    gs(G_TOP, s)
+    return h_hex()
+  }
+  if kind == 80 {
+    return probe_value(path)
+  }
+  if kind == 68 {
+    return dir_value(path)
+  }
+  if kind == 67 {
+    let r = real_path(path)
+    if sl(r) == 0 {
+      return one(45)
+    }
+    return r
+  }
+  return one(63)
+}
+
+# ---------------------------------------------------------------- the directory
+
+fn config(flag: i64, always: i64) -> i64 {
+  gs(G_ON, 0)
+  gs(G_DIR, 0)
+  gs(G_MAX, 2147483648)
+  let e = env("E_CACHE.off", "E_CACHE.len")
+  if e != 0 - 1 {
+    if is(e, "V_ONE.off", "V_ONE.len") == 1 || is(e, "V_ON.off", "V_ON.len") == 1 {
+      gs(G_ON, 1)
+    }
+  }
+  if flag >= 0 {
+    gs(G_ON, 0)
+    if flag == 1 {
+      gs(G_ON, 1)
+    }
+  }
+  if g(G_ON) == 0 && always == 0 {
+    return 0
+  }
+  let n = env("E_NOCACHE.off", "E_NOCACHE.len")
+  if n != 0 - 1 {
+    if sl(n) > 0 && is(n, "V_ZERO.off", "V_ZERO.len") == 0 {
+      gs(G_ON, 0)
+    }
+  }
+  var d = env("E_DIR.off", "E_DIR.len")
+  if d == 0 - 1 || sl(d) == 0 {
+    d = env("E_XDG.off", "E_XDG.len")
+    if d != 0 - 1 && sl(d) > 0 {
+      d = catk(d, "P_XDG.off", "P_XDG.len")
+    } else {
+      d = env("E_HOME.off", "E_HOME.len")
+      if d != 0 - 1 && sl(d) > 0 {
+        d = catk(d, "P_HOME.off", "P_HOME.len")
+      } else {
+        d = 0
+        gs(G_ON, 0)
+      }
+    }
+  }
+  gs(G_DIR, d)
+  let s = env("E_SIZE.off", "E_SIZE.len")
+  if s != 0 - 1 && sl(s) > 0 {
+    var v = strtoull(s, 0)
+    var end = g(G_END)
+    var sh = 0
+    if end < 0 {
+      v = 0
+    } else {
+      if end < sl(s) {
+        let c = m(so(s) + end) | 32
+        if c == 107 {
+          sh = 10
+        } else if c == 109 {
+          sh = 20
+        } else if c == 103 {
+          sh = 30
+        }
+      }
+      if sh > 0 {
+        end += 1
+      }
+      if end != sl(s) {
+        v = 0
+      }
+    }
+    if v != 0 {
+      let most = (0 - 1) >> (sh & 63)
+      if ult(most, v) == 1 {
+        gs(G_MAX, 0 - 1)
+      } else {
+        gs(G_MAX, v << (sh & 63))
+      }
+    }
+  }
+  return 0
+}
+
+fn tag_path() -> i64 {
+  return catk(g(G_DIR), "P_TAG.off", "P_TAG.len")
+}
+
+fn marked() -> i64 {
+  return exists(tag_path())
+}
+
+fn mark() -> i64 {
+  if marked() == 1 {
+    return 0
+  }
+  let d = g(G_DIR)
+  var at = 1
+  while at < sl(d) {
+    if m(so(d) + at) == 47 {
+      mkdirf(sub(d, 0, at))
+    }
+    at += 1
+  }
+  if mkdirf(d) != 0 {
+    let base = g(G_NNAME)
+    if list_dir(d) == 0 {
+      return 0
+    }
+    var i = base
+    var empty = 1
+    while i < g(G_NNAME) {
+      if dots(names[i & 1048575]) == 0 {
+        empty = 0
+      }
+      i += 1
+    }
+    gs(G_NNAME, base)
+    if empty == 0 {
+      return 0
+    }
+  }
+  put_atomic(tag_path(), konst("T_TAG.off", "T_TAG.len"))
+  return 0
+}
+
+fn entry_path(kind: i64, lo: i64, hi: i64) -> i64 {
+  let x = hex(lo, hi)
+  let s = here()
+  puts(g(G_DIR))
+  put(47)
+  put(kind)
+  put(47)
+  puts(sub(x, 0, 2))
+  put(47)
+  puts(sub(x, 2, 30))
+  return since(s)
+}
+
+# build_id for the program file exe: the id, or 0; the hash is stored under id/
+fn build_id(exe: i64) -> i64 {
+  let fd = openf(exe, 524288, 0)
+  if fd < 0 {
+    return 0
+  }
+  if fstatf(fd) != 0 {
+    let c = close(fd)
+    return 0
+  }
+  let size = st_size()
+  let s = here()
+  puts(g(G_DIR))
+  putk("P_ID.off", "P_ID.len")
+  udec(st_dev())
+  put(45)
+  udec(st_ino())
+  put(45)
+  sdec(size)
+  put(45)
+  sdec(st_msec())
+  put(46)
+  sdec(st_mnsec())
+  put(45)
+  sdec(st_csec())
+  put(46)
+  sdec(st_cnsec())
+  let path = since(s)
+  let old = slurp(path)
+  if old != 0 - 1 {
+    if sl(old) == 32 {
+      let c = close(fd)
+      return old
+    }
+  }
+  let b = here()
+  var good = 0
+  if fstatf(fd) == 0 && st_type() == 32768 {
+    good = read_all(fd)
+  }
+  let c = close(fd)
+  if good == 0 || here() - b != size {
+    return 0
+  }
+  h_str(since(b))
+  gs(G_TOP, b)
+  let id = h_hex()
+  if g(G_ON) == 1 {
+    mark()
+    put_atomic(path, id)
+  }
+  return id
+}
+
+# ---------------------------------------------------------------- the file formats
+
+fn put_u64(v: i64) -> i64 {
+  var k = 0
+  while k < 64 {
+    put((v >> k) & 255)
+    k += 8
+  }
+  return 0
+}
+
+fn put_field(s: i64) -> i64 {
+  put_u64(sl(s))
+  puts(s)
+  return 0
+}
+
+fn put_kind(c: i64) -> i64 {
+  put_u64(1)
+  put(c)
+  return 0
+}
+
+fn seal(start: i64) -> i64 {
+  h_str(since(start))
+  put_u64(g(G_HLO))
+  put_u64(g(G_HHI))
+  return since(start)
+}
+
+fn r_open(s: i64) -> i64 {
+  gs(G_ROFF, so(s))
+  gs(G_RLEN, sl(s))
+  gs(G_ROK, 1)
+  return 0
+}
+
+fn r_u() -> i64 {
+  if g(G_RLEN) < 8 {
+    gs(G_ROK, 0)
+    return 0
+  }
+  let v = word(g(G_ROFF))
+  gs(G_ROFF, g(G_ROFF) + 8)
+  gs(G_RLEN, g(G_RLEN) - 8)
+  return v
+}
+
+fn r_field() -> i64 {
+  let n = r_u()
+  if g(G_ROK) == 0 || ult(g(G_RLEN), n) == 1 {
+    gs(G_ROK, 0)
+    return 0
+  }
+  let s = span(g(G_ROFF), n)
+  gs(G_ROFF, g(G_ROFF) + n)
+  gs(G_RLEN, g(G_RLEN) - n)
+  return s
+}
+
+fn r_done() -> i64 {
+  if g(G_ROK) == 1 && g(G_RLEN) == 0 {
+    return 1
+  }
+  return 0
+}
+
+# unseal: 1 when the magic and the hash are right; the body is then open for r_u, r_field
+fn unseal(s: i64, ko: i64, kl: i64) -> i64 {
+  let n = sl(s)
+  if n < kl + 16 {
+    return 0
+  }
+  if starts(s, ko, kl) == 0 {
+    return 0
+  }
+  h_str(sub(s, 0, n - 16))
+  if g(G_HLO) != word(so(s) + n - 16) || g(G_HHI) != word(so(s) + n - 8) {
+    return 0
+  }
+  r_open(sub(s, kl, n - 16 - kl))
+  return 1
+}
+
+fn add_out(kind: i64, path: i64, bytes: i64, plugin: i64) -> i64 {
+  let n = g(G_NOUT)
+  if n >= MAX_OUT {
+    die(3)
+  }
+  outp[(n * 4) & 262143] = kind
+  outp[(n * 4 + 1) & 262143] = path
+  outp[(n * 4 + 2) & 262143] = bytes
+  outp[(n * 4 + 3) & 262143] = plugin
+  gs(G_NOUT, n + 1)
+  return 0
+}
+
+fn encode_result() -> i64 {
+  let s = here()
+  putk("MAGIC_R.off", "MAGIC_R.len")
+  put_field(g(G_ERRS))
+  put_field(g(G_PDIR))
+  put_u64(g(G_EMIT))
+  let n = g(G_NOUT)
+  put_u64(n)
+  var i = 0
+  while i < n {
+    put_kind(outp[(i * 4) & 262143])
+    put_field(outp[(i * 4 + 1) & 262143])
+    put_field(outp[(i * 4 + 2) & 262143])
+    put_field(outp[(i * 4 + 3) & 262143])
+    i += 1
+  }
+  return seal(s)
+}
+
+fn decode_result(data: i64) -> i64 {
+  gs(G_NOUT, 0)
+  if unseal(data, "MAGIC_R.off", "MAGIC_R.len") == 0 {
+    return 0
+  }
+  gs(G_ERRS, r_field())
+  gs(G_PDIR, r_field())
+  gs(G_EMIT, 0)
+  if r_u() != 0 {
+    gs(G_EMIT, 1)
+  }
+  let n = r_u()
+  var k = 0
+  while g(G_ROK) == 1 && ult(k, n) == 1 {
+    let kind = r_field()
+    var c = 63
+    if sl(kind) == 1 {
+      c = m(so(kind))
+    }
+    let path = r_field()
+    let bytes = r_field()
+    let plugin = r_field()
+    add_out(c, path, bytes, plugin)
+    k += 1
+  }
+  return r_done()
+}
+
+fn add_dep(kind: i64, path: i64, value: i64) -> i64 {
+  let n = g(G_NDEP)
+  if n >= MAX_DEP {
+    die(3)
+  }
+  dep[(n * 4) & 1048575] = kind
+  dep[(n * 4 + 1) & 1048575] = path
+  dep[(n * 4 + 2) & 1048575] = value
+  gs(G_NDEP, n + 1)
+  return 0
+}
+
+fn add_cand(first: i64, n: i64, lo: i64, hi: i64) -> i64 {
+  let c = g(G_NCAND)
+  if c >= MAX_CAND {
+    die(3)
+  }
+  cand[(c * 4) & 65535] = first
+  cand[(c * 4 + 1) & 65535] = n
+  cand[(c * 4 + 2) & 65535] = lo
+  cand[(c * 4 + 3) & 65535] = hi
+  gs(G_NCAND, c + 1)
+  return 0
+}
+
+# appends the candidates of the manifest to the table
+fn decode_manifest(data: i64) -> i64 {
+  if unseal(data, "MAGIC_M.off", "MAGIC_M.len") == 0 {
+    return 0
+  }
+  let n = r_u()
+  var k = 0
+  while g(G_ROK) == 1 && ult(k, n) == 1 {
+    let d = r_u()
+    let first = g(G_NDEP)
+    var j = 0
+    while g(G_ROK) == 1 && ult(j, d) == 1 {
+      let kind = r_field()
+      var c = 82
+      if sl(kind) == 1 {
+        c = m(so(kind))
+      }
+      let path = r_field()
+      let value = r_field()
+      add_dep(c, path, value)
+      j += 1
+    }
+    let lo = r_u()
+    let hi = r_u()
+    add_cand(first, g(G_NDEP) - first, lo, hi)
+    k += 1
+  }
+  return r_done()
+}
+
+# the manifest of the candidates that idx[0 .. n) names
+fn encode_manifest(n: i64) -> i64 {
+  let s = here()
+  putk("MAGIC_M.off", "MAGIC_M.len")
+  put_u64(n)
+  var i = 0
+  while i < n {
+    let c = idx[i & 1048575] * 4
+    let first = cand[c & 65535]
+    let nd = cand[(c + 1) & 65535]
+    put_u64(nd)
+    var j = first
+    while j < first + nd {
+      put_kind(dep[(j * 4) & 1048575])
+      put_field(dep[(j * 4 + 1) & 1048575])
+      put_field(dep[(j * 4 + 2) & 1048575])
+      j += 1
+    }
+    put_u64(cand[(c + 2) & 65535])
+    put_u64(cand[(c + 3) & 65535])
+    i += 1
+  }
+  return seal(s)
+}
+
+# encode_pack of the functions in the memo table (path: the key, value: the code, unused: the reused code)
+fn encode_pack() -> i64 {
+  let s = here()
+  putk("MAGIC_P.off", "MAGIC_P.len")
+  let total = g(G_NMEMO)
+  var n = 0
+  var i = 0
+  while i < total {
+    if sl(memo[(i * 4 + 2) & 1048575]) > 0 || sl(memo[(i * 4 + 3) & 1048575]) > 0 {
+      n += 1
+    }
+    i += 1
+  }
+  put_u64(n)
+  i = 0
+  while i < total {
+    let code = memo[(i * 4 + 2) & 1048575]
+    let reused = memo[(i * 4 + 3) & 1048575]
+    if sl(code) > 0 {
+      put_field(memo[(i * 4 + 1) & 1048575])
+      put_field(code)
+    } else if sl(reused) > 0 {
+      put_field(memo[(i * 4 + 1) & 1048575])
+      put_field(reused)
+    }
+    i += 1
+  }
+  return seal(s)
+}
+
+fn add_memo(kind: i64, path: i64, value: i64, more: i64) -> i64 {
+  let n = g(G_NMEMO)
+  if n >= MAX_DEP {
+    die(3)
+  }
+  memo[(n * 4) & 1048575] = kind
+  memo[(n * 4 + 1) & 1048575] = path
+  memo[(n * 4 + 2) & 1048575] = value
+  memo[(n * 4 + 3) & 1048575] = more
+  gs(G_NMEMO, n + 1)
+  return 0
+}
+
+# the functions of the pack go to the memo table; the first one of equal keys counts (the sorted dump skips the rest)
+fn decode_pack(data: i64) -> i64 {
+  gs(G_NMEMO, 0)
+  if unseal(data, "MAGIC_P.off", "MAGIC_P.len") == 0 {
+    return 0
+  }
+  let n = r_u()
+  var k = 0
+  while g(G_ROK) == 1 && ult(k, n) == 1 {
+    let key = r_field()
+    let code = r_field()
+    if g(G_ROK) == 1 {
+      add_memo(0, key, code, 0)
+    }
+    k += 1
+  }
+  return r_done()
+}
+
+# result_key(m, deps) of the dependencies idx[0 .. n): G_HLO, G_HHI
+fn result_key(lo: i64, hi: i64, n: i64) -> i64 {
+  h_reset()
+  h_u64(lo)
+  h_u64(hi)
+  var i = 0
+  while i < n {
+    let d = idx[i & 1048575] * 4
+    let kind = dep[d & 1048575]
+    var v = dep[(d + 2) & 1048575]
+    if kind == 82 {
+      let at = find(v, 64)
+      if at >= 0 {
+        v = sub(v, 0, at)
+      }
+    }
+    h_u64(1)
+    h_byte(kind)
+    var z = 0
+    while z < 7 {
+      h_byte(0)
+      z += 1
+    }
+    h_field(dep[(d + 1) & 1048575])
+    h_field(v)
+    i += 1
+  }
+  h_finish()
+  return 0
+}
+
+# ---------------------------------------------------------------- lookup
+
+# the value of (kind, path) that this lookup has seen before, or -1
+fn seen(kind: i64, path: i64) -> i64 {
+  let n = g(G_NMEMO)
+  var i = 0
+  while i < n {
+    if memo[(i * 4) & 1048575] == kind {
+      if same(memo[(i * 4 + 1) & 1048575], path) == 1 {
+        return memo[(i * 4 + 2) & 1048575]
+      }
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+fn holds(d: i64) -> i64 {
+  let kind = dep[(d * 4) & 1048575]
+  let path = dep[(d * 4 + 1) & 1048575]
+  let value = dep[(d * 4 + 2) & 1048575]
+  var want = value
+  if kind == 82 {
+    let at = find(value, 64)
+    if at >= 0 {
+      want = sub(value, 0, at)
+      # 256 is not a kind of a dependency: the stat signatures
+      var sig = seen(256, path)
+      if sig == 0 - 1 {
+        sig = stat_sig(path, 0)
+        add_memo(256, path, sig, 0)
+      }
+      if same(sig, sub(value, at + 1, sl(value) - at - 1)) == 1 {
+        return 1
+      }
+    }
+  }
+  var now = seen(kind, path)
+  if now == 0 - 1 {
+    now = observe(kind, path)
+    add_memo(kind, path, now, 0)
+  }
+  return same(now, want)
+}
+
+# lookup(m): 1 and the result in the result table, or 0
+fn lookup(lo: i64, hi: i64) -> i64 {
+  let path = entry_path(109, lo, hi)
+  let data = slurp(path)
+  if data == 0 - 1 {
+    return 0
+  }
+  gs(G_NDEP, 0)
+  gs(G_NCAND, 0)
+  gs(G_NMEMO, 0)
+  if decode_manifest(data) == 0 {
+    unlinkf(path)
+    return 0
+  }
+  let nc = g(G_NCAND)
+  var c = 0
+  while c < nc {
+    let first = cand[(c * 4) & 65535]
+    let last = first + cand[(c * 4 + 1) & 65535]
+    var good = 1
+    var d = first
+    while d < last && good == 1 {
+      good = holds(d)
+      d += 1
+    }
+    if good == 1 {
+      let rpath = entry_path(114, cand[(c * 4 + 2) & 65535], cand[(c * 4 + 3) & 65535])
+      let rdata = slurp(rpath)
+      if rdata != 0 - 1 {
+        if decode_result(rdata) == 1 {
+          touch(rpath)
+          touch(path)
+          return 1
+        }
+        unlinkf(rpath)
+      }
+    }
+    c += 1
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------- the entries, evict and store
+
+# for_each_entry: every entry of m/, r/ and p/ goes to the table
+fn entries() -> i64 {
+  gs(G_NENT, 0)
+  var k = 0
+  while k < 3 {
+    var kind = 109
+    if k == 1 {
+      kind = 114
+    } else if k == 2 {
+      kind = 112
+    }
+    let top = join(g(G_DIR), one(kind))
+    let base = g(G_NNAME)
+    list_dir(top)
+    let mid = g(G_NNAME)
+    var i = base
+    while i < mid {
+      let sname = names[i & 1048575]
+      if m(so(sname)) != 46 {
+        let dir = join(top, sname)
+        list_dir(dir)
+        var j = mid
+        while j < g(G_NNAME) {
+          let name = names[j & 1048575]
+          if dots(name) == 0 {
+            let p = join(dir, name)
+            if lstatf(p) == 0 {
+              let n = g(G_NENT)
+              if n >= MAX_ENT {
+                die(3)
+              }
+              let e = n * 8
+              ent[e & 2097151] = kind
+              ent[(e + 1) & 2097151] = name
+              ent[(e + 2) & 2097151] = p
+              ent[(e + 3) & 2097151] = st_type()
+              ent[(e + 4) & 2097151] = st_msec()
+              ent[(e + 5) & 2097151] = st_mnsec()
+              ent[(e + 6) & 2097151] = st_size()
+              gs(G_NENT, n + 1)
+            }
+          }
+          j += 1
+        }
+        gs(G_NNAME, mid)
+      }
+      i += 1
+    }
+    gs(G_NNAME, base)
+    k += 1
+  }
+  return 0
+}
+
+fn pack_cap() -> i64 {
+  return g(G_MAX) >> 3
+}
+
+fn evict() -> i64 {
+  if marked() == 0 {
+    return 0
+  }
+  entries()
+  let now = time(0)
+  let n = g(G_NENT)
+  var total = 0
+  var packs = 0
+  # idx: the packs from 0, then the others
+  var np = 0
+  var pass = 0
+  var fill = 0
+  while pass < 2 {
+    var i = 0
+    while i < n {
+      let e = i * 8
+      var is_pack = 0
+      if ent[e & 2097151] == 112 {
+        is_pack = 1
+      }
+      if is_pack != pass && ent[(e + 3) & 2097151] == 32768 {
+        var fresh = 0
+        if m(so(ent[(e + 1) & 2097151])) == 46 && ent[(e + 4) & 2097151] + 3600 > now {
+          fresh = 1
+        }
+        if fresh == 0 {
+          let size = ent[(e + 6) & 2097151]
+          total += size
+          if is_pack == 1 {
+            packs += size
+          }
+          idx[fill & 1048575] = i
+          fill += 1
+        }
+      }
+      i += 1
+    }
+    if pass == 0 {
+      np = fill
+    }
+    pass += 1
+  }
+  let most = g(G_MAX)
+  let cap = pack_cap()
+  var over = 0
+  if ult(most, total) == 1 {
+    over = 1
+  }
+  if over == 0 && ult(cap, packs) == 0 {
+    return 0
+  }
+  sort(1, 0, np)
+  var gone = 0
+  if ult(cap, packs) == 1 {
+    let goal = udiv10(cap) * 8
+    while gone < np && ult(goal, packs) == 1 {
+      let e = idx[gone & 1048575] * 8
+      if unlinkf(ent[(e + 2) & 2097151]) == 0 {
+        total -= ent[(e + 6) & 2097151]
+        packs -= ent[(e + 6) & 2097151]
+      }
+      gone += 1
+    }
+  }
+  if over == 0 {
+    return 0
+  }
+  sort(1, gone, fill)
+  let goal = udiv10(most) * 8
+  var i = gone
+  while i < fill && ult(goal, total) == 1 {
+    let e = idx[i & 1048575] * 8
+    if unlinkf(ent[(e + 2) & 2097151]) == 0 {
+      total -= ent[(e + 6) & 2097151]
+    }
+    i += 1
+  }
+  return 0
+}
+
+# store(m, deps, r): the dependencies are the whole dep table, the result is the result table
+fn store(lo: i64, hi: i64) -> i64 {
+  mark()
+  let nd = g(G_NDEP)
+  var i = 0
+  while i < nd {
+    idx[i & 1048575] = i
+    i += 1
+  }
+  sort(2, 0, nd)
+  result_key(lo, hi, nd)
+  let klo = g(G_HLO)
+  let khi = g(G_HHI)
+  # the candidate's dependencies are in the sorted order, after the ones given
+  i = 0
+  while i < nd {
+    let d = idx[i & 1048575] * 4
+    add_dep(dep[d & 1048575], dep[(d + 1) & 1048575], dep[(d + 2) & 1048575])
+    i += 1
+  }
+  let rpath = entry_path(114, klo, khi)
+  var size = 0
+  if statf(rpath) != 0 {
+    let bytes = encode_result()
+    size = sl(bytes)
+    if put_atomic(rpath, bytes) == 0 {
+      return 0
+    }
+  }
+  let mpath = entry_path(109, lo, hi)
+  gs(G_NCAND, 0)
+  add_cand(nd, nd, klo, khi)
+  idx[0] = 0
+  var n = 1
+  let data = slurp(mpath)
+  if data != 0 - 1 {
+    if decode_manifest(data) == 1 {
+      let nc = g(G_NCAND)
+      var c = 1
+      while c < nc {
+        let olo = cand[(c * 4 + 2) & 65535]
+        let ohi = cand[(c * 4 + 3) & 65535]
+        if olo != klo || ohi != khi {
+          if n < MAX_CANDIDATES {
+            idx[n & 1048575] = c
+            n += 1
+          } else {
+            unlinkf(entry_path(114, olo, ohi))
+          }
+        }
+        c += 1
+      }
+    }
+  }
+  put_atomic(mpath, encode_manifest(n))
+  let most = g(G_MAX)
+  if (klo & 31) == 0 || ult(most >> 8, size) == 1 || ult(most, 1048576) == 1 {
+    evict()
+  }
+  return 0
+}
+
+# ---------------------------------------------------------------- the counters
+
+# fcntl(F_SETLKW or F_SETLK) on the whole file; kind 0 is F_RDLCK, 1 F_WRLCK
+fn record_lock(fd: i64, kind: i64, wait: i64) -> i64 {
+  var i = 0
+  while i < 32 {
+    sml[i & 63] = u8(0)
+    i += 1
+  }
+  sml[0] = truncate_u8(kind)
+  while 1 == 1 {
+    let r = sx32(fcntl(fd, 6 + wait, mut(sml, 0, 32)))
+    if r >= 0 {
+      return 1
+    }
+    if wait == 0 {
+      return 0
+    }
+    # errno() writes the region sml, so the kind is set again for the next try
+    if errno() != 4 {
+      return 0
+    }
+    i = 0
+    while i < 8 {
+      sml[i & 63] = u8(0)
+      i += 1
+    }
+    sml[0] = truncate_u8(kind)
+  }
+  return 0
+}
+
+fn zero_totals() -> i64 {
+  gs(G_V0, 0)
+  gs(G_V1, 0)
+  gs(G_V2, 0)
+  return 0
+}
+
+# stats_totals: the three numbers of stats-total are added to G_V0..G_V2
+fn stats_totals() -> i64 {
+  var data = slurp(catk(g(G_DIR), "P_TOTAL.off", "P_TOTAL.len"))
+  if data == 0 - 1 {
+    return 0
+  }
+  let z = find(data, 0)
+  if z >= 0 {
+    data = sub(data, 0, z)
+  }
+  let h = strtoull(data, 0)
+  if g(G_END) < 0 {
+    return 0
+  }
+  let mi = strtoull(data, g(G_END))
+  if g(G_END) < 0 {
+    return 0
+  }
+  let u = strtoull(data, g(G_END))
+  if g(G_END) < 0 {
+    return 0
+  }
+  gs(G_V0, g(G_V0) + h)
+  gs(G_V1, g(G_V1) + mi)
+  gs(G_V2, g(G_V2) + u)
+  return 0
+}
+
+fn tally(data: i64) -> i64 {
+  let o = so(data)
+  let n = sl(data)
+  var i = 0
+  while i < n {
+    let c = m(o + i)
+    if c == 104 {
+      gs(G_V0, g(G_V0) + 1)
+    } else if c == 109 {
+      gs(G_V1, g(G_V1) + 1)
+    } else {
+      gs(G_V2, g(G_V2) + 1)
+    }
+    i += 1
+  }
+  return 0
+}
+
+# count_outcome: 0 a hit, 1 a miss, 2 not cacheable
+fn count_outcome(which: i64) -> i64 {
+  # O_RDWR | O_CREAT | O_APPEND | O_CLOEXEC
+  let fd = openf(catk(g(G_DIR), "P_STATS.off", "P_STATS.len"), 525378, 438)
+  if fd < 0 {
+    return 0
+  }
+  record_lock(fd, 0, 1)
+  var c = 104
+  if which == 1 {
+    c = 109
+  } else if which == 2 {
+    c = 117
+  }
+  write_all(fd, one(c))
+  var fold = 0
+  if fstatf(fd) == 0 {
+    if ult(st_size(), STATS_FOLD) == 0 {
+      if record_lock(fd, 1, 0) == 1 {
+        if fstatf(fd) == 0 {
+          fold = 1
+        }
+      }
+    }
+  }
+  if fold == 1 {
+    let size = st_size()
+    let s = here()
+    var n = 0
+    while n < size {
+      var k = size - n
+      if k > RAW_CAP {
+        k = RAW_CAP
+      }
+      let got = pread(fd, mut(rawb, 0, RAW_CAP), k, n)
+      if got <= 0 {
+        break
+      }
+      put_raw(got)
+      n += got
+    }
+    if n == size {
+      zero_totals()
+      let data = since(s)
+      stats_totals()
+      tally(data)
+      let t = here()
+      udec(g(G_V0))
+      put(32)
+      udec(g(G_V1))
+      put(32)
+      udec(g(G_V2))
+      put(10)
+      let text = since(t)
+      if put_atomic(catk(g(G_DIR), "P_TOTAL.off", "P_TOTAL.len"), text) == 1 {
+        let r = ftruncate(fd, 0)
+      }
+    }
+  }
+  let r = close(fd)
+  return 0
+}
+
+# ---------------------------------------------------------------- the commands
+
+fn cache_name(name: i64) -> i64 {
+  var n = name
+  if sl(n) > 0 && m(so(n)) == 46 {
+    return 1
+  }
+  if ends(n, "X_LOCK.off", "X_LOCK.len") == 1 {
+    n = sub(n, 0, sl(n) - 5)
+  } else if ends(n, "X_BUILD.off", "X_BUILD.len") == 1 {
+    n = sub(n, 0, sl(n) - 6)
+  }
+  if sl(n) == 0 {
+    return 0
+  }
+  var i = 0
+  while i < sl(n) {
+    let c = m(so(n) + i)
+    var good = 0
+    if c >= 48 && c <= 57 {
+      good = 1
+    }
+    if c >= 97 && c <= 102 {
+      good = 1
+    }
+    if c == 46 || c == 45 {
+      good = 1
+    }
+    if good == 0 {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn remove_tree(path: i64) -> i64 {
+  let base = g(G_NNAME)
+  if list_dir(path) == 0 {
+    return 0
+  }
+  let top = g(G_NNAME)
+  var i = base
+  while i < top {
+    let n = names[i & 1048575]
+    if dots(n) == 0 && cache_name(n) == 1 {
+      let p = join(path, n)
+      var is_dir = 0
+      if lstatf(p) == 0 {
+        if st_type() == 16384 {
+          is_dir = 1
+        }
+      }
+      if is_dir == 1 {
+        remove_tree(p)
+        rmdirf(p)
+      } else {
+        unlinkf(p)
+      }
+    }
+    i += 1
+  }
+  gs(G_NNAME, base)
+  return 0
+}
+
+fn clear_sub(name: i64) -> i64 {
+  let p = join(g(G_DIR), name)
+  remove_tree(p)
+  rmdirf(p)
+  return 0
+}
+
+fn clear_command() -> i64 {
+  let d = g(G_DIR)
+  if marked() == 0 {
+    if exists(d) == 1 {
+      gs(G_FD, 2)
+      ok("S_ERR.off", "S_ERR.len")
+      oz(d)
+      ok("S_NOTAG.off", "S_NOTAG.len")
+      return 1
+    }
+  }
+  clear_sub(konst("N_M.off", "N_M.len"))
+  clear_sub(konst("N_R.off", "N_R.len"))
+  clear_sub(konst("N_P.off", "N_P.len"))
+  clear_sub(konst("N_ID.off", "N_ID.len"))
+  clear_sub(konst("N_RUN.off", "N_RUN.len"))
+  unlinkf(catk(d, "P_STATS.off", "P_STATS.len"))
+  unlinkf(catk(d, "P_TOTAL.off", "P_TOTAL.len"))
+  ok("S_CLEARED.off", "S_CLEARED.len")
+  oz(d)
+  ob(10)
+  return 0
+}
+
+# stats_or_clear_command; unset is the variable that keeps a compile out of the cache, or 0
+fn stats_or_clear(clear: i64, unset: i64) -> i64 {
+  let d = g(G_DIR)
+  if sl(d) == 0 {
+    gs(G_FD, 2)
+    ok("S_NODIR.off", "S_NODIR.len")
+    return 1
+  }
+  if clear == 1 {
+    return clear_command()
+  }
+  entries()
+  var nm = 0
+  var nr = 0
+  var np = 0
+  var bytes = 0
+  var pack = 0
+  var i = 0
+  while i < g(G_NENT) {
+    let e = i * 8
+    if m(so(ent[(e + 1) & 2097151])) != 46 {
+      let kind = ent[e & 2097151]
+      let size = ent[(e + 6) & 2097151]
+      bytes += size
+      if kind == 109 {
+        nm += 1
+      } else if kind == 114 {
+        nr += 1
+      } else {
+        np += 1
+        pack += size
+      }
+    }
+    i += 1
+  }
+  zero_totals()
+  stats_totals()
+  let data = slurp(catk(d, "P_STATS.off", "P_STATS.len"))
+  if data != 0 - 1 {
+    tally(data)
+  }
+  ok("S_DIR.off", "S_DIR.len")
+  oz(d)
+  ob(32)
+  ob(40)
+  if g(G_ON) == 1 {
+    ok("S_ON.off", "S_ON.len")
+  } else {
+    ok("S_OFF.off", "S_OFF.len")
+  }
+  ob(41)
+  ob(10)
+  if sl(unset) > 0 {
+    ok("S_UNUSED.off", "S_UNUSED.len")
+    os(unset)
+    ok("S_ISSET.off", "S_ISSET.len")
+  }
+  ok("S_RESULTS.off", "S_RESULTS.len")
+  ou(nr)
+  ob(32)
+  ob(40)
+  ou(nm)
+  ok("S_DISTINCT.off", "S_DISTINCT.len")
+  ok("S_SIZE.off", "S_SIZE.len")
+  osize(bytes)
+  ok("S_OF.off", "S_OF.len")
+  osize(g(G_MAX))
+  ob(10)
+  ok("S_CODE.off", "S_CODE.len")
+  ou(np)
+  ok("S_FILES.off", "S_FILES.len")
+  osize(pack)
+  ok("S_OF.off", "S_OF.len")
+  osize(pack_cap())
+  ob(10)
+  let looked = g(G_V0) + g(G_V1)
+  ok("S_HITS.off", "S_HITS.len")
+  ou(g(G_V0))
+  ok("S_OF.off", "S_OF.len")
+  ou(looked)
+  ok("S_LOOKUPS.off", "S_LOOKUPS.len")
+  if looked != 0 {
+    of1(100.0 * u2f(g(G_V0)) / u2f(looked))
+  } else {
+    of1(0.0)
+  }
+  ok("S_PCT.off", "S_PCT.len")
+  ok("S_NOTC.off", "S_NOTC.len")
+  ou(g(G_V2))
+  ob(10)
+  return 0
+}
+
+# the first of the words of a list (separated by a space) that s starts with (whole 0) or equals (whole 1)
+fn in_list(s: i64, ko: i64, kl: i64, whole: i64) -> i64 {
+  var a = 0
+  while a < kl {
+    var b = a
+    while b < kl && dch(ko + b) != 32 {
+      b += 1
+    }
+    if b > a {
+      if whole == 1 {
+        if is(s, ko + a, b - a) == 1 {
+          return 1
+        }
+      } else if starts(s, ko + a, b - a) == 1 {
+        return 1
+      }
+    }
+    a = b + 1
+  }
+  return 0
+}
+
+# uncached_variable (src/driver/main.cpp): the first FTLC_ variable that may change the output, or 0
+fn uncached_variable() -> i64 {
+  let all = slurp(konst("P_ENV.off", "P_ENV.len"))
+  if all == 0 - 1 {
+    return 0
+  }
+  let n = sl(all)
+  let o = so(all)
+  var a = 0
+  while a < n {
+    var b = a
+    while b < n && m(o + b) != 0 {
+      b += 1
+    }
+    let v = sub(all, a, b - a)
+    if starts(v, "U_PRE.off", "U_PRE.len") == 1 {
+      if in_list(v, "U_SAME.off", "U_SAME.len", 0) == 0 {
+        let eq = find(v, 61)
+        if eq >= 0 {
+          return sub(v, 0, eq)
+        }
+        return v
+      }
+    }
+    a = b + 1
+  }
+  return 0
+}
+
+# the arguments after the program's name
+fn read_args() -> i64 {
+  let all = slurp(konst("P_ARGS.off", "P_ARGS.len"))
+  if all == 0 - 1 {
+    die(3)
+  }
+  var a = 0
+  var k = 0
+  while a < sl(all) {
+    var b = a
+    while b < sl(all) && m(so(all) + b) != 0 {
+      b += 1
+    }
+    if k > 0 {
+      if k > 4096 {
+        die(3)
+      }
+      argv[(k - 1) & 4095] = sub(all, a, b - a)
+    }
+    k += 1
+    a = b + 1
+  }
+  gs(G_NARG, k - 1)
+  return 0
+}
+
+# the loop over the --cache options in main_on_large_stack (src/driver/main.cpp)
+fn driver() -> i64 {
+  var flag = 0 - 1
+  var i = 0
+  while i < g(G_NARG) {
+    let a = argv[i & 4095]
+    if is(a, "O_CACHE.off", "O_CACHE.len") == 1 || is(a, "O_CON.off", "O_CON.len") == 1 {
+      flag = 1
+    } else if is(a, "O_COFF.off", "O_COFF.len") == 1 {
+      flag = 0
+    } else if is(a, "O_CSTATS.off", "O_CSTATS.len") == 1 {
+      config(flag, 1)
+      return stats_or_clear(0, uncached_variable())
+    } else if is(a, "O_CCLEAR.off", "O_CCLEAR.len") == 1 {
+      config(flag, 1)
+      return stats_or_clear(1, 0)
+    } else if starts(a, "O_CEQ.off", "O_CEQ.len") == 1 {
+      gs(G_FD, 2)
+      ok("S_ERR.off", "S_ERR.len")
+      ob(39)
+      os(a)
+      ok("S_EXPECT.off", "S_EXPECT.len")
+      return 2
+    } else if in_list(a, "O_TAKES.off", "O_TAKES.len", 1) == 1 {
+      i += 1
+    }
+    i += 1
+  }
+  return 2
+}
+
+# ---------------------------------------------------------------- the records of the function commands
+
+fn read_stdin() -> i64 {
+  let s = here()
+  if read_all(0) == 0 {
+    die(2)
+  }
+  return since(s)
+}
+
+# the next line of the records that is not blank or a comment
+fn rec_line() -> i64 {
+  let r = g(G_REC)
+  while g(G_LPOS) < sl(r) {
+    let a = g(G_LPOS)
+    var b = a
+    while b < sl(r) && m(so(r) + b) != 10 {
+      b += 1
+    }
+    gs(G_LPOS, b + 1)
+    if b > a && m(so(r) + a) != 35 {
+      gs(G_TPOS, a)
+      gs(G_LEND, b)
+      return 1
+    }
+  }
+  return 0
+}
+
+fn unhex(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  die(2)
+  return 0
+}
+
+# the next token of the line: a run of bytes, or a quoted string with \\ \" and \xHH
+fn tok() -> i64 {
+  let r = so(g(G_REC))
+  let e = g(G_LEND)
+  var p = g(G_TPOS)
+  while p < e && m(r + p) == 32 {
+    p += 1
+  }
+  if p >= e {
+    die(2)
+  }
+  let s = here()
+  if m(r + p) != 34 {
+    while p < e && m(r + p) != 32 {
+      put(m(r + p))
+      p += 1
+    }
+    gs(G_TPOS, p)
+    return since(s)
+  }
+  p += 1
+  while p < e && m(r + p) != 34 {
+    var c = m(r + p)
+    if c == 92 {
+      c = m(r + p + 1)
+      p += 1
+      if c == 120 {
+        c = unhex(m(r + p + 1)) * 16 + unhex(m(r + p + 2))
+        p += 2
+      }
+    }
+    put(c)
+    p += 1
+  }
+  if p >= e {
+    die(2)
+  }
+  gs(G_TPOS, p + 1)
+  return since(s)
+}
+
+fn tok1() -> i64 {
+  let t = tok()
+  if sl(t) != 1 {
+    die(2)
+  }
+  return m(so(t))
+}
+
+# 32 hex digits: G_KLO, G_KHI
+fn key(t: i64) -> i64 {
+  if sl(t) != 32 {
+    die(2)
+  }
+  var hi = 0
+  var lo = 0
+  var i = 0
+  while i < 16 {
+    hi = (hi << 4) | unhex(m(so(t) + i))
+    lo = (lo << 4) | unhex(m(so(t) + 16 + i))
+    i += 1
+  }
+  gs(G_KLO, lo)
+  gs(G_KHI, hi)
+  return 0
+}
+
+fn read_records() -> i64 {
+  gs(G_REC, read_stdin())
+  var first = 0
+  while rec_line() == 1 {
+    let t = tok()
+    if is(t, "R_ERR.off", "R_ERR.len") == 1 {
+      gs(G_ERRS, tok())
+    } else if is(t, "R_PDIR.off", "R_PDIR.len") == 1 {
+      gs(G_PDIR, tok())
+    } else if is(t, "R_EMIT.off", "R_EMIT.len") == 1 {
+      gs(G_EMIT, tok1() & 1)
+    } else if is(t, "R_OUT.off", "R_OUT.len") == 1 {
+      let kind = tok1()
+      let path = tok()
+      let bytes = tok()
+      let plugin = tok()
+      add_out(kind, path, bytes, plugin)
+    } else if is(t, "R_DEP.off", "R_DEP.len") == 1 {
+      let kind = tok1()
+      let path = tok()
+      let value = tok()
+      add_dep(kind, path, value)
+    } else if is(t, "R_CAND.off", "R_CAND.len") == 1 {
+      # ends the candidate whose dependencies are the ones before it
+      key(tok())
+      add_cand(first, g(G_NDEP) - first, g(G_KLO), g(G_KHI))
+      first = g(G_NDEP)
+    } else if is(t, "R_FUNC.off", "R_FUNC.len") == 1 {
+      let name = tok()
+      let code = tok()
+      let reused = tok()
+      add_memo(0, name, code, reused)
+    } else {
+      die(2)
+    }
+  }
+  return 0
+}
+
+fn dump_result() -> i64 {
+  ok("R_ERR.off", "R_ERR.len")
+  ob(32)
+  oq(g(G_ERRS))
+  ob(10)
+  ok("R_PDIR.off", "R_PDIR.len")
+  ob(32)
+  oq(g(G_PDIR))
+  ob(10)
+  ok("R_EMIT.off", "R_EMIT.len")
+  ob(32)
+  ou(g(G_EMIT))
+  ob(10)
+  var i = 0
+  while i < g(G_NOUT) {
+    ok("R_OUT.off", "R_OUT.len")
+    ob(32)
+    oq(one(outp[(i * 4) & 262143]))
+    ob(32)
+    oq(outp[(i * 4 + 1) & 262143])
+    ob(32)
+    oq(outp[(i * 4 + 2) & 262143])
+    ob(32)
+    oq(outp[(i * 4 + 3) & 262143])
+    ob(10)
+    i += 1
+  }
+  return 0
+}
+
+fn dump_manifest() -> i64 {
+  var c = 0
+  while c < g(G_NCAND) {
+    var d = cand[(c * 4) & 65535]
+    let last = d + cand[(c * 4 + 1) & 65535]
+    while d < last {
+      ok("R_DEP.off", "R_DEP.len")
+      ob(32)
+      oq(one(dep[(d * 4) & 1048575]))
+      ob(32)
+      oq(dep[(d * 4 + 1) & 1048575])
+      ob(32)
+      oq(dep[(d * 4 + 2) & 1048575])
+      ob(10)
+      d += 1
+    }
+    ok("R_CAND.off", "R_CAND.len")
+    ob(32)
+    os(hex(cand[(c * 4 + 2) & 65535], cand[(c * 4 + 3) & 65535]))
+    ob(10)
+    c += 1
+  }
+  return 0
+}
+
+# by key; FTLC's map has no order
+fn dump_pack() -> i64 {
+  let n = g(G_NMEMO)
+  var i = 0
+  while i < n {
+    idx[i & 1048575] = i
+    i += 1
+  }
+  sort(3, 0, n)
+  var last = 0 - 1
+  i = 0
+  while i < n {
+    let e = idx[i & 1048575] * 4
+    let name = memo[(e + 1) & 1048575]
+    var again = 0
+    if last != 0 - 1 {
+      again = same(last, name)
+    }
+    if again == 0 {
+      ok("R_FUNC.off", "R_FUNC.len")
+      ob(32)
+      oq(name)
+      ob(32)
+      oq(memo[(e + 2) & 1048575])
+      ob(32)
+      oq(0)
+      ob(10)
+    }
+    last = name
+    i += 1
+  }
+  return 0
+}
+
+fn bad() -> i64 {
+  ok("D_BAD.off", "D_BAD.len")
+  return 1
+}
+
+fn need(n: i64) -> i64 {
+  if g(G_NARG) != n + 1 {
+    die(2)
+  }
+  return 0
+}
+
+fn digit(a: i64) -> i64 {
+  if sl(a) != 1 {
+    die(2)
+  }
+  return m(so(a)) - 48
+}
+
+fn line(s: i64) -> i64 {
+  os(s)
+  ob(10)
+  return 0
+}
+
+# the commands that need no cache directory; -1 when c is none of them
+fn format_command(c: i64) -> i64 {
+  if is(c, "C_HASH.off", "C_HASH.len") == 1 {
+    need(0)
+    h_str(read_stdin())
+    line(h_hex())
+    return 0
+  }
+  if is(c, "C_ENCR.off", "C_ENCR.len") == 1 {
+    need(0)
+    read_records()
+    os(encode_result())
+    return 0
+  }
+  if is(c, "C_DECR.off", "C_DECR.len") == 1 {
+    need(0)
+    if decode_result(read_stdin()) == 0 {
+      return bad()
+    }
+    dump_result()
+    return 0
+  }
+  if is(c, "C_ENCM.off", "C_ENCM.len") == 1 {
+    need(0)
+    read_records()
+    var i = 0
+    while i < g(G_NCAND) {
+      idx[i & 1048575] = i
+      i += 1
+    }
+    os(encode_manifest(i))
+    return 0
+  }
+  if is(c, "C_DECM.off", "C_DECM.len") == 1 {
+    need(0)
+    if decode_manifest(read_stdin()) == 0 {
+      return bad()
+    }
+    dump_manifest()
+    return 0
+  }
+  if is(c, "C_ENCP.off", "C_ENCP.len") == 1 {
+    need(0)
+    read_records()
+    os(encode_pack())
+    return 0
+  }
+  if is(c, "C_DECP.off", "C_DECP.len") == 1 {
+    need(0)
+    if decode_pack(read_stdin()) == 0 {
+      return bad()
+    }
+    dump_pack()
+    return 0
+  }
+  if is(c, "C_KEY.off", "C_KEY.len") == 1 {
+    need(1)
+    key(argv[1])
+    read_records()
+    var i = 0
+    while i < g(G_NDEP) {
+      idx[i & 1048575] = i
+      i += 1
+    }
+    result_key(g(G_KLO), g(G_KHI), i)
+    line(h_hex())
+    return 0
+  }
+  if is(c, "C_OBS.off", "C_OBS.len") == 1 {
+    need(2)
+    let k = argv[1]
+    if sl(k) != 1 {
+      die(2)
+    }
+    line(observe(m(so(k)), argv[2]))
+    return 0
+  }
+  if is(c, "C_SIG.off", "C_SIG.len") == 1 {
+    need(2)
+    line(stat_sig(argv[2], digit(argv[1])))
+    return 0
+  }
+  if is(c, "C_READV.off", "C_READV.len") == 1 {
+    need(1)
+    line(read_value(argv[1], read_stdin()))
+    return 0
+  }
+  return 0 - 1
+}
+
+fn cache_command(c: i64) -> i64 {
+  if is(c, "C_CONFIG.off", "C_CONFIG.len") == 1 {
+    need(2)
+    # the flag is -, 0 or 1
+    var flag = digit(argv[1])
+    if flag < 0 {
+      flag = 0 - 1
+    }
+    config(flag, digit(argv[2]))
+    ou(g(G_ON))
+    ob(32)
+    oq(g(G_DIR))
+    ob(32)
+    ou(g(G_MAX))
+    ob(10)
+    return 0
+  }
+  config(0 - 1, 1)
+  if sl(g(G_DIR)) == 0 {
+    die(2)
+  }
+  if is(c, "C_ENTRY.off", "C_ENTRY.len") == 1 {
+    need(2)
+    key(argv[2])
+    line(entry_path(m(so(argv[1])), g(G_KLO), g(G_KHI)))
+    return 0
+  }
+  if is(c, "C_MARK.off", "C_MARK.len") == 1 {
+    need(0)
+    mark()
+    ou(marked())
+    ob(10)
+    return 0
+  }
+  if is(c, "C_PUT.off", "C_PUT.len") == 1 {
+    need(1)
+    ou(put_atomic(argv[1], read_stdin()))
+    ob(10)
+    return 0
+  }
+  if is(c, "C_LOOKUP.off", "C_LOOKUP.len") == 1 {
+    need(1)
+    key(argv[1])
+    if lookup(g(G_KLO), g(G_KHI)) == 0 {
+      ok("D_MISS.off", "D_MISS.len")
+      return 1
+    }
+    dump_result()
+    return 0
+  }
+  if is(c, "C_STORE.off", "C_STORE.len") == 1 {
+    need(1)
+    key(argv[1])
+    let lo = g(G_KLO)
+    let hi = g(G_KHI)
+    read_records()
+    store(lo, hi)
+    return 0
+  }
+  if is(c, "C_EVICT.off", "C_EVICT.len") == 1 {
+    need(0)
+    evict()
+    return 0
+  }
+  if is(c, "C_COUNT.off", "C_COUNT.len") == 1 {
+    need(1)
+    let w = digit(argv[1])
+    if w < 0 || w > 2 {
+      die(2)
+    }
+    count_outcome(w)
+    return 0
+  }
+  if is(c, "C_TOTALS.off", "C_TOTALS.len") == 1 {
+    need(0)
+    zero_totals()
+    stats_totals()
+    ou(g(G_V0))
+    ob(32)
+    ou(g(G_V1))
+    ob(32)
+    ou(g(G_V2))
+    ob(10)
+    return 0
+  }
+  if is(c, "C_BUILD.off", "C_BUILD.len") == 1 {
+    # build_id of this program, or of another program file
+    var exe = argv[1]
+    if g(G_NARG) == 1 {
+      exe = konst("P_SELF.off", "P_SELF.len")
+    }
+    line(build_id(exe))
+    return 0
+  }
+  return 2
+}
+
+entry fn main() -> i64 {
+  # offset 0 is not used, so that no string is the number 0 but the empty one
+  put(0)
+  gs(G_FD, 1)
+  read_args()
+  if g(G_NARG) < 1 {
+    die(2)
+  }
+  let c = argv[0]
+  var status = 0
+  if in_list(c, "C_ALL.off", "C_ALL.len", 1) == 0 {
+    status = driver()
+  } else {
+    status = format_command(c)
+    if status < 0 {
+      status = cache_command(c)
+    }
+  }
+  flush()
+  sys_exit(status)
+  return 0
+}

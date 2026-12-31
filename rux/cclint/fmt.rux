@@ -1,0 +1,1257 @@
+# rux/cclint/fmt.rux: the module cclint.fmt, the printf and scanf format checks (Parser::check_format of
+# src/front/warnings.cpp) for calls of the library functions of <stdio.h>.
+
+use ccast.tok
+use cclint.store
+use cclint.node
+use cclint.toks
+use cclint.out
+use cclint.ty
+use cclint.lint
+
+# the state of the call being checked
+arena fs: i64 len 64
+
+const A_LIT = 0
+const A_F = 1
+const A_LEN = 2
+const A_NEXT = 3
+const A_VA = 4
+const A_INTCONV = 5
+const A_LACKED = 6
+const A_DIR = 7
+const A_LENAT = 8
+const A_NARGS = 9
+const A_FIRST = 10
+const A_ARGS = 11
+const A_SCAN = 12
+const A_WSTAR = 13
+const A_PSTAR = 14
+const A_FLAGS = 15
+const A_PREC = 16
+const A_L = 17
+const A_WHAT = 18
+const A_AT = 19
+const A_CONVAT = 20
+const A_WANT = 21
+const A_STARS = 22
+const A_TEST = 23
+const A_WRANK = 24
+
+# length modifiers, in the order of the names of the wanted types
+const L_NONE = 0
+const L_HH = 1
+const L_H = 2
+const L_L = 3
+const L_LL = 4
+const L_BIGL = 5
+const L_J = 6
+const L_Z = 7
+const L_T = 8
+
+const FL_ZERO = 1
+const FL_PLUS = 2
+const FL_SPACE = 4
+
+# wanted type names (ids): 0..8 signed, 9..17 unsigned, then these
+const W_DOUBLE = 18
+const W_LDOUBLE = 19
+const W_FLOAT = 20
+const W_WCHAR = 21
+const W_CHAR = 22
+const W_WINT = 23
+const W_VOID = 24
+
+# the kinds of test of an argument
+const T_INTRANK = 1
+const T_SCANINT = 2
+const T_PRINTINT = 3
+const T_SCANFLOAT = 4
+const T_PRINTFLOAT = 5
+const T_CHAR = 6
+const T_STR = 7
+const T_SCANPTR = 8
+const T_PTR = 9
+const T_SET = 10
+
+data fd {
+  FNS = "printf@fprintf@dprintf@sprintf@snprintf@asprintf@vprintf@vfprintf@vsprintf@vsnprintf@vdprintf@vasprintf@scanf@fscanf@sscanf@vscanf@vfscanf@vsscanf"
+  FMTAT = "122232122322122122"
+  FIRSTAT = "233343000000233000"
+  WANTS = "int@signed char@short@long@long long@?@intmax_t@signed size_t@ptrdiff_t@unsigned int@unsigned char@unsigned short@unsigned long@unsigned long long@?@uintmax_t@size_t@ptrdiff_t@double@long double@float@wchar_t@char@wint_t@void"
+  FLAGCH = "-+ #0'I"
+  STRIP = "-+ #0'I.*"
+  CONVINT = "diouxXnbBcC"
+  CONVN = "diouxXnbB"
+  CONVF = "fFeEgGaA"
+  CONVD = "diouxX"
+  FORMAT = "format"
+  M_EXPECTS = " expects a matching '"
+  M_ARG = "' argument"
+  M_FORMATQ = "format '"
+  M_Q = "'"
+  M_WFIELD = "field width specifier '*'"
+  M_WPREC = "field precision specifier '.*'"
+  M_OF = " expects argument of type '"
+  M_BUT = "', but argument "
+  M_HAS = " has type '"
+  M_QOF = "' expects argument of type '"
+  L_EXPECTS = "expects '"
+  L_USE = "': use '"
+  M_TRAIL = "spurious trailing '%' in format"
+  M_LACKS = "conversion lacks type at end of format"
+  M_FLAGUSED = "' flag used with '%"
+  M_GNU = "' gnu_printf format"
+  M_ZEROPREC = "'0' flag ignored with precision and '%"
+  M_UNKNOWN = "unknown conversion type character '"
+  M_INFMT = "' in format"
+  M_TOOMANY = "too many arguments for format"
+  M_INT = "int"
+  M_DOUBLE = "double"
+  STAR = " *"
+  STARSTAR = " **"
+  T_BOOL = "_Bool"
+  T_SHORT = "short int"
+  T_USHORT = "short unsigned int"
+  T_LONG = "long int"
+  T_ULONG = "long unsigned int"
+  T_LLONG = "long long int"
+  T_ULLONG = "long long unsigned int"
+  CONST = "const "
+  SIZE_T = "size_t"
+  SIZEOF = "sizeof"
+  AUTO = "auto"
+  DECLTYPE = "decltype"
+}
+
+fn a(i: i64) -> i64 {
+  return fs[i & 63]
+}
+
+fn set(i: i64, v: i64) -> i64 {
+  fs[i & 63] = v
+  return 0
+}
+
+fn say(off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < len {
+    out::ch(i64(fd[off + i & 65535]))
+    i = i + 1
+  }
+  return 0
+}
+
+fn dat(off: i64) -> i64 {
+  return i64(fd[off & 65535])
+}
+
+# whether the byte c is in the data string
+fn among(c: i64, off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < len {
+    if dat(off + i) == c {
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# the format byte i, 0 past its end
+fn f(i: i64) -> i64 {
+  if i < 0 || i >= a(A_LEN) {
+    return 0
+  }
+  return tok::src_get(a(A_F) + i)
+}
+
+fn fsay(from: i64, to: i64) -> i64 {
+  var i = from
+  while i < to {
+    out::ch(f(i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn is_digit(c: i64) -> i64 {
+  return i64(48 <= c && c <= 57)
+}
+
+# the index in FNS of the function named s, -1 when it takes no format
+fn which(s: i64) -> i64 {
+  var start = 0
+  var i = 0
+  var k = 0
+  while i <= "FNS.len" {
+    var c = 64
+    if i < "FNS.len" {
+      c = dat("FNS.off" + i)
+    }
+    if c == 64 {
+      if toks::name_len(s) == i - start {
+        var same = 1
+        var j = 0
+        while j < i - start {
+          if toks::name_byte(s, j) != dat("FNS.off" + start + j) {
+            same = 0
+          }
+          j = j + 1
+        }
+        if same == 1 {
+          return k
+        }
+      }
+      start = i + 1
+      k = k + 1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn say_want(id: i64, stars: i64) -> i64 {
+  var seg = 0
+  var i = 0
+  while i < "WANTS.len" {
+    let c = dat("WANTS.off" + i)
+    if c == 64 {
+      seg = seg + 1
+    } else if seg == id {
+      out::ch(c)
+    }
+    i = i + 1
+  }
+  if stars == 1 {
+    say("STAR.off", "STAR.len")
+  }
+  if stars == 2 {
+    say("STARSTAR.off", "STARSTAR.len")
+  }
+  return 0
+}
+
+# the type name as gcc writes it
+fn say_type(t: i64) -> i64 {
+  let k = ty::kind(t)
+  if k == ty::Y_PTR || k == ty::Y_ARRAY {
+    say_qual(ty::base(t))
+    return say("STAR.off", "STAR.len")
+  }
+  if k == ty::Y_BOOL {
+    return say("T_BOOL.off", "T_BOOL.len")
+  }
+  if k == ty::Y_INT && ty::has(t, ty::F_ENUM + ty::F_CHAR) == 0 {
+    let u = ty::has(t, ty::F_UNSIGNED)
+    if ty::size(t) == 2 {
+      if u == 1 {
+        return say("T_USHORT.off", "T_USHORT.len")
+      }
+      return say("T_SHORT.off", "T_SHORT.len")
+    }
+    if ty::size(t) == 8 {
+      if ty::has(t, ty::F_LLONG) == 1 {
+        if u == 1 {
+          return say("T_ULLONG.off", "T_ULLONG.len")
+        }
+        return say("T_LLONG.off", "T_LLONG.len")
+      }
+      if u == 1 {
+        return say("T_ULONG.off", "T_ULONG.len")
+      }
+      return say("T_LONG.off", "T_LONG.len")
+    }
+  }
+  return ty::show_any(t)
+}
+
+# the same for a pointee, with its const
+fn say_qual(t: i64) -> i64 {
+  if ty::has(t, ty::F_CONST) == 1 && ty::kind(t) != ty::Y_PTR {
+    say("CONST.off", "CONST.len")
+  }
+  return say_type(t)
+}
+
+# the source offset of byte `offset` of the literal at token t: walks the pieces on its line, else the literal's place
+fn char_at(t: i64, offset: i64) -> i64 {
+  let lit = toks::off(t)
+  let n = out::orig_len()
+  var i = lit
+  var d = 0
+  if out::orig_at(i) != 34 {
+    return lit
+  }
+  i = i + 1
+  while i < n && out::orig_at(i) != 10 {
+    let c = out::orig_at(i)
+    if c == 34 {
+      i = i + 1
+      while i < n && (out::orig_at(i) == 32 || out::orig_at(i) == 9) {
+        i = i + 1
+      }
+      if i >= n || out::orig_at(i) != 34 {
+        return lit
+      }
+      i = i + 1
+      continue
+    }
+    if d == offset {
+      return i
+    }
+    if c == 92 && i + 1 < n {
+      i = i + 1
+      let e = out::orig_at(i)
+      if e == 120 {
+        i = i + 1
+        while i < n && is_hex(out::orig_at(i)) == 1 {
+          i = i + 1
+        }
+      } else if 48 <= e && e <= 55 {
+        var k = 0
+        while k < 3 && i < n && out::orig_at(i) >= 48 && out::orig_at(i) <= 55 {
+          i = i + 1
+          k = k + 1
+        }
+      } else if e == 117 || e == 85 {
+        tok::fail(3)
+      } else {
+        i = i + 1
+      }
+    } else {
+      i = i + 1
+    }
+    d = d + 1
+  }
+  return lit
+}
+
+fn is_hex(c: i64) -> i64 {
+  let l = c | 32
+  return i64((48 <= c && c <= 57) || (97 <= l && l <= 102))
+}
+
+# the column of a source offset on the line of token t
+fn col_of(t: i64, at: i64) -> i64 {
+  return toks::col(t) + at - toks::off(t)
+}
+
+# begin a format warning at a byte of the literal
+fn head_lit(offset: i64) -> i64 {
+  let t = a(A_LIT)
+  return lint::head_at(toks::line(t), col_of(t, char_at(t, offset)))
+}
+
+fn flag() -> i64 {
+  return lint::flag("FORMAT.off", "FORMAT.len")
+}
+
+# the k-th argument
+fn arg(k: i64) -> i64 {
+  var e = a(A_ARGS)
+  var i = 0
+  while i < k && e >= 0 {
+    e = store::enx(e)
+    i = i + 1
+  }
+  return e
+}
+
+fn rank(t: i64) -> i64 {
+  if ty::is_integer(t) != 1 {
+    return -1
+  }
+  if ty::kind(t) == ty::Y_INT && ty::size(t) == 8 {
+    if ty::has(t, ty::F_LLONG) == 1 {
+      return 2
+    }
+    return 1
+  }
+  return 0
+}
+
+fn pointee(t: i64) -> i64 {
+  if ty::kind(t) == ty::Y_ARRAY || ty::kind(t) == ty::Y_PTR {
+    return ty::base(t)
+  }
+  return -1
+}
+
+fn is_float_type(t: i64, size: i64) -> i64 {
+  return i64(ty::kind(t) == ty::Y_FLOAT && ty::size(t) == size)
+}
+
+# whether the type t suits the current directive (A_TEST)
+fn suits(t: i64) -> i64 {
+  let test = a(A_TEST)
+  let len = a(A_L)
+  if test == T_INTRANK || test == T_CHAR {
+    return i64(rank(t) == 0)
+  }
+  if test == T_PRINTINT {
+    return i64(rank(t) == a(A_WRANK))
+  }
+  if test == T_PRINTFLOAT {
+    if len == L_BIGL {
+      return 0
+    }
+    return i64(ty::kind(t) == ty::Y_FLOAT)
+  }
+  if test == T_PTR {
+    return i64(ty::kind(t) == ty::Y_PTR || ty::kind(t) == ty::Y_ARRAY)
+  }
+  let p = pointee(t)
+  if p < 0 {
+    return 0
+  }
+  if test == T_SCANINT {
+    if rank(p) != a(A_WRANK) {
+      return 0
+    }
+    if len == L_HH {
+      return i64(ty::kind(p) == ty::Y_INT && ty::size(p) == 1)
+    }
+    if len == L_H {
+      return i64(ty::kind(p) == ty::Y_INT && ty::size(p) == 2)
+    }
+    if len == L_NONE {
+      return i64(ty::kind(p) == ty::Y_INT && ty::size(p) == 4)
+    }
+    return 1
+  }
+  if test == T_SCANFLOAT {
+    if len == L_BIGL {
+      return 0
+    }
+    if len == L_L {
+      return is_float_type(p, 8)
+    }
+    return is_float_type(p, 4)
+  }
+  if test == T_SCANPTR {
+    return i64(ty::kind(p) == ty::Y_PTR)
+  }
+  # T_STR and T_SET: a string of char, or of wchar_t (an int) with l
+  if len == L_L {
+    return i64(ty::kind(p) == ty::Y_INT && ty::size(p) == 4 && ty::has(p, ty::F_UNSIGNED) == 0)
+  }
+  return i64(ty::kind(p) == ty::Y_INT && ty::size(p) == 1)
+}
+
+# whether a word of the data string stands on the source of the line of token t before its column
+fn line_word(t: i64, off: i64, len: i64) -> i64 {
+  var s = toks::off(t)
+  while s > 0 && out::orig_at(s - 1) != 10 {
+    let c = out::orig_at(s - 1)
+    s = s - 1
+  }
+  var e = toks::off(t)
+  while e < out::orig_len() && out::orig_at(e) != 10 {
+    e = e + 1
+  }
+  while s + len <= e {
+    if source_is(s, off, len) == 1 && ident_at(s - 1) == 0 && ident_at(s + len) == 0 {
+      return 1
+    }
+    s = s + 1
+  }
+  return 0
+}
+
+fn ident_at(i: i64) -> i64 {
+  if i < 0 {
+    return 0
+  }
+  let c = out::orig_at(i)
+  let l = c | 32
+  return i64((97 <= l && l <= 122) || (48 <= c && c <= 57) || c == 95)
+}
+
+fn source_is(at: i64, off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < len {
+    if out::orig_at(at + i) != dat(off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# whether FTLC trusts that the written type of e is what the user sees
+fn known(e: i64) -> i64 {
+  let k = store::ek(e)
+  if k == node::E_VAR {
+    let v = store::ev(e)
+    let t = store::vtok(v)
+    if t < 0 {
+      return 1
+    }
+    return i64(line_word(t, "AUTO.off", "AUTO.len") == 0 && line_word(t, "DECLTYPE.off", "DECLTYPE.len") == 0)
+  }
+  if k == node::E_INT {
+    let at = toks::off(store::etok(e))
+    return i64(is_digit(out::orig_at(at)) == 1 || source_is(at, "SIZEOF.off", "SIZEOF.len") == 1)
+  }
+  if k == node::E_CAST {
+    return 1
+  }
+  if k == node::E_CALL {
+    return i64((store::efl(e) & node::FL_LIBRARY) == 0)
+  }
+  if (k >= node::E_LT && k <= node::E_NE) || k == node::E_LAND || k == node::E_LOR || k == node::E_LNOT {
+    return 1
+  }
+  if k == node::E_NEG || k == node::E_BNOT || k == node::E_SHL || k == node::E_SHR {
+    return operand_known(store::ea(e), store::et(e))
+  }
+  if k == node::E_ADD || k == node::E_SUB || k == node::E_MUL || k == node::E_DIV || k == node::E_REM
+    || k == node::E_BAND || k == node::E_BOR || k == node::E_BXOR {
+    if operand_known(store::ea(e), store::et(e)) != 1 {
+      return 0
+    }
+    return operand_known(store::eb(e), store::et(e))
+  }
+  if k == node::E_COND {
+    if operand_known(store::eb(e), store::et(e)) != 1 {
+      return 0
+    }
+    return operand_known(store::ec(e), store::et(e))
+  }
+  return 0
+}
+
+# an operand converted to the type t is under an implicit cast, which is trusted
+fn operand_known(e: i64, t: i64) -> i64 {
+  let u = store::et(e)
+  if ty::kind(u) != ty::kind(t) || ty::size(u) != ty::size(t) {
+    return 1
+  }
+  if ty::has(u, ty::F_UNSIGNED) != ty::has(t, ty::F_UNSIGNED) || ty::has(u, ty::F_LLONG) != ty::has(t, ty::F_LLONG)
+    || ty::has(u, ty::F_CHAR) != ty::has(t, ty::F_CHAR) {
+    return 1
+  }
+  return known(e)
+}
+
+# whether "size_t" declares the variable e, or e is a sizeof
+fn from_size_t(e: i64) -> i64 {
+  if store::ek(e) == node::E_VAR {
+    # FTLC keeps no declaration place for a parameter
+    if (store::vfl(store::ev(e)) & node::VF_PARAM) != 0 {
+      return 0
+    }
+    let t = store::vtok(store::ev(e))
+    var s = toks::off(t)
+    while s > 0 && out::orig_at(s - 1) != 10 && out::orig_at(s - 1) != 59 && out::orig_at(s - 1) != 123
+      && out::orig_at(s - 1) != 40 {
+      s = s - 1
+    }
+    let end_ = toks::off(t)
+    while s + "SIZE_T.len" <= end_ {
+      if source_is(s, "SIZE_T.off", "SIZE_T.len") == 1 && ident_at(s - 1) == 0 && ident_at(s + "SIZE_T.len") == 0 {
+        return 1
+      }
+      s = s + 1
+    }
+    return 0
+  }
+  return source_is(toks::off(store::etok(e)), "SIZEOF.off", "SIZEOF.len")
+}
+
+# the length modifier a fix would write: 0 none, 1 hh, 2 h, 3 l, 4 ll, 5 z
+fn say_mod(m: i64) -> i64 {
+  if m == 1 {
+    out::ch(104)
+    return out::ch(104)
+  }
+  if m == 2 {
+    return out::ch(104)
+  }
+  if m == 3 {
+    return out::ch(108)
+  }
+  if m == 4 {
+    out::ch(108)
+    return out::ch(108)
+  }
+  if m == 5 {
+    return out::ch(122)
+  }
+  return 0
+}
+
+# whether the written modifier, from len_at to the conversion at at_, is m
+fn mod_is(m: i64, at_: i64) -> i64 {
+  let from = a(A_LENAT)
+  let n = at_ - from
+  if m == 0 {
+    return i64(n == 0)
+  }
+  if m == 1 {
+    return i64(n == 2 && f(from) == 104 && f(from + 1) == 104)
+  }
+  if m == 2 {
+    return i64(n == 1 && f(from) == 104)
+  }
+  if m == 3 {
+    return i64(n == 1 && f(from) == 108)
+  }
+  if m == 4 {
+    return i64(n == 2 && f(from) == 108 && f(from + 1) == 108)
+  }
+  return i64(n == 1 && f(from) == 122)
+}
+
+# the modifier that fixes the directive for an argument of type t, -1 when there is no fix
+fn fix_mod(t: i64, e: i64, conv: i64) -> i64 {
+  if a(A_SCAN) == 1 {
+    let p = pointee(t)
+    if p < 0 {
+      return -1
+    }
+    if among(conv, "CONVD.off", "CONVD.len") == 1 && rank(p) >= 0 && ty::has(p, ty::F_ENUM) == 0
+      && ty::kind(p) != ty::Y_BOOL {
+      if ty::size(p) == 1 {
+        return 1
+      }
+      if ty::size(p) == 2 {
+        return 2
+      }
+      if ty::size(p) == 4 {
+        return 0
+      }
+      if rank(p) == 2 {
+        return 4
+      }
+      return 3
+    }
+    if among(conv, "CONVF.off", "CONVF.len") == 1 && ty::kind(p) == ty::Y_FLOAT {
+      if ty::size(p) == 8 {
+        return 3
+      }
+      return 0
+    }
+    return -1
+  }
+  if a(A_INTCONV) == 1 && among(conv, "CONVD.off", "CONVD.len") == 1 && rank(t) >= 0 && ty::has(t, ty::F_ENUM) == 0 {
+    if rank(t) == 2 {
+      return 4
+    }
+    if rank(t) == 1 {
+      return 3
+    }
+    return 0
+  }
+  if among(conv, "CONVF.off", "CONVF.len") == 1 && ty::kind(t) == ty::Y_FLOAT {
+    return 0
+  }
+  return -1
+}
+
+fn say_dir() -> i64 {
+  out::ch(37)
+  var j = a(A_DIR) + 1
+  while j < a(A_CONVAT) && among(f(j), "STRIP.off", "STRIP.len") + is_digit(f(j)) > 0 {
+    j = j + 1
+  }
+  return fsay(j, a(A_CONVAT) + 1)
+}
+
+fn say_what() -> i64 {
+  if a(A_WHAT) == 1 {
+    return say("M_WFIELD.off", "M_WFIELD.len")
+  }
+  return say("M_WPREC.off", "M_WPREC.len")
+}
+
+fn say_have(t: i64) -> i64 {
+  if rank(t) == 0 && ty::has(t, ty::F_ENUM) == 0 && ty::size(t) < 4 {
+    return say("M_INT.off", "M_INT.len")
+  }
+  if ty::kind(t) == ty::Y_FLOAT {
+    return say("M_DOUBLE.off", "M_DOUBLE.len")
+  }
+  return say_type(t)
+}
+
+# the argument k of type t does not suit the directive whose argument starts at byte A_AT
+fn mismatch(k: i64) -> i64 {
+  let e = arg(k)
+  let t = store::et(e)
+  let at_ = a(A_AT)
+  if a(A_INTCONV) == 1 {
+    var close = i64(rank(t) >= 0)
+    if a(A_STARS) > 0 {
+      let p = pointee(t)
+      if p >= 0 {
+        if rank(p) >= 0 {
+          close = 1
+        }
+      }
+    }
+    if close == 1 {
+      var x = e
+      if store::ek(e) == node::E_ADDR {
+        x = store::ea(e)
+      }
+      if known(x) != 1 {
+        return 0
+      }
+    }
+  }
+  let lit = a(A_LIT)
+  let tk = store::etok(e)
+  let what = a(A_WHAT)
+  # the directive as written, and whether the source shows it as it is
+  let dir_at = a(A_DIR)
+  var dat_ = char_at(lit, dir_at)
+  if what != 0 {
+    dat_ = char_at(lit, at_)
+  }
+  var exact = 0
+  let n = at_ + 1 - dir_at
+  if what == 0 {
+    exact = 1
+    var i = 0
+    while i < n {
+      if out::orig_at(dat_ + i) != f(dir_at + i) {
+        exact = 0
+      }
+      i = i + 1
+    }
+  }
+  var m = -1
+  var conv = f(at_)
+  if exact == 1 && a(A_LENAT) >= dir_at && a(A_LENAT) <= at_ {
+    m = fix_mod(t, e, conv)
+    if a(A_SCAN) == 0 && a(A_INTCONV) == 1 && m >= 0 {
+      if ty::kind(t) == ty::Y_INT && ty::size(t) == 8 && ty::has(t, ty::F_LLONG) == 0
+        && ty::has(t, ty::F_UNSIGNED) == 1 {
+        if from_size_t(e) == 1 {
+          m = 5
+          if conv == 100 || conv == 105 {
+            conv = 117
+          }
+        }
+      }
+    }
+  }
+  var fixes = 0
+  if m >= 0 {
+    if mod_is(m, at_) != 1 || conv != f(at_) {
+      fixes = 1
+    }
+  }
+  let line = toks::line(tk)
+  lint::head_at(line, toks::col(tk))
+  if what != 0 {
+    say_what()
+    say("M_OF.off", "M_OF.len")
+  } else {
+    say("M_FORMATQ.off", "M_FORMATQ.len")
+    say_dir()
+    say("M_QOF.off", "M_QOF.len")
+  }
+  say_want(a(A_WANT), a(A_STARS))
+  say("M_BUT.off", "M_BUT.len")
+  out::num(k + 1)
+  say("M_HAS.off", "M_HAS.len")
+  say_have(t)
+  out::ch(39)
+  flag()
+  lint::label_begin()
+  out::ch(39)
+  say_have(t)
+  if fixes == 1 {
+    say("L_USE.off", "L_USE.len")
+    fsay(dir_at, a(A_LENAT))
+    say_mod(m)
+    out::ch(conv)
+  }
+  out::ch(39)
+  lint::nl()
+  var len = 1
+  if exact == 1 {
+    len = n
+  }
+  lint::sec_at(col_of(lit, dat_), len, lit, line)
+  say("L_EXPECTS.off", "L_EXPECTS.len")
+  say_want(a(A_WANT), a(A_STARS))
+  out::ch(39)
+  lint::sec_close(lit, line)
+  return lint::done()
+}
+
+# whether the type of e comes from a library function that is not in the table
+fn untyped(e: i64) -> i64 {
+  let k = store::ek(e)
+  if k == node::E_CALL {
+    return i64((store::efl(e) & node::FL_UNTYPED) != 0)
+  }
+  if k == node::E_NEG || k == node::E_BNOT || k == node::E_SHL || k == node::E_SHR {
+    return untyped(store::ea(e))
+  }
+  if k == node::E_ADD || k == node::E_SUB || k == node::E_MUL || k == node::E_DIV || k == node::E_REM
+    || k == node::E_BAND || k == node::E_BOR || k == node::E_BXOR || k == node::E_COND {
+    var n = untyped(store::eb(e))
+    if k == node::E_COND {
+      n = n | untyped(store::ec(e))
+    } else {
+      n = n | untyped(store::ea(e))
+    }
+    return n
+  }
+  return 0
+}
+
+# the directive takes the next argument; test says what it wants
+fn take(at_: i64, test: i64) -> i64 {
+  if a(A_VA) == 1 {
+    return 0
+  }
+  set(A_AT, at_)
+  set(A_TEST, test)
+  let k = a(A_NEXT)
+  set(A_NEXT, k + 1)
+  if k >= a(A_NARGS) {
+    head_lit(at_)
+    if a(A_WHAT) != 0 {
+      say_what()
+    } else {
+      say("M_FORMATQ.off", "M_FORMATQ.len")
+      say_dir()
+      out::ch(39)
+    }
+    say("M_EXPECTS.off", "M_EXPECTS.len")
+    say_want(a(A_WANT), a(A_STARS))
+    say("M_ARG.off", "M_ARG.len")
+    flag()
+    return lint::done()
+  }
+  if (store::efl(arg(k)) & node::FL_BITFIELD) != 0 {
+    tok::fail(3)
+  }
+  # the result of a library function whose type is not known cannot be judged
+  if untyped(arg(k)) == 1 {
+    tok::fail(3)
+  }
+  let t = store::et(arg(k))
+  if ty::kind(t) == ty::Y_VOID {
+    return 0
+  }
+  if suits(t) != 1 {
+    mismatch(k)
+  }
+  return 0
+}
+
+fn want(id: i64, stars: i64) -> i64 {
+  set(A_WANT, id)
+  return set(A_STARS, stars)
+}
+
+# the length modifier at i; returns the index after it
+fn length(i0: i64) -> i64 {
+  var i = i0
+  set(A_LENAT, i)
+  let c = f(i)
+  var l = L_NONE
+  if c == 104 {
+    l = L_H
+    if f(i + 1) == 104 {
+      l = L_HH
+      i = i + 1
+    }
+    i = i + 1
+  } else if c == 108 {
+    l = L_L
+    if f(i + 1) == 108 {
+      l = L_LL
+      i = i + 1
+    }
+    i = i + 1
+  } else if c == 76 || c == 113 {
+    l = L_BIGL
+    if c == 113 {
+      l = L_LL
+    }
+    i = i + 1
+  } else if c == 106 {
+    l = L_J
+    i = i + 1
+  } else if c == 122 || c == 90 {
+    l = L_Z
+    i = i + 1
+  } else if c == 116 {
+    l = L_T
+    i = i + 1
+  } else if c == 119 {
+    tok::fail(3)
+  }
+  set(A_L, l)
+  return i
+}
+
+# flags, width and precision at i; returns the index after the length modifier
+fn printf_spec(i0: i64) -> i64 {
+  var i = i0
+  var flags = 0
+  while f(i) != 0 && among(f(i), "FLAGCH.off", "FLAGCH.len") == 1 {
+    let c = f(i)
+    if c == 48 {
+      flags = flags | FL_ZERO
+    }
+    if c == 43 {
+      flags = flags | FL_PLUS
+    }
+    if c == 32 {
+      flags = flags | FL_SPACE
+    }
+    i = i + 1
+  }
+  set(A_FLAGS, flags)
+  if f(i) == 42 {
+    set(A_WSTAR, i + 1)
+    i = i + 1
+  } else {
+    while is_digit(f(i)) == 1 {
+      i = i + 1
+    }
+  }
+  if f(i) == 46 {
+    i = i + 1
+    set(A_PREC, 1)
+    if f(i) == 42 {
+      set(A_PSTAR, i + 1)
+      i = i + 1
+    }
+    while is_digit(f(i)) == 1 {
+      i = i + 1
+    }
+  }
+  return length(i)
+}
+
+fn flag_used(c: i64, at_: i64) -> i64 {
+  head_lit(at_)
+  out::ch(39)
+  out::ch(c)
+  say("M_FLAGUSED.off", "M_FLAGUSED.len")
+  out::ch(f(at_))
+  say("M_GNU.off", "M_GNU.len")
+  flag()
+  return lint::done()
+}
+
+fn at_lit() -> i64 {
+  let t = a(A_LIT)
+  lint::head_at(toks::line(t), toks::col(t))
+  return 0
+}
+
+fn lit_done() -> i64 {
+  flag()
+  let t = a(A_LIT)
+  let n = lint::span_len(t, t)
+  if n > 0 {
+    lint::span(t, n)
+  }
+  return lint::done()
+}
+
+fn trailing(at_: i64) -> i64 {
+  head_lit(at_)
+  say("M_TRAIL.off", "M_TRAIL.len")
+  flag()
+  return lint::done()
+}
+
+# one conversion, whose '%' is at start; returns the index of its last byte, or -1 to stop
+fn directive(start: i64) -> i64 {
+  var i = start + 1
+  if i >= a(A_LEN) {
+    trailing(start)
+    return -1
+  }
+  if f(i) == 37 {
+    return i
+  }
+  set(A_DIR, start)
+  set(A_INTCONV, 1)
+  set(A_WSTAR, 0)
+  set(A_PSTAR, 0)
+  set(A_FLAGS, 0)
+  set(A_PREC, 0)
+  set(A_WHAT, 0)
+  var suppress = 0
+  var alloc = 0
+  let scan = a(A_SCAN)
+  if scan == 1 {
+    while f(i) == 42 || f(i) == 39 || f(i) == 73 {
+      if f(i) == 42 {
+        suppress = 1
+      }
+      i = i + 1
+    }
+    while is_digit(f(i)) == 1 {
+      i = i + 1
+    }
+    if (f(i) == 109 || f(i) == 97) && (f(i + 1) == 115 || f(i + 1) == 99 || f(i + 1) == 91 || f(i + 1) == 83) {
+      alloc = 1
+      i = i + 1
+    }
+    i = length(i)
+  } else {
+    i = printf_spec(i)
+    if a(A_WSTAR) > 0 {
+      set(A_WHAT, 1)
+      want(0, 0)
+      take(a(A_WSTAR) - 1, T_INTRANK)
+    }
+    if a(A_PSTAR) > 0 {
+      set(A_WHAT, 2)
+      want(0, 0)
+      take(a(A_PSTAR) - 1, T_INTRANK)
+    }
+    set(A_WHAT, 0)
+  }
+  if i >= a(A_LEN) {
+    trailing(start)
+    return -1
+  }
+  let conv = f(i)
+  set(A_CONVAT, i)
+  if conv == 37 {
+    head_lit(i - 1)
+    say("M_LACKS.off", "M_LACKS.len")
+    flag()
+    lint::done()
+    set(A_LACKED, 1)
+    return i - 1
+  }
+  set(A_INTCONV, among(conv, "CONVINT.off", "CONVINT.len"))
+  if alloc == 1 {
+    if suppress == 0 && a(A_VA) == 0 {
+      set(A_NEXT, a(A_NEXT) + 1)
+    }
+    if conv == 91 {
+      while i < a(A_LEN) && f(i) != 93 {
+        i = i + 1
+      }
+    }
+    return i
+  }
+  var len = a(A_L)
+  if scan == 1 && conv == 91 {
+    var j = i + 1
+    if f(j) == 94 {
+      j = j + 1
+    }
+    if f(j) == 93 {
+      j = j + 1
+    }
+    while j < a(A_LEN) && f(j) != 93 {
+      j = j + 1
+    }
+    if suppress == 0 {
+      if len == L_L {
+        want(W_WCHAR, 1)
+      } else {
+        want(W_CHAR, 1)
+      }
+      # the directive is named "%[" whatever it holds
+      take(i, T_SET)
+    }
+    return j
+  }
+  if len == L_BIGL && among(conv, "CONVD.off", "CONVD.len") == 1 {
+    len = L_LL
+    set(A_L, len)
+  }
+  var wr = 0
+  if len == L_L || len >= L_J {
+    wr = 1
+  } else if len == L_LL {
+    wr = 2
+  }
+  set(A_WRANK, wr)
+  if among(conv, "CONVN.off", "CONVN.len") == 1 && len != L_BIGL {
+    let sgn = i64(conv == 100 || conv == 105 || conv == 110)
+    let flags = a(A_FLAGS)
+    if (flags & FL_PLUS) != 0 && sgn == 0 {
+      flag_used(43, i)
+    }
+    if (flags & FL_SPACE) != 0 && sgn == 0 {
+      flag_used(32, i)
+    }
+    if (flags & FL_ZERO) != 0 && a(A_PREC) == 1 && conv != 110 {
+      at_lit()
+      say("M_ZEROPREC.off", "M_ZEROPREC.len")
+      out::ch(conv)
+      say("M_GNU.off", "M_GNU.len")
+      lit_done()
+    }
+    if suppress == 1 {
+      return i
+    }
+    var id = len
+    if sgn == 0 {
+      id = len + 9
+    }
+    if scan == 1 || conv == 110 {
+      want(id, 1)
+      take(i, T_SCANINT)
+    } else {
+      if len == L_HH || len == L_H {
+        id = 0
+        if sgn == 0 {
+          id = 9
+        }
+      }
+      want(id, 0)
+      take(i, T_PRINTINT)
+    }
+    return i
+  }
+  if among(conv, "CONVF.off", "CONVF.len") == 1 {
+    if suppress == 1 {
+      return i
+    }
+    if scan == 1 {
+      var id = W_FLOAT
+      if len == L_L {
+        id = W_DOUBLE
+      }
+      if len == L_BIGL {
+        id = W_LDOUBLE
+      }
+      want(id, 1)
+      take(i, T_SCANFLOAT)
+    } else {
+      var id = W_DOUBLE
+      if len == L_BIGL {
+        id = W_LDOUBLE
+      }
+      want(id, 0)
+      take(i, T_PRINTFLOAT)
+    }
+    return i
+  }
+  if conv == 99 || conv == 67 || conv == 115 || conv == 83 {
+    if suppress == 1 {
+      return i
+    }
+    let wide = i64(len == L_L || conv == 67 || conv == 83)
+    if wide == 1 {
+      set(A_L, L_L)
+    }
+    if scan == 0 && (conv == 99 || conv == 67) {
+      if wide == 1 {
+        want(W_WINT, 0)
+      } else {
+        want(0, 0)
+      }
+      take(i, T_CHAR)
+      return i
+    }
+    if wide == 1 {
+      want(W_WCHAR, 1)
+    } else {
+      want(W_CHAR, 1)
+    }
+    take(i, T_STR)
+    return i
+  }
+  if conv == 112 {
+    if suppress == 1 {
+      return i
+    }
+    if scan == 1 {
+      want(W_VOID, 2)
+      take(i, T_SCANPTR)
+    } else {
+      want(W_VOID, 1)
+      take(i, T_PTR)
+    }
+    return i
+  }
+  if conv == 109 && scan == 0 {
+    return i
+  }
+  head_lit(i)
+  say("M_UNKNOWN.off", "M_UNKNOWN.len")
+  out::ch(conv)
+  say("M_INFMT.off", "M_INFMT.len")
+  flag()
+  lint::done()
+  set(A_VA, 1)
+  return i
+}
+
+# a call of the library function named s; args is the chain of its nargs arguments
+fn check(s: i64, args: i64, nargs: i64) -> i64 {
+  let w = which(s)
+  if w < 0 {
+    return 0
+  }
+  let fmt_at = dat("FMTAT.off" + w) - 49
+  let first = dat("FIRSTAT.off" + w) - 49
+  if fmt_at >= nargs {
+    return 0
+  }
+  set(A_ARGS, args)
+  var lit = arg(fmt_at)
+  while store::ek(lit) == node::E_CAST {
+    lit = store::ea(lit)
+  }
+  if store::ek(lit) != node::E_STR {
+    return 0
+  }
+  let t = store::ev(lit)
+  set(A_LIT, t)
+  set(A_F, toks::val(t))
+  var len = 0
+  while len < toks::len(t) && tok::src_get(toks::val(t) + len) != 0 {
+    len = len + 1
+  }
+  set(A_LEN, len)
+  # positional arguments are not checked
+  var i = 0
+  while i < len {
+    if f(i) == 36 {
+      var k = i
+      while k > 0 && is_digit(f(k - 1)) == 1 {
+        k = k - 1
+      }
+      if k < i && k > 0 && (f(k - 1) == 37 || f(k - 1) == 42) {
+        return 0
+      }
+    }
+    i = i + 1
+  }
+  set(A_NEXT, first)
+  set(A_FIRST, first)
+  set(A_NARGS, nargs)
+  set(A_VA, i64(first < 0))
+  set(A_SCAN, i64(w >= 12))
+  set(A_LACKED, 0)
+  set(A_INTCONV, 0)
+  i = 0
+  while i >= 0 && i < len {
+    if f(i) == 37 {
+      i = directive(i)
+      if i < 0 {
+        break
+      }
+    }
+    i = i + 1
+  }
+  if first >= 0 && a(A_NEXT) < nargs && a(A_LACKED) == 0 {
+    at_lit()
+    say("M_TOOMANY.off", "M_TOOMANY.len")
+    lit_done()
+  }
+  return 0
+}
