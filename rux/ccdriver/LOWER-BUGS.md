@@ -131,3 +131,62 @@ int main(void) { return geta(); } /* no declaration of geta */
 A multi-file translation unit that omits the `int geta(void);` declaration from
 its headers fails in `lower` with exit 3; FTLC builds and runs it. The test
 project declares all cross-file functions in its shared header.
+
+The driver now defines `_DEFAULT_SOURCE` before user options so glibc declares
+the POSIX/misc functions that the train programs use (`clock_gettime`,
+`mkstemp`, `realpath`, `strsep`); calls whose header is not included at all
+(such as `mbstowcs` without `stdlib.h` in `train/text.c`) still hit this limit.
+
+## `rux/ccast`: wide string literals are rejected
+
+Wide string literals are not accepted by the lexer/parser (wide character
+constants do work):
+
+```c
+int main(void) { return L"A"[0]; }
+```
+
+FTLC compiles this and exits with 65; `rux/ccdriver/ftlc-rux.sh` exits 3.
+`train/text.c` uses `wcscmp(w, L"wide")` and cannot be built for this reason.
+
+## `rux/ccast`/`rux/ccsema`: `long double` is lowered as `double`
+
+The type system maps `long double` to `TY_F64`, so both precision and the
+System V variadic ABI for `%Lf` are lost:
+
+```c
+#include <stdio.h>
+int main(void) { long double x = 3.14159L; printf("%Lf\n", x); return 0; }
+```
+
+FTLC prints `3.141590`; the Rux pipeline prints `-nan`. `sizeof(long double)` is
+8 instead of 16. `train/math.c` and `train/printf.c` differ only on their
+`long double` output lines for this reason.
+
+## `rux/ccast`: `__int128` declarations are rejected
+
+`__int128` is not a known type, which also breaks GNU-exposed headers such as
+`linux/types.h` (`typedef signed __int128 __s128;`, reached through
+`sys/stat.h` with `_GNU_SOURCE`):
+
+```c
+int main(void) { __int128 x = 1; return (int)x; }
+```
+
+FTLC builds it; `rux/ccdriver/ftlc-rux.sh` exits 3. The driver's
+`_DEFAULT_SOURCE` choice keeps the GNU `statx`/`linux/types.h` include out of
+the normal build; user code that asks for `_GNU_SOURCE` still hits this.
+
+## `rux/pp`/`rux/ccast`: x86 intrinsic headers are not supported
+
+Including `immintrin.h` stops in `rux/pp` with exit 1 unless `--intrinsics FILE`
+is passed; the driver does not pass it, and vector types/intrinsics have no
+lowering or `ccemit` support:
+
+```c
+#include <immintrin.h>
+int main(void) { return 0; }
+```
+
+FTLC builds and runs it; `rux/ccdriver/ftlc-rux.sh` exits 1 from `pp`.
+`train/simd.c` is blocked here.

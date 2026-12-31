@@ -11,18 +11,28 @@ loads out of its loop). The pass is omitted from `opt_passes` in
 `ftlc-rux.sh` until those full-format facts are available to the driver.
 
 Inputs here are compiled by `rux/ccdriver/ftlc-rux.sh FILE.c -o OUT -O1`;
-expected exit status is the `-O0`/FTLC result unless noted. All ported passes
-are now in the `-O1` list.
+expected exit status is the `-O0`/FTLC result unless noted.
+
+## Trimmed pass list for the plain lowering pipeline
+
+The `-O1` list in `ftlc-rux.sh` now keeps only the 19 pass entries that change
+IR on the real corpus and benchmarks and do not require missing full-format
+facts: `ccir-mem2reg`, `ccfn-simplify_cfg`, `ccfn-fold_constant_branches`,
+`ccir-branches`, `ccfn-fold_known_compares`, `ccfn-eliminate_dead_code`,
+`ccir-tailrec`, `ccfn-widen_counted_extensions`, `ccfn-combine_byte_loads`,
+`ccfn-combine_byte_stores`, `ccfn-widen_sign_extensions`,
+`ccfn-eliminate_dead_stores`, `ccfn-reassociate_by_height`, `ccir-extend` and
+`ccfn-sink_single_uses` (several in the FTLC order appear twice). The others
+were either no-ops on all large test units, failed with exit 3 on the plain
+metadata, or were the disabled passes above. This cut `-O1` project compile
+time from about 320-470 ms to 160-230 ms with the same benchmark code shape.
 
 ## Disabled pass: `ccfn-fold_unwritten_globals` changes test results
 
 Added to the `-O1` list and then dropped: with it enabled,
 `64_stdio.c` exited 91 instead of 17, `71_varargs_libc.c` crashed with
 SIGSEGV, `interp` exited 1 instead of 0, and `project_multi` exited 38
-instead of 40 at `-O1`/`-O2`. The other newly ported passes
-(`ccfn-end_noreturn_blocks`, `ccfn-lower_builtin_calls`,
-`ccfn-fold_unwritten_loads`, `ccfn-constant_local_tables`) keep the test
-results unchanged and stay in the list.
+instead of 40 at `-O1`/`-O2`.
 
 ## Included passes that skip some inputs
 
