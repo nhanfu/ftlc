@@ -40,9 +40,12 @@ help line and the closing count.
 
 ## Not covered (status 3)
 
-Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: bit-fields, anonymous struct members, function pointers, variadic builtins,
-compound literals, designated initializers, attributes, C++. In a format argument, the result of a library function
-that is not in the table of `parse.rux`.
+Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: variadic builtins
+(`va_arg`), statement expressions, case ranges, designators of more than one level, functions declared through
+parentheses, attributes that could change a check (`unused`, `format`, `cleanup` ...), C++. Also a program whose check
+needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, a comparison or format
+argument of a bit-field, the size of a packed struct or one with bit-fields, a header's struct or constant that is not
+in the tables of `parse.rux`, and a format argument from a library function that is not there.
 
 ## How the preprocessor is used
 
