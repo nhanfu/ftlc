@@ -48,6 +48,8 @@ const W_ARGS = 12300
 const W_NS1 = 12310
 const W_NS2 = 12311
 const W_RB = 12312
+# the number of argument tokens being matched against a pattern
+const W_MATCHN = 12313
 const FR_BASE = 13000
 
 # a template record (32 words)
@@ -69,6 +71,9 @@ const TK_MEMBER = 2
 const TK_SPEC = 3
 # `template<...> using Name = type;`: a use is replaced by the type
 const TK_ALIAS = 4
+# `template<class T> struct X<T*> ...`: T_PAT is the '<' of its pattern
+const TK_PARTIAL = 5
+const T_PAT = 30
 # an instance record (4 words): the template, the mangled name, its length
 const I_T = 0
 const I_NAME = 1
@@ -542,8 +547,19 @@ fn add_template(i: i64) -> i64 {
     return e
   }
   if is_class == 1 {
-    if kind(s + 1) != tok::K_ID || kind(s + 2) == tok::K_LT {
+    if kind(s + 1) != tok::K_ID {
       fail()
+    }
+    if kind(s + 2) == tok::K_LT {
+      if template_at(s + 1) < 0 {
+        fail()
+      }
+      tp(t, T_KIND, TK_PARTIAL)
+      tp(t, T_OWNER, template_at(s + 1))
+      tp(t, T_NAME, tok::tv_get(s + 1))
+      tp(t, T_LEN, tok::tl_get(s + 1))
+      tp(t, T_PAT, s + 2)
+      return e
     }
     if kind(s + 2) == tok::K_SEMI {
       put(W_NT, t)
@@ -1210,7 +1226,30 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
       s = wrapping_add(s, 1)
     }
   }
-  if spec >= 0 {
+  var partial = -1
+  var score = -1
+  if inst >= 0 && spec < 0 {
+    s = 0
+    while s < nt {
+      if tg(s, T_KIND) == TK_PARTIAL && tg(s, T_OWNER) == t {
+        let pf = new_frame()
+        let sc = partial_match(s, inst, pf)
+        put(W_NFRAME, pf)
+        if sc > score {
+          score = sc
+          partial = s
+        }
+      }
+      s = wrapping_add(s, 1)
+    }
+  }
+  if partial >= 0 {
+    let pf = new_frame()
+    partial_match(partial, inst, pf)
+    put(W_FRAME, pf)
+    rewrite(tg(partial, T_START), tg(partial, T_END), t, inst)
+    put(W_NFRAME, pf)
+  } else if spec >= 0 {
     put(W_FRAME, -1)
     if inst >= 0 {
       rewrite(tg(spec, T_START), tg(spec, T_END), t, inst)
@@ -1251,6 +1290,158 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
   put(W_DEPTH, depth)
   ns_switch(c1, c2)
   return 0
+}
+
+# 1 when the tokens a and b are the same
+fn same_token(a: i64, b: i64) -> i64 {
+  if tok::tk_get(a) != bk(b) {
+    return 0
+  }
+  if tok::tk_get(a) == tok::K_ID {
+    return same_text(tok::tv_get(a), tok::tl_get(a), bv(b), bl(b))
+  }
+  if tok::tk_get(a) == tok::K_KW || tok::tk_get(a) == tok::K_NUM {
+    return i64(tok::tv_get(a) == bv(b))
+  }
+  return 1
+}
+
+# the parameter of template record t named by token i, or -1
+fn pattern_param(t: i64, i: i64) -> i64 {
+  if tok::tk_get(i) != tok::K_ID {
+    return -1
+  }
+  var p = 0
+  while p < tg(t, T_NP) {
+    if same_id(i, tg(t, T_PNAME + p)) == 1 {
+      return p
+    }
+    p = wrapping_add(p, 1)
+  }
+  return -1
+}
+
+# match the pattern tokens ps..pe against the n argument tokens from a, binding the parameter in the
+# pattern (at most one per argument) in frame fr; the number of literal tokens matched, or -1
+fn match_argument(s: i64, ps: i64, a: i64, pack: i64) -> i64 {
+  let pe = pack % 1048576
+  let fr = pack / 1048576
+  let n = get(W_MATCHN)
+  var q = ps
+  while q < pe && pattern_param(s, q) < 0 {
+    q = wrapping_add(q, 1)
+  }
+  let before = q - ps
+  var after = 0
+  if q < pe {
+    after = pe - q - 1
+  }
+  if before + after > n {
+    return -1
+  }
+  var k = 0
+  while k < before {
+    if same_token(ps + k, a + k) != 1 {
+      return -1
+    }
+    k = wrapping_add(k, 1)
+  }
+  if q >= pe {
+    if before != n {
+      return -1
+    }
+    return before
+  }
+  k = 0
+  while k < after {
+    if same_token(q + 1 + k, a + n - after + k) != 1 {
+      return -1
+    }
+    k = wrapping_add(k, 1)
+  }
+  let p = pattern_param(s, q)
+  let first = a + before
+  let count = n - before - after
+  if count < 1 {
+    return -1
+  }
+  if fg(fr, F_ACOUNT + p) > 0 {
+    # bound already: the two must be the same type
+    if fg(fr, F_ACOUNT + p) != count {
+      return -1
+    }
+    var j = 0
+    while j < count {
+      let x = fg(fr, F_AFIRST + p) + j
+      if bk(x) != bk(first + j) || bv(x) != bv(first + j) {
+        return -1
+      }
+      j = wrapping_add(j, 1)
+    }
+  } else {
+    fp(fr, F_AFIRST + p, first)
+    fp(fr, F_ACOUNT + p, count)
+  }
+  return before + after
+}
+
+# how well partial specialization s fits the arguments of instance inst (the literal tokens its pattern
+# matched), binding its parameters in frame fr; -1 when it does not fit
+fn partial_match(s: i64, inst: i64, fr: i64) -> i64 {
+  let np = tg(s, T_NP)
+  fp(fr, F_NP, np)
+  var p = 0
+  while p < np {
+    fp(fr, F_PNAME + p, tg(s, T_PNAME + p))
+    fp(fr, F_AFIRST + p, 0)
+    fp(fr, F_ACOUNT + p, 0)
+    p = wrapping_add(p, 1)
+  }
+  let base = (inst & 1023) * 16
+  let na = ia[base & 16383]
+  var i = tg(s, T_PAT) + 1
+  var arg = 0
+  var total = 0
+  var more = 1
+  while more == 1 {
+    let ps = i
+    var d = 0
+    while d > 0 || (tok::tk_get(i) != tok::K_COMMA && tok::tk_get(i) != tok::K_GT) {
+      if tok::tk_get(i) == tok::K_LT || tok::tk_get(i) == tok::K_LP {
+        d = wrapping_add(d, 1)
+      } else if tok::tk_get(i) == tok::K_GT || tok::tk_get(i) == tok::K_RP {
+        d = wrapping_sub(d, 1)
+      } else if tok::tk_get(i) == tok::K_SHR || tok::tk_get(i) == tok::K_EOF {
+        return -1
+      }
+      i = wrapping_add(i, 1)
+    }
+    if arg >= na {
+      return -1
+    }
+    put(W_MATCHN, ia[(base + 2 + arg * 2) & 16383])
+    let sc = match_argument(s, ps, ia[(base + 1 + arg * 2) & 16383], i + fr * 1048576)
+    if sc < 0 {
+      return -1
+    }
+    total = wrapping_add(total, sc)
+    arg = wrapping_add(arg, 1)
+    if tok::tk_get(i) == tok::K_GT {
+      more = 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  if arg != na {
+    return -1
+  }
+  p = 0
+  while p < np {
+    if fg(fr, F_ACOUNT + p) == 0 {
+      return -1
+    }
+    p = wrapping_add(p, 1)
+  }
+  return total
 }
 
 # 1 when the specialization s is written for the arguments of frame fr0
