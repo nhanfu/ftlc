@@ -121,6 +121,11 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - DeepSeek hết hạn mức tuần. Đã gộp phần đã commit của `oc/w-fix2`, `oc/w-fix3`, `oc/w-vec`; Haiku làm tiếp lần lượt, các thư mục đó vẫn đang giữ.
 - Đã gộp `oc/cw-prep`. `rux/ccwasm` đang để trống.
 
+## Cập nhật 17:10 (local đã dừng)
+
+- Local dừng toàn bộ agent; không còn giữ phần nào. `rux-port` = `13e49a9`.
+- Merge cuối (`oc/w-vec`, vector hoá) được push **chưa qua kiểm tra**.
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
