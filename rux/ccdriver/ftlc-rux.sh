@@ -483,6 +483,13 @@ ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
 ccir-tailrec
 ccfn-order_blocks
+ccfn-inline_calls
+ccfn-order_blocks
+ccir-mem2reg
+ccfn-fold_known_compares
+ccfn-fold_constant_branches
+ccfn-eliminate_dead_code
+ccfn-order_blocks
 ccfn-return_boolean_calls
 ccfn-combine_sincos
 ccir-constants
