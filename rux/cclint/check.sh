@@ -25,7 +25,8 @@ if [ -n "$FTLC" ]; then
 fi
 # the scenario of the file $1, in its directory
 scenario() {
-  if grep -E '^[[:space:]]*#' "$1" | grep -qvE '^[[:space:]]*#[[:space:]]*include'; then
+  # a quoted include is a file of the program: ccpp reads it
+  if grep -E '^[[:space:]]*#' "$1" | grep -qvE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<'; then
     # shellcheck disable=SC2086
     timeout 30 "$scratch/ccpp" $predef "$1" > "$scratch/records" || return 3
     cat "$scratch/records" "$1" | timeout 30 "$scratch/cclint" "$1"
