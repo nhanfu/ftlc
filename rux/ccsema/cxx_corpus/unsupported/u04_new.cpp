@@ -1,1 +1,1 @@
-int main() { int *p = new int; return 0; }
+int main() { int *p = new (0) int; return 0; }

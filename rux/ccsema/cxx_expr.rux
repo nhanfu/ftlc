@@ -8,6 +8,7 @@ use ccsema.cxx_state as state
 use ccsema.cxx_type as typ
 use ccsema.cxx_over as over
 use ccsema.cxx_virt as virt
+use ccsema.cxx_new as cnew
 
 arena pfa: i64 len 256
 
@@ -250,6 +251,277 @@ fn pending_temp_obj(ty: i64) -> i64 {
     }
   }
   return ms
+}
+
+fn post_temp(ty: i64) -> i64 {
+  let ms = state::msym_new(0, 0, model::SYK_VAR, ty)
+  model::sy_set(ms, model::SY_GLOBAL, 0)
+  let d = ast::new(model::NK_DECL, model::TK_VOID)
+  ast::set_sym(d, ms)
+  ast::set_a(d, -1)
+  ast::set_next(d, -1)
+  if state::g(state::W_PPOST) < 0 {
+    state::s(state::W_PPOST, d)
+  } else {
+    ast::set_next(state::g(state::W_PPTAIL), d)
+  }
+  state::s(state::W_PPTAIL, d)
+  return ms
+}
+
+fn mk_assign(ty: i64, lhs: i64, rhs: i64) -> i64 {
+  return ast::bin(model::NK_ASSIGN, ty, lhs, rhs)
+}
+
+fn comma2(a: i64, b: i64) -> i64 {
+  if a < 0 {
+    return b
+  }
+  return ast::bin(model::NK_COMMA, ast::ty(b), a, b)
+}
+
+fn call_builtin_fd(fd: i64, arg: i64) -> i64 {
+  if arg >= 0 {
+    ast::set_next(arg, -1)
+  }
+  return call_fd(fd, arg, -1)
+}
+
+fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
+  let pty = state::ty_ptr(t)
+  let pms = post_temp(pty)
+  var zero = 1
+  if state::is_struct(t) == 1 {
+    if state::cls_needs_ctor(t) == 1 {
+      if args >= 0 {
+        zero = 0
+      } else if paren == 1 {
+        zero = 0
+      }
+    }
+  }
+  var fd = state::g(state::W_FD_ALLOC)
+  if zero == 0 {
+    fd = state::g(state::W_FD_RAW)
+  }
+  var sz = model::ty_size(t)
+  if sz <= 0 {
+    sz = 1
+  }
+  let alloc = call_builtin_fd(fd, mk_int(sz, model::TK_LONG))
+  let seq0 = mk_assign(pty, var_node(pms, pty), alloc)
+  var seq = seq0
+  let obj = ast::un(model::NK_DEREF, t, var_node(pms, pty))
+  if state::is_struct(t) == 1 {
+    if state::cls_has_ctor(t) == 1 {
+      let cfd = pick_ctor(t, args)
+      if cfd < 0 {
+        state::fail()
+      }
+      let init = call_fd(cfd, args, addr_of(obj))
+      seq = comma2(seq, init)
+    } else if state::cls_needs_ctor(t) == 1 {
+      state::fail()
+    }
+  } else if args >= 0 {
+    if ast::next(args) >= 0 {
+      state::fail()
+    }
+    let init = mk_assign(t, obj, cast_to(decay(args), t))
+    seq = comma2(seq, init)
+  }
+  return comma2(seq, var_node(pms, pty))
+}
+
+fn build_new_array(elem: i64, count: i64) -> i64 {
+  let pty = state::ty_ptr(elem)
+  let cnts = post_temp(model::TK_LONG)
+  let pms = post_temp(pty)
+  let seq0 = mk_assign(model::TK_LONG, var_node(cnts, model::TK_LONG), cast_to(count, model::TK_LONG))
+  var sz = model::ty_size(elem)
+  if sz <= 0 {
+    sz = 1
+  }
+  let hasdtor = i64(state::is_struct(elem) == 1 && state::cls_has_dtor(elem) == 1)
+  let needsctor = i64(state::is_struct(elem) == 1 && state::cls_needs_ctor(elem) == 1)
+  var cookie = 0
+  if hasdtor == 1 {
+    cookie = model::ty_align(elem)
+    if cookie < 8 {
+      cookie = 8
+    }
+  }
+  var bytes = ast::bin(model::NK_MUL, model::TK_LONG, var_node(cnts, model::TK_LONG), mk_int(sz, model::TK_LONG))
+  if cookie != 0 {
+    bytes = ast::bin(model::NK_ADD, model::TK_LONG, bytes, mk_int(cookie, model::TK_LONG))
+  }
+  var zero = 0
+  if state::is_struct(elem) == 1 && (needsctor == 1 || hasdtor == 1 || state::cls_is_poly(elem) == 1) {
+    zero = 1
+  }
+  var afd = state::g(state::W_FD_RAW)
+  if zero == 1 {
+    afd = state::g(state::W_FD_ALLOC)
+  }
+  let alloc = call_builtin_fd(afd, bytes)
+  var seq = seq0
+  if cookie == 0 {
+    seq = comma2(seq, mk_assign(pty, var_node(pms, pty), alloc))
+  } else {
+    let hty = state::ty_ptr(model::TK_LONG)
+    let hms = post_temp(hty)
+    seq = comma2(seq, mk_assign(hty, var_node(hms, hty), alloc))
+    let padd = ast::bin(model::NK_ADD, pty, var_node(hms, hty), mk_int(cookie, model::TK_LONG))
+    seq = comma2(seq, mk_assign(pty, var_node(pms, pty), padd))
+    let sub = ast::bin(model::NK_SUB, hty, var_node(pms, pty), mk_int(8, model::TK_LONG))
+    let clhs = ast::un(model::NK_DEREF, model::TK_LONG, sub)
+    seq = comma2(seq, mk_assign(model::TK_LONG, clhs, var_node(cnts, model::TK_LONG)))
+  }
+  if needsctor == 1 {
+    let hfd = cnew::ctor_helper(elem)
+    let p0 = ast::bin(model::NK_ADD, pty, var_node(pms, pty), mk_int(0, model::TK_LONG))
+    let c0 = ast::bin(model::NK_SUB, model::TK_LONG, var_node(cnts, model::TK_LONG), mk_int(0, model::TK_LONG))
+    ast::set_next(p0, c0)
+    ast::set_next(c0, -1)
+    let hc = call_fd(hfd, p0, -1)
+    seq = comma2(seq, hc)
+  }
+  return comma2(seq, var_node(pms, pty))
+}
+
+fn parse_new_expr() -> i64 {
+  tok::advance()
+  if tok::peek_kind() == tok::K_LP {
+    state::fail()
+  }
+  var t = typ::spec_parse()
+  var more = 1
+  while more == 1 {
+    if tok::peek_kind() == tok::K_STAR {
+      tok::advance()
+      t = state::ty_ptr(t)
+      while tok::peek_kind() == tok::K_KW {
+        let w = tok::tv_get(tok::st_get(tok::S_POS))
+        if w == 25 || w == 29 || w == 37 {
+          tok::advance()
+        } else {
+          break
+        }
+      }
+    } else {
+      more = 0
+    }
+  }
+  if tok::peek_kind() == tok::K_LBRACKET {
+    tok::advance()
+    let cnt = parse_assign()
+    if tok::peek_kind() != tok::K_RBRACKET {
+      state::fail()
+    }
+    tok::advance()
+    if tok::peek_kind() == tok::K_LBRACKET || tok::peek_kind() == tok::K_LP || tok::peek_kind() == tok::K_LBRACE {
+      state::fail()
+    }
+    return build_new_array(t, cnt)
+  }
+  var args = -1
+  var paren = 0
+  if tok::peek_kind() == tok::K_LP {
+    paren = 1
+    args = parse_args()
+  } else if tok::peek_kind() == tok::K_LBRACE {
+    state::fail()
+  }
+  return build_new_scalar(t, args, paren)
+}
+
+fn free_call(arg: i64) -> i64 {
+  return call_builtin_fd(state::g(state::W_FD_FREE), arg)
+}
+
+fn parse_delete_expr() -> i64 {
+  tok::advance()
+  var isarray = 0
+  if tok::peek_kind() == tok::K_LBRACKET {
+    tok::advance()
+    if tok::peek_kind() != tok::K_RBRACKET {
+      state::fail()
+    }
+    tok::advance()
+    isarray = 1
+  }
+  let p = parse_unary()
+  let pty = ast::ty(p)
+  if state::is_ptr(pty) == 0 {
+    state::fail()
+  }
+  let elem = model::ty_base(pty)
+  var hasdtor = 0
+  if state::is_struct(elem) == 1 && state::cls_has_dtor(elem) == 1 {
+    hasdtor = 1
+  }
+  if hasdtor == 0 {
+    return free_call(p)
+  }
+  let pv = post_temp(pty)
+  let seq = mk_assign(pty, var_node(pv, pty), p)
+  var body = -1
+  if isarray == 1 {
+    let cookie = 8
+    let hty = state::ty_ptr(model::TK_LONG)
+    let hv = post_temp(hty)
+    let subh = ast::bin(model::NK_SUB, hty, var_node(pv, pty), mk_int(cookie, model::TK_LONG))
+    let b1 = mk_assign(hty, var_node(hv, hty), subh)
+    let sub2 = ast::bin(model::NK_SUB, hty, var_node(pv, pty), mk_int(cookie, model::TK_LONG))
+    let cnt = ast::un(model::NK_DEREF, model::TK_LONG, sub2)
+    let dh = cnew::dtor_helper(elem)
+    let a1 = var_node(pv, pty)
+    ast::set_next(a1, cnt)
+    ast::set_next(cnt, -1)
+    let callh = call_fd(dh, a1, -1)
+    body = comma2(b1, callh)
+    body = comma2(body, free_call(var_node(hv, hty)))
+  } else {
+    let dc = state::clg(state::cls_of_ty(elem), state::C_DTOR)
+    if dc < 0 {
+      state::fail()
+    }
+    if state::cls_is_poly(elem) == 1 && state::fn_is_virtual(dc) == 1 {
+      let cidms = post_temp(model::TK_INT)
+      let cida = mk_assign(model::TK_INT, var_node(cidms, model::TK_INT),
+          vptr_from_ptr(var_node(pv, pty)))
+      let topms = post_temp(state::ty_ptr(model::TK_VOID))
+      let isc = call_builtin_fd(state::g(state::W_FD_ISCONST), -1)
+      let dfd = cnew::dcoff_void(elem)
+      let dargs = var_node(cidms, model::TK_INT)
+      let pvarg = var_node(pv, pty)
+      ast::set_next(dargs, pvarg)
+      ast::set_next(pvarg, -1)
+      let dcall = call_fd(dfd, dargs, -1)
+      let top = ast::bin(model::NK_ADD, model::TK_LONG, cast_to(var_node(pv, pty), model::TK_LONG), dcall)
+      let cn = ast::new(model::NK_COND, model::TK_LONG)
+      ast::set_a(cn, isc)
+      ast::set_b(cn, cast_to(var_node(pv, pty), model::TK_LONG))
+      ast::set_c(cn, top)
+      let tassign = mk_assign(state::ty_ptr(model::TK_VOID), var_node(topms, state::ty_ptr(model::TK_VOID)), cn)
+      let disp = virt::dispatcher_for(dc)
+      let dcall2 = call_fd(disp, -1, var_node(pv, pty))
+      let fre = free_call(var_node(topms, state::ty_ptr(model::TK_VOID)))
+      body = comma2(cida, tassign)
+      body = comma2(body, dcall2)
+      body = comma2(body, fre)
+    } else {
+      let dcall = call_fd(dc, -1, var_node(pv, pty))
+      body = comma2(dcall, free_call(var_node(pv, pty)))
+    }
+  }
+  let cond = var_node(pv, pty)
+  let zero = ast::un(model::NK_CAST, model::TK_VOID, mk_int(0, model::TK_INT))
+  let c = ast::new(model::NK_COND, model::TK_VOID)
+  ast::set_a(c, cond)
+  ast::set_b(c, body)
+  ast::set_c(c, zero)
+  return comma2(seq, c)
 }
 
 fn pending_stmt(e: i64) -> i64 {
@@ -1114,6 +1386,15 @@ fn postfix(e0: i64) -> i64 {
 
 fn parse_unary() -> i64 {
   let k = tok::peek_kind()
+  if k == tok::K_ID {
+    let cw0 = state::word_at(tok::st_get(tok::S_POS))
+    if cw0 == state::CW_NEW {
+      return postfix(parse_new_expr())
+    }
+    if cw0 == state::CW_DELETE {
+      return parse_delete_expr()
+    }
+  }
   if k == tok::K_MINUS || k == tok::K_PLUS || k == tok::K_NOT || k == tok::K_TILDE {
     tok::advance()
     let e = parse_unary()
