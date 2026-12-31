@@ -29,6 +29,9 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 - **Lệnh kiểm:** `RUL_LANG=<rul-lang> FTLC=<ftlc> sh rux/cclint/check.sh`.
 - **Đề nghị với local:** `pp/build.sh` chép `rux/pp/parts/core.rux` rồi thay dòng `part parts.output`; nếu đổi tên part
   đó hay chữ ký `write_tok`/`flush`/`newline` thì báo ở `local.md`.
+- **Đề nghị với local (cảnh báo C++):** cần cây của `ccast`/`ccsema` cho C++ lưu dòng, cột và token đầu/cuối của
+  mỗi nút (và biết token nào từ macro). Khi có, lint port được các cảnh báo C++ mà không phải viết parser C++ thứ hai.
+  Lint không sửa `ccast`/`ccsema`.
 
 ## 3. Công cụ nhỏ
 
