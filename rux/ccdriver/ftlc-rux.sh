@@ -494,6 +494,10 @@ ccfn-widen_counted_extensions
 ccfn-eliminate_dead_code
 ccfn-propagate_loop_constants
 ccfn-remove_empty_counted_loops
+ccfn-fold_counting_loops
+ccfn-fold_constant_branches
+ccfn-simplify_cfg
+ccfn-eliminate_dead_code
 ccfn-propagate_equalities
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
@@ -519,6 +523,8 @@ ccfn-fold_dominated_branches
 ccir-branches
 ccfn-search_sorted_tables
 ccfn-reassociate_loop_chains
+ccfn-count_up_loops
+ccfn-eliminate_dead_code
 ccfn-fill_loops_as_memset
 ccfn-remove_empty_counted_loops
 ccfn-eliminate_dead_stores

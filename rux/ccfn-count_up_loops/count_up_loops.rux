@@ -1,0 +1,495 @@
+# rux/ccfn-count_up_loops: FTLC's count_up_loops (src/ir/constants.cpp) on irlib.ir.
+#   count_up_loops < IR.txt > IR.txt
+# A counted-down i64 loop whose counter only indexes memory is rewritten to count up from 0. The IR text has no
+# no-signed-wrap mark, so a `>=` loop needs a constant or sign-extended bound.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+use irlib.loops
+
+const O_ADD = 9
+const O_SUB = 10
+const O_SHL = 19
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_SEXT = 59
+const O_LOAD = 6
+const O_STORE = 7
+const O_SELECT = 73
+const O_PHI = 76
+
+# the rewrites of additions: the Add's value id, the side of its base, the shift and the added constant
+arena radd: i64 slot 0 len 64
+arena rside: i64 slot 1 len 64
+arena rsh: i64 slot 2 len 64
+arena roff: i64 slot 3 len 64
+arena jsh: i64 slot 4 len 4
+arena stk: i64 slot 5 len 512
+# the value ids of next, the counter phi and the compare
+arena keep: i64 slot 6 len 4
+
+fn live(i: i64) -> i64 {
+  return i64(ir::inst_get(i, ir::IN_DEAD) == 0)
+}
+
+fn above_min(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_NUM {
+    return i64(values::is_small(oi) == 1)
+  }
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0
+  }
+  let d = values::def(ir::op_get(oi, ir::OP_VAL))
+  return i64(d >= 0 && ir::inst_get(d, ir::IN_OP) == O_SEXT)
+}
+
+fn is_num(oi: i64) -> i64 {
+  return i64(ir::op_get(oi, ir::OP_KIND) == ir::K_NUM && values::is_small(oi) == 1)
+}
+
+fn refers(oi: i64, id: i64) -> i64 {
+  return i64(ir::op_get(oi, ir::OP_KIND) == ir::K_REF && ir::op_get(oi, ir::OP_VAL) == id)
+}
+
+# the operand under the additions of block bi that build address operand oi
+fn root(bi: i64, oi: i64) -> i64 {
+  var at = oi
+  var n = 0
+  while n < 1000 {
+    let d = loops::def_in(bi, at)
+    if d < 0 || ir::inst_get(d, ir::IN_OP) != O_ADD {
+      return at
+    }
+    let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+    if ir::op_get(ob + 1, ir::OP_KIND) == ir::K_NUM || loops::def_in(bi, ob + 1) >= 0 {
+      at = ob
+    } else {
+      at = ob + 1
+    }
+    n += 1
+  }
+  return at
+}
+
+fn shifts(f: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var a = 0
+  while a < n {
+    let x = ir::blk_inst(bi, a)
+    if live(x) == 1 && ir::inst_get(x, ir::IN_OP) == O_STORE {
+      let xa = ir::inst_get(x, ir::IN_OP_BEGIN)
+      var b = 0
+      while b < n {
+        let l = ir::blk_inst(bi, b)
+        if live(l) == 1 && ir::inst_get(l, ir::IN_OP) == O_LOAD {
+          let la = ir::inst_get(l, ir::IN_OP_BEGIN)
+          if loops::same_operand(xa, la) == 0 && loops::same_operand(root(bi, xa), root(bi, la)) == 1 {
+            return 1
+          }
+        }
+        b += 1
+      }
+    }
+    a += 1
+  }
+  return 0
+}
+
+# 1 when x is an i64 `v + o` of block bi with o defined outside it
+fn address(bi: i64, x: i64, v: i64) -> i64 {
+  if ir::inst_get(x, ir::IN_OP) != O_ADD || ir::inst_get(x, ir::IN_BLK) != bi || ir::inst_get(x, ir::IN_TY) != ir::TY_I64 {
+    return 0
+  }
+  let ob = ir::inst_get(x, ir::IN_OP_BEGIN)
+  var o = ob
+  if refers(ob, v) == 1 {
+    o = ob + 1
+  }
+  if refers(ob, v) == 0 && refers(ob + 1, v) == 0 {
+    return 0
+  }
+  return i64(ir::op_get(o, ir::OP_KIND) == ir::K_REF && loops::def_in(bi, o) < 0)
+}
+
+fn reads(i: i64, v: i64) -> i64 {
+  let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+  var m = 0
+  while m < ir::inst_get(i, ir::IN_NOPS) {
+    if refers(ob + m, v) == 1 {
+      return 1
+    }
+    m += 1
+  }
+  return 0
+}
+
+# 1 when every reader of value v is an address in block bi
+fn all_addresses(f: i64, bi: i64, v: i64) -> i64 {
+  var o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let ob = ir::fn_block(f, o)
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let i = ir::blk_inst(ob, r)
+      if live(i) == 1 && reads(i, v) == 1 && address(bi, i, v) == 0 {
+        return 0
+      }
+      r += 1
+    }
+    o += 1
+  }
+  return 1
+}
+
+# 1 when the counter value v only indexes memory (FTLC's index_only); nid, pid, cid are next, iv and cmp
+fn index_only(f: i64, bi: i64, v0: i64) -> i64 {
+  let nid = keep[0]
+  let pid = keep[1]
+  let cid = keep[2]
+  stk[0] = v0 * 2 + 1
+  var sp = 1
+  var visits = 0
+  while sp > 0 {
+    sp -= 1
+    let v = stk[sp & 511] >> 1
+    let depth = stk[sp & 511] & 1
+    visits += 1
+    if visits > 200 {
+      return 0
+    }
+    var o = 0
+    while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+      let ob = ir::fn_block(f, o)
+      var r = 0
+      while r < ir::blk_get(ob, ir::BK_NINSTS) {
+        let u = ir::blk_inst(ob, r)
+        r += 1
+        if live(u) == 0 || reads(u, v) == 0 {
+          continue
+        }
+        let uid = ir::inst_get(u, ir::IN_ID)
+        if ir::inst_get(u, ir::IN_TY) >= 0 && (uid == nid || uid == pid || uid == cid) {
+          continue
+        }
+        if address(bi, u, v) == 1 {
+          continue
+        }
+        let op = ir::inst_get(u, ir::IN_OP)
+        let b = ir::inst_get(u, ir::IN_OP_BEGIN)
+        var shl = 0
+        if op == O_SHL && refers(b, v) == 1 && is_num(b + 1) == 1 {
+          let by = values::int_of(b + 1)
+          shl = i64(by >= 0 && by <= 3)
+        }
+        let plus = op == O_ADD && refers(b, v) == 1 && ir::op_get(b + 1, ir::OP_KIND) == ir::K_NUM && depth > 0
+        if ob != bi || (shl == 0 && !plus) {
+          return 0
+        }
+        if shl == 1 {
+          if all_addresses(f, bi, uid) == 0 {
+            return 0
+          }
+        } else {
+          if sp >= 511 {
+            return 0
+          }
+          stk[sp & 511] = uid * 2
+          sp += 1
+        }
+      }
+      o += 1
+    }
+  }
+  return 1
+}
+
+# a new Phi or other instruction at position pos of block k
+fn at_pos(f: i64, k: i64, pos: i64, op_ty: i64) -> i64 {
+  let i = ir::insert_inst(f, ir::fn_block(f, k), pos, op_ty & 255)
+  ir::inst_set(i, ir::IN_TY, op_ty >> 8)
+  return i
+}
+
+fn block(f: i64, k: i64) -> i64 {
+  let back = loops::self_loop(f, k)
+  if back < 0 {
+    return 0
+  }
+  edit::compact(f, k)
+  values::build_defs(f)
+  var bi = ir::fn_block(f, k)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let term = ir::blk_inst(bi, n - 1)
+  let pred0 = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN))
+  let pred1 = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + 1)
+  var pk = pred0
+  if back == 0 {
+    pk = pred1
+  }
+  let pi = ir::fn_block(f, pk)
+  let pn = ir::blk_get(pi, ir::BK_NINSTS)
+  if pn == 0 || ir::inst_get(ir::blk_inst(pi, pn - 1), ir::IN_OP) != 89 {
+    return 0
+  }
+  let c = loops::def_in(bi, ir::inst_get(term, ir::IN_OP_BEGIN))
+  if c < 0 {
+    return 0
+  }
+  let cop = ir::inst_get(c, ir::IN_OP)
+  if cop != O_SGE && cop != O_SGT {
+    return 0
+  }
+  let cid = ir::inst_get(c, ir::IN_ID)
+  let cb = ir::inst_get(c, ir::IN_OP_BEGIN)
+  let next = loops::def_in(bi, cb)
+  if next < 0 || ir::inst_get(next, ir::IN_OP) != O_ADD || ir::inst_get(next, ir::IN_TY) != ir::TY_I64 {
+    return 0
+  }
+  let bound = cb + 1
+  if loops::def_in(bi, bound) >= 0 {
+    return 0
+  }
+  let nb = ir::inst_get(next, ir::IN_OP_BEGIN)
+  if is_num(nb + 1) == 0 || values::int_of(nb + 1) != 0 - 1 {
+    return 0
+  }
+  let iv = loops::def_in(bi, nb)
+  if iv < 0 || ir::inst_get(iv, ir::IN_OP) != O_PHI {
+    return 0
+  }
+  let ib = ir::inst_get(iv, ir::IN_OP_BEGIN)
+  let nid = ir::inst_get(next, ir::IN_ID)
+  let pid = ir::inst_get(iv, ir::IN_ID)
+  if ir::op_get(ib + back, ir::OP_KIND) != ir::K_REF || ir::op_get(ib + back, ir::OP_VAL) != nid {
+    return 0
+  }
+  if cop == O_SGE && above_min(bound) == 0 {
+    return 0
+  }
+  if shifts(f, k) == 1 {
+    return 0
+  }
+  keep[0] = nid
+  keep[1] = pid
+  keep[2] = cid
+  if index_only(f, bi, pid) == 0 || index_only(f, bi, nid) == 0 {
+    return 0
+  }
+  let s = ib + 1 - back
+  # the span and trip count, before the loop
+  let sp0 = loops::before_end(f, pk, loops::kind(O_SUB, ir::TY_I64))
+  edit::op_add_copy(sp0, s)
+  edit::op_add_copy(sp0, bound)
+  var span = loops::id_of(sp0)
+  if cop == O_SGE {
+    ir::new_id(f)
+    let p1 = loops::before_end(f, pk, loops::kind(O_ADD, ir::TY_I64))
+    loops::add_ref(p1, span)
+    loops::add_num(p1, 1)
+    span = loops::id_of(p1)
+  }
+  var first = 0 - 1
+  if above_min(s) == 0 {
+    ir::new_id(f)
+    let m1 = loops::before_end(f, pk, loops::kind(O_ADD, ir::TY_I64))
+    edit::op_add_copy(m1, s)
+    loops::add_num(m1, 0 - 1)
+    first = loops::id_of(m1)
+  }
+  ir::new_id(f)
+  let t = loops::before_end(f, pk, loops::kind(cop, ir::TY_I32))
+  if first >= 0 {
+    loops::add_ref(t, first)
+  } else {
+    edit::op_add_copy(t, s)
+  }
+  edit::op_add_copy(t, bound)
+  let tid = loops::id_of(t)
+  let sel = loops::before_end(f, pk, loops::kind(O_SELECT, ir::TY_I64))
+  loops::add_ref(sel, tid)
+  loops::add_ref(sel, span)
+  loops::add_num(sel, 1)
+  let trips = loops::id_of(sel)
+  # the new counter j and i = s - j
+  let jn0 = at_pos(f, k, 0, loops::kind(O_PHI, ir::TY_I64))
+  loops::add_num(jn0, 0)
+  loops::add_num(jn0, 0)
+  let jo = ir::inst_get(jn0, ir::IN_OP_BEGIN)
+  ir::op_set(jo, ir::OP_PRED, pred0)
+  ir::op_set(jo + 1, ir::OP_PRED, pred1)
+  let j = loops::id_of(jn0)
+  bi = ir::fn_block(f, k)
+  var pos = 0
+  while ir::inst_get(ir::blk_inst(bi, pos), ir::IN_OP) == O_PHI {
+    pos += 1
+  }
+  values::build_defs(f)
+  let s2 = ir::inst_get(loops::find(f, k, pid), ir::IN_OP_BEGIN) + 1 - back
+  let isub = at_pos(f, k, pos, loops::kind(O_SUB, ir::TY_I64))
+  edit::op_add_copy(isub, s2)
+  loops::add_ref(isub, j)
+  let i = loops::id_of(isub)
+  var o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let ob = ir::fn_block(f, o)
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let x = ir::blk_inst(ob, r)
+      r += 1
+      let xid = ir::inst_get(x, ir::IN_ID)
+      if live(x) == 0 || (ir::inst_get(x, ir::IN_TY) >= 0 && (xid == pid || xid == i)) {
+        continue
+      }
+      let b = ir::inst_get(x, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(x, ir::IN_NOPS) {
+        if refers(b + m, pid) == 1 {
+          ir::op_set(b + m, ir::OP_VAL, i)
+          ir::op_set(b + m, ir::OP_DEF, 0 - 1)
+        }
+        m += 1
+      }
+    }
+    o += 1
+  }
+  jsh[0] = j
+  jsh[1] = 0 - 1
+  jsh[2] = 0 - 1
+  jsh[3] = 0 - 1
+  # FTLC's cursor has passed i, so the walk starts one instruction later
+  var q = pos + 2
+  bi = ir::fn_block(f, k)
+  while q < ir::blk_get(bi, ir::BK_NINSTS) {
+    values::build_defs(f)
+    let a = ir::blk_inst(bi, q)
+    q += 1
+    if live(a) == 0 || ir::inst_get(a, ir::IN_OP) != O_ADD || ir::inst_get(a, ir::IN_TY) != ir::TY_I64 {
+      continue
+    }
+    let aid = ir::inst_get(a, ir::IN_ID)
+    let ab = ir::inst_get(a, ir::IN_OP_BEGIN)
+    var side = 0
+    while side < 2 {
+      let base = ab + side
+      var x = ab + 1 - side
+      side += 1
+      var sh = 0
+      var d = 0
+      var xi = 0 - 1
+      if ir::op_get(x, ir::OP_KIND) == ir::K_REF {
+        xi = values::def(ir::op_get(x, ir::OP_VAL))
+      }
+      if xi >= 0 && ir::inst_get(xi, ir::IN_OP) == O_SHL && is_num(ir::inst_get(xi, ir::IN_OP_BEGIN) + 1) == 1 {
+        sh = values::int_of(ir::inst_get(xi, ir::IN_OP_BEGIN) + 1)
+        x = ir::inst_get(xi, ir::IN_OP_BEGIN)
+        xi = 0 - 1
+        if ir::op_get(x, ir::OP_KIND) == ir::K_REF {
+          xi = values::def(ir::op_get(x, ir::OP_VAL))
+        }
+      }
+      var is_i = refers(x, i)
+      if is_i == 0 && xi >= 0 && ir::inst_get(xi, ir::IN_OP) == O_ADD {
+        let xb = ir::inst_get(xi, ir::IN_OP_BEGIN)
+        if refers(xb, i) == 1 && is_num(xb + 1) == 1 {
+          d = values::int_of(xb + 1)
+          is_i = 1
+        }
+      }
+      if is_i == 0 || sh < 0 || sh > 3 || loops::def_in(bi, base) >= 0 {
+        continue
+      }
+      let baseside = side - 1
+      if jsh[sh & 3] < 0 {
+        ir::new_id(f)
+        let sl = at_pos(f, k, pos + 2, loops::kind(O_SHL, ir::TY_I64))
+        loops::add_ref(sl, j)
+        loops::add_num(sl, sh)
+        jsh[sh & 3] = loops::id_of(sl)
+        q += 1
+      }
+      bi = ir::fn_block(f, k)
+      values::build_defs(f)
+      let s3 = ir::inst_get(loops::find(f, k, i), ir::IN_OP_BEGIN)
+      var sc = 0 - 1
+      if d != 0 {
+        ir::new_id(f)
+        let p = loops::before_end(f, pk, loops::kind(O_ADD, ir::TY_I64))
+        edit::op_add_copy(p, s3)
+        loops::add_num(p, d)
+        sc = loops::id_of(p)
+      }
+      if sh != 0 {
+        ir::new_id(f)
+        let p = loops::before_end(f, pk, loops::kind(O_SHL, ir::TY_I64))
+        if sc >= 0 {
+          loops::add_ref(p, sc)
+        } else {
+          edit::op_add_copy(p, s3)
+        }
+        loops::add_num(p, sh)
+        sc = loops::id_of(p)
+      }
+      values::build_defs(f)
+      let base2 = ir::inst_get(loops::find(f, k, aid), ir::IN_OP_BEGIN) + baseside
+      let p = loops::before_end(f, pk, loops::kind(O_ADD, ir::TY_I64))
+      edit::op_add_copy(p, base2)
+      if sc >= 0 {
+        loops::add_ref(p, sc)
+      } else {
+        edit::op_add_copy(p, s3)
+      }
+      let nbase = loops::id_of(p)
+      values::build_defs(f)
+      let a2 = loops::find(f, k, aid)
+      ir::inst_set(a2, ir::IN_OP, O_SUB)
+      edit::ops_begin(a2)
+      loops::add_ref(a2, nbase)
+      loops::add_ref(a2, jsh[sh & 3])
+      break
+    }
+    bi = ir::fn_block(f, k)
+  }
+  # j + 1 and the new test
+  ir::new_id(f)
+  let jn = loops::before_end(f, k, loops::kind(O_ADD, ir::TY_I64))
+  loops::add_ref(jn, j)
+  loops::add_num(jn, 1)
+  let jnid = loops::id_of(jn)
+  ir::new_id(f)
+  let u = loops::before_end(f, k, loops::kind(O_ULT, ir::TY_I32))
+  loops::add_ref(u, jnid)
+  loops::add_ref(u, trips)
+  let uid = loops::id_of(u)
+  values::build_defs(f)
+  let phin = ir::inst_get(loops::find(f, k, j), ir::IN_OP_BEGIN) + back
+  ir::op_set(phin, ir::OP_KIND, ir::K_REF)
+  ir::op_set(phin, ir::OP_VAL, jnid)
+  ir::op_set(phin, ir::OP_DEF, 0 - 1)
+  bi = ir::fn_block(f, k)
+  let now = ir::blk_inst(bi, ir::blk_get(bi, ir::BK_NINSTS) - 1)
+  let cond = ir::inst_get(now, ir::IN_OP_BEGIN)
+  ir::op_set(cond, ir::OP_VAL, uid)
+  ir::op_set(cond, ir::OP_DEF, 0 - 1)
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    var k = 0
+    while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+      block(f, k)
+      k += 1
+    }
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
