@@ -11,8 +11,8 @@ kiểm tra chúng được gộp vào `rux-port` và push lên.
 | `rux/pp`, `rux/ccast`, `rux/ccsema` | link và chạy thật zlib, Lua 5.4 | `oc/w-run` |
 | `rux/ccemit`, `rux/ccdriver`, `rux/ccasm`, `rux/ccelf`, `rux/cctests` | sửa lỗi sinh mã, so kết quả với FTLC | `oc/w-emit` |
 | `rux/ccwasm` | WebAssembly đợt 4 (đang chờ chạy) | `oc/w-wasm4` |
-| `rux/irlib`, `rux/ccir-ref` | bổ sung thư viện IR và công cụ tham chiếu | `oc/sn-irlib` |
-| `rux/ccfn-` mới cho `prefetch_tree_descents`, `prefetch_search_probes`, `infer_noreturn`, `thread_decided_branches_copy_joins` | port bước tối ưu | `oc/cw-9` |
+
+| `rux/cca64` | sinh mã AArch64 (cloud nhận) | `claude/ftlc-port-cloud-a64` |
 
 ## Đã xong, không làm lại
 
@@ -26,6 +26,9 @@ trong `rux/` vì có bước đã port dưới tên khác (ví dụ `extend.cpp`
 - Các bước tối ưu chưa port: `unroll*`, `unswitch`, `unroll_jam`, `exception_flag`, `vector_buffers`,
   `register_args`, `return_in_registers`, `inline_calls`, `local_value_numbering`, họ `ifconvert`, các bước bộ nhớ,
   `vectorize*`, `slp*`, `sroa*`, `bitloop`, `coroutines`, các bước bảng hằng. Phần lớn đang bị chặn vì `irlib`
-  còn thiếu thông tin. Nên chờ `oc/sn-irlib` được gộp, và không tự sửa `irlib`.
+  còn thiếu thông tin. `oc/sn-irlib` đã gộp (thêm `irlib.values`, `cfg`, `edit`, `calls`; xem `rux/irlib/README.md`),
+  nên `merge_equality_chains`, `search_sorted_tables`, `fill_loops_as_memset`, `load_through_alloca_phis`,
+  `canonicalize_constants` và `register_args` có thể làm được. Vẫn chặn: `unroll*`, `unswitch`, `unroll_and_jam`,
+  LVN, `inline_calls`, các bước vector. Đang không ai giữ `irlib`; ai sửa thì ghi vào bảng trước.
 
 Nhóm cục bộ sẽ xem các nhánh `claude/ftlc-port-cloud-*` trước khi giao việc mới, để không làm trùng.
