@@ -37,6 +37,11 @@ arena iw: i64 slot 1 len 2228224
 arena bw: i64 slot 2 len 524288
 arena cn: i64 slot 3 len 64
 arena sk: i64 slot 4 len 64
+arena pnoff: i64 slot 5 len 262144
+arena pnlen: i64 slot 6 len 262144
+arena pnty: i64 slot 7 len 262144
+arena pnid: i64 slot 8 len 262144
+arena pnoi: i64 slot 9 len 262144
 
 const NFUNC = 4096
 const NBLK = 32768
@@ -153,6 +158,7 @@ const C_OUT = 23
 const C_NSW = 24
 const C_TLEN = 25
 const C_NSEQ_SAVE = 26
+const C_PNN = 27
 
 # ---- region accessors. The index is checked against the region size, so the proof holds.
 
@@ -556,7 +562,6 @@ fn dec_text(v: i64) -> i64 {
   }
   var k = 0
   if n == 0 {
-    vs(V_TM, 0, 0)
     k = 1
     sk[0] = 48
   }
@@ -2370,26 +2375,41 @@ fn relayout(fi: i64) -> i64 {
   var bi = bb()
   while bi < be() {
     let n = seq_len(bi)
-    let start = ir::gl_get(ir::G_NINST)
-    if start < 0 || start + n > NINST {
-      ir::fail(4)
-    }
-    var k = 0
-    while k < n {
-      let src = seq_at(bi, k)
-      let dst = start + k
-      var f = 0
-      while f < 32 {
-        ir::inst_set(dst, f, ir::inst_get(src, f))
-        f = f + 1
+    let oldb = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    let oldn = ir::blk_get(bi, ir::BK_NINSTS)
+    var same = 0
+    if oldn == n {
+      same = 1
+      var sk = 0
+      while sk < n && same == 1 {
+        if seq_at(bi, sk) != oldb + sk {
+          same = 0
+        }
+        sk = sk + 1
       }
-      ir::inst_set(dst, ir::IN_POS, k)
-      ir::inst_set(dst, ir::IN_BLK, bi)
-      k = k + 1
     }
-    ir::gl_set(ir::G_NINST, start + n)
-    ir::blk_set(bi, ir::BK_INST_BEGIN, start)
-    ir::blk_set(bi, ir::BK_NINSTS, n)
+    if same == 0 {
+      let start = ir::gl_get(ir::G_NINST)
+      if start < 0 || start + n > NINST {
+        ir::fail(4)
+      }
+      var k = 0
+      while k < n {
+        let src = seq_at(bi, k)
+        let dst = start + k
+        var f = 0
+        while f < 32 {
+          ir::inst_set(dst, f, ir::inst_get(src, f))
+          f = f + 1
+        }
+        ir::inst_set(dst, ir::IN_POS, k)
+        ir::inst_set(dst, ir::IN_BLK, bi)
+        k = k + 1
+      }
+      ir::gl_set(ir::G_NINST, start + n)
+      ir::blk_set(bi, ir::BK_INST_BEGIN, start)
+      ir::blk_set(bi, ir::BK_NINSTS, n)
+    }
     bi = bi + 1
   }
   return fi * 0
@@ -2613,7 +2633,6 @@ fn pn_phi_count(bi: i64) -> i64 {
 }
 
 fn pn_fix_operand(fi: i64, pos0: i64, ii: i64, k: i64) -> i64 {
-  let entry = ir::fn_get(fi, ir::FN_BLOCK_BEGIN)
   let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + k
   if ir::op_get(oi, ir::OP_KIND) != PN_K_NUM {
     return 0
@@ -2632,22 +2651,20 @@ fn pn_fix_operand(fi: i64, pos0: i64, ii: i64, k: i64) -> i64 {
   } else if ty == 5 || ty == 7 {
     ty = 4
   }
-  var opc = PN_O_CONST
-  if isf == 1 {
-    opc = PN_O_FCONST
+  let idx = cget(C_PNN)
+  if idx >= 262144 {
+    ir::fail(4)
   }
-  let ci = ir::insert_inst(fi, entry, pos0, opc)
-  ir::inst_set(ci, ir::IN_TY, ty)
-  ir::inst_set(ci, ir::IN_CVAL_OFF, off)
-  ir::inst_set(ci, ir::IN_CVAL_LEN, len)
-  if isf == 0 {
-    ir::inst_set(ci, ir::IN_IMM, pn_wrap(ty, pn_parse_int(off, len)))
-    ir::inst_set(ci, ir::IN_HAS_IMM, 1)
-  }
-  let cid = ir::inst_get(ci, ir::IN_ID)
+  let cid = ir::new_id(fi)
+  pnoff[(idx) & 262143] = off
+  pnlen[(idx) & 262143] = len
+  pnty[(idx) & 262143] = ty
+  pnid[(idx) & 262143] = cid
+  pnoi[(idx) & 262143] = oi
+  cset(C_PNN, idx + 1)
   ir::op_set(oi, ir::OP_CST, 1)
   ir::op_set(oi, ir::OP_VAL, cid)
-  ir::op_set(oi, ir::OP_DEF, ci)
+  ir::op_set(oi, ir::OP_DEF, 0)
   return 1
 }
 
@@ -2679,19 +2696,15 @@ fn pn_normalize_fn(fi: i64) -> i64 {
   }
   let entry = bb
   let pc = pn_phi_count(entry)
+  cset(C_PNN, 0)
   let n0 = ir::blk_get(entry, ir::BK_NINSTS)
-  var inserted = 0
   var j = 0
   while j < n0 {
-    var pos = j
-    if j >= pc {
-      pos = j + inserted
-    }
-    let ii = ir::blk_inst(entry, pos)
+    let ii = ir::blk_inst(entry, j)
     let no = ir::inst_get(ii, ir::IN_NOPS)
     var k = 0
     while k < no {
-      inserted = inserted + pn_fix_operand(fi, pc, ii, k)
+      pn_fix_operand(fi, pc, ii, k)
       k = k + 1
     }
     j = j + 1
@@ -2713,6 +2726,69 @@ fn pn_normalize_fn(fi: i64) -> i64 {
     }
     b = b + 1
   }
+  let nc = cget(C_PNN)
+  if nc == 0 {
+    return 0
+  }
+  let oldb = ir::blk_get(entry, ir::BK_INST_BEGIN)
+  let top = ir::gl_get(ir::G_NINST)
+  if top < 0 || top + n0 + nc > NINST {
+    ir::fail(4)
+  }
+  j = 0
+  while j < n0 {
+    let src = oldb + j
+    var dst = top + j
+    if j >= pc {
+      dst = top + j + nc
+    }
+    var f = 0
+    while f < 32 {
+      ir::inst_set(dst, f, ir::inst_get(src, f))
+      f = f + 1
+    }
+    ir::inst_set(dst, ir::IN_POS, dst - top)
+    ir::inst_set(dst, ir::IN_BLK, entry)
+    j = j + 1
+  }
+  var idx = 0
+  while idx < nc {
+    let dst = top + pc + (nc - 1 - idx)
+    var f = 0
+    while f < 32 {
+      ir::inst_set(dst, f, 0)
+      f = f + 1
+    }
+    let off = pnoff[(idx) & 262143]
+    let len = pnlen[(idx) & 262143]
+    let ty = pnty[(idx) & 262143]
+    let isf = pn_is_float(off, len)
+    ir::inst_set(dst, ir::IN_ID, pnid[(idx) & 262143])
+    ir::inst_set(dst, ir::IN_TY, ty)
+    if isf == 1 {
+      ir::inst_set(dst, ir::IN_OP, PN_O_FCONST)
+    } else {
+      ir::inst_set(dst, ir::IN_OP, PN_O_CONST)
+    }
+    ir::inst_set(dst, ir::IN_OP_BEGIN, ir::gl_get(ir::G_NOPS))
+    ir::inst_set(dst, ir::IN_NOPS, 0)
+    ir::inst_set(dst, ir::IN_BLK, entry)
+    ir::inst_set(dst, ir::IN_POS, dst - top)
+    ir::inst_set(dst, ir::IN_CALLEE_ATTRS, 0 - 1)
+    ir::inst_set(dst, ir::IN_CALLEE_RET, 0 - 1)
+    ir::inst_set(dst, ir::IN_TABLE, 0 - 1)
+    ir::inst_set(dst, ir::IN_CVAL_OFF, off)
+    ir::inst_set(dst, ir::IN_CVAL_LEN, len)
+    if isf == 0 {
+      ir::inst_set(dst, ir::IN_IMM, pn_wrap(ty, pn_parse_int(off, len)))
+      ir::inst_set(dst, ir::IN_HAS_IMM, 1)
+    }
+    ir::op_set(pnoi[(idx) & 262143], ir::OP_DEF, dst)
+    idx = idx + 1
+  }
+  ir::gl_set(ir::G_NINST, top + n0 + nc)
+  ir::blk_set(entry, ir::BK_INST_BEGIN, top)
+  ir::blk_set(entry, ir::BK_NINSTS, n0 + nc)
   return 0
 }
 
