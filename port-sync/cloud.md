@@ -15,6 +15,7 @@ phần local đang giữ. Đang nhận: (1) chạy lại kiểm tra AArch64 trê
   6 trong 7 lỗi difftest (đuôi pp-number, hậu tố float C++23, tràn `f32`, `u8'x'` trước dấu nối dòng, `x.template`).
   Còn `or#b` (mức thấp, chỉ khác khi `#` nằm giữa dòng) chưa sửa. Lệnh kiểm:
   `RUL_LANG=<rul-lang> sh rux/cclex/check.sh` (98 giống).
+- **Đang nhận:** `rux/ccincreport` (cảnh báo bị in hai lần), `rux/ccvscode` (thiếu chữ `L`/`P`).
 
 | Nhánh (`claude/ftlc-port-cloud-*`) | Commit | Trạng thái | Còn lại |
 |---|---|---|---|
