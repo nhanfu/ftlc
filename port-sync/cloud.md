@@ -220,3 +220,8 @@ phải viết lại. Khi front end đủ template và lớp, agent C++ ghi "mở
 **Agent C++, tiến độ (01/01):** driver mới `rux/ccxx/` (chạy `sh rux/ccxx/check.sh`, so với g++: 21/21), đã vào `rux-port`
 (ddb1040): biến toàn cục, template, typedef/enum/switch/auto/range-for, static member, lớp trừu tượng, tham số mặc định.
 File chung đã sửa: `ccsema/lower_func.rux` (thêm `keep_global_init()`, chỉ dùng cho driver C++).
+
+**Agent C++, 01/01 ~04:30:** `rux-port` 7b3aad5, `rux/ccxx/check.sh` 26/26. Thêm: static member, lớp trừu tượng, tham số
+mặc định, namespace/lớp lồng, friend, `operator bool`, `if constexpr`, `auto`, rvalue ref/move, truyền đối tượng theo giá
+trị, con trỏ hàm, lambda, structured binding. Sửa thêm `lower_func.rux`: hàm chỉ được dùng làm giá trị vẫn được sinh ra
+(chỉ khi chạy driver C++). Còn thiếu: đa kế thừa, chuyên biệt một phần, variadic, exception, thư viện chuẩn/iostream.
