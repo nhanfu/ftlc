@@ -10,8 +10,7 @@ kiểm tra chúng được gộp vào `rux-port` và push lên.
 |---|---|---|
 | `rux/pp`, `rux/ccast`, `rux/ccsema` | link và chạy thật zlib, Lua 5.4 | `oc/w-run` |
 | `rux/ccemit`, `rux/ccdriver`, `rux/ccasm`, `rux/ccelf`, `rux/cctests` | sửa lỗi sinh mã, so kết quả với FTLC | `oc/w-emit` |
-| `rux/ccwasm` | WebAssembly đợt 4 (đang chờ chạy) | `oc/w-wasm4` |
-
+| `rux/ccwasm` | WebAssembly đợt 4 | `oc/w-wasm4` |
 | `rux/cca64` | sinh mã AArch64 (cloud nhận) | `claude/ftlc-port-cloud-a64` |
 
 ## Đã xong, không làm lại
