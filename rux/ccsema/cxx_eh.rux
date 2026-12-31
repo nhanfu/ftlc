@@ -1,0 +1,242 @@
+# rux/ccsema/cxx_eh.rux: exceptions by a pending flag. In a unit that throws, every call of a function
+# is followed by a test of the flag; what to do when it is set (jump to the handlers of the enclosing
+# `try`, or destroy the locals and return) is filled in when the statement around the call has been read.
+
+use ccast.tok
+use ccsema.model
+use ccsema.cxx_state as state
+use ccsema.cxx_ast as ast
+
+# es[0] active, es[1] pending tests, es[2] label of the enclosing try (0: none), es[3] live objects when it
+# opened, es[4] labels made, es[5] the handler's saved exception (4 symbols from es[8]), es[6] a test is
+# due after the statement being read, es[7] the type the last handler takes; tests from es[16]
+arena es: i64 len 4112
+
+fn get(i: i64) -> i64 {
+  return es[i & 4095]
+}
+
+fn put(i: i64, v: i64) -> i64 {
+  es[i & 4095] = v
+  return 0
+}
+
+fn active() -> i64 {
+  return es[0]
+}
+
+# exceptions are on when the unit says `throw` or `try`
+fn scan() -> i64 {
+  var i = 0
+  while i < 64 {
+    put(i, 0)
+    i = wrapping_add(i, 1)
+  }
+  let n = tok::st_get(tok::S_TN)
+  i = 0
+  while i < n {
+    if tok::tk_get(i) == tok::K_ID {
+      let w = state::word_at(i)
+      if w == state::CW_THROW || w == state::CW_TRY {
+        put(0, 1)
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# 1 when the model text of length n at off spells the source-like text from the runtime names below
+fn spells(off: i64, n: i64, at: i64, len: i64) -> i64 {
+  if n != len {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if model::src_at(off + i) != ch(at + i) {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+data ehw {
+  EHN_EXC = "__ftl_exc"
+  EHN_EXC_I = "__ftl_exc_i"
+  EHN_EXC_D = "__ftl_exc_d"
+  EHN_EXC_P = "__ftl_exc_p"
+  EHN_TERMINATE = "__ftl_terminate"
+  EHN_ALLOC = "__ftl_exc_alloc"
+  EHN_MAIN = "main"
+}
+
+fn ch(at: i64) -> i64 {
+  if 0 <= at && at < len(ehw) {
+    return i64(ehw[at])
+  }
+  return 0
+}
+
+# the global variable of the runtime with that name, as an expression
+fn global(at: i64, len: i64) -> i64 {
+  var i = state::g(state::W_NSYM) - 1
+  while i >= 0 {
+    if state::syg(i, state::S_SCOPE) == 0 && state::syg(i, state::S_KIND) == state::SK_VAR
+        && spells(state::syg(i, state::S_NAME_OFF), state::syg(i, state::S_NAME_LEN), at, len) == 1 {
+      let v = ast::new(model::NK_VAR, state::syg(i, state::S_TY))
+      ast::set_sym(v, state::syg(i, state::S_MSYM))
+      return v
+    }
+    i = wrapping_sub(i, 1)
+  }
+  state::fail()
+  return -1
+}
+
+fn flag() -> i64 {
+  return global("EHN_EXC.off", "EHN_EXC.len")
+}
+
+fn value_int() -> i64 {
+  return global("EHN_EXC_I.off", "EHN_EXC_I.len")
+}
+
+fn value_float() -> i64 {
+  return global("EHN_EXC_D.off", "EHN_EXC_D.len")
+}
+
+fn value_object() -> i64 {
+  return global("EHN_EXC_P.off", "EHN_EXC_P.len")
+}
+
+fn function_named(at: i64, len: i64) -> i64 {
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if spells(state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN), at, len) == 1 {
+      return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  state::fail()
+  return -1
+}
+
+fn terminate_fn() -> i64 {
+  return function_named("EHN_TERMINATE.off", "EHN_TERMINATE.len")
+}
+
+fn alloc_fn() -> i64 {
+  return function_named("EHN_ALLOC.off", "EHN_ALLOC.len")
+}
+
+fn in_main() -> i64 {
+  let cur = state::g(state::W_CURFN)
+  if cur < 0 {
+    return 0
+  }
+  return spells(state::fng(cur, state::F_ALIAS_OFF), state::fng(cur, state::F_ALIAS_LEN), "EHN_MAIN.off", "EHN_MAIN.len")
+}
+
+# the call c of function fd (-1: through a pointer), followed by the test of the flag
+fn wrap_call(c: i64, fd: i64) -> i64 {
+  if get(0) != 1 {
+    return c
+  }
+  let ty = ast::ty(c)
+  if fd >= 0 {
+    let kind = state::fng(fd, state::F_KIND)
+    if kind == state::FK_DTOR || (state::fng(fd, state::F_AUX) / 512) % 2 == 1 || fd == terminate_fn()
+        || fd == alloc_fn() {
+      return c
+    }
+    if kind == state::FK_CTOR {
+      # a constructor or a call returning a class is tested after its whole statement
+      put(6, 1)
+      return c
+    }
+  }
+  if state::is_struct(ty) == 1 {
+    put(6, 1)
+    return c
+  }
+  let zero = ast::new(model::NK_INT, model::TK_INT)
+  ast::sval(zero, 0)
+  let cond = ast::bin(model::NK_NE, model::TK_INT, flag(), zero)
+  let then = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(then, -1)
+  let test = ast::new(model::NK_IF, model::TK_VOID)
+  ast::set_a(test, cond)
+  ast::set_b(test, then)
+  ast::set_c(test, -1)
+  var first = -1
+  var last = -1
+  if state::is_void(ty) == 1 {
+    first = ast::new(model::NK_EXPR, model::TK_VOID)
+    ast::set_a(first, c)
+    last = -1
+  } else {
+    let ms = state::msym_new(0, 0, model::SYK_VAR, ty)
+    model::sy_set(ms, model::SY_GLOBAL, 0)
+    let tmp = ast::new(model::NK_VAR, ty)
+    ast::set_sym(tmp, ms)
+    first = ast::new(model::NK_DECL, model::TK_VOID)
+    ast::set_sym(first, ms)
+    ast::set_a(first, ast::bin(model::NK_ASSIGN, ty, tmp, c))
+    let value = ast::new(model::NK_VAR, ty)
+    ast::set_sym(value, ms)
+    last = ast::new(model::NK_EXPR, model::TK_VOID)
+    ast::set_a(last, value)
+    ast::set_next(last, -1)
+  }
+  ast::set_next(first, test)
+  ast::set_next(test, last)
+  let blk = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(blk, first)
+  ast::set_next(blk, -1)
+  let e = ast::new(model::NK_STMTEXPR, ty)
+  ast::set_a(e, blk)
+  let n = get(1)
+  if n >= 4000 {
+    state::fail()
+  }
+  put(16 + n, then)
+  put(1, n + 1)
+  return e
+}
+
+# a test of the flag as a statement of its own, filled like those of calls
+fn check() -> i64 {
+  let zero = ast::new(model::NK_INT, model::TK_INT)
+  ast::sval(zero, 0)
+  let then = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(then, -1)
+  let test = ast::new(model::NK_IF, model::TK_VOID)
+  ast::set_a(test, ast::bin(model::NK_NE, model::TK_INT, flag(), zero))
+  ast::set_b(test, then)
+  ast::set_c(test, -1)
+  ast::set_next(test, -1)
+  let n = get(1)
+  if n >= 4000 {
+    state::fail()
+  }
+  put(16 + n, then)
+  put(1, n + 1)
+  return test
+}
+
+fn pending() -> i64 {
+  return get(1)
+}
+
+# give the tests made since mark the statements first.. to run when the flag is set
+fn fill(mark: i64, first: i64) -> i64 {
+  var i = mark
+  while i < get(1) {
+    ast::set_a(get(16 + i), first)
+    i = wrapping_add(i, 1)
+  }
+  put(1, mark)
+  return 0
+}

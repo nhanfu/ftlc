@@ -1,0 +1,305 @@
+# rux/ccsema/cxx_local.rux: rewrites of the token stream before templates are read. A class defined
+# inside a function body moves in front of the function, under a name of its own; an unnamed struct, union
+# or enum gets a name, and `typedef struct {...} T;` becomes a definition of T.
+
+use ccast.tok
+use ccsema.cxx_tmpl as tmpl
+
+# lc[0] the generated names so far, lc[1] the local classes of the declaration at hand
+arena lc: i64 len 8
+# for each local class: the tokens of its definition (from, to), its name and length
+arena lr: i64 len 256
+
+const L_FROM = 0
+const L_TO = 1
+const L_NAME = 2
+const L_LEN = 3
+const L_OLD = 4
+const L_NEW = 5
+
+fn lg(i: i64, f: i64) -> i64 {
+  return lr[((i & 31) * 8 + f) & 255]
+}
+
+fn ls(i: i64, f: i64, v: i64) -> i64 {
+  lr[((i & 31) * 8 + f) & 255] = v
+  return 0
+}
+
+fn copy(i: i64) -> i64 {
+  return tmpl::emit_token(i)
+}
+
+fn copy_range(s: i64, e: i64) -> i64 {
+  var i = s
+  while i < e {
+    copy(i)
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+fn emit_plain(k: i64, v: i64, l: i64) -> i64 {
+  return tmpl::emit(k, v, l, 0)
+}
+
+# 1 when token i starts a struct, union or class
+fn is_class_key(i: i64) -> i64 {
+  if tok::tk_get(i) == tok::K_KW && (tok::tv_get(i) == 24 || tok::tv_get(i) == 36) {
+    return 1
+  }
+  return tmpl::is_class_word(i)
+}
+
+# a new name: the letters of the token base (none: `anon`), `__l` and a number; returns its offset
+fn new_name(base: i64) -> i64 {
+  let n = lc[0]
+  lc[0] = n + 1
+  let start = tok::name_begin()
+  if base >= 0 {
+    tmpl::put_text(tok::tv_get(base), tok::tl_get(base))
+  } else {
+    tok::name_put(97)
+    tok::name_put(110)
+    tok::name_put(111)
+    tok::name_put(110)
+  }
+  tok::name_put(95)
+  tok::name_put(95)
+  tok::name_put(108)
+  tmpl::put_number(n)
+  return start
+}
+
+fn emit_name(off: i64) -> i64 {
+  return emit_plain(tok::K_ID, off, tok::name_len(off))
+}
+
+# the '{' of the class definition that starts at i (`struct Name {`, `struct Name : B {`, `struct {`), or -1
+fn class_brace(i: i64) -> i64 {
+  var j = i + 1
+  if tok::tk_get(j) == tok::K_LBRACE {
+    return j
+  }
+  if tok::tk_get(j) != tok::K_ID {
+    return -1
+  }
+  j = wrapping_add(j, 1)
+  if tmpl::is_word_final(j) == 1 {
+    j = wrapping_add(j, 1)
+  }
+  if tok::tk_get(j) == tok::K_LBRACE {
+    return j
+  }
+  if tok::tk_get(j) != tok::K_COLON {
+    return -1
+  }
+  while tok::tk_get(j) != tok::K_LBRACE {
+    if tok::tk_get(j) == tok::K_SEMI || tok::tk_get(j) == tok::K_EOF || tok::tk_get(j) == tok::K_LP {
+      return -1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return j
+}
+
+# the local classes written inside the braces of the declaration s..e
+fn find_locals(s: i64, e: i64) -> i64 {
+  lc[1] = 0
+  var i = s
+  var depth = 0
+  while i < e {
+    let k = tok::tk_get(i)
+    if k == tok::K_LBRACE {
+      depth = wrapping_add(depth, 1)
+    } else if k == tok::K_RBRACE {
+      depth = wrapping_sub(depth, 1)
+    } else if depth > 0 && is_class_key(i) == 1 && lc[1] < 32 {
+      let b = class_brace(i)
+      if b >= 0 {
+        let n = lc[1]
+        let after = tmpl::matching(b, tok::K_LBRACE, tok::K_RBRACE)
+        ls(n, L_FROM, i)
+        ls(n, L_TO, after)
+        var name = -1
+        if tok::tk_get(i + 1) == tok::K_ID {
+          name = i + 1
+        }
+        ls(n, L_OLD, name)
+        ls(n, L_NEW, new_name(name))
+        lc[1] = n + 1
+        i = after - 1
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return lc[1]
+}
+
+# token i with the names of the local classes replaced by their new ones
+fn copy_renamed(i: i64) -> i64 {
+  if tok::tk_get(i) == tok::K_ID {
+    let prev = tok::tk_get(i - 1)
+    if prev != tok::K_DOT && prev != tok::K_ARROW && prev != tok::K_DCOLON {
+      var n = 0
+      while n < lc[1] {
+        let old = lg(n, L_OLD)
+        if old >= 0 && tmpl::same_id(i, old) == 1 {
+          return emit_name(lg(n, L_NEW))
+        }
+        n = wrapping_add(n, 1)
+      }
+    }
+  }
+  return copy(i)
+}
+
+# the declaration s..e with its local classes in front of it
+fn hoist(s: i64, e: i64) -> i64 {
+  var n = 0
+  while n < lc[1] {
+    let from = lg(n, L_FROM)
+    let to = lg(n, L_TO)
+    copy(from)
+    emit_name(lg(n, L_NEW))
+    var i = from + 1
+    if lg(n, L_OLD) >= 0 {
+      i = from + 2
+    }
+    while i < to {
+      copy_renamed(i)
+      i = wrapping_add(i, 1)
+    }
+    emit_plain(tok::K_SEMI, 0, 1)
+    n = wrapping_add(n, 1)
+  }
+  var i = s
+  n = 0
+  while i < e {
+    if n < lc[1] && i == lg(n, L_FROM) {
+      i = lg(n, L_TO)
+      if tok::tk_get(i) == tok::K_SEMI {
+        i = wrapping_add(i, 1)
+      } else {
+        emit_name(lg(n, L_NEW))
+      }
+      n = wrapping_add(n, 1)
+    } else {
+      copy_renamed(i)
+      i = wrapping_add(i, 1)
+    }
+  }
+  return 0
+}
+
+# the declaration at i when it is a typedef of a struct, union or enum body, or an unnamed one;
+# returns the index after it, or -1 when it is neither
+fn named_body(i: i64) -> i64 {
+  var s = i
+  var is_typedef = 0
+  if tok::tk_get(s) == tok::K_KW && tok::tv_get(s) == 34 {
+    is_typedef = 1
+    s = wrapping_add(s, 1)
+  }
+  let is_enum = i64(tok::tk_get(s) == tok::K_KW && tok::tv_get(s) == 35)
+  if is_enum != 1 && is_class_key(s) != 1 {
+    return -1
+  }
+  var name = -1
+  var b = s + 1
+  if tok::tk_get(b) == tok::K_ID {
+    name = b
+    b = wrapping_add(b, 1)
+  }
+  if tok::tk_get(b) != tok::K_LBRACE {
+    return -1
+  }
+  let after = tmpl::matching(b, tok::K_LBRACE, tok::K_RBRACE)
+  if is_typedef != 1 {
+    if name >= 0 {
+      return -1
+    }
+    let end = tmpl::decl_end(i)
+    copy(s)
+    emit_name(new_name(-1))
+    copy_range(b, end)
+    return end
+  }
+  # `typedef struct [N] {...} T;`
+  if tok::tk_get(after) != tok::K_ID || tok::tk_get(after + 1) != tok::K_SEMI {
+    return -1
+  }
+  copy(s)
+  if name >= 0 {
+    copy(name)
+  } else {
+    copy(after)
+  }
+  copy_range(b, after)
+  emit_plain(tok::K_SEMI, 0, 1)
+  if name >= 0 && tmpl::same_id(name, after) != 1 {
+    copy(i)
+    copy(name)
+    copy(after)
+    emit_plain(tok::K_SEMI, 0, 1)
+  }
+  return after + 2
+}
+
+# the declarations s..e
+fn walk(s: i64, e: i64) -> i64 {
+  var i = s
+  while i < e {
+    var next = -1
+    if tmpl::is_namespace_word(i) == 1 {
+      var b = i + 1
+      while b < e && tok::tk_get(b) != tok::K_LBRACE && tok::tk_get(b) != tok::K_SEMI {
+        b = wrapping_add(b, 1)
+      }
+      if tok::tk_get(b) == tok::K_LBRACE {
+        let after = tmpl::matching(b, tok::K_LBRACE, tok::K_RBRACE)
+        copy_range(i, b + 1)
+        walk(b + 1, after - 1)
+        copy(after - 1)
+        next = after
+      }
+    }
+    if next < 0 {
+      next = named_body(i)
+    }
+    if next < 0 {
+      next = tmpl::decl_end(i)
+      if tmpl::is_template_word(i) == 1 {
+        copy_range(i, next)
+      } else if is_class_key(i) == 1 && class_brace(i) >= 0 && tok::tk_get(i + 1) == tok::K_ID {
+        let b = class_brace(i)
+        let after = tmpl::matching(b, tok::K_LBRACE, tok::K_RBRACE)
+        copy_range(i, b + 1)
+        walk(b + 1, after - 1)
+        copy_range(after - 1, next)
+      } else if find_locals(i, next) > 0 {
+        hoist(i, next)
+      } else {
+        copy_range(i, next)
+      }
+    }
+    if next <= i {
+      next = i + 1
+    }
+    if next > e {
+      next = e
+    }
+    i = next
+  }
+  return 0
+}
+
+fn run() -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  lc[0] = 0
+  tmpl::begin_output()
+  walk(0, n - 1)
+  copy(n - 1)
+  tmpl::commit_output()
+  return 0
+}
