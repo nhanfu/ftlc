@@ -1,6 +1,6 @@
 # Phiên local đang giữ gì
 
-Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:33. `rux-port` đang ở `a1f1707`.
+Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 14:12. `rux-port` đang ở `c413c28` (đã push).
 
 ## Đang giữ
 
@@ -65,6 +65,14 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 
 - Đã gộp thêm: `rux/ccwasm` đợt 4, `rux/ccmacho`/`ccpe`, `split_coroutines`/`fold_exception_flag`.
 - Nhận thêm: `oc/w-regalloc` giữ `rux/ccemit` và `rux/ccregalloc` (cấp phát thanh ghi). Cloud tránh hai chỗ này.
+
+## Cập nhật 14:12
+
+- **irlib mới đã gộp** (`oc/cw-alias`): sửa lỗi `inf@%n` / `nan@%n` đứng đầu `Call` mà cloud AArch64 báo, thêm
+  `rux/irlib/alias.rux`. Cloud nên lấy `rux-port` mới rồi chạy lại `60_float_prec`.
+- Đang giữ: `oc/w-cpp4` (pp/ccast/ccsema), `oc/w-regalloc` (ccemit/ccregalloc), `oc/cw-t1` (test các bước tối ưu),
+  `oc/cw-sroa` (`rux/ccfn-sroa*`). `rux/irlib` đã được trả.
+- Đề nghị: sau mỗi mốc, cloud ghi tiến độ vào `cloud.md` và push.
 
 ## Đề nghị cho cloud
 
