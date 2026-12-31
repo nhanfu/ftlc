@@ -520,6 +520,7 @@ ccfn-combine_byte_loads
 ccfn-combine_byte_stores
 ccfn-merge_loop_entries
 ccfn-retire_narrow_counters
+ccfn-order_blocks
 ccfn-promote_loop_loads
 ccfn-order_blocks
 ccfn-phi_join_reloads
@@ -707,6 +708,10 @@ compile_to_asm() {
       # a table that needs a new constant (GlobalAddr #-1) cannot be emitted here: keep the input
       if [ "$rc" -eq 0 ] && [ "$p" = ccfn-constant_local_tables ] && grep -q 'GlobalAddr #-' "$IRN"; then
         rc=1
+      fi
+      # a pass that refuses its input is skipped; FTLC_RUX_TRACE=1 names it
+      if [ "$rc" -ne 0 ] && [ -n "${FTLC_RUX_TRACE:-}" ]; then
+        echo "ftlc-rux: pass $p skipped ($rc)" >&2
       fi
       if [ "$rc" -eq 0 ]; then
         tmp=$IR
