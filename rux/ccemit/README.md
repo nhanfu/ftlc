@@ -197,6 +197,11 @@ that same source. Last run: 86 passed, 0 failed.
   passing/returning, 16 mixed parameters, 64-bit switch cases, `f32`/`f64`
   arithmetic and comparisons, globals with relocations, `const int` array
   bounds, and `argc`/`argv` startup values.
+- Larger differential programs in `rux/cctests/progs` (92-97) exercise
+  varargs, struct by value, floating point, 64-bit/unsigned arithmetic,
+  switch/function pointers and `setjmp`; the small-struct function-pointer
+  return call shape is normalized to the hidden sret argument by
+  `rux/ccdriver/irfin.rux` before this backend sees it.
 
 ## What does not work (exits 3)
 
