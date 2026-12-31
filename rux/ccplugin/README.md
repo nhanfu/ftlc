@@ -22,6 +22,7 @@ built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPD
 | `cxx_string`, `utf8_invalid`, `iequal`, `trim` | `plugin.cpp`, `load.cpp` (`Plugin::trim`) | `cxxstr.rux` | `cxx.scn`, `utf8.scn`, `iequal.scn`, `trim.scn`, `escapes.scn` |
 | `is_c_cxx_keyword`, `project`, `plain_identifier`, `field_name` | `load.cpp` | `names.rux` (keyword table generated from `load.cpp`) | `keyword.scn`, `project.scn`, `field.scn` |
 | `is_load_pattern`, `component_matches` | `load.cpp` | `patmatch.rux` | `glob.scn` |
+| `json_string` | `plugin.cpp`, `diag_render.cpp` (`json_str`) | `jsonstr.rux` | `json.scn` |
 
 `ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
 with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
@@ -33,8 +34,6 @@ program with status 3 after flushing the output of the earlier cases.
 The rest of `src/plugin` depends on FTLC's own C++ front end (tokens, AST, sema) or on data structures that have no
 Rux form yet. In order of what is needed next:
 
-- **`json_string`** (`plugin.cpp`): the escape is `json_str` of `diag_render.cpp`. `rux/ccrun/parts/base.rux` already has
-  it, but as a part of another program, so it cannot be imported here without a shared module outside this folder.
 - **Number parsing** (`load.h` `scan_number`, `load.cpp` `Plugin::parse_number`, `parse_double`, `parse_float`):
   the decimal and hex scanner is small, but the float conversion must round exactly like `strtod`.
 - **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), `bind_field`, the
