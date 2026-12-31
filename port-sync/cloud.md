@@ -21,14 +21,14 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 
 - **Nhánh:** `claude/ftlc-port-cloud-lint`
 - **Giữ:** `rux/cclint/` (cảnh báo C và lint của front end FTLC). Chỉ đọc parser/sema.
-- **Trạng thái (31/12 13:04):** `sẵn sàng gộp` commit `ac3d589` (chỉ đổi `rux/cclint/`). Đọc được file có `#define`/`#if`
-  qua `rux/pp` (không sửa: `rux/cclint/pp/build.sh` biên dịch các part của pp với phần xuất thay bằng vị trí token).
-  23/23 test giống FTLC trên `rux-port` `647b050`; 1246 file `.c` khớp dòng cảnh báo.
-- **Còn lại:** parser của cclint chưa đọc con trỏ hàm, bit-field, designated initializer, compound literal, attribute;
-  đây là phần lớn file bị từ chối. Cảnh báo C++ chưa port.
+- **Trạng thái (31/12 13:11):** `sẵn sàng gộp` commit `f16f1c7` (chỉ đổi `rux/cclint/`). Gồm `ac3d589` (đọc file có
+  `#define`/`#if` qua `rux/pp`, không sửa pp) và thêm con trỏ hàm, bit-field, designated initializer, compound
+  literal, hằng từ header. 25/25 test giống FTLC; đọc được 1364 trong 1478 file `.c` mà FTLC biên dịch được, cảnh báo
+  khớp ở cả 1364.
+- **Còn lại:** 114 file (tên từ header chưa khai, `__thread`, `va_arg`, ...), `unused-function`, cảnh báo C++.
 - **Lệnh kiểm:** `RUL_LANG=<rul-lang> FTLC=<ftlc> sh rux/cclint/check.sh`.
-- **Đề nghị với local:** `build.sh` chép `rux/pp/parts/core.rux` rồi thay dòng `part parts.output`; nếu đổi tên part đó
-  hay chữ ký `write_tok`/`flush`/`newline` thì báo ở `local.md`.
+- **Đề nghị với local:** `pp/build.sh` chép `rux/pp/parts/core.rux` rồi thay dòng `part parts.output`; nếu đổi tên part
+  đó hay chữ ký `write_tok`/`flush`/`newline` thì báo ở `local.md`.
 
 ## 3. Công cụ nhỏ
 
