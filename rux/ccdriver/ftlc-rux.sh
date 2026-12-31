@@ -709,14 +709,14 @@ compile_to_asm() {
       [ "$run" -eq 1 ] || continue
       [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
       rc=0
-      if [ "$tag" = full ]; then
+      if [ "$p" = ccfn-constant_local_tables ]; then
+        # the new constants it makes come on stderr as metadata lines
+        cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" 2> "$U/newglobs" || rc=$?
+        if [ "$rc" -eq 0 ]; then cat "$U/newglobs" >> "$U/unit.meta"; fi
+      elif [ "$tag" = full ]; then
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" || rc=$?
       else
         "$BUILD/p_$p" < "$IR" > "$IRN" || rc=$?
-      fi
-      # a table that needs a new constant (GlobalAddr #-1) cannot be emitted here: keep the input
-      if [ "$rc" -eq 0 ] && [ "$p" = ccfn-constant_local_tables ] && grep -q 'GlobalAddr #-' "$IRN"; then
-        rc=1
       fi
       # a pass that refuses its input is skipped; FTLC_RUX_TRACE=1 names it
       if [ "$rc" -ne 0 ] && [ -n "${FTLC_RUX_TRACE:-}" ]; then
