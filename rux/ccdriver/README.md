@@ -100,8 +100,9 @@ After the pass chain, `rux/ccdriver/inline.rux` (built with `irlib.ir`)
 inlines calls to small pure single-block functions defined in the module:
 at most 16 arithmetic/conversion instructions with no loads, stores, calls or
 control flow, with parameters substituted at the call operands.  It removes
-the per-call overhead of helper functions such as `sha256`'s `ror32` and leaves
-the rest of the IR unchanged.
+the per-call overhead of helper functions such as `sha256`'s `ror32`.  After
+inlining it folds integer instructions whose operands are both small numeric
+constants, so a constant shift count reaches ccemit as an immediate shift.
 
 Passes whose program reads the plain lowering text get the current IR
 directly. Passes that use `irlib.ir` or the full-format reader get the
