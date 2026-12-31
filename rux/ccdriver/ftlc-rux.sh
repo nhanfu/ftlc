@@ -115,6 +115,7 @@ with_prog() {
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
     minify) "$action" minify "$ROOT/rux/ccdriver/minify.rux" "$ROOT/rux/ccdriver/minify.rux" ;;
     irprep) "$action" irprep "$ROOT/rux/ccdriver/irprep.rux" "$ROOT/rux/ccdriver/irprep.rux" ;;
+    irfin) "$action" irfin "$ROOT/rux/ccdriver/irfin.rux" "$ROOT/rux/ccdriver/irfin.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
@@ -380,7 +381,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep va ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin va ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -421,7 +422,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep va ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin va ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   fi
@@ -582,23 +583,18 @@ compile_to_asm() {
     fi
   fi
 
-  "$BUILD/va" < "$IR" > "$IRN" || return $?
-  IR=$IRN
   CEMIT_FLAGS=
   if [ "$OPT_LEVEL" -ge 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
   : > "$U/unit.ftypes" || return 2
-  "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IR" > "$U/unit.fin.ir" || return 2
+  "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$IR" > "$U/unit.fin.ir" || return $?
   if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" 2>/dev/null; then
     if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
-      "$BUILD/va" < "$U/unit.orig.ir" > "$IRN" || return $?
       : > "$U/unit.ftypes" || return 2
-      "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IRN" > "$U/unit.fin.ir" || return 2
+      "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$U/unit.orig.ir" > "$U/unit.fin.ir" || return $?
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     else
-      : > "$U/unit.ftypes" || return 2
-      "$AWK" -v ft="$U/unit.ftypes" -f "$ROOT/rux/ccdriver/fpnorm.awk" "$U/unit.meta" "$IR" > "$U/unit.fin.ir" || return 2
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     fi
   fi
