@@ -10,6 +10,17 @@ use cclint.out
 use cclint.ty
 
 data w {
+  BOUNDSF = "array-bounds"
+  B_INDEX = "index "
+  B_BEFORE = " is before the start of '"
+  B_PAST = " is past the end of '"
+  B_WHICH = "', which has "
+  B_ELEM = " element"
+  B_ONE = "1 element: the only valid index is 0"
+  B_MANY = " elements: valid indices 0.."
+  B_REACH = "reaches index "
+  B_LAST = " on the last iteration"
+  B_THROW = "throw@longjmp@exit@abort@co_return"
   HEAD = "diag warning\nloc "
   MSG = "\nmessage "
   FLAG = "\nflag "
@@ -3111,4 +3122,369 @@ fn assign_condition(at: i64) -> i64 {
   say("H_ASSIGN.off", "H_ASSIGN.len")
   nl()
   return done()
+}
+
+# --- array bounds: a constant subscript, or the counter of a plain loop, outside an array of known length
+
+fn strip_cast(e0: i64) -> i64 {
+  var e = e0
+  var more = 1
+  while more == 1 {
+    more = 0
+    if store::ek(e) == node::E_CAST {
+      if ty::is_integer(store::et(e)) == 1 {
+        e = store::ea(e)
+        more = 1
+      }
+    }
+  }
+  return e
+}
+
+# the struct that the member access e reads from
+fn owner(e: i64) -> i64 {
+  var t = store::et(store::ea(e))
+  if (store::efl(e) & node::FL_ARROW) != 0 {
+    t = ty::base(t)
+  }
+  return t
+}
+
+# whether the member access e names an array with a later member after it (the last one may be longer than declared),
+# outside any union
+fn bounded_member(e: i64) -> i64 {
+  var x = e
+  var more = 1
+  while more == 1 {
+    if ty::has(owner(x), ty::F_UNION) == 1 {
+      return 0
+    }
+    x = store::ea(x)
+    more = i64(store::ek(x) == node::E_MEMBER)
+  }
+  var m = store::yfirst(owner(e))
+  while m >= 0 {
+    if store::msym(m) == store::ev(e) {
+      return i64(store::mnext(m) >= 0)
+    }
+    m = store::mnext(m)
+  }
+  return 0
+}
+
+# the loop whose counter is the variable v, -1 when none
+fn loop_of(v: i64) -> i64 {
+  var i = store::g(node::G_LOOPN) - 1
+  while i >= 0 {
+    if store::lpiv(i) == v {
+      return i
+    }
+    i = i - 1
+  }
+  return -1
+}
+
+# at the ']' of the subscript base[idx]
+fn array_bounds(base: i64, idx: i64, rb: i64) -> i64 {
+  if store::g(node::G_BQUIET) != 0 || store::g(node::G_UNEVAL) != 0 {
+    return 0
+  }
+  let t = store::et(base)
+  if ty::kind(t) != ty::Y_ARRAY {
+    return 0
+  }
+  let one = ty::size(ty::base(t))
+  if one <= 0 || ty::size(t) <= 0 {
+    return 0
+  }
+  let n = ty::size(t) / one
+  let x = strip_cast(idx)
+  var held = -1
+  var v = 0
+  if store::ek(x) == node::E_VAR {
+    held = loop_of(store::ev(x))
+    if held < 0 {
+      return 0
+    }
+    if store::lplast(held) < n || store::lpfirst(held) < 0 || store::lpfirst(held) > store::lplast(held) {
+      return 0
+    }
+    v = store::lplast(held)
+  } else if store::ek(x) == node::E_INT {
+    v = store::ev(x)
+    if v >= 0 && v < n {
+      return 0
+    }
+    if v < 0 && ty::has(store::et(idx), ty::F_UNSIGNED) == 1 {
+      return 0
+    }
+  } else {
+    return 0
+  }
+  var arr = -1
+  if store::ek(base) == node::E_VAR {
+    arr = store::ev(base)
+  } else if store::ek(base) == node::E_MEMBER {
+    if bounded_member(base) != 1 {
+      return 0
+    }
+  } else {
+    return 0
+  }
+  let lb = toks::match_of(rb)
+  if lb < 1 || kind(lb - 1) != tok::K_ID {
+    return 0
+  }
+  var from = lb - 1
+  var more = 1
+  while more == 1 {
+    more = 0
+    if from >= 2 {
+      if (kind(from - 1) == tok::K_DOT || kind(from - 1) == tok::K_ARROW) && kind(from - 2) == tok::K_ID {
+        from = from - 2
+        more = 1
+      }
+    }
+  }
+  # the address one past the end is allowed
+  if v == n && from >= 2 {
+    if kind(from - 1) == tok::K_AMP {
+      let pp = kind(from - 2)
+      if pp != tok::K_ID && pp != tok::K_RP && pp != tok::K_RBRACKET && pp != tok::K_NUM {
+        return 0
+      }
+    }
+  }
+  # a read outside any counter loop uses the next free slot and does not keep it
+  let h = store::g(node::G_HITN)
+  if h >= 60000 {
+    sys_exit(4)
+  }
+  store::set_htloop(h, held)
+  store::set_htfrom(h, from)
+  store::set_htlb(h, lb)
+  store::set_htrb(h, rb)
+  store::set_htn(h, n)
+  store::set_htarr(h, arr)
+  if held < 0 {
+    return bounds_report(h, v, 0)
+  }
+  store::set_g(node::G_HITN, h + 1)
+  return 0
+}
+
+# the warning for the read in slot h with the index v
+fn bounds_report(h: i64, v: i64, reach: i64) -> i64 {
+  let from = store::htfrom(h)
+  let lb = store::htlb(h)
+  let rb = store::htrb(h)
+  let n = store::htn(h)
+  let arr = store::htarr(h)
+  if text_fits(from, lb, 60) != 1 {
+    return 0
+  }
+  head(from)
+  say("B_INDEX.off", "B_INDEX.len")
+  out::num(v)
+  if v < 0 {
+    say("B_BEFORE.off", "B_BEFORE.len")
+    text(from, lb)
+    out::ch(39)
+  } else {
+    say("B_PAST.off", "B_PAST.len")
+    text(from, lb)
+    say("B_WHICH.off", "B_WHICH.len")
+    out::num(n)
+    say("B_ELEM.off", "B_ELEM.len")
+    if n != 1 {
+      out::ch(115)
+    }
+  }
+  flag("BOUNDSF.off", "BOUNDSF.len")
+  let len = span_len(from, rb)
+  if len > 0 {
+    span(from, len)
+  }
+  if reach == 1 {
+    label_begin()
+    say("B_REACH.off", "B_REACH.len")
+    out::num(v)
+    say("B_LAST.off", "B_LAST.len")
+    nl()
+  }
+  if arr >= 0 {
+    let d = store::vloc(arr)
+    if d >= 0 {
+      if kind(d) == tok::K_ID && toks::sym(d) == store::vsym(arr) {
+        secondary(d, toks::name_len(toks::sym(d)), from)
+        if n == 1 {
+          say("B_ONE.off", "B_ONE.len")
+        } else {
+          out::num(n)
+          say("B_MANY.off", "B_MANY.len")
+          out::num(n - 1)
+        }
+        sec_end(d, from)
+      }
+    }
+  }
+  return done()
+}
+
+# the counter, first and last value of the loop `for (init; cond; step)`; its body starts at the current token
+fn loop_begin(init: i64, cond: i64, step: i64) -> i64 {
+  var iv = -1
+  var start = -1
+  if store::sk(init) == node::S_DECL {
+    start = store::se(init)
+    if start >= 0 {
+      iv = store::si(init)
+    }
+  } else if store::sk(init) == node::S_EXPR {
+    let a = store::se(init)
+    if store::ek(a) == node::E_ASSIGN {
+      if store::ek(store::ea(a)) == node::E_VAR {
+        iv = store::ev(store::ea(a))
+        start = store::eb(a)
+      }
+    }
+  }
+  var counter = -1
+  var first = 0
+  var last = -1
+  let c = strip_cast(cond)
+  let st = strip_cast(step)
+  if iv >= 0 {
+    if ty::is_integer(store::vty(iv)) == 1 && store::ek(strip_cast(start)) == node::E_INT {
+      let k = store::ek(c)
+      let s = store::ek(st)
+      if (k == node::E_LT || k == node::E_LE) && (s == node::E_PREINC || s == node::E_POSTINC) {
+        let l = strip_cast(store::ea(c))
+        let r = strip_cast(store::eb(c))
+        let target = strip_cast(store::ea(st))
+        if store::ev(st) == 1 && store::ek(l) == node::E_VAR && store::ek(r) == node::E_INT
+          && store::ek(target) == node::E_VAR {
+          if store::ev(l) == iv && store::ev(target) == iv {
+            counter = iv
+            first = store::ev(strip_cast(start))
+            last = store::ev(r)
+            if k == node::E_LT {
+              last = last - 1
+            }
+          }
+        }
+      }
+    }
+  }
+  let i = store::g(node::G_LOOPN)
+  if i >= 1000 {
+    sys_exit(4)
+  }
+  store::set_lpiv(i, counter)
+  store::set_lpfirst(i, first)
+  store::set_lplast(i, last)
+  store::set_lpbody(i, pos())
+  store::set_g(node::G_LOOPN, i + 1)
+  return 0
+}
+
+# whether the body from .. to may leave the loop early or change the counter named s
+fn loop_broken(from: i64, end_: i64, s: i64) -> i64 {
+  var k = from
+  while k < end_ {
+    let t = kind(k)
+    if toks::is_kw(k, tok::KW_BREAK) == 1 || toks::is_kw(k, tok::KW_RETURN) == 1 || toks::is_kw(k, tok::KW_GOTO) == 1 {
+      return 1
+    }
+    if t == tok::K_ID {
+      if toks::sym(k) == s {
+        let p = kind(k - 1)
+        let nx = kind(k + 1)
+        if p == tok::K_INC || p == tok::K_DEC || p == tok::K_AMP || nx == tok::K_INC || nx == tok::K_DEC
+          || nx == tok::K_ASSIGN || (nx >= tok::K_PLUSEQ && nx <= tok::K_SHREQ) {
+          return 1
+        }
+      } else if leaves(toks::sym(k)) == 1 {
+        return 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn leaves(s: i64) -> i64 {
+  var start = 0
+  var i = 0
+  while i <= "B_THROW.len" {
+    var c = 64
+    if i < "B_THROW.len" {
+      c = i64(w["B_THROW.off" + i & 65535])
+    }
+    if c == 64 {
+      if named(s, "B_THROW.off" + start, i - start) == 1 {
+        return 1
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+# whether every iteration reaches the token `to`: no branch stands before it in the body
+fn plain_path(from: i64, end_: i64) -> i64 {
+  var k = from
+  while k < end_ {
+    let t = kind(k)
+    if toks::is_kw(k, tok::KW_IF) == 1 || toks::is_kw(k, tok::KW_SWITCH) == 1 || toks::is_kw(k, tok::KW_WHILE) == 1
+      || toks::is_kw(k, tok::KW_FOR) == 1 || toks::is_kw(k, tok::KW_DO) == 1 || toks::is_kw(k, tok::KW_CASE) == 1
+      || toks::is_kw(k, tok::KW_DEFAULT) == 1 || toks::is_kw(k, tok::KW_CONTINUE) == 1 {
+      return 0
+    }
+    if t == tok::K_QUEST || t == tok::K_ANDAND || t == tok::K_OROR {
+      return 0
+    }
+    if t == tok::K_ID && kind(k + 1) == tok::K_COLON {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# after the body of the loop opened last: its held reads are warnings when every iteration reaches them
+fn loop_end() -> i64 {
+  let li = store::g(node::G_LOOPN) - 1
+  store::set_g(node::G_LOOPN, li)
+  let n = store::g(node::G_HITN)
+  var h0 = n
+  var more = 1
+  while h0 > 0 && more == 1 {
+    if store::htloop(h0 - 1) == li {
+      h0 = h0 - 1
+    } else {
+      more = 0
+    }
+  }
+  if h0 == n {
+    return 0
+  }
+  store::set_g(node::G_HITN, h0)
+  let iv = store::lpiv(li)
+  if iv < 0 {
+    return 0
+  }
+  let body = store::lpbody(li)
+  if loop_broken(body, pos(), store::vsym(iv)) == 1 {
+    return 0
+  }
+  var h = h0
+  while h < n {
+    if plain_path(body, store::htfrom(h)) == 1 {
+      bounds_report(h, store::lplast(li), 1)
+    }
+    h = h + 1
+  }
+  return 0
 }
