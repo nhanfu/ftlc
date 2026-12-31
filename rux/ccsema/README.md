@@ -216,7 +216,8 @@ printf literal expansion), `cxx_ops.rux` (construction, destruction and member i
 (statements, local lifetimes and automatic destructor calls), `cxx_parse.rux` (translation unit, classes,
 namespaces, out-of-class members, builtins), `cxx_emit.rux` (builds the model AST/symbols) and
 `cxx_static.rux` (the generated `main` wrapper, `main.statics`, `__ftl_global_init` and static globals for global
-objects with destructors).  The program
+objects with destructors).  `cxx_over.rux` holds operator names, operator overload selection and the functional-constructor/copy-initialization
+helpers. The program
 `rux/ccsema/lower/lower_cxx.rux` runs this front end and the existing lowering modules; the C program
 `rux/ccsema/lower/lower.rux` is unchanged.  `rux/ccast/tok.rux` adds the `::` token and C++ input detection/filtering;
 `rux/ccsema/model.rux` adds `ty_ref`.  `cxx_check.sh` compares the C++ corpus with `lower-ref`.
