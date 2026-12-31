@@ -32,7 +32,9 @@ for f in "$here"/cxx_corpus/*.cpp; do
     pass=$((pass+1)); echo "ok $b"
   else
     echo "DIFF $b"
-    diff -u <(norm "$scratch/want") <(norm "$scratch/got") | head -20
+    norm "$scratch/want" > "$scratch/want.n"
+    norm "$scratch/got" > "$scratch/got.n"
+    diff -u "$scratch/want.n" "$scratch/got.n" | head -20
     fail=$((fail+1))
   fi
 done
