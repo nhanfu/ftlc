@@ -1,0 +1,33 @@
+#include <stdio.h>
+void f(double d, float x, int i, long l, unsigned u, char*p, const char*q){
+  printf("%s", __builtin_fmax(d,d));
+  printf("%s", __builtin_fminf(x,x));
+  printf("%s", __builtin_huge_valf());
+  printf("%s", __builtin_inff());
+  printf("%s", __builtin_nan(""));
+  printf("%s", __builtin_nans(""));
+  printf("%s", __builtin_nansf(""));
+  printf("%s", __builtin_sub_overflow(i,i,&i));
+  printf("%s", __builtin_mul_overflow(i,i,&i));
+  printf("%s", __builtin_sadd_overflow(i,i,&i));
+  printf("%s", __builtin_umull_overflow(u,u,&l));
+  printf("%s", __builtin_add_overflow_p(i,i,i));
+  printf("%s", __builtin_isless(d,d));
+  printf("%s", __builtin_isunordered(d,d));
+  printf("%s", __builtin_islessgreater(d,d));
+  printf("%s", __builtin_fpclassify(1,2,3,4,5,d));
+  printf("%s", __builtin_classify_type(i));
+  printf("%s", __builtin_LINE());
+  printf("%s", __builtin_dynamic_object_size(p,0));
+  printf("%s", __builtin_expect_with_probability(l,0,0.5));
+  printf("%s", __builtin_isfinite(d));
+  printf("%s", __builtin_isinf(d));
+  printf("%s", __builtin_isnormal(d));
+  printf("%s", __builtin_clzg(u));
+  printf("%s", __builtin_popcountg(u));
+  printf("%s", __builtin_FILE());
+  printf("%s", __builtin_FUNCTION());
+  printf("%s", __builtin_addc(u,u,u,&u));
+  printf("%s", __builtin_sqrt(1.0+d));
+  printf("%s", __builtin_sqrt(-d));
+}

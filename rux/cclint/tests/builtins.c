@@ -1,0 +1,55 @@
+#include <stdio.h>
+#include <math.h>
+void f(double d, float x, int i, long l, unsigned u, char*p, const char*q){
+  printf("%s", __builtin_sqrt(d));
+  printf("%s", __builtin_sqrtf(x));
+  printf("%s", __builtin_fabs(d));
+  printf("%s", __builtin_fabsf(x));
+  printf("%s", __builtin_floor(d));
+  printf("%s", __builtin_ceilf(x));
+  printf("%s", __builtin_trunc(d));
+  printf("%s", __builtin_round(d));
+  printf("%s", __builtin_rint(d));
+  printf("%s", __builtin_sin(d));
+  printf("%s", __builtin_sinf(x));
+  printf("%s", __builtin_pow(d,d));
+  printf("%s", __builtin_powf(x,x));
+  printf("%s", __builtin_fmin(d,d));
+  printf("%s", __builtin_fmaxf(x,x));
+  printf("%s", __builtin_copysign(d,d));
+  printf("%s", __builtin_fma(d,d,d));
+  printf("%s", __builtin_fmaf(x,x,x));
+  printf("%s", __builtin_exp(d));
+  printf("%s", __builtin_log(d));
+  printf("%s", __builtin_ldexp(d,i));
+  printf("%s", __builtin_abs(i));
+  printf("%s", __builtin_labs(l));
+  printf("%s", __builtin_llabs(l));
+  printf("%s", __builtin_clz(u));
+  printf("%s", __builtin_ctzll(u));
+  printf("%s", __builtin_popcountl(u));
+  printf("%s", __builtin_ffs(i));
+  printf("%s", __builtin_parity(u));
+  printf("%s", __builtin_clrsb(i));
+  printf("%s", __builtin_bswap16(u));
+  printf("%s", __builtin_bswap32(u));
+  printf("%s", __builtin_bswap64(u));
+  printf("%s", __builtin_expect(i,0));
+  printf("%s", __builtin_strlen(q));
+  printf("%s", __builtin_strchr(q,1));
+  printf("%s", __builtin_memcpy(p,q,1));
+  printf("%s", __builtin_strcmp(q,q));
+  printf("%s", __builtin_lround(d));
+  printf("%s", __builtin_llrint(d));
+  printf("%s", __builtin_isnan(d));
+  printf("%s", __builtin_signbit(d));
+  printf("%s", __builtin_isinf_sign(d));
+  printf("%s", __builtin_constant_p(i));
+  printf("%s", __builtin_huge_val());
+  printf("%s", __builtin_inf());
+  printf("%s", __builtin_nanf(""));
+  printf("%s", __builtin_isgreater(d,d));
+  printf("%s", __builtin_add_overflow(i,i,&i));
+  printf("%s", __builtin_object_size(p,0));
+  printf("%s", __builtin_powi(d,i));
+}
