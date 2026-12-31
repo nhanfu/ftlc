@@ -28,6 +28,33 @@ def uleb(d, p):
             return v, p
 
 
+def trie_exports(d, base):
+    """The (name, address) pairs of the export trie at base: the terminal of each node, then its children."""
+    out = []
+
+    def walk(p, prefix):
+        term = d[p]
+        q = p + 1
+        if term:
+            _flags, q = uleb(d, q)
+            addr, _ = uleb(d, q)
+            out.append((prefix, addr))
+        q = p + 1 + term
+        n = d[q]
+        q += 1
+        for _ in range(n):
+            e = q
+            while d[e] != 0:
+                e += 1
+            label = d[q:e]
+            q = e + 1
+            child, q = uleb(d, q)
+            walk(base + child, prefix + label)
+
+    walk(base, b"")
+    return out
+
+
 def main():
     src, dst = sys.argv[1], sys.argv[2]
     d = open(src, "rb").read()
@@ -164,6 +191,14 @@ def main():
         u64(sect)
         u64(addr)
         blob(name)
+    # exports: the export trie of LC_DYLD_INFO_ONLY; each name without its leading _, at its offset from the text
+    exports = []
+    if dyld[8] and dyld[9]:
+        exports = trie_exports(d, dyld[8])
+    u64(len(exports))
+    for name, addr in exports:
+        u64(addr - text[4])
+        blob(name[1:] if name.startswith(b"_") else name)
     open(dst, "wb").write(bytes(out))
 
 

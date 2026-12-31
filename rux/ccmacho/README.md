@@ -29,6 +29,7 @@ n_ptr, then n_ptr values        the addresses of the rebase pointers, ascending
 n_lib, then n_lib blobs         the libraries (paths); library 1 is the first, the default one
 n_imp, then n_imp records       the imports: library (1-based), blob symbol name (with the leading _)
 n_loc, then n_loc records       the local symbols (FTLC_SYMS=1 or -g): section number, address, blob name
+n_exp, then n_exp records       the exports: position in __text (from its start), blob name (without the leading _)
 ```
 
 The section numbers of the local symbols are those of the image's sections in order: 1 `__text`, 2 `__stubs`,
@@ -41,7 +42,8 @@ Given the image, `ccmacho` writes the same bytes as `write_executable`:
 - the layout: 4 KiB headers, `__text` after them, the stubs (`adrp x16`, `ldr x16`, `br x16` per import, with the
   page of the GOT slot), `__const`, the GOT, `__data`, `__bss`, all on 16 KiB pages;
 - the segments and sections of `__PAGEZERO`, `__TEXT`, `__DATA_CONST`, `__DATA`, `__LINKEDIT`;
-- the rebase opcodes (`parts/link.rux`), the bind opcodes of the imports into the GOT, the symbol and string tables
+- the rebase opcodes (`parts/link.rux`), the bind opcodes of the imports into the GOT, the export trie
+  (`parts/exports.rux`, sorted by name, with the dyld info words of the exports), the symbol and string tables
   (local symbols, then the imports);
 - the load commands (`parts/lc.rux`): dyld info, symtab, dysymtab, dyld, UUID, build version (macOS 11, SDK 14), entry
   point, the dylibs, and the code signature;
@@ -56,8 +58,6 @@ are the image, so `ccmacho` does not do them:
 - relocations: `A64Call26`, `A64AdrPage21`, `A64Lo12`, `A64MovTpOff32`, `A64MovAbs32` patch the code in FTLC;
 - placement: the string pool, the read-only and constant globals, the order of the globals in `__data` and `__bss`,
   the TLS image and TCB, and the pointers (`pointer()`), which become the rebase list;
-- exports (`host_exports`, the export trie of `__LINKEDIT`): FTLC writes them for host-provided names (`ir/host_names.cpp`);
-  the image has no field for them, so `ccmacho` writes none, and an image of such a program is not reproduced;
 - `-g` debug information: the `__DWARF` segment and its sections (`dwarf_sections`);
 - frameworks: a library name without a slash is refused (FTLC writes `/System/Library/Frameworks/X.framework/X`);
 - the checks of the TLS alignment (more than 4096 bytes) and of the 4 GiB range of the stubs (the stub adrp is limited
@@ -84,6 +84,7 @@ The image of `extract.py` is a test tool. The port never reads a Mach-O.
 
 ## Status
 
-The writer is byte-exact for the programs of `tests/src` (`ret7`, `hello` with imports and data, and a larger program
-with many functions, globals, TLS, and multi-page signatures). It is not yet the whole `write_executable`: see "What is
+The writer is byte-exact for the programs of `tests/src` (`ret7`, `hello` with imports and data, a larger program
+with many functions, globals, TLS, and multi-page signatures, and `exports.c` with `export_name` functions whose names
+share prefixes). It is not yet the whole `write_executable`: see "What is
 not ported".
