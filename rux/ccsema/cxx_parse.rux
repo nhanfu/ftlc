@@ -7,6 +7,7 @@ use ccsema.cxx_ast as ast
 use ccsema.cxx_state as state
 use ccsema.cxx_type as typ
 use ccsema.cxx_expr as expr
+use ccsema.cxx_static as static_init
 use ccsema.cxx_stmt as stmt
 use ccsema.cxx_ops as ops
 use ccsema.cxx_over as over
@@ -844,6 +845,42 @@ fn parse_free_fn(base: i64) -> i64 {
   return parse_fn_rest(fd, -1, state::FK_FREE)
 }
 
+# the constant initializer of a global integer object, kept as data; 0 when the initializer is not one
+fn keep_initializer(ms: i64, ty: i64, e: i64) -> i64 {
+  var v = 0
+  if ast::kind(e) == model::NK_INT {
+    v = ast::val(e)
+  } else if ast::kind(e) == model::NK_NEG && ast::kind(ast::a(e)) == model::NK_INT {
+    v = wrapping_sub(0, ast::val(ast::a(e)))
+  } else {
+    return 0
+  }
+  let tk = model::ty_kind(ty)
+  if tk != model::TK_BOOL && tk != model::TK_CHAR && tk != model::TK_UCHAR && tk != model::TK_SHORT && tk != model::TK_USHORT && tk != model::TK_INT && tk != model::TK_UINT && tk != model::TK_LONG && tk != model::TK_ULONG && tk != model::TK_PTR {
+    return 0
+  }
+  if tk == model::TK_PTR && v != 0 {
+    return 0
+  }
+  model::sy_set(ms, state::SY_HAS_INIT, 1)
+  model::sy_set(ms, state::SY_INIT, v)
+  return 1
+}
+
+# a global scalar with the initializer e: data when it is constant, else code that runs before main
+fn scalar_initializer(ms: i64, ty: i64, e: i64) -> i64 {
+  if keep_initializer(ms, ty, e) == 1 {
+    return 0
+  }
+  let tk = model::ty_kind(ty)
+  if static_init::run_mode() == 0 || tk == model::TK_ARRAY || tk == model::TK_STRUCT || state::is_ref(ty) == 1 {
+    state::fail()
+  }
+  let lhs = expr::var_node(ms, ty)
+  static_init::add_init(ast::bin(model::NK_ASSIGN, ty, lhs, expr::cast_to(expr::decay(e), ty)))
+  return 0
+}
+
 fn parse_global_var(base: i64) -> i64 {
   var more = 1
   while more == 1 {
@@ -878,13 +915,35 @@ fn parse_global_var(base: i64) -> i64 {
         state::stat_add(ms, ty, ctorfd, dtorfd)
       }
     }
+    var args = -1
     if tok::peek_kind() == tok::K_ASSIGN {
       tok::advance()
-      let e = expr::parse_assign()
+      if state::is_struct(ty) == 1 {
+        state::fail()
+      }
       # static scalar initializers are data; no code is emitted for them
+      scalar_initializer(ms, ty, expr::parse_assign())
     } else if tok::peek_kind() == tok::K_LP {
-      let args = expr::parse_args()
+      args = expr::parse_args()
       # dynamic global construction is handled by the static-init task
+      if static_init::run_mode() == 1 && state::is_struct(ty) == 0 {
+        if args < 0 || ast::next(args) >= 0 {
+          state::fail()
+        }
+        scalar_initializer(ms, ty, args)
+      }
+    }
+    if static_init::run_mode() == 1 {
+      if model::ty_kind(ty) == model::TK_ARRAY && state::is_struct(model::ty_base(ty)) == 1 {
+        state::fail()
+      }
+      if state::is_struct(ty) == 1 {
+        let obj = expr::var_node(ms, ty)
+        if args >= 0 || ops::class_needs_ctor(ty) == 1 || ops::find_user_ctor(ty) >= 0 {
+          static_init::add_init(ops::construct_object(ty, obj, args))
+        }
+        static_init::add_dtor(ops::destroy_object(ty, expr::var_node(ms, ty)))
+      }
     }
     if tok::peek_kind() == tok::K_COMMA {
       tok::advance()
@@ -1022,6 +1081,14 @@ fn at_fn_decl() -> i64 {
     return 1
   }
   if tok::tk_get(p + 1) == tok::K_LP {
+    # `T name(value);` at file scope constructs a variable: parameters do not start like a value
+    let a = tok::tk_get(p + 2)
+    if a == tok::K_NUM || a == tok::K_FNUM || a == tok::K_STR || a == tok::K_MINUS || a == tok::K_NOT || a == tok::K_AMP {
+      return 0
+    }
+    if a == tok::K_ID && state::find_global_var(tok::tv_get(p + 2), tok::tl_get(p + 2)) >= 0 {
+      return 0
+    }
     return 1
   }
   if tok::tk_get(p + 1) == tok::K_DCOLON {

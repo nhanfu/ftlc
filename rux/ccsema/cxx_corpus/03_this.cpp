@@ -7,6 +7,7 @@ struct Acc {
 };
 int main() {
   Acc a;
+  a.v = 0;
   a.add(2);
   a.twice();
   printf("%d\n", a.get());

@@ -48,7 +48,7 @@ case $SRC in */*) srcdir=${SRC%/*} ;; *) srcdir=. ;; esac
 "$BUILD/ccxx" < "$WORK/unit.ii" > "$WORK/unit.raw" || exit $?
 # the C driver's irfin step is not run: it expects main renamed to __rux_user_main
 # qualified names are not assembler symbols
-sed '/^;/!s/::/__/g' "$WORK/unit.raw" > "$WORK/unit.ir"
+awk -f "$ROOT/rux/ccxx/mangle.awk" "$WORK/unit.raw" > "$WORK/unit.ir"
 "$BUILD/ccemit" < "$WORK/unit.ir" > "$WORK/unit.s" || { echo "ftlc-rux-cxx.sh: ccemit refused the IR" >&2; exit 1; }
 RUL_LANG="$RUL_LANG" FTLC_RUX_BUILD="$BUILD" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
   "$WORK/unit.s" "$ROOT/rux/ccxx/rt/rt.c" -o "$OUT"
