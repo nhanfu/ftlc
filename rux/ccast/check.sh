@@ -23,11 +23,31 @@ for p in ccast/tu ccparse/expr/expr ccparse/stmt/stmt ccparse/decl/decl; do
     || { echo "FAIL build $p"; cat "$scratch/build.log"; exit 2; }
 done
 echo "built: tu expr stmt decl"
+test_fail=0
+for src in "$here"/tests/*.c; do
+  [ -f "$src" ] || continue
+  name=$(basename "$src" .c)
+  case $name in
+    reject-*)
+      "$scratch/tu" < "$src" > "$scratch/$name.out" 2>/dev/null
+      st=$?
+      if [ "$st" -ne 3 ] || [ -s "$scratch/$name.out" ]; then
+        echo "FAIL ccast test $name (want status 3, no output; got $st)"
+        test_fail=$((test_fail + 1))
+      fi
+      ;;
+    *)
+      "$scratch/tu" < "$src" > "$scratch/$name.out" 2>/dev/null
+      cmp -s "$scratch/$name.out" "$here/tests/$name.expected" || { echo "FAIL ccast test $name"; test_fail=$((test_fail + 1)); }
+      ;;
+  esac
+done
+echo "ccast tests: $test_fail failed"
 sh "$rux/ccparse/expr/check.sh" > "$scratch/expr.txt" 2>&1; expr_st=$?
 tail -n 1 "$scratch/expr.txt"
 sh "$rux/ccparse-corpus/run.sh" "$scratch/tu" > "$scratch/corpus.txt" 2>&1; tu_st=$?
 tail -n 1 "$scratch/corpus.txt"
 sh "$rux/ccparse/decl/check.sh" > "$scratch/decl.txt" 2>&1; decl_st=$?
 tail -n 1 "$scratch/decl.txt"
-echo "expr check: $expr_st, corpus with tu: $tu_st, decl check: $decl_st"
-[ "$expr_st" -eq 0 ] && [ "$tu_st" -ne 1 ] && [ "$tu_st" -ne 2 ] && [ "$decl_st" -ne 1 ] && [ "$decl_st" -ne 2 ]
+echo "expr check: $expr_st, corpus with tu: $tu_st, decl check: $decl_st, ccast test fail: $test_fail"
+[ "$test_fail" -eq 0 ] && [ "$expr_st" -eq 0 ] && [ "$tu_st" -ne 1 ] && [ "$tu_st" -ne 2 ] && [ "$decl_st" -ne 1 ] && [ "$decl_st" -ne 2 ]
