@@ -481,6 +481,9 @@ ccfn-propagate_constant_arguments
 ccfn-register_args
 ccfn-return_in_registers
 ccfn-expand_small_mem_copies
+ccfn-sroa
+ccir-mem2reg
+ccfn-eliminate_dead_code
 ccfn-fold_unwritten_loads
 ccfn-canonicalize_constants
 ccfn-merge_narrow_stores
