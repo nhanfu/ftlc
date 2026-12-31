@@ -280,6 +280,9 @@ fn parse_local_decl() -> i64 {
     let nlen = state::g(state::W_DNAME_LEN)
     let moff = state::mcopy_tok(noff, nlen)
     let ms = state::msym_new(moff, nlen, model::SYK_VAR, ty)
+    if state::g(state::W_SPEC_CONST) == 1 && state::const_matters(ty) == 1 {
+      state::const_obj_mark(ms)
+    }
     model::sy_set(ms, model::SY_GLOBAL, 0)
     let si = state::sym_add(moff, nlen, ms, ty)
     state::syset(si, state::S_SCOPE, state::depth())
@@ -1086,6 +1089,9 @@ fn parse_auto_decl() -> i64 {
 fn declare_local(noff: i64, nlen: i64, ty: i64) -> i64 {
   let moff = state::mcopy_tok(noff, nlen)
   let ms = state::msym_new(moff, nlen, model::SYK_VAR, ty)
+  if state::g(state::W_SPEC_CONST) == 1 && state::const_matters(ty) == 1 {
+    state::const_obj_mark(ms)
+  }
   model::sy_set(ms, model::SY_GLOBAL, 0)
   let si = state::sym_add(moff, nlen, ms, ty)
   state::syset(si, state::S_SCOPE, state::depth())
@@ -1109,6 +1115,150 @@ fn at_range_for() -> i64 {
     n = wrapping_add(n, 1)
   }
   return 0
+}
+
+arena rfs: i64 len 128
+
+fn rf_put(k: i64, v: i64) -> i64 {
+  rfs[((state::depth() & 7) * 8 + k) & 127] = v
+  return 0
+}
+
+fn rf_get(d: i64, k: i64) -> i64 {
+  return rfs[((d & 7) * 8 + k) & 127]
+}
+
+# the model text of the method name `begin` or `end`
+fn method_word(begin: i64) -> i64 {
+  let o = model::text_begin()
+  if begin == 1 {
+    state::mput_byte(98)
+    state::mput_byte(101)
+    state::mput_byte(103)
+    state::mput_byte(105)
+    state::mput_byte(110)
+  } else {
+    state::mput_byte(101)
+    state::mput_byte(110)
+    state::mput_byte(100)
+  }
+  return o
+}
+
+# a hidden local holding obj.begin() or obj.end()
+fn iterator_of(obj: i64, begin: i64) -> i64 {
+  let name = method_word(begin)
+  state::s(state::W_OBJCONST, expr::is_const_obj(obj))
+  let fd = over::pick_member_model(ast::ty(obj), name, state::text_len_from(name), -1)
+  state::s(state::W_OBJCONST, 0)
+  if fd < 0 {
+    state::fail()
+  }
+  let call = expr::call_method_fd(fd, -1, expr::addr_of(obj))
+  let t = ast::ty(call)
+  if state::is_ref(t) == 1 || (state::is_struct(t) == 0 && state::is_ptr(t) == 0) {
+    state::fail()
+  }
+  if state::is_struct(t) == 1 && state::cls_has_dtor(t) == 1 {
+    state::fail()
+  }
+  let ms = state::msym_new(0, 0, model::SYK_VAR, t)
+  model::sy_set(ms, model::SY_GLOBAL, 0)
+  let d = stmt_new(model::NK_DECL)
+  ast::set_sym(d, ms)
+  if state::is_struct(t) == 1 {
+    if ast::kind(call) != model::NK_CALL {
+      state::fail()
+    }
+    ast::set_a(d, call)
+    ast::set_aux(d, 1)
+  } else {
+    ast::set_a(d, ast::bin(model::NK_ASSIGN, t, expr::var_node(ms, t), call))
+  }
+  return d
+}
+
+# `for (x : c) body` where c has begin() and end(): pointers, or classes with != ++ and *
+fn range_over_class(obj: i64) -> i64 {
+  let d = state::depth()
+  if expr::is_lvalue(obj) == 0 {
+    state::fail()
+  }
+  if tok::peek_kind() != tok::K_RP {
+    state::fail()
+  }
+  tok::advance()
+  let b = iterator_of(obj, 1)
+  let e = iterator_of(obj, 0)
+  let bms = ast::sym(b)
+  let ems = ast::sym(e)
+  let it = model::sy_get(bms, model::SY_TY)
+  var cond = -1
+  var step = -1
+  var elem = -1
+  if state::is_ptr(it) == 1 {
+    cond = ast::bin(model::NK_NE, model::TK_BOOL, expr::var_node(bms, it), expr::var_node(ems, it))
+    step = ast::un(model::NK_POSTINC, it, expr::var_node(bms, it))
+    ast::sval(step, model::ty_size(model::ty_base(it)))
+    elem = ast::un(model::NK_DEREF, model::ty_base(it), expr::var_node(bms, it))
+  } else {
+    cond = expr::op_try_bin(tok::K_NE, expr::var_node(bms, it), expr::var_node(ems, it))
+    step = expr::op_try_unary(tok::K_INC, expr::var_node(bms, it), 0)
+    elem = expr::op_try_unary(tok::K_STAR, expr::var_node(bms, it), 0)
+    if cond < 0 || step < 0 || elem < 0 {
+      state::fail()
+    }
+  }
+  state::loop_push(state::depth(), state::depth())
+  state::scope_enter()
+  var ety = rf_get(d, 4)
+  if rf_get(d, 2) == 1 {
+    ety = ast::ty(elem)
+    if state::is_ref(ety) == 1 {
+      ety = model::ty_base(ety)
+    }
+    if rf_get(d, 3) == 1 {
+      ety = state::ty_ref(ety)
+    }
+  }
+  let v = declare_local(rf_get(d, 5), rf_get(d, 6), ety)
+  let vms = state::syg(v, state::S_MSYM)
+  var vinit = -1
+  if state::is_ref(ety) == 1 {
+    vinit = ast::bin(model::NK_ASSIGN, ety, expr::var_node(vms, ety), expr::bind_ref(elem, ety))
+  } else if state::is_struct(ety) == 1 {
+    if ops::class_has_dtor(ety) == 1 {
+      state::fail()
+    }
+    vinit = ops::copy_construct(ety, expr::var_node(vms, ety), elem)
+    if vinit < 0 {
+      vinit = ast::bin(model::NK_ASSIGN, ety, expr::var_node(vms, ety), elem)
+    }
+  } else {
+    vinit = ast::bin(model::NK_ASSIGN, ety, expr::var_node(vms, ety), expr::cast_to(elem, ety))
+  }
+  let vd = stmt_new(model::NK_DECL)
+  ast::set_sym(vd, vms)
+  ast::set_a(vd, vinit)
+  let body = parse_block()
+  state::loop_pop()
+  ast::set_next(vd, body)
+  ast::set_next(body, -1)
+  let inner = stmt_new(model::NK_BLOCK)
+  ast::set_a(inner, vd)
+  let n = stmt_new(model::NK_FOR)
+  ast::set_a(n, cond)
+  ast::set_b(n, b)
+  ast::set_c(n, inner)
+  ast::set_d(n, step)
+  ast::set_next(b, e)
+  ast::set_next(e, -1)
+  let init = stmt_new(model::NK_BLOCK)
+  ast::set_a(init, b)
+  ast::set_b(n, init)
+  state::s(state::W_NSYM, rf_get(d, 0))
+  state::s(state::W_DEPTH, rf_get(d, 1))
+  return n
 }
 
 # `for (T x : a) body` over an array, as an index loop
@@ -1150,6 +1300,16 @@ fn parse_range_for() -> i64 {
   tok::advance()
   let arr = expr::mat(expr::parse_expr())
   var aty = ast::ty(arr)
+  if state::is_struct(aty) == 1 {
+    rf_put(0, sym_mark)
+    rf_put(1, saved_depth)
+    rf_put(2, isauto)
+    rf_put(3, isref)
+    rf_put(4, ety)
+    rf_put(5, noff)
+    rf_put(6, nlen)
+    return range_over_class(arr)
+  }
   if state::is_array(aty) == 0 || model::ty_count_of(aty) < 0 {
     state::fail()
   }
@@ -1705,7 +1865,33 @@ fn lambda_parse(pos: i64) -> i64 {
   return 0
 }
 
+# 1 when `static_assert` is at the cursor
+fn at_static_assert() -> i64 {
+  if tok::peek_kind() != tok::K_ID {
+    return 0
+  }
+  let p = tok::st_get(tok::S_POS)
+  let o = tok::tv_get(p)
+  return i64(tok::tl_get(p) == 13 && tok::src_get(o) == 115 && tok::src_get(o + 1) == 116 && tok::src_get(o + 6) == 95
+      && tok::src_get(o + 7) == 97 && tok::src_get(o + 12) == 116)
+}
+
+# the reference compiler checks these; here they are only passed over
+fn skip_static_assert() -> i64 {
+  tok::advance()
+  skip_balanced()
+  if tok::peek_kind() != tok::K_SEMI {
+    state::fail()
+  }
+  tok::advance()
+  return 0
+}
+
 fn parse_stmt() -> i64 {
+  if at_static_assert() == 1 {
+    skip_static_assert()
+    return stmt_new(model::NK_EMPTY)
+  }
   lift_lambdas()
   if tok::peek_kind() == tok::K_LBRACE {
     return parse_block()
