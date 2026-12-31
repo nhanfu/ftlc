@@ -12,7 +12,8 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
   (trước đây bị từ chối nên cả file rơi về IR chưa tối ưu); đọc `volatile float`/`double`.
   Lệnh kiểm: `sh rux/ccdriver/check.sh` (348 đạt), `cctests/progs` ở `-O2` 97/97.
 - **Đang nhận:** không. Còn lại của bản port: `unroll_*`, `unswitch_loops`, `slp_*`, phần lớn `vectorize_loops`, các
-  biến thể `sroa`, `hoist_loop_invariants` (cần thông tin bộ nhớ mà driver chưa có).
+  biến thể `sroa`, `hoist_loop_invariants` (cần thông tin bộ nhớ mà driver chưa có), và 8 bước `prepare_codegen` đã port
+  nhưng chưa nối vào driver.
 
 ## Tổng hợp nhánh cloud (31/12 14:20)
 
