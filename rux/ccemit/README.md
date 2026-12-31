@@ -25,6 +25,38 @@ Exit status: `0` assembly written; `3` unsupported or malformed IR (nothing is
 written, because the module is validated before emission); `4` an arena is too
 small; `1` an output write failed.
 
+## Modules
+
+The compiler is split into Rux modules under `parts/`; `ccemit.rux` is a thin
+program over the module `parts.core`. `core` owns the shared arenas, `data d0`
+and `run_program`, and passes the arenas to the other modules as region
+parameters. Module dependencies point one way:
+
+| module | contents | uses |
+|---|---|---|
+| `defs` | shared constants | - |
+| `out` | output buffer, labels, register and number text, item helpers | `defs` |
+| `base` | type and operand helpers, `load_op`, extension and value accessors, `find_blk_k`, `do_disp_load` | `defs`, `out` |
+| `meta` | metadata parsing and emission, hex and name helpers | `defs`, `out`, `base` |
+| `liveness` | block-level CFG liveness bitsets | `defs`, `out`, `base` |
+| `regalloc` | linear-scan register allocation | `defs`, `out`, `base`, `liveness` |
+| `scan` | validation, local value numbering, address folding and per-function preprocessing | `defs`, `out`, `base`, `meta`, `regalloc` |
+| `fp` | floating constants, arithmetic, conversions and comparisons | `defs`, `out`, `base`, `meta` |
+| `ops` | opcode and instruction emission, immediate and peephole helpers | `defs`, `out`, `base`, `fp` |
+| `abi` | System V arguments, calls, returns, function pointers and `va_list` wrapping | `defs`, `out`, `base`, `meta`, `scan`, `fp`, `regalloc` |
+| `emit` | functions, blocks, edges, Phi copies, branch layout and compare-branch folding | `defs`, `out`, `base`, `fp`, `ops`, `abi`, `regalloc` |
+| `core` | arenas, `data d0` and `run_program` | all of the above |
+
+The functions that formed cycles between the old part files were moved to
+lower modules: type/fold helpers, `zero_extend_bits`, `sign_extend_bits`,
+`norm_rax`, `find_blk_k` and `do_disp_load` to `base`; the hex-name helpers
+and `find_fn_by_hex` to `meta`; `emit_restore_callee` to `abi`; the
+compare-branch folding helpers to `emit`; and the immediate/peephole helpers
+to `ops`. Every module also has a copy of `data d0` so the key offsets its own
+code uses exist in the data segment. Each module proves on its own; the
+assembly emitted for every test is byte for byte identical to the pre-split
+program.
+
 The input may be the plain IR text or the full format (`IRREF_FULL=1`) with
 `; global`, `; data`, `; reloc` and `; string` lines. The full-format lines are
 also read directly from the parsed input text, since globals and strings are
@@ -48,7 +80,7 @@ sh rux/ccemit/check.sh
 flushes buffered output before the process exits. Linking uses
 `-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`. The function text is
 always the one from `lower-ref`; the metadata is the full-format line set for
-that same source.
+that same source. Last run: 86 passed, 0 failed.
 
 ## What works
 
@@ -148,6 +180,11 @@ that same source.
   first IR argument; the driver's `fsig` metadata now emits a leading `p`
   code for it so the visible floating-point arguments line up with the
   literal parameters (multi-file struct-return call in `tests/ray`).
+- `vprintf`, `vfprintf`, `vsprintf` and `vsnprintf` calls with a packed FTLC
+  variadic frame get a real System V `va_list` built in a per-call-site
+  buffer, fixing `33_vfprintf_wrap` in `rux/cctests/BUGS.md`. The name check
+  recognizes the four wrappers by length (7 to 9) and prefix (`v` plus
+  `p`/`f`/`s`).
 - `check.sh` supplies function-id metadata from `rux/pp` and
   `rux/ccdriver/meta.rux`, and the tests include larger programs for prefix
   function names, function-pointer tables and struct members, struct
