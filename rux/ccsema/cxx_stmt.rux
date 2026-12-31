@@ -34,6 +34,13 @@ fn is_decl_start() -> i64 {
       return i64(typ::qual_type(p, 0) >= 0)
     }
     if typ::is_type_at(p) == 1 {
+      # `T(5);` and `T();` are expressions: what follows the parenthesis cannot be a declarator
+      if tok::tk_get(p + 1) == tok::K_LP {
+        let q = tok::tk_get(p + 2)
+        if q == tok::K_NUM || q == tok::K_FNUM || q == tok::K_STR || q == tok::K_RP {
+          return 0
+        }
+      }
       return 1
     }
   }
@@ -426,6 +433,85 @@ fn parse_block() -> i64 {
   return blk
 }
 
+# The result object is built in place when every `return` of the body at the cursor names the same
+# variable and the class would notice a copy (the standard allows it and the usual compilers do it).
+fn scan_named_return(rty: i64) -> i64 {
+  state::s(state::W_NRTOK, 0)
+  state::s(state::W_NRMS, 0)
+  if rty < 0 {
+    return 0
+  }
+  if state::is_struct(rty) != 1 {
+    return 0
+  }
+  if state::find_copy_ctor(rty) < 0 && state::find_move_ctor(rty) < 0 && ops::class_has_dtor(rty) != 1 {
+    return 0
+  }
+  var p = tok::st_get(tok::S_POS) + 1
+  var depth = 1
+  var name = 0
+  while depth > 0 {
+    let k = tok::tk_get(p)
+    if k == tok::K_EOF {
+      return 0
+    }
+    if k == tok::K_LBRACE {
+      depth = wrapping_add(depth, 1)
+    } else if k == tok::K_RBRACE {
+      depth = wrapping_sub(depth, 1)
+    } else if k == tok::K_KW && tok::tv_get(p) == tok::KW_RETURN {
+      if tok::tk_get(p + 1) != tok::K_ID || tok::tk_get(p + 2) != tok::K_SEMI {
+        return 0
+      }
+      if name != 0 {
+        if state::name_tok_tok(tok::tv_get(name), tok::tl_get(name), tok::tv_get(p + 1), tok::tl_get(p + 1)) != 1 {
+          return 0
+        }
+      }
+      name = p + 1
+    }
+    p = wrapping_add(p, 1)
+  }
+  state::s(state::W_NRTOK, name)
+  state::s(state::W_NRDEPTH, state::depth() + 1)
+  return 0
+}
+
+# 1 when the declarator just read declares the variable the function returns
+fn declares_result(ty: i64) -> i64 {
+  let at = state::g(state::W_NRTOK)
+  if at == 0 || state::depth() != state::g(state::W_NRDEPTH) {
+    return 0
+  }
+  if state::same_type(ty, state::g(state::W_RETTY)) != 1 {
+    return 0
+  }
+  return state::name_tok_tok(tok::tv_get(at), tok::tl_get(at), state::g(state::W_DNAME_OFF), state::g(state::W_DNAME_LEN))
+}
+
+# construct the result variable, a reference to the caller's object, from the cursor
+fn result_init(ms: i64, ty: i64) -> i64 {
+  let rt = state::ty_ref(ty)
+  let bind = ast::bin(model::NK_ASSIGN, rt, expr::var_node(ms, rt), expr::addr_of(expr::sret_obj(ty)))
+  var build = -1
+  let k = tok::peek_kind()
+  if k == tok::K_LP {
+    let args = expr::parse_args()
+    build = ops::construct_object(ty, expr::sret_obj(ty), args)
+  } else if k == tok::K_LBRACE && ops::find_user_ctor(ty) >= 0 {
+    let args = expr::parse_brace_args()
+    build = ops::construct_object(ty, expr::sret_obj(ty), args)
+  } else if k == tok::K_ASSIGN || k == tok::K_LBRACE {
+    if k == tok::K_ASSIGN {
+      tok::advance()
+    }
+    build = ops::element_value(ty, expr::sret_obj(ty))
+  } else if ops::class_needs_ctor(ty) == 1 {
+    build = ops::construct_object(ty, expr::sret_obj(ty), -1)
+  }
+  return ops::comma_join(bind, build)
+}
+
 # the guarded construction of the function-local static object ms of class ty
 fn static_object(ms: i64, ty: i64) -> i64 {
   let gid = state::glob_next()
@@ -545,6 +631,34 @@ fn parse_local_decl() -> i64 {
     let noff = state::g(state::W_DNAME_OFF)
     let nlen = state::g(state::W_DNAME_LEN)
     let moff = state::mcopy_tok(noff, nlen)
+    var named = 0
+    if state::g(state::W_NRTOK) != 0 {
+      named = declares_result(ty)
+    }
+    if named == 1 {
+      let rt = state::ty_ref(ty)
+      let rms = state::msym_new(moff, nlen, model::SYK_VAR, rt)
+      model::sy_set(rms, model::SY_GLOBAL, 0)
+      let rsi = state::sym_add(moff, nlen, rms, rt)
+      state::syset(rsi, state::S_SCOPE, state::depth())
+      state::s(state::W_NRMS, rms + 1)
+      let d = stmt_new(model::NK_DECL)
+      ast::set_sym(d, rms)
+      ast::set_a(d, result_init(rms, ty))
+      ast::set_next(d, -1)
+      if head < 0 {
+        head = d
+      } else {
+        ast::set_next(last, d)
+      }
+      last = d
+      if tok::peek_kind() == tok::K_COMMA {
+        tok::advance()
+      } else {
+        more = 0
+      }
+      continue
+    }
     let ms = state::msym_new(moff, nlen, model::SYK_VAR, ty)
     if state::g(state::W_SPEC_CONST) == 1 && state::const_matters(ty) == 1 {
       state::const_obj_mark(ms)
@@ -768,7 +882,13 @@ fn parse_return() -> i64 {
   tok::advance()
   var e = -1
   var rty = state::g(state::W_RETTY)
-  if tok::peek_kind() == tok::K_LBRACE && state::is_struct(rty) == 1 {
+  var in_place = 0
+  if state::g(state::W_NRMS) != 0 && tok::peek_kind() == tok::K_ID {
+    # the variable is the result object already
+    tok::advance()
+    in_place = 1
+    e = expr::mk_int(0, model::TK_INT)
+  } else if tok::peek_kind() == tok::K_LBRACE && state::is_struct(rty) == 1 {
     e = expr::brace_value(rty)
   } else if tok::peek_kind() != tok::K_SEMI {
     e = expr::parse_expr()
@@ -789,7 +909,9 @@ fn parse_return() -> i64 {
     state::s(state::W_RETTY, rty)
   }
   var direct_ret = 0
-  if state::is_ref(rty) == 1 {
+  if in_place == 1 {
+    direct_ret = 1
+  } else if state::is_ref(rty) == 1 {
     if e < 0 {
       state::fail()
     }
@@ -1961,6 +2083,10 @@ fn lambda_enter(fd: i64) -> i64 {
   lsave(9, state::live_count())
   lsave(10, state::depth())
   lsave(11, state::g(state::W_LFLOOR))
+  lsave(12, state::g(state::W_NRTOK))
+  lsave(13, state::g(state::W_NRMS))
+  state::s(state::W_NRTOK, 0)
+  state::s(state::W_NRMS, 0)
   state::s(state::W_LFLOOR, state::live_count())
   state::s(state::W_PHEAD, -1)
   state::s(state::W_PTAIL, -1)
@@ -1985,6 +2111,8 @@ fn lambda_leave() -> i64 {
   state::s(state::W_NLIVE, lsaved(9))
   state::s(state::W_DEPTH, lsaved(10))
   state::s(state::W_LFLOOR, lsaved(11))
+  state::s(state::W_NRTOK, lsaved(12))
+  state::s(state::W_NRMS, lsaved(13))
   state::s(state::W_LAMDEPTH, state::g(state::W_LAMDEPTH) - 1)
   return 0
 }
@@ -2273,8 +2401,7 @@ fn parse_stmt() -> i64 {
     tok::advance()
     return parse_goto()
   }
-  var e = expr::parse_expr()
-  e = expr::mat(e)
+  var e = expr::discarded(expr::parse_expr())
   if tok::peek_kind() != tok::K_SEMI {
     state::fail()
   }
