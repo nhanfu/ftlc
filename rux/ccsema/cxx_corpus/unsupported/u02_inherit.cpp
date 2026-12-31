@@ -1,3 +1,4 @@
-struct A { int x; };
-struct B : A { int y; };
+struct A { int a; };
+struct B { int b; };
+struct C : A, B { int c; };
 int main() { return 0; }

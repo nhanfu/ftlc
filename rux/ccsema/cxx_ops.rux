@@ -52,6 +52,38 @@ fn find_user_ctor(cls: i64) -> i64 {
   return -1
 }
 
+
+# a copy constructor of cls: a constructor with one parameter that is cls or a reference to cls
+fn find_copy_ctor(cls: i64) -> i64 {
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if state::fng(i, state::F_CLS) == cls && state::fng(i, state::F_KIND) == state::FK_CTOR
+        && state::fng(i, state::F_PN) == 2 {
+      let pt = state::fn_param_ty(i, 1)
+      var base = pt
+      if state::is_ref(pt) == 1 {
+        base = model::ty_base(pt)
+      }
+      if state::same_type(base, cls) == 1 {
+        return i
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+# construct obj with the copy constructor of cls from lvalue src; -1 when there is none
+fn copy_construct(cls: i64, obj: i64, src: i64) -> i64 {
+  let fd = find_copy_ctor(cls)
+  if fd < 0 {
+    return -1
+  }
+  ast::set_next(src, -1)
+  return expr::call_fd(fd, src, expr::addr_of(obj))
+}
+
 fn find_user_dtor(cls: i64) -> i64 {
   let c = state::cls_of_ty(cls)
   if c >= 0 && state::clg(c, state::C_DTOR) >= 0 {
@@ -78,8 +110,12 @@ fn class_has_dtor(cls: i64) -> i64 {
   if model::ty_is_struct(cls) == 0 {
     return 0
   }
+  let bty = state::base_of(cls)
+  if bty >= 0 && class_has_dtor(bty) == 1 {
+    return 1
+  }
   let cnt = model::ty_field_count(cls)
-  var i = 0
+  var i = state::base_field_count(cls)
   while i < cnt {
     let ft = model::ty_field_type(cls, i)
     if state::is_struct(ft) == 1 && class_has_dtor(ft) == 1 {
@@ -94,11 +130,18 @@ fn class_needs_ctor(cls: i64) -> i64 {
   if find_user_ctor(cls) >= 0 {
     return 1
   }
+  if state::cls_is_poly(cls) == 1 {
+    return 1
+  }
   if model::ty_is_struct(cls) == 0 {
     return 0
   }
+  let bty = state::base_of(cls)
+  if bty >= 0 && class_needs_ctor(bty) == 1 {
+    return 1
+  }
   let cnt = model::ty_field_count(cls)
-  var i = 0
+  var i = state::base_field_count(cls)
   while i < cnt {
     let ft = model::ty_field_type(cls, i)
     if state::is_struct(ft) == 1 && class_needs_ctor(ft) == 1 {
@@ -120,8 +163,22 @@ fn ctor_call_noargs(ft: i64, obj_addr: i64) -> i64 {
 # default construction of a class without user constructor: class typed fields in order
 fn default_construct(cls: i64, obj: i64) -> i64 {
   var seq = -1
+  let bty = state::base_of(cls)
+  if bty >= 0 && class_needs_ctor(bty) == 1 {
+    var bc = -1
+    if find_user_ctor(bty) >= 0 {
+      bc = ctor_call_noargs(bty, expr::addr_of(obj))
+    } else {
+      bc = default_construct(bty, obj)
+    }
+    seq = comma_join(seq, bc)
+  }
+  let sc = expr::store_cid(cls, obj)
+  if sc >= 0 {
+    seq = comma_join(seq, sc)
+  }
   let cnt = model::ty_field_count(cls)
-  var i = 0
+  var i = state::base_field_count(cls)
   while i < cnt {
     let ft = model::ty_field_type(cls, i)
     if state::is_struct(ft) == 1 && class_needs_ctor(ft) == 1 {
@@ -197,8 +254,9 @@ fn append_member_dtors(fd: i64, cls: i64) -> i64 {
   let thisv = expr::var_node(tms, state::ty_ptr(cls))
   let obj = ast::un(model::NK_DEREF, cls, thisv)
   let cnt = model::ty_field_count(cls)
+  let bcnt = state::base_field_count(cls)
   var i = cnt
-  while i > 0 {
+  while i > bcnt {
     i = wrapping_sub(i, 1)
     let ft = model::ty_field_type(cls, i)
     if state::is_struct(ft) == 1 && class_has_dtor(ft) == 1 {
@@ -208,6 +266,14 @@ fn append_member_dtors(fd: i64, cls: i64) -> i64 {
         let call = expr::call_fd(dfd, -1, expr::addr_of(m))
         block_append(body, expr_stmt(call))
       }
+    }
+  }
+  let bty = state::base_of(cls)
+  if bty >= 0 && class_has_dtor(bty) == 1 {
+    let bdf = ensure_dtor(bty)
+    if bdf >= 0 {
+      let call = expr::call_fd(bdf, -1, expr::addr_of(obj))
+      block_append(body, expr_stmt(call))
     }
   }
   return 0
@@ -233,8 +299,11 @@ fn ensure_dtor(cls: i64) -> i64 {
   }
   # synthesize an implicit destructor only when a class member needs one
   var need = 0
+  if state::base_of(cls) >= 0 && class_has_dtor(state::base_of(cls)) == 1 {
+    need = 1
+  }
   let cnt = model::ty_field_count(cls)
-  var i = 0
+  var i = state::base_field_count(cls)
   while i < cnt {
     let ft = model::ty_field_type(cls, i)
     if state::is_struct(ft) == 1 && class_has_dtor(ft) == 1 {
@@ -260,6 +329,15 @@ fn ensure_dtor(cls: i64) -> i64 {
   state::fnset(fd, state::F_DEFINED, 1)
   state::fnset(fd, state::F_AUX, 0)
   state::clset(c, state::C_DTOR, fd)
+  if state::cls_is_poly(cls) == 1 {
+    let tms = state::fn_param_msym(fd, 0)
+    let thisv = expr::var_node(tms, state::ty_ptr(cls))
+    let obj = ast::un(model::NK_DEREF, cls, thisv)
+    let sc = expr::store_cid(cls, obj)
+    if sc >= 0 {
+      block_append(body, expr_stmt(sc))
+    }
+  }
   append_member_dtors(fd, cls)
   return fd
 }
