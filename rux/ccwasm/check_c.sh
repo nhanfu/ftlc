@@ -19,7 +19,7 @@ WORK=$(mktemp -d "$TMPDIR/ccwasm-c.XXXXXX") || exit 1
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 pass=0
 fail=0
-for f in rux/ccdriver/tests/*.c; do
+for f in rux/ccdriver/tests/*.c rux/ccwasm/tests/c/*.c; do
   [ -e "$f" ] || continue
   b=$(basename "$f" .c)
   if ! timeout 60 sh rux/ccwasm/c2wasm.sh $ARCH -o "$WORK/$b.wasm" "$f" 2>"$WORK/$b.gen.err"; then

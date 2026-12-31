@@ -242,6 +242,85 @@ function doScan(input, fmt, ap) {
 const stdoutWrite = (s) => process.stdout.write(s);
 const stderrWrite = (s) => process.stderr.write(s);
 
+function errnoAddr() {
+  if (state.errno === 0n) state.errno = I64(jsMalloc(16));
+  return P(state.errno);
+}
+function setErrno(v) { dv().setInt32(errnoAddr(), v, true); }
+
+function parseInt64(s0, endPtr, base0, unsigned) {
+  const str = rdstr(s0);
+  let i = 0;
+  while (i < str.length && /\s/.test(str[i])) i++;
+  let neg = false;
+  if (str[i] === '-') { neg = true; i++; }
+  else if (str[i] === '+') i++;
+  let base = P(base0);
+  let pfx = false;
+  if (base === 0) {
+    if (str[i] === '0' && (str[i + 1] === 'x' || str[i + 1] === 'X')) { base = 16; pfx = true; }
+    else if (str[i] === '0') base = 8;
+    else base = 10;
+  } else if (base === 16 && str[i] === '0' && (str[i + 1] === 'x' || str[i + 1] === 'X')) {
+    pfx = true;
+  }
+  const pstart = i;
+  if (pfx) {
+    const c = str.charCodeAt(i + 2);
+    if ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) i += 2;
+  }
+  const start = i;
+  let v = 0n;
+  while (i < str.length) {
+    const c = str.charCodeAt(i);
+    let d = -1;
+    if (c >= 48 && c <= 57) d = c - 48;
+    else if (c >= 65 && c <= 90) d = c - 55;
+    else if (c >= 97 && c <= 122) d = c - 87;
+    if (d < 0 || d >= base) break;
+    v = v * BigInt(base) + BigInt(d);
+    i++;
+  }
+  if (i === start) {
+    if (endPtr) dv().setBigUint64(P(endPtr), I64(P(s0)), true);
+    return unsigned ? 0n : 0n;
+  }
+  if (endPtr) dv().setBigUint64(P(endPtr), I64(P(s0) + i), true);
+  if (unsigned) {
+    const max = (1n << 64n) - 1n;
+    let val = neg ? -v : v;
+    if (neg) {
+      if (v > (1n << 64n)) { setErrno(34); return BigInt.asIntN(64, max); }
+      val = (1n << 64n) - v;
+    } else if (v > max) { setErrno(34); return BigInt.asIntN(64, max); }
+    return BigInt.asIntN(64, val);
+  }
+  const min = -(1n << 63n), max = (1n << 63n) - 1n;
+  let val = neg ? -v : v;
+  if (val > max) { setErrno(34); val = max; }
+  else if (val < min) { setErrno(34); val = min; }
+  return BigInt.asIntN(64, val);
+}
+
+function parseDouble(s0, endPtr) {
+  const str = rdstr(s0);
+  let i = 0;
+  while (i < str.length && /\s/.test(str[i])) i++;
+  const rest = str.slice(i);
+  const m = /^[+-]?(?:inf(?:inity)?|nan(?:\([^)]*\))?|(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)/i.exec(rest);
+  if (!m) {
+    if (endPtr) dv().setBigUint64(P(endPtr), I64(P(s0)), true);
+    return 0;
+  }
+  const tok = m[0];
+  let v;
+  if (/^[+-]?inf/i.test(tok)) v = tok[0] === '-' ? -Infinity : Infinity;
+  else if (/^[+-]?nan/i.test(tok)) v = NaN;
+  else v = Number(tok);
+  if (endPtr) dv().setBigUint64(P(endPtr), I64(P(s0) + i + tok.length), true);
+  return v;
+}
+
 const env = {
   // string/memory
   strlen(s) { let a = P(s), n = 0; const m = mem(); while (m[a + n] !== 0) n++; return I64(n); },
@@ -305,6 +384,41 @@ const env = {
     while (m[x] !== 0 && !set.includes(String.fromCharCode(m[x]))) { x++; n++; }
     return I64(n);
   },
+  strpbrk(s, a) {
+    const m = mem(); let x = P(s); const set = rdstr(a);
+    while (m[x] !== 0) {
+      if (set.includes(String.fromCharCode(m[x]))) return I64(x);
+      x++;
+    }
+    return 0n;
+  },
+  strstr(h, n) {
+    const m = mem(); const x = P(h), y = P(n);
+    const ns = rdstr(n);
+    if (ns.length === 0) return I64(x);
+    let a = x;
+    for (;;) {
+      let ok = true;
+      for (let k = 0; k < ns.length; k++) {
+        if (m[a + k] !== ns.charCodeAt(k)) { ok = false; break; }
+      }
+      if (ok) return I64(a);
+      if (m[a] === 0) return 0n;
+      a++;
+    }
+  },
+  strtok(s, d) {
+    const m = mem(); const set = rdstr(d);
+    let pos = s ? P(s) : (state.strtok ?? 0);
+    if (!pos) return 0n;
+    while (m[pos] !== 0 && set.includes(String.fromCharCode(m[pos]))) pos++;
+    if (m[pos] === 0) { state.strtok = 0; return 0n; }
+    const start = pos;
+    while (m[pos] !== 0 && !set.includes(String.fromCharCode(m[pos]))) pos++;
+    if (m[pos] === 0) state.strtok = 0;
+    else { m[pos] = 0; state.strtok = pos + 1; }
+    return I64(start);
+  },
   memcmp(a, b, n) {
     const m = mem(); let x = P(a), y = P(b); n = P(n);
     for (let i = 0; i < n; i++) if (m[x + i] !== m[y + i]) return m[x + i] - m[y + i];
@@ -331,58 +445,35 @@ const env = {
     return I64(d);
   },
   bzero(d, n) { const m = mem(); const x = P(d); m.fill(0, x, x + P(n)); },
-  // ctype
-  isalpha(c) { c = P(c); return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) ? 1 : 0; },
-  isdigit(c) { c = P(c); return c >= 48 && c <= 57 ? 1 : 0; },
-  isalnum(c) { c = P(c); return env.isalpha(c) || env.isdigit(c) ? 1 : 0; },
-  isspace(c) { c = P(c); return c === 32 || (c >= 9 && c <= 13) ? 1 : 0; },
-  isblank(c) { c = P(c); return c === 32 || c === 9 ? 1 : 0; },
-  islower(c) { c = P(c); return c >= 97 && c <= 122 ? 1 : 0; },
-  isupper(c) { c = P(c); return c >= 65 && c <= 90 ? 1 : 0; },
-  ispunct(c) { c = P(c); return c >= 33 && c <= 126 && !env.isalnum(c) ? 1 : 0; },
-  isxdigit(c) { c = P(c); return env.isdigit(c) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102) ? 1 : 0; },
-  iscntrl(c) { c = P(c); return (c >= 0 && c < 32) || c === 127 ? 1 : 0; },
-  isprint(c) { c = P(c); return c >= 32 && c < 127 ? 1 : 0; },
-  isgraph(c) { c = P(c); return c > 32 && c < 127 ? 1 : 0; },
+  // ctype (glibc class bits)
+  isalpha(c) { c = P(c); return ((c >= 65 && c <= 90) || (c >= 97 && c <= 122)) ? 0x400 : 0; },
+  isdigit(c) { c = P(c); return (c >= 48 && c <= 57) ? 0x800 : 0; },
+  isalnum(c) { c = P(c); return ((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122)) ? 0x8 : 0; },
+  isspace(c) { c = P(c); return (c === 32 || (c >= 9 && c <= 13)) ? 0x2000 : 0; },
+  isblank(c) { c = P(c); return (c === 32 || c === 9) ? 0x1 : 0; },
+  islower(c) { c = P(c); return (c >= 97 && c <= 122) ? 0x200 : 0; },
+  isupper(c) { c = P(c); return (c >= 65 && c <= 90) ? 0x100 : 0; },
+  ispunct(c) {
+    c = P(c);
+    return (c >= 33 && c <= 126 && !((c >= 48 && c <= 57) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122))) ? 0x4 : 0;
+  },
+  isxdigit(c) { c = P(c); return ((c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)) ? 0x1000 : 0; },
+  iscntrl(c) { c = P(c); return ((c >= 0 && c < 32) || c === 127) ? 0x2 : 0; },
+  isprint(c) { c = P(c); return (c >= 32 && c < 127) ? 0x4000 : 0; },
+  isgraph(c) { c = P(c); return (c > 32 && c < 127) ? 0x8000 : 0; },
   tolower(c) { c = P(c); return env.isupper(c) ? c + 32 : c; },
   toupper(c) { c = P(c); return env.islower(c) ? c - 32 : c; },
   // stdlib
   abs(x) { x = P(x) | 0; return x < 0 ? -x : x; },
   labs(x) { x = BigInt(x); return x < 0n ? -x : x; },
-  atoi(s) {
-    const t = rdstr(s).trimStart();
-    const m = /^[+-]?[0-9]+/.exec(t);
-    return m ? Number(m[0]) | 0 : 0;
-  },
-  strtol(s0, endPtr, base0) {
-    const m = mem();
-    const str = rdstr(s0);
-    let i = 0;
-    while (i < str.length && /\s/.test(str[i])) i++;
-    let neg = false;
-    if (str[i] === '-') { neg = true; i++; }
-    else if (str[i] === '+') i++;
-    let base = P(base0);
-    if (base === 0) {
-      if (str[i] === '0' && (str[i + 1] === 'x' || str[i + 1] === 'X')) { base = 16; i += 2; }
-      else if (str[i] === '0') { base = 8; }
-      else base = 10;
-    } else if (base === 16 && str[i] === '0' && (str[i + 1] === 'x' || str[i + 1] === 'X')) i += 2;
-    const start = i;
-    let v = 0;
-    while (i < str.length) {
-      const c = str.charCodeAt(i);
-      let d = -1;
-      if (c >= 48 && c <= 57) d = c - 48;
-      else if (c >= 65 && c <= 90) d = c - 87;
-      else if (c >= 97 && c <= 122) d = c - 87;
-      if (d < 0 || d >= base) break;
-      v = v * base + d; i++;
-    }
-    if (i === start) i = 0;
-    if (endPtr) dv().setBigUint64(P(endPtr), I64(P(s0) + i), true);
-    return I64(neg ? -v : v);
-  },
+  atoi(s) { return Number(parseInt64(s, 0, 10, false)) | 0; },
+  atol(s) { return parseInt64(s, 0, 10, false); },
+  atof(s) { return parseDouble(s, 0); },
+  strtol(s0, endPtr, base0) { return parseInt64(s0, endPtr, base0, false); },
+  strtoll(s0, endPtr, base0) { return parseInt64(s0, endPtr, base0, false); },
+  strtoul(s0, endPtr, base0) { return parseInt64(s0, endPtr, base0, true); },
+  strtoull(s0, endPtr, base0) { return parseInt64(s0, endPtr, base0, true); },
+  strtod(s0, endPtr) { return parseDouble(s0, endPtr); },
   malloc(n) { return I64(jsMalloc(P(n))); },
   calloc(n, sz) {
     const total = P(n) * P(sz);
@@ -402,7 +493,7 @@ const env = {
   },
   free(p) { jsFree(p); },
   putchar(c) { stdoutWrite(String.fromCharCode(P(c) & 255)); return P(c) & 255; },
-  puts(s) { stdoutWrite(rdstr(s) + '\n'); return 1; },
+  puts(s) { const t = rdstr(s); stdoutWrite(t + '\n'); return t.length + 1; },
   fflush(f) { return 0; },
   fputs(s, fp) {
     fileWrite(fp, Buffer.from(rdstr(s), 'latin1'));
@@ -424,6 +515,10 @@ const env = {
     const p = rdstr(path), md = rdstr(mode);
     if (p === '/dev/null') return 4n;
     let buf = state.fileData.get(p);
+    if (md.charCodeAt(0) === 114 && !buf) {
+      setErrno(2);
+      return 0n;
+    }
     if (md.indexOf('w') >= 0 || !buf) {
       buf = Buffer.alloc(0);
       state.fileData.set(p, buf);
@@ -576,12 +671,12 @@ const env = {
   scanf(fmt, ap) { return doScan(fileBytes(1).toString('latin1'), rdstr(fmt), P(ap)); },
   fscanf(fp, fmt, ap) { return doScan(fileBytes(fp).toString('latin1'), rdstr(fmt), P(ap)); },
   __errno_location() {
-    if (state.errno === 0n) state.errno = I64(jsMalloc(16));
-    return state.errno;
+    return state.errno === 0n ? (state.errno = I64(jsMalloc(16))) : state.errno;
   },
   strerror(e) {
     if (!state.strerr) state.strerr = jsMalloc(128);
-    wrstr(state.strerr, P(e) === 2 ? 'No such file or directory' : 'error');
+    const msgs = { 2: 'No such file or directory', 22: 'Invalid argument', 34: 'Numerical result out of range' };
+    wrstr(state.strerr, msgs[P(e)] ?? ('Unknown error ' + P(e)));
     return I64(state.strerr);
   },
 };
