@@ -92,8 +92,70 @@ fallthrough branch layout (to remove the unconditional `jmp`s).
    allocation, def/use copy hints, phi groups, loop-depth weights, and
    cost-based eviction.
 3. Integrate into `ccemit --regalloc` and keep the old single-range path as
-   fallback while py-port pieces land.
+   fallback while port pieces land.
 4. Remove redundant `jmp`s by orienting branches to the fallthrough block.
 
 Each piece is committed only after both `rux/ccemit/check.sh` and
 `rux/ccdriver/check.sh` pass.
+
+
+## Ported so far
+
+- `rux/ccregalloc/hints.rux`: FTLC-style def hints for two-address instructions
+  (`Copy`, `Add`, `Sub`, `Mul`, bitwise, shifts, unary, casts), packed
+  forward/reverse phi copy hints (up to three each), and the physical-register
+  pool lookup. `rux/ccemit/parts/regalloc.rux` uses them for both phi-dest and
+  phi-source coalescing plus the two-address operand hints.
+- `rux/ccemit/parts/liveness.rux`: the block-liveness expansion now follows
+  FTLC's live-in/live-out split: live-in extends a range back to the block
+  start and live-out extends it to the block end, instead of stretching both
+  ends for every block in the in/out sets. This stops a value defined mid-block
+  from being live from the block start, lets def hints coalesce in-place, and
+  removes many loop-carried moves.
+- `rux/ccemit/parts/branch.rux`: branches now fall through to the next emitted
+  block instead of emitting an unconditional `jmp`, and `CondBr` is oriented
+  with the inverted condition when only the taken target falls through.
+  `ccemit`'s output helpers were factored in `parts/out.rux`, and the per-op
+  validator in `parts/scan.rux` was compacted (valid-IR behaviour is
+  unchanged; the proof-slice capacity was the constraint that forced the trim).
+
+Measured after the port (`BENCH_ROUNDS=10`, same machine; FTLC reference 8.79 /
+9.33 / 4.33 / 9.02 ms):
+
+| program | Rux -O0 | Rux -O1 | FTLC -O2 |
+|---|---:|---:|---:|
+| fib     | 128.19 | 51.53 | 8.79 |
+| loops   | 27.87 | 9.80 | 9.33 |
+| matmul  | 67.07 | 9.58 | 4.33 |
+| sieve   | 34.24 | 9.41 | 9.02 |
+| total   | 257.37 | 80.32 | 31.47 |
+
+Static register-move (`movq %reg,%reg`) counts before -> after:
+`fib` 32 -> 32, `loops` 33 -> 21, `matmul` 21 -> 20, `sieve` 22 -> 20.
+`loops` also dropped from 12 to 6 unconditional `jmp`s with the fallthrough
+layout. The `fib`/`matmul`/`sieve` remaining gaps are still dominated by the
+missing IR optimizations described above (inlining/unrolling and AVX2
+vectorization), not by allocation.
+
+## Still missing from the FTLC port
+
+- **Multi-range live intervals with holes and inactive ranges.** Rux still
+  keeps one contiguous `[start, end]` interval per integer value. This is the
+  largest remaining allocator gap: values live on mutually exclusive branch
+  arms still span the whole region and keep arm results from sharing the phi
+  register (the remaining `movq` before the `loops` branch join).
+- **Live-range splitting** at loop headers, cold regions and frame boundaries,
+  including dormant parts, `from_def` store placement, and moved/spilled webs.
+- **Spill cost and loop weights.** Eviction is still longest-interval-end;
+  FTLC orders by loop-depth-weighted uses, spill cost, weight per length and
+  caller/callee save cost (`preserved_cost`), with recolouring.
+- **Coalescing groups / union-find over phi webs**, webs joined at spills, and
+  copy-cycle breaking. The current hints are per-value slots, not groups.
+- **Rematerialization** of cheap constants/loads, and reload/def-slot
+  placement for spilled values.
+- **Fixed points / reserved registers and the full register file.** Rux uses
+  8 GPRs (`rbx,r12-r15,r8-r10`) with `rax,rcx,rdx,rsi,rdi,r11` reserved for
+  fixed instruction and ABI roles; FTLC allocates 14 GPRs with fixed-point
+  constraints and can omit the frame pointer.
+- **Floating-point register allocation.** Rux still keeps `f32`/`f64` values
+  in stack slots; FTLC allocates `xmm0`-`xmm15`.
