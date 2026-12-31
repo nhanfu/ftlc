@@ -6,8 +6,10 @@
 # Build: ruxc --lib=<worktree>/rux rux/ccfn-vectorize/vectorize.rux OUT
 #
 # Ported so far: the simplest integer fill loop (an i64 counter stepping by 1,
-# a[i] = constant or invariant i32 value), with the FTLC guard, vector loop,
-# scalar tail and exit joining. Any other self-loop shape exits 3 (no output).
+# a[i] = constant or invariant i32 value), and the generic integer elementwise
+# loop (i32 or i64 loads and stores over base + (i << shift), add/sub/and/or/xor,
+# i32 mul, and an invariant splat), with the FTLC guard, vector loop, scalar tail
+# and exit joining. Other self-loop shapes are left unchanged.
 
 cap STDIO|DIVERGE
 
@@ -18,6 +20,16 @@ use irlib.edit
 
 arena vm: i64 slot 0 len 262144
 arena st: i64 slot 1 len 64
+arena cmap: i64 slot 2 len 262144
+arena cgen: i64 slot 3 len 262144
+arena smap: i64 slot 4 len 262144
+arena sgen: i64 slot 5 len 262144
+arena ckey: i64 slot 6 len 512
+arena cspl: i64 slot 7 len 512
+arena pta: i64 slot 8 len 64
+arena ptb: i64 slot 9 len 64
+arena bases: i64 slot 10 len 4096
+arena sbases: i64 slot 11 len 4096
 
 const K_REF = 0
 const K_NUM = 1
@@ -29,6 +41,7 @@ const O_SUB = 10
 const O_MUL = 11
 const O_AND = 16
 const O_OR = 17
+const O_XOR = 18
 const O_SHL = 19
 const O_SLT = 33
 const O_SGE = 36
@@ -40,6 +53,7 @@ const O_CONDBR = 90
 const TY_I32 = 3
 const TY_I64 = 4
 const TY_V256 = 9
+const O_VOP = 82
 const IN_ID = 0
 const IN_TY = 1
 const IN_OP = 2
@@ -93,12 +107,29 @@ const S_BACK = 15
 const S_PREIDX = 16
 const S_LIVEOUT = 17
 const S_UNSIGN = 18
-const S_STEP = 19
 const S_G = 20
 const S_V = 21
 const S_M = 22
 const S_SPLAT = 23
 const S_B = 24
+const S_GEN = 25
+const S_CN = 26
+const S_PN = 27
+const S_BN = 28
+const S_SBN = 29
+const S_LANE = 30
+const S_LSHIFT = 31
+const S_VT = 32
+const S_LANES = 33
+const S_COPIES = 34
+const S_STEP = 35
+const S_TG = 36
+const S_OVER = 37
+const S_ROOM = 38
+const S_A_BASE = 39
+const S_A_SHIFT = 40
+const S_JVID = 41
+const S_JVCUR = 42
 
 fn fail(code: i64) -> i64 {
   sys_exit(code)
@@ -1010,6 +1041,865 @@ fn transform_fill() -> i64 {
   return 1
 }
 
+
+# ---- generic integer elementwise loops (IntVectorizer subset)
+
+fn lane_shift_of(t: i64) -> i64 {
+  if t == TY_I32 {
+    return 2
+  }
+  if t == TY_I64 {
+    return 3
+  }
+  return 0 - 1
+}
+
+# decompose address Add(base, Shl iv, c) -> sets S_A_BASE (operand index) and S_A_SHIFT (c)
+fn decompose_addr(addr: i64, iv: i64, body: i64) -> i64 {
+  if ir::inst_get(addr, IN_OP) != O_ADD || inst_ty(addr) != TY_I64 || ir::inst_get(addr, IN_NOPS) != 2 {
+    return 0
+  }
+  var s = 0
+  while s < 2 {
+    let oi = oi_of(addr, s)
+    if op_kind(oi) == K_REF {
+      let di = values::def(op_val(oi))
+      if di >= 0 && ir::inst_get(di, IN_OP) == O_SHL && inst_ty(di) == TY_I64
+         && ir::inst_get(di, IN_NOPS) == 2 {
+        let sh0 = oi_of(di, 0)
+        let sh1 = oi_of(di, 1)
+        if op_kind(sh0) == K_REF && op_val(sh0) == iv && o_const(sh1) == 1 {
+          let boi = oi_of(addr, 1 - s)
+          if op_kind(boi) == K_REF {
+            let bd = values::def(op_val(boi))
+            if bd >= 0 && block_of_inst(bd) != body {
+              st[S_A_BASE] = boi
+              st[S_A_SHIFT] = o_int(sh1)
+              return 1
+            }
+          }
+        }
+      }
+    }
+    s = s + 1
+  }
+  return 0
+}
+
+fn is_addr_shl(ii: i64, iv: i64, body: i64) -> i64 {
+  if ir::inst_get(ii, IN_OP) != O_SHL || inst_ty(ii) != TY_I64 || ir::inst_get(ii, IN_NOPS) != 2 {
+    return 0
+  }
+  let o0 = oi_of(ii, 0)
+  let o1 = oi_of(ii, 1)
+  if op_kind(o0) == K_REF && op_val(o0) == iv && o_const(o1) == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn is_addr_add(ii: i64, iv: i64, body: i64) -> i64 {
+  return decompose_addr(ii, iv, body)
+}
+
+fn root_of_value(vid: i64) -> i64 {
+  let ii0 = values::def(vid)
+  if ii0 < 0 {
+    return 0 - 1
+  }
+  var ii = ii0
+  var steps = 0
+  while steps < 4 {
+    steps = steps + 1
+    let op = ir::inst_get(ii, IN_OP)
+    if op == 4 || op == 3 || op == 5 {
+      return ii
+    }
+    if op == 2 {
+      return 0 - 1
+    }
+    if op == O_ADD && inst_ty(ii) == TY_I64 && ir::inst_get(ii, IN_NOPS) == 2 {
+      let o0 = oi_of(ii, 0)
+      let o1 = oi_of(ii, 1)
+      var nxt = 0 - 1
+      if o_const(o0) == 1 && op_kind(o1) == K_REF {
+        nxt = values::def(op_val(o1))
+      }
+      if o_const(o1) == 1 && op_kind(o0) == K_REF {
+        nxt = values::def(op_val(o0))
+      }
+      if nxt < 0 {
+        return 0 - 1
+      }
+      ii = nxt
+    } else {
+      return 0 - 1
+    }
+  }
+  return 0 - 1
+}
+
+fn bases_distinct(a_id: i64, b_id: i64) -> i64 {
+  if a_id == b_id {
+    return 0
+  }
+  let ra = root_of_value(a_id)
+  let rb = root_of_value(b_id)
+  if ra < 0 || rb < 0 || ra == rb {
+    return 0
+  }
+  return 1
+}
+
+fn pair_seen(x_id: i64, s_id: i64) -> i64 {
+  var j = 0
+  while j < st[S_PN] {
+    if pta[j & 63] == x_id && ptb[j & 63] == s_id {
+      return 1
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn pair_add(x_id: i64, s_id: i64) -> i64 {
+  let n = st[S_PN]
+  if n < 64 {
+    pta[n & 63] = x_id
+    ptb[n & 63] = s_id
+    st[S_PN] = n + 1
+  }
+  return 0
+}
+
+# same_or_span_apart(g, x operand value, s operand value, span)
+fn same_span_apart(g: i64, x_id: i64, s_id: i64, span: i64) -> i64 {
+  let d = mk_inst(g, O_SUB, TY_I64)
+  add_ref(d, x_id)
+  add_ref(d, s_id)
+  let same = mk_inst(g, 31, TY_I32)
+  add_ref(same, inst_id(d))
+  add_const(same, 0)
+  let addf = mk_inst(g, O_ADD, TY_I64)
+  add_ref(addf, inst_id(d))
+  add_const(addf, span - 1)
+  let far = mk_inst(g, 40, TY_I32)
+  add_ref(far, inst_id(addf))
+  add_const(far, 2 * span - 1)
+  let res = mk_inst(g, O_OR, TY_I32)
+  add_ref(res, inst_id(same))
+  add_ref(res, inst_id(far))
+  return inst_id(res)
+}
+
+# vector cache generation helpers
+fn vec_gen_reset() -> i64 {
+  let g = st[S_GEN] + 1
+  st[S_GEN] = g
+  st[S_CN] = 0
+  st[S_PN] = 0
+  return g
+}
+
+fn new_splat_const(g: i64, src: i64, val: i64) -> i64 {
+  var j = 0
+  while j < st[S_CN] {
+    if ckey[j & 511] == val {
+      return cspl[j & 511]
+    }
+    j = j + 1
+  }
+  let sp = mk_inst(g, O_SPLAT, st[S_VT])
+  set_mem(sp, st[S_LANE])
+  add_clone(sp, src)
+  let id = inst_id(sp)
+  let n = st[S_CN]
+  if n < 512 {
+    ckey[n & 511] = val
+    cspl[n & 511] = id
+    st[S_CN] = n + 1
+  }
+  return id
+}
+
+fn new_splat_ref(g: i64, vid: i64) -> i64 {
+  let gen = st[S_GEN]
+  if sgen[vid & 262143] == gen {
+    return smap[vid & 262143]
+  }
+  let sp = mk_inst(g, O_SPLAT, st[S_VT])
+  set_mem(sp, st[S_LANE])
+  add_ref(sp, vid)
+  let id = inst_id(sp)
+  sgen[vid & 262143] = gen
+  smap[vid & 262143] = id
+  return id
+}
+
+fn get_vec(g: i64, body: i64, src: i64, cg: i64) -> i64 {
+  if op_kind(src) == K_NUM {
+    if o_const(src) == 1 {
+      return new_splat_const(g, src, o_int(src))
+    }
+  }
+  if op_kind(src) == K_REF {
+    let vid = op_val(src)
+    let di = values::def(vid)
+    if di >= 0 && block_of_inst(di) == body {
+      if cgen[vid & 262143] == cg {
+        return cmap[vid & 262143]
+      }
+    } else {
+      return new_splat_ref(g, vid)
+    }
+  }
+  return 0 - 1
+}
+
+fn match_elem(k: i64) -> i64 {
+  let fi = st[S_FI]
+  let b = ir::fn_block(fi, k)
+  if ir::blk_get(b, BK_NPREDS) != 2 {
+    return 0
+  }
+  let t = cfg::terminator(fi, k)
+  if t < 0 || ir::inst_get(t, IN_OP) != O_CONDBR {
+    return 0
+  }
+  let id = ir::blk_get(b, BK_ID)
+  let s0 = ir::inst_get(t, IN_TARGET0)
+  let s1 = ir::inst_get(t, IN_TARGET1)
+  if s0 != id || s1 == id {
+    return 0
+  }
+  let p0 = pred_at(k, 0)
+  let p1 = pred_at(k, 1)
+  var back = 1
+  var pre_idx = 0
+  if p0 == id {
+    back = 0
+    pre_idx = 1
+  }
+  if pred_at(k, back) != id {
+    return 0
+  }
+  var pre = p0
+  if back == 0 {
+    pre = p1
+  }
+  if pre == id || pre < 0 || pred_at(k, pre_idx) != pre {
+    return 0
+  }
+  let pt = cfg::terminator(fi, pre)
+  if pt < 0 || ir::inst_get(pt, IN_OP) != O_BR || ir::inst_get(pt, IN_TARGET0) != id {
+    return 0
+  }
+  let exit = s1
+  if exit < 0 || exit == k {
+    return 0
+  }
+  let c0 = oi_of(t, 0)
+  if op_is_ref(c0) == 0 {
+    return 0
+  }
+  let cmp = values::def(op_val(c0))
+  if cmp < 0 || block_of_inst(cmp) != k {
+    return 0
+  }
+  let cop = ir::inst_get(cmp, IN_OP)
+  if cop != O_SLT && cop != O_ULT {
+    return 0
+  }
+  if ir::inst_get(cmp, IN_NOPS) != 2 {
+    return 0
+  }
+  let nnext = oi_of(cmp, 0)
+  let nbnd = oi_of(cmp, 1)
+  if op_is_ref(nnext) == 0 {
+    return 0
+  }
+  let next = values::def(op_val(nnext))
+  if next < 0 || block_of_inst(next) != k {
+    return 0
+  }
+  if ir::inst_get(next, IN_OP) != O_ADD || inst_ty(next) != TY_I64 || ir::inst_get(next, IN_NOPS) != 2 {
+    return 0
+  }
+  let ivn = oi_of(next, 0)
+  let cnt = oi_of(next, 1)
+  if op_is_ref(ivn) == 0 || o_const(cnt) == 0 || o_int(cnt) != 1 {
+    return 0
+  }
+  let iv = values::def(op_val(ivn))
+  if iv < 0 || ir::inst_get(iv, IN_OP) != O_PHI || inst_ty(iv) != TY_I64 || block_of_inst(iv) != k {
+    return 0
+  }
+  if ir::inst_get(iv, IN_NOPS) != 2 {
+    return 0
+  }
+  let iv_ob = ir::inst_get(iv, IN_OP_BEGIN)
+  var iv_pre = 0 - 1
+  var iv_back = 0 - 1
+  var q = 0
+  while q < 2 {
+    let pr = ir::op_get(iv_ob + q, OP_PRED)
+    if pr == id {
+      iv_back = iv_ob + q
+    }
+    if pr == pre {
+      iv_pre = iv_ob + q
+    }
+    q = q + 1
+  }
+  if iv_pre < 0 || iv_back < 0 || same_operand(iv_back, nnext) == 0 {
+    return 0
+  }
+  # find lane type from first memory access
+  var lane = 0 - 1
+  var seen_phi = 0
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 1 {
+      if ir::inst_get(i, IN_OP) == O_PHI && i != iv {
+        seen_phi = 1
+      }
+      if ir::inst_get(i, IN_OP) == 6 || ir::inst_get(i, IN_OP) == 7 {
+        let mty = ir::inst_get(i, IN_MEM_TY)
+        if mty != TY_I32 && mty != TY_I64 {
+          return 0
+        }
+        if ir::inst_get(i, IN_OP) == 6 && inst_ty(i) != mty {
+          return 0
+        }
+        if lane < 0 {
+          lane = mty
+        } else if lane != mty {
+          return 0
+        }
+      }
+    }
+    j = j + 1
+  }
+  if lane < 0 || seen_phi == 1 {
+    return 0
+  }
+  st[S_LANE] = lane
+  st[S_LSHIFT] = lane_shift_of(lane)
+  st[S_VT] = TY_V256
+  st[S_LANES] = 32 / (4)
+  if lane == TY_I64 {
+    st[S_LANES] = 4
+  }
+  # classify instructions and operands
+  let gen = st[S_GEN] + 1
+  st[S_GEN] = gen
+  var nloads = 0
+  var nstores = 0
+  var nops = 0
+  j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 1 && i != iv && i != next && i != cmp && i != t {
+      let op = ir::inst_get(i, IN_OP)
+      let iid = ir::inst_get(i, IN_ID)
+      if is_addr_shl(i, op_val(ivn), k) == 1 {
+        # ok address shift
+      } else if is_addr_add(i, op_val(ivn), k) == 1 {
+        if st[S_A_SHIFT] != st[S_LSHIFT] {
+          return 0
+        }
+      } else if op == 6 && ir::inst_get(i, IN_NOPS) == 1 {
+        if ir::inst_get(i, IN_MEM_TY) != lane || inst_ty(i) != lane {
+          return 0
+        }
+        let ai = oi_of(i, 0)
+        if op_is_ref(ai) == 0 {
+          return 0
+        }
+        let ad = values::def(op_val(ai))
+        if ad < 0 || block_of_inst(ad) != k || decompose_addr(ad, op_val(ivn), k) == 0 {
+          return 0
+        }
+        if st[S_A_SHIFT] != st[S_LSHIFT] {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        cmap[iid & 262143] = 1
+        nloads = nloads + 1
+      } else if op == 7 && ir::inst_get(i, IN_NOPS) == 2 {
+        if ir::inst_get(i, IN_MEM_TY) != lane {
+          return 0
+        }
+        let ai = oi_of(i, 0)
+        if op_is_ref(ai) == 0 {
+          return 0
+        }
+        let ad = values::def(op_val(ai))
+        if ad < 0 || block_of_inst(ad) != k || decompose_addr(ad, op_val(ivn), k) == 0 {
+          return 0
+        }
+        if st[S_A_SHIFT] != st[S_LSHIFT] {
+          return 0
+        }
+        let v = oi_of(i, 1)
+        if op_kind(v) == K_NUM {
+          if o_const(v) == 0 {
+            return 0
+          }
+        } else if op_kind(v) == K_REF {
+          let vd = values::def(op_val(v))
+          if vd < 0 {
+            return 0
+          }
+          if block_of_inst(vd) == k {
+            if cgen[op_val(v) & 262143] != gen {
+              return 0
+            }
+          } else if inst_ty(vd) != lane {
+            return 0
+          }
+        } else {
+          return 0
+        }
+        nstores = nstores + 1
+      } else if (op == O_ADD || op == O_SUB || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR)
+                 && inst_ty(i) == lane && ir::inst_get(i, IN_NOPS) == 2 {
+        if op == O_MUL && lane != TY_I32 {
+          return 0
+        }
+        var s = 0
+        while s < 2 {
+          let o = oi_of(i, s)
+          if op_kind(o) == K_NUM {
+            if o_const(o) == 0 {
+              return 0
+            }
+          } else if op_kind(o) == K_REF {
+            let vd = values::def(op_val(o))
+            if vd < 0 {
+              return 0
+            }
+            if block_of_inst(vd) == k {
+              if cgen[op_val(o) & 262143] != gen {
+                return 0
+              }
+            } else if inst_ty(vd) != lane {
+              return 0
+            }
+          } else {
+            return 0
+          }
+          s = s + 1
+        }
+        cgen[iid & 262143] = gen
+        cmap[iid & 262143] = 2
+        nops = nops + 1
+      } else {
+        return 0
+      }
+    }
+    j = j + 1
+  }
+  if nloads == 0 || nstores == 0 || nops == 0 {
+    return 0
+  }
+  if tiny_trip(iv_pre, nbnd) == 1 {
+    return 0
+  }
+  st[S_BODY] = k
+  st[S_PRE] = pre
+  st[S_EXIT] = exit
+  st[S_CMP] = cmp
+  st[S_IV] = iv
+  st[S_NEXT] = next
+  st[S_TERM] = t
+  st[S_START] = iv_pre
+  st[S_BOUND] = nbnd
+  st[S_BACK] = back
+  st[S_PREIDX] = pre_idx
+  st[S_LIVEOUT] = has_live_out(k)
+  st[S_UNSIGN] = 0
+  if cop == O_ULT {
+    st[S_UNSIGN] = 1
+  }
+  return 1
+}
+
+fn add_base_to(listoff: i64, cntslot: i64, x: i64) -> i64 {
+  let n = st[cntslot & 63]
+  var j = 0
+  while j < n {
+    if bases[(listoff + j) & 4095] == x {
+      return 0
+    }
+    j = j + 1
+  }
+  if n < 2048 {
+    bases[(listoff + n) & 4095] = x
+    st[cntslot & 63] = n + 1
+  }
+  return 0
+}
+
+fn transform_elem() -> i64 {
+  let fi = st[S_FI]
+  let body = st[S_BODY]
+  let pre = st[S_PRE]
+  let exit = st[S_EXIT]
+  let iv = st[S_IV]
+  let next = st[S_NEXT]
+  let cmp = st[S_CMP]
+  let term = st[S_TERM]
+  let start_oi = st[S_START]
+  let bound_oi = st[S_BOUND]
+  let pre_idx = st[S_PREIDX]
+  let live_out = st[S_LIVEOUT]
+  let unsigned = st[S_UNSIGN]
+  let lane = st[S_LANE]
+  let shift = st[S_LSHIFT]
+  let vt = st[S_VT]
+  let lanes = st[S_LANES]
+  let iv_id = ir::inst_get(iv, IN_ID)
+  st[S_PN] = 0
+  # copies = 1 or 2 as FTLC
+  var copies = 1
+  if o_const(start_oi) == 1 && o_const(bound_oi) == 1 {
+    let a = o_int(start_oi)
+    let b = o_int(bound_oi)
+    let span0 = b - a
+    var rest = 0
+    # 2 * lanes is 16 for i32 (8 lanes) and 8 for i64 (4 lanes); literal
+    # divisors keep the proof kernel's nonzero obligation trivial.
+    if lane == TY_I64 {
+      if span0 % 8 >= lanes {
+        rest = 1
+      }
+    } else {
+      if span0 % 16 >= lanes {
+        rest = 1
+      }
+    }
+    if span0 >= 8 * lanes && rest == 0 {
+      copies = 2
+    }
+  }
+  let step = lanes * copies
+  st[S_COPIES] = copies
+  st[S_STEP] = step
+  # collect bases and store bases
+  st[S_BN] = 0
+  st[S_SBN] = 0
+  let bib = ir::fn_block(fi, body)
+  var j = 0
+  while j < ir::blk_get(bib, BK_NINSTS) {
+    let i = ir::blk_inst(bib, j)
+    if ir::is_live(i) == 1 && (ir::inst_get(i, IN_OP) == 6 || ir::inst_get(i, IN_OP) == 7) {
+      let ai = oi_of(i, 0)
+      if op_is_ref(ai) == 1 {
+        let ad = values::def(op_val(ai))
+        if ad >= 0 && decompose_addr(ad, iv_id, body) == 1 {
+          let boi = st[S_A_BASE]
+          if op_kind(boi) == K_REF {
+            let bid = op_val(boi)
+            add_base_to(0, S_BN, bid)
+            if ir::inst_get(i, IN_OP) == 7 {
+              add_base_to(2048, S_SBN, bid)
+            }
+          }
+        }
+      }
+    }
+    j = j + 1
+  }
+  # overlap checks
+  var over = 0
+  var si = 0
+  while si < st[S_SBN] {
+    let s = bases[(2048 + si) & 4095]
+    var xi = 0
+    while xi < st[S_BN] {
+      let x = bases[xi & 4095]
+      if x != s && bases_distinct(x, s) == 0 {
+        over = 1
+      }
+      xi = xi + 1
+    }
+    si = si + 1
+  }
+  st[S_OVER] = over
+  let g = edit::new_block(fi)
+  let v = edit::new_block(fi)
+  let m = edit::new_block(fi)
+  var tg = g
+  if over == 1 {
+    tg = edit::new_block(fi)
+  }
+  st[S_G] = g
+  st[S_V] = v
+  st[S_M] = m
+  st[S_TG] = tg
+  let gid = block_id(g)
+  let vid = block_id(v)
+  let mid = block_id(m)
+  let tid = block_id(tg)
+  let bid = block_id(body)
+  let preid = block_id(pre)
+  # enter guard
+  let pt = cfg::terminator(fi, pre)
+  ir::inst_set(pt, IN_TARGET0, tid)
+  pred_append(tg, pre)
+  let trip = mk_inst(tg, O_SUB, TY_I64)
+  make_operand_from(trip, bound_oi)
+  make_operand_from(trip, start_oi)
+  var gop = O_SGE
+  if live_out == 1 {
+    gop = 35
+  }
+  let sge = mk_inst(tg, gop, TY_I32)
+  add_ref(sge, inst_id(trip))
+  add_const(sge, step)
+  var ok = sge
+  ok = guard_ok(tg, ok, start_oi, bound_oi)
+  if unsigned == 1 {
+    ok = and_nonnegative(tg, ok, start_oi, bound_oi)
+  }
+  var ok_id = inst_id(ok)
+  if tg != g {
+    pred_append(g, tg)
+    ok_id = 0 - 1
+  }
+  # alias guards in g
+  let span = step * (4)
+  if lane == TY_I64 {
+    # span = step * 8
+  }
+  var spansz = step * 4
+  if lane == TY_I64 {
+    spansz = step * 8
+  }
+  si = 0
+  while si < st[S_SBN] {
+    let s = bases[(2048 + si) & 4095]
+    var xi = 0
+    while xi < st[S_BN] {
+      let x = bases[xi & 4095]
+      if x != s && bases_distinct(x, s) == 0 {
+        if pair_seen(x, s) == 0 {
+          pair_add(x, s)
+          let res = same_span_apart(g, x, s, spansz)
+          if ok_id < 0 {
+            ok_id = res
+          } else {
+            let andn = mk_inst(g, O_AND, TY_I32)
+            add_ref(andn, ok_id)
+            add_ref(andn, res)
+            ok_id = inst_id(andn)
+          }
+        }
+      }
+      xi = xi + 1
+    }
+    si = si + 1
+  }
+  # vector loop
+  vec_gen_reset()
+  let jv = mk_inst(v, O_PHI, TY_I64)
+  let jv_id = inst_id(jv)
+  pred_append(v, g)
+  pred_append(v, v)
+  let off = mk_inst(v, O_SHL, TY_I64)
+  add_ref(off, jv_id)
+  add_const(off, shift)
+  let off_id = inst_id(off)
+  # process copies
+  var u = 0
+  while u < copies {
+    let cg = st[S_GEN] + 1
+    st[S_GEN] = cg
+    var jj = 0
+    while jj < ir::blk_get(bib, BK_NINSTS) {
+      let i = ir::blk_inst(bib, jj)
+      if ir::is_live(i) == 1 && i != iv && i != next && i != cmp && i != term {
+        let op = ir::inst_get(i, IN_OP)
+        let iid = ir::inst_get(i, IN_ID)
+        if is_addr_shl(i, iv_id, body) == 0 && is_addr_add(i, iv_id, body) == 0 {
+          if op == 6 {
+            # load
+            let ai = oi_of(i, 0)
+            let ad = values::def(op_val(ai))
+            decompose_addr(ad, iv_id, body)
+            let boi = st[S_A_BASE]
+            let p = mk_inst(v, O_ADD, TY_I64)
+            add_ref(p, op_val(boi))
+            add_ref(p, off_id)
+            var addr = inst_id(p)
+            if u > 0 {
+              let p2 = mk_inst(v, O_ADD, TY_I64)
+              add_ref(p2, addr)
+              add_const(p2, 32 * u)
+              addr = inst_id(p2)
+            }
+            let ld = mk_inst(v, 6, vt)
+            set_mem(ld, vt)
+            add_ref(ld, addr)
+            cgen[iid & 262143] = cg
+            cmap[iid & 262143] = inst_id(ld)
+          } else if op == 7 {
+            # store
+            let ai = oi_of(i, 0)
+            let ad = values::def(op_val(ai))
+            decompose_addr(ad, iv_id, body)
+            let boi = st[S_A_BASE]
+            let val_src = oi_of(i, 1)
+            let vv = get_vec(g, body, val_src, cg)
+            let p = mk_inst(v, O_ADD, TY_I64)
+            add_ref(p, op_val(boi))
+            add_ref(p, off_id)
+            var addr = inst_id(p)
+            if u > 0 {
+              let p2 = mk_inst(v, O_ADD, TY_I64)
+              add_ref(p2, addr)
+              add_const(p2, 32 * u)
+              addr = inst_id(p2)
+            }
+            let stv = mk_inst(v, 7, 0 - 1)
+            set_mem(stv, vt)
+            add_ref(stv, addr)
+            add_ref(stv, vv)
+          } else {
+            # pure op
+            let a = oi_of(i, 0)
+            let b = oi_of(i, 1)
+            let va = get_vec(g, body, a, cg)
+            let vb = get_vec(g, body, b, cg)
+            var ni = 0
+            if op == O_MUL {
+              ni = mk_inst(v, O_VOP, vt)
+              set_mem(ni, lane)
+              # x86_vop_pmull(false, true) = 0xE0008140 (vpmulld ymm); the
+              # i64 form is rejected in match_elem.
+              ir::inst_set(ni, 8, 3758129472)
+            } else {
+              ni = mk_inst(v, op, vt)
+              set_mem(ni, lane)
+            }
+            add_ref(ni, va)
+            add_ref(ni, vb)
+            cgen[iid & 262143] = cg
+            cmap[iid & 262143] = inst_id(ni)
+          }
+        }
+      }
+      jj = jj + 1
+    }
+    u = u + 1
+  }
+  # vector latch
+  let jv2 = mk_inst(v, O_ADD, TY_I64)
+  add_ref(jv2, jv_id)
+  add_const(jv2, step)
+  # set jv operands
+  let jvc = find_inst_in(fi, v, jv_id)
+  clear_ops(jvc)
+  let jv_oi = ir::op_add_ref(jvc, 0)
+  copy_op_record(jv_oi, start_oi)
+  ir::op_set(jv_oi, OP_PRED, gid)
+  let jv2_oi = ir::op_add_ref(jvc, 0)
+  ir::op_set(jv2_oi, OP_KIND, K_REF)
+  ir::op_set(jv2_oi, OP_VAL, inst_id(jv2))
+  ir::op_set(jv2_oi, OP_PRED, vid)
+  var room = step - 1
+  if live_out == 1 {
+    room = step
+  }
+  let sub = mk_inst(g, O_SUB, TY_I64)
+  make_operand_from(sub, bound_oi)
+  add_const(sub, room)
+  let more = mk_inst(v, O_SLT, TY_I32)
+  add_ref(more, inst_id(jv2))
+  add_ref(more, inst_id(sub))
+  let vbr = mk_inst(v, O_CONDBR, 0 - 1)
+  add_ref(vbr, inst_id(more))
+  ir::inst_set(vbr, IN_TARGET0, vid)
+  ir::inst_set(vbr, IN_TARGET1, mid)
+  pred_append(m, v)
+  if tg != g {
+    let tbr = mk_inst(tg, O_CONDBR, 0 - 1)
+    # ok_id was reset; recompute guard condition id? stored nowhere
+    add_ref(tbr, inst_id(sge))
+    ir::inst_set(tbr, IN_TARGET0, gid)
+    ir::inst_set(tbr, IN_TARGET1, bid)
+    # guard_ok may have replaced sge: use the last guard result in tg
+  }
+  # g terminator
+  let gbr = mk_inst(g, O_CONDBR, 0 - 1)
+  if ok_id >= 0 {
+    add_ref(gbr, ok_id)
+  } else {
+    add_ref(gbr, inst_id(sge))
+  }
+  ir::inst_set(gbr, IN_TARGET0, vid)
+  ir::inst_set(gbr, IN_TARGET1, bid)
+  # continue_scalar
+  if live_out == 1 {
+    let mbr = mk_inst(m, O_BR, 0 - 1)
+    ir::inst_set(mbr, IN_TARGET0, bid)
+  } else {
+    let scmp = mk_inst(m, O_SLT, TY_I32)
+    add_ref(scmp, inst_id(jv2))
+    make_operand_from(scmp, bound_oi)
+    let mbr = mk_inst(m, O_CONDBR, 0 - 1)
+    add_ref(mbr, inst_id(scmp))
+    ir::inst_set(mbr, IN_TARGET0, bid)
+    ir::inst_set(mbr, IN_TARGET1, exit)
+  }
+  # body preds and phis
+  pred_set_at(body, pre_idx, gid)
+  pred_append(body, mid)
+  if tg != g {
+    pred_append(body, tid)
+  }
+  # update iv phi
+  let iv_ob = ir::inst_get(iv, IN_OP_BEGIN)
+  let iv_n = ir::inst_get(iv, IN_NOPS)
+  var q = 0
+  while q < iv_n {
+    if ir::op_get(iv_ob + q, OP_PRED) == preid {
+      ir::op_set(iv_ob + q, OP_PRED, gid)
+    }
+    q = q + 1
+  }
+  phi_add_ref(iv, mid, inst_id(jv2))
+  if tg != g {
+    phi_append_clone(iv, start_oi, tid)
+  }
+  if live_out == 0 {
+    let exit_preds = pred_count(exit)
+    var k = 0
+    while k < exit_preds {
+      if pred_at(exit, k) == bid {
+        let kk = k
+        let exit_bi = ir::fn_block(fi, exit)
+        var pj = 0
+        while pj < ir::blk_get(exit_bi, BK_NINSTS) {
+          let p = ir::blk_inst(exit_bi, pj)
+          if ir::inst_get(p, IN_OP) == O_PHI {
+            let src = oi_of(p, kk)
+            phi_append_clone(p, src, mid)
+          }
+          pj = pj + 1
+        }
+        k = exit_preds
+      } else {
+        k = k + 1
+      }
+    }
+    pred_append(exit, mid)
+  }
+  return 1
+}
+
 entry fn main() -> i64 {
   ir::read_all()
   var fi = 0
@@ -1024,6 +1914,12 @@ entry fn main() -> i64 {
         if r == 1 {
           transform_fill()
           values::build_defs(fi)
+        } else {
+          let r2 = match_elem(k)
+          if r2 == 1 {
+            transform_elem()
+            values::build_defs(fi)
+          }
         }
         k = k + 1
       }

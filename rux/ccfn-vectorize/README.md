@@ -45,5 +45,9 @@ TMPDIR=/tmp/vec /home/nhanjs/projects/ftlc-oc/_run/cmp.sh vectorize_loops OUT
 - Module globals' data bytes are available in the full format, but the
   per-function local constant pool values are not.
 
-`tests/01_fill_i32.c` is the fill test.  Comparison:
-`vectorize_loops: same=49 diff=0 unsupported=0`.
+`tests/` holds the fill test (`01`) and elementwise tests (`02`-`07`: add,
+axpy with a broadcast, in-place scale, a 1001-element remainder, a short trip,
+and `i64` add).  Comparison with the command above:
+`vectorize_loops: same=55 (of which FTLC changed the IR: 6 of 6) diff=0 unsupported=0`.
+Without the `IRREF_PREP` passes FTLC does not vectorize these, so the prep list
+is needed to exercise the port.
