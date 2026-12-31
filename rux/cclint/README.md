@@ -8,7 +8,7 @@ ruxc --lib=$PWD/rux rux/cclint/cclint.rux cclint
 RUL_LANG=/path/to/rul-lang FTLC=/path/to/ftlc sh rux/cclint/check.sh
 ```
 
-A file with preprocessor lines other than `#include` of a standard header is read through `ccpp`, the preprocessor of
+A file with preprocessor lines other than `#include <...>` (a quoted include counts) is read through `ccpp`, the preprocessor of
 `rux/pp` with the places of the tokens as its output (`rux/cclint/pp`):
 
 ```
@@ -44,7 +44,7 @@ FTLC 0.4.28 reports no unused-function for a `.c` file, so cclint has none.
 
 ## Not covered (status 3)
 
-Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: statement expressions, inline asm with operands (a clobber list alone is read), functions declared through
+Preprocessor lines in the plain input; through `ccpp`, pragmas, and a diagnostic or a function body in an included file (its declarations are read). In both: statement expressions, inline asm with operands (a clobber list alone is read), functions declared through
 parentheses, attributes that could change a check (`unused`, `format`, `cleanup` ...), C++. Also a program whose check
 needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, the size of a packed struct, a header's struct or constant that is not
 in the tables of `parse.rux`, and a format argument from a library function that is not there.
