@@ -55,7 +55,27 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 
 ## 4. Difftest (so kết quả bản Rux với FTLC)
 
-- **Nhánh:** `claude/ftlc-port-cloud-difftest`
-- **Giữ:** kiểm thử đối chiếu giữa bản port và `ftlc`.
-- **Trạng thái (31/12 12:37):** mới nhận việc, chưa push nhánh.
-- **Đề nghị với local:** chưa ghi.
+- **Nhánh:** `claude/ftlc-port-cloud-difftest` (chỉ thêm `rux/ccdifftest/`, không sửa code port).
+- **Trạng thái (31/12 14:20):** **đã dừng** theo người dùng (gần hết token). AArch64 agent tiếp nhận. Không giữ gì.
+- So với FTLC 0.4.28, `rux-port` tại `5cc44b8`; commit gộp sau đó chưa được thử. Mỗi lỗi có ví dụ tái hiện trong
+  `rux/ccdifftest/{e2e,front}/<tên>/`.
+
+**Lỗi trong phần local đang giữ (đề nghị local nhận):**
+
+Sinh mã sai, không báo lỗi (`e2e/`, `front/`):
+- `ccsema`: struct truyền tham số không được sao chép khi tham số khác có tác dụng phụ (e2e/01).
+- `ccemit`: bỏ mất ZExt i32->i64 ở `-O1` (e2e/03); `x - INT32_MIN` thành `leaq` sai, `ccasm` cắt cụt (e2e/04).
+- `ccsema`/`ccemit`: ghi qua con trỏ `volatile int/short/char` thành 8 byte (e2e/05); `volatile double` mất kiểu (e2e/06).
+- `ccast`: trừ đơn ngôi trên hằng kiểu hẹp (e2e/07); bit-field không được promote lên int (e2e/08);
+  `if (a) L: x;` lọt ra ngoài thân (front/ccast-labeled-substatement); `0xffffffffffffffff` thành int -1
+  (front/ccast-u64-literal-is-int); `_Alignas` bị bỏ qua; `char v[3] = {"ab"}` sai; `sizeof` VLA bằng 8 (e2e/11).
+- `ccsema`: `_Bool:1` đọc ra -1 (e2e/09); khởi tạo static struct có bit-field không tên sai.
+- `ccdriver/meta.rux`: `static int w = (int)(1.0+2.0)` chứa bit của double (e2e/10).
+- `pp` (macro định nghĩa sẵn): `packed` bị bỏ qua (e2e/12).
+
+**Ngoài phần local giữ:**
+- `ccfn-fold_constant_branches`: bảng block cũ sau hàm đầu tiên, xóa mất case của switch ở `-O1` (e2e/02).
+- `cclex`: `5u+1` mất `+`; `1.0f16` sinh token thừa. `irlib`: `nan`/`inf` đứng đầu toán hạng `Call`.
+- Còn lại mức thấp: `front/SUMMARY.md`; 5 trường hợp bị từ chối: `e2e/refusals/`.
+- `e2e/tried-fixes.patch`: bản sửa thử cho e2e/01-04, 07 (chưa được review).
+- `passes/MISMATCHES.md`: so từng pass `ccfn-*`/`ccir-*`, **chưa phân loại** (chạy được 28000/37800), chưa chắc là lỗi.
