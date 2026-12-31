@@ -44,7 +44,7 @@ FTLC 0.4.28 reports no unused-function for a `.c` file, so cclint has none.
 
 ## Not covered (status 3)
 
-Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: statement expressions, inline asm with operands, functions declared through
+Preprocessor lines in the plain input; through `ccpp`, tokens of included files and pragmas. In both: statement expressions, inline asm with operands (a clobber list alone is read), functions declared through
 parentheses, attributes that could change a check (`unused`, `format`, `cleanup` ...), C++. Also a program whose check
 needs a name FTLC has and cclint does not: a function or anonymous struct type in a message, the size of a packed struct, a header's struct or constant that is not
 in the tables of `parse.rux`, and a format argument from a library function that is not there.
