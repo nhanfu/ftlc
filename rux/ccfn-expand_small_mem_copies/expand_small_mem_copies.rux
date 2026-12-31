@@ -23,7 +23,8 @@
 #   - Every decision is made before the first insertion (the analysis reads the definitions of the values, which an
 #     insertion moves). The copies are then expanded in order; each is found again by its operand index (IN_OP_BEGIN),
 #     which an insertion keeps.
-#   - Limits: 32 fields and 64 reads per local, 4096 locals in a function, 512 words per copy (else exit 4).
+#   - Limits: 4096 locals in a function, 512 words per copy (else exit 4). The fields and the reads of the locals are
+#     kept in pools (one entry per access, at most one field and one read per instruction), so no local has a limit.
 #
 # Exit status: 0 parsed and printed; 3 input not IR / an unsupported shape; 4 an arena is too small; 1 I/O error.
 
@@ -51,11 +52,15 @@ arena fl: i64 slot 9 len 131072       # the instructions of the function, in ord
 arena cb: i64 slot 10 len 32768       # the blocks with a MemCopy
 arena cps: i64 slot 11 len 32768      # the MemCopy instructions of 16-byte alignment and more than 32 bytes
 arena fcnt: i64 slot 12 len 4096      # local number -> number of its fields
-arena foff: i64 slot 13 len 131072    # local number * 32 + j -> offset of field j
-arena fty: i64 slot 14 len 131072     # local number * 32 + j -> memory type of field j
+arena foff: i64 slot 13 len 131072    # field pool entry -> offset of the field
+arena fty: i64 slot 14 len 131072     # field pool entry -> memory type of the field
 arena rcnt: i64 slot 15 len 4096      # local number -> number of its reads
-arena roff: i64 slot 16 len 262144    # local number * 64 + j -> offset of read j
-arena rwd: i64 slot 17 len 262144     # local number * 64 + j -> width of read j
+arena roff: i64 slot 16 len 131072    # read pool entry -> offset of the read
+arena rwd: i64 slot 17 len 131072     # read pool entry -> width of the read
+arena fpn: i64 slot 26 len 131072     # field pool entry -> next entry of its local (-1 end)
+arena rpn: i64 slot 27 len 131072     # read pool entry -> next entry of its local (-1 end)
+arena fhd: i64 slot 28 len 4096       # local number -> first field pool entry (-1 none)
+arena rhd: i64 slot 29 len 4096       # local number -> first read pool entry (-1 none)
 arena wo: i64 slot 18 len 512         # the words of the copy being expanded: offset
 arena ww: i64 slot 19 len 512         #   width
 arena wt: i64 slot 20 len 512         #   field type (0 none)
@@ -67,8 +72,6 @@ arena rc: i64 slot 25 len 131072      # the copies to expand: block, operand beg
 
 const NVAL = 262144
 const NLOC = 4096
-const FMAX = 32
-const RMAX = 64
 const SPLIT_LOCAL_MAX = 256
 const RC_STRIDE = 4
 const RC_BI = 0
@@ -113,6 +116,8 @@ const P_ANY128 = 14   # any_v128
 const P_ANYWIDE = 15  # any_wide
 const P_ANYSMALL = 16 # any_small_copy
 const P_NRC = 17      # the number of copies to expand
+const P_FPN = 24      # the entries used in the field pool (foff, fty, fpn)
+const P_RPN = 25      # the entries used in the read pool (roff, rwd, rpn)
 const P_EVEC = 19     # expand_copy: the word is a vector word
 const P_EFL = 20      # expand_copy: the copy is a float copy
 const P_EVT = 21      # expand_copy: the vector type
@@ -617,17 +622,17 @@ fn field_access(v: i64, off: i64, size: i64) -> i64 {
   }
   var t = TY_NONE
   var next_field = size
-  var j = 0
-  while j < fcnt[l & 4095] {
-    let fo = foff[(l * 32 + j) & 131071]
-    let ft = fty[(l * 32 + j) & 131071]
+  var e = fhd[l & 4095]
+  while e >= 0 {
+    let fo = foff[e & 131071]
+    let ft = fty[e & 131071]
     if fo == o + off && ty_size(ft) <= size - off && (t == TY_NONE || ty_size(ft) > ty_size(t)) {
       t = ft
     }
     if fo > o + off && fo - o < next_field {
       next_field = fo - o
     }
-    j = j + 1
+    e = fpn[e & 131071]
   }
   if t != TY_NONE {
     return t
@@ -653,14 +658,14 @@ fn unread(v: i64, off: i64, w: i64) -> i64 {
   }
   let o = pgl[(P_AT) & 63]
   let l = local_no(a)
-  var j = 0
-  while j < rcnt[l & 4095] {
-    let ro = roff[(l * 64 + j) & 262143]
-    let rw = rwd[(l * 64 + j) & 262143]
+  var e = rhd[l & 4095]
+  while e >= 0 {
+    let ro = roff[e & 131071]
+    let rw = rwd[e & 131071]
     if ro < o + off + w && o + off < ro + rw {
       return 0
     }
-    j = j + 1
+    e = rpn[e & 131071]
   }
   return 1
 }
@@ -688,33 +693,39 @@ fn scan_access(ii: i64, a: i64, oi: i64) -> i64 {
     return 0
   }
   if op == O_LOAD {
-    let rn = rcnt[l & 4095]
-    if rn >= RMAX {
+    let re = pgl[(P_RPN) & 63]
+    if re >= 131072 {
       ir::fail(4)
     }
-    roff[(l * 64 + rn) & 262143] = o
-    rwd[(l * 64 + rn) & 262143] = sz
-    rcnt[l & 4095] = rn + 1
+    roff[re & 131071] = o
+    rwd[re & 131071] = sz
+    rpn[re & 131071] = rhd[l & 4095]
+    rhd[l & 4095] = re
+    pgl[(P_RPN) & 63] = re + 1
+    rcnt[l & 4095] = rcnt[l & 4095] + 1
   }
   if is_ivec(mt) == 1 {
     return 0
   }
-  var j = 0
+  var e = fhd[l & 4095]
   var found = 0
-  while j < fcnt[l & 4095] {
-    if foff[(l * 32 + j) & 131071] == o && ty_size(fty[(l * 32 + j) & 131071]) == sz {
+  while e >= 0 {
+    if foff[e & 131071] == o && ty_size(fty[e & 131071]) == sz {
       found = 1
     }
-    j = j + 1
+    e = fpn[e & 131071]
   }
   if found == 0 {
-    let fc = fcnt[l & 4095]
-    if fc >= FMAX {
+    let fe = pgl[(P_FPN) & 63]
+    if fe >= 131072 {
       ir::fail(4)
     }
-    foff[(l * 32 + fc) & 131071] = o
-    fty[(l * 32 + fc) & 131071] = mt
-    fcnt[l & 4095] = fc + 1
+    foff[fe & 131071] = o
+    fty[fe & 131071] = mt
+    fpn[fe & 131071] = fhd[l & 4095]
+    fhd[l & 4095] = fe
+    pgl[(P_FPN) & 63] = fe + 1
+    fcnt[l & 4095] = fcnt[l & 4095] + 1
   }
   return 0
 }
@@ -1191,6 +1202,8 @@ fn esm_fn(fi: i64) -> i64 {
   pgl[(P_NCB) & 63] = 0
   pgl[(P_NCPS) & 63] = 0
   pgl[(P_NLOC) & 63] = 0
+  pgl[(P_FPN) & 63] = 0
+  pgl[(P_RPN) & 63] = 0
   pgl[(P_VCOPIES) & 63] = 0
   pgl[(P_VREADY) & 63] = 0
   pgl[(P_ANY128) & 63] = 0
@@ -1236,6 +1249,8 @@ fn esm_fn(fi: i64) -> i64 {
       lno[id & 262143] = pgl[(P_NLOC) & 63]
       fcnt[pgl[P_NLOC] & 4095] = 0
       rcnt[pgl[P_NLOC] & 4095] = 0
+      fhd[pgl[P_NLOC] & 4095] = 0 - 1
+      rhd[pgl[P_NLOC] & 4095] = 0 - 1
       pgl[(P_NLOC) & 63] = pgl[(P_NLOC) & 63] + 1
     }
     t = t + 1
