@@ -692,6 +692,14 @@ fn tda_reverse(d: i64, a: i64, b: i64) -> i64 {
 }
 
 # the array and function suffixes of an abstract declarator starting at token q
+# 1 when the tokens at q (after struct or union) are a body, with or without a tag
+fn struct_body_at(q: i64) -> i64 {
+  if tok::tk_get(q) == tok::K_LBRACE {
+    return 1
+  }
+  return i64(tok::tk_get(q) == tok::K_ID && tok::tk_get(q + 1) == tok::K_LBRACE)
+}
+
 # the base type name beginning at p, as 1 + type + TA_SHIFT * next_token, or -1
 fn type_base_at(p: i64) -> i64 {
   var q = p
@@ -734,6 +742,18 @@ fn type_base_at(p: i64) -> i64 {
         } else {
           return -1
         }
+      } else if (w == 24 || w == 36) && base < 0 && words == 0 && struct_body_at(q + 1) == 1 {
+        # a definition inside the type name
+        let saved = tok::pos()
+        tok::st_set((tok::S_POS), q)
+        var isun = 0
+        if w == 36 {
+          isun = 1
+        }
+        let sr = parse_struct_spec(isun)
+        base = sr % 32768
+        q = tok::pos()
+        tok::st_set((tok::S_POS), saved)
       } else if (w == 24 || w == 36) && base < 0 && words == 0 {
         let q2 = q + 1
         if tok::tk_get(q2) == tok::K_ID {
@@ -1781,6 +1801,11 @@ fn sz_or_al(al: i64, t: i64) -> i64 {
   }
   return cty::ty_size(t)
 }
+fn ulong_const(v: i64) -> i64 {
+  let c = ast::new_node(ast::N_INT, v, 0, -1)
+  ast::nt_set(c, cty::TY_ULONG)
+  return c
+}
 fn parse_unary() -> i64 {
   let k = tok::peek_kind()
   if k == tok::K_ANDAND {
@@ -1895,14 +1920,15 @@ fn parse_unary() -> i64 {
       if ast::kind_of(a) == ast::N_VAR {
         let y = sym::sym_find_value(ast::nv_get(a), ast::nl_get(a))
         if y >= 0 && ((sym::qual_get(y) / 16) % 2) == 1 {
-          tok::fail(3)
+          if al == 1 {
+            return ulong_const(cty::ty_align(cty::ty_base(ty_of(a))))
+          }
+          return vla_size_ref(y)
         }
       }
       size = sz_or_al(al, ty_of(a))
     }
-    let c = ast::new_node(ast::N_INT, size, 0, -1)
-    ast::nt_set(c, cty::TY_ULONG)
-    return c
+    return ulong_const(size)
   }
   if k == tok::K_LP {
     let r = type_at(tok::pos() + 1)
@@ -3203,6 +3229,10 @@ fn parse_decl_core(spec: i64, param: i64, depth: i64) -> i64 {
       t = cty::ty_ptr_qual(t, curq)
       curq = arg
     } else if op == OPK_ARRAY {
+      if param == 0 && tok::st_get(tok::S_VLA) >= 0 {
+        # a second dimension around a variable one: the variable array is one pointer, so this has no layout
+        tok::fail(3)
+      }
       if arg <= -2 && param == 0 {
         t = cty::ty_ptr(t)
         tok::st_set(tok::S_VLA, -2 - arg)
@@ -3525,6 +3555,40 @@ fn make_static_name(sym: i64) -> i64 {
 # it has a scalar initializer or its string / InitList when it initializes an array. An extern or typedef declaration
 # gives an empty Block; a static local gives an empty Block too (it is a global, recorded in ccast.glob). It ends with
 # the semicolon. A const int with a constant initializer keeps its value for folding at its uses.
+# the hidden variable holding the byte size of the variable length array sym: its declaration is added to the block m
+# after last and returned; the array's symbol keeps the name
+fn vla_size_decl(m: i64, last: i64, value: i64, sym: i64) -> i64 {
+  let c = tok::st_get((tok::S_STC))
+  tok::st_set((tok::S_STC), c + 1)
+  let no = tok::name_begin()
+  tok::name_put(46)
+  tok::name_put(118)
+  tok::name_put(108)
+  tok::name_put(97)
+  name_put_num(c)
+  sym::val_set(sym, no * 4096 + (tok::name_len(no) & 4095))
+  let d = ast::new_stmt(ast::S_DECL)
+  let vn = vla_size_ref(sym)
+  ast::sx_set(d, vn)
+  let asg = ast::new_bin(ast::N_ASSIGN, vla_size_ref(sym), value)
+  ast::nt_set(asg, cty::TY_ULONG)
+  ast::se_set(d, asg)
+  if last < 0 {
+    ast::sl_set(m, d)
+  } else {
+    ast::snx_set(last, d)
+  }
+  return d
+}
+
+# a use of that hidden variable
+fn vla_size_ref(sym: i64) -> i64 {
+  let v = sym::val_get(sym)
+  let n = ast::new_node(ast::N_VAR, v / 4096, v % 4096, -1)
+  ast::nt_set(n, cty::TY_ULONG)
+  return n
+}
+
 fn parse_local_decl() -> i64 {
   let spec = parse_specs(1)
   let ext = (spec / 2048) % 2
@@ -3582,7 +3646,9 @@ fn parse_local_decl() -> i64 {
         let szlit = ast::new_node(ast::N_INT, cty::ty_size(elem), 0, -1)
         ast::nt_set(szlit, cty::TY_LONG)
         let szm = make_bin(ast::N_MUL, vla, szlit)
-        let szc = conv(szm, cty::TY_ULONG)
+        # the byte size goes in a hidden variable, which sizeof reads
+        last = vla_size_decl(m, last, conv(szm, cty::TY_ULONG), sym)
+        let szc = vla_size_ref(sym)
         let no = tok::name_begin()
         tok::name_put(109)
         tok::name_put(97)
