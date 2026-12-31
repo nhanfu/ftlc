@@ -16,10 +16,10 @@ The output is what `ftlc --all-warnings -Wall -Wextra` reports for the checks be
 parentheses (assignment as a condition), self-assign, redundant-expr, duplicated-cond, duplicated-branches,
 unreachable-code, unused-variable, unused-parameter, return-type, implicit-fallthrough, sign-compare, type-limits,
 switch (on an enum), infinite-recursion, shift-count-overflow, shift-count-negative, array-compare, return-local-addr
-(a returned address of a local), sizeof-pointer.
+(a returned address of a local), sizeof-pointer, uninitialized.
 
 Not ported: the other warnings of `src/front` (unused-function needs the whole-program reachability of the lowering;
-format, uninitialized, array-bounds, int-division, enum-compare, discarded-qualifiers, incompatible-pointer-types and
+format, array-bounds, int-division, enum-compare, discarded-qualifiers, incompatible-pointer-types and
 the C++ checks are not started), `lifetime.cpp`, `-W` options, pragmas, the fix preview under a help line and the closing count.
 
 ## Modules
@@ -38,3 +38,8 @@ compound literals, designated initializers, attributes, C++.
 `ccast.tok` reads its `names` block with hard-coded offsets, which holds only when that block is the first data block of
 the program. A program with its own data block moves it, and the lexer then stops knowing keywords. So `cclint.rux`
 has no data block and uses `ccast.tok` first.
+
+## A Rux trap met here
+
+`&&` and `||` evaluate both sides. A field of a statement that is a statement only for one kind must be read under its
+own `if`, or the walk recurses into an unrelated record (this was a stack overflow in an early version).
