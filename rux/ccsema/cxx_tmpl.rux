@@ -120,6 +120,8 @@ const P_TP = 0
 const P_DEPTH = 1
 const P_CLS = 2
 const P_CARG = 3
+# 1 for a forwarding reference `T &&`: an lvalue argument makes T a reference
+const P_FWD = 7
 # the arguments of the instances (16 words each: the count, then first and count per argument)
 arena ia: i64 len 16384
 # the deduction in hand: argument types, the binding of each template parameter, the request texts seen
@@ -128,6 +130,8 @@ const DA_TY = 0
 const DA_KIND = 16
 const DA_VAL = 24
 const DA_POS = 32
+# 1 for an argument that is an lvalue
+const DA_LV = 40
 arena rt: i64 len 512
 const W_PERS = 12301
 const W_WORD = 12302
@@ -485,6 +489,11 @@ fn read_pattern(t: i64, k: i64, s: i64, e: i64) -> i64 {
     j = wrapping_add(j, 1)
   }
   ps(t, k, P_DEPTH, depth)
+  var fwd = 0
+  if pp(t, k, P_TP) >= 0 && pp(t, k, P_CLS) < 0 && depth == 0 && tparam_at(t, s) >= 0 && kind(s + 1) == tok::K_ANDAND {
+    fwd = 1
+  }
+  ps(t, k, P_FWD, fwd)
   return 0
 }
 
@@ -812,6 +821,10 @@ fn is_member_template(off: i64, n: i64) -> i64 {
 
 fn emit(k: i64, v: i64, l: i64, f: i64) -> i64 {
   let n = get(W_NOUT)
+  # `T &&` with T = `int &` is `int &`
+  if k == tok::K_ANDAND && n > 0 && oa[O_K + ((n - 1) & 262143)] == tok::K_AMP {
+    return 0
+  }
   if n >= 262000 {
     fail()
   }
@@ -1885,6 +1898,110 @@ fn run_named_requests(i: i64) -> i64 {
   return 0
 }
 
+# 1 when token i of the argument stack is the name `__lamNN` of a closure class
+fn is_closure_name(i: i64) -> i64 {
+  if bk(i) != tok::K_ID || bl(i) != 7 {
+    return 0
+  }
+  let o = bv(i)
+  return i64(tok::src_get(o) == 95 && tok::src_get(o + 1) == 95 && tok::src_get(o + 2) == 108
+      && tok::src_get(o + 3) == 97 && tok::src_get(o + 4) == 109)
+}
+
+fn names_closure(r: i64) -> i64 {
+  let t = rg(r, R_T)
+  var p = 0
+  while p < tg(t, T_NP) {
+    let a = rg(r, R_AFIRST + p)
+    let n = rg(r, R_ACOUNT + p)
+    var k = 0
+    while k < n {
+      if is_closure_name(a + k) == 1 {
+        return 1
+      }
+      k = wrapping_add(k, 1)
+    }
+    p = wrapping_add(p, 1)
+  }
+  return 0
+}
+
+# A closure class is only complete once the function around the lambda is read, so an instance that names one is
+# declared here, after `struct __lamNN;`, and defined at the end of the unit.
+fn declare_late(t: i64, fr: i64, r: i64) -> i64 {
+  var brace = tg(t, T_START)
+  while kind(brace) != tok::K_LBRACE && brace < tg(t, T_END) {
+    if kind(brace) == tok::K_LP {
+      brace = matching(brace, tok::K_LP, tok::K_RP)
+    } else {
+      brace = wrapping_add(brace, 1)
+    }
+  }
+  if brace >= tg(t, T_END) {
+    fail()
+  }
+  let c1 = get(W_NS1)
+  let c2 = get(W_NS2)
+  ns_switch(0, 0)
+  var p = 0
+  while p < tg(t, T_NP) {
+    let a = rg(r, R_AFIRST + p)
+    let n = rg(r, R_ACOUNT + p)
+    var k = 0
+    while k < n {
+      if is_closure_name(a + k) == 1 {
+        # `struct` is keyword 24
+        emit(tok::K_KW, 24, 6, bf(a + k))
+        emit(tok::K_ID, bv(a + k), bl(a + k), bf(a + k))
+        emit(tok::K_SEMI, 0, 1, bf(a + k))
+      }
+      k = wrapping_add(k, 1)
+    }
+    p = wrapping_add(p, 1)
+  }
+  ns_switch(tg(t, T_NS1), tg(t, T_NS2))
+  let saved = get(W_FRAME)
+  let packs = get(W_NFPK)
+  put(W_NFPK, 0)
+  put(W_FRAME, fr)
+  rewrite(tg(t, T_START), brace, t, -1)
+  emit(tok::K_SEMI, 0, 1, source_word(brace))
+  put(W_FRAME, saved)
+  put(W_NFPK, packs)
+  ns_switch(c1, c2)
+  rp(r, R_DONE, 2)
+  return 0
+}
+
+# the definitions of the instances that declare_late declared, which may declare more of them
+fn define_late() -> i64 {
+  var r = 0
+  while r < get(W_NR) {
+    if rg(r, R_DONE) == 2 {
+      rp(r, R_DONE, 1)
+      let t = rg(r, R_T)
+      let fr = new_frame()
+      var p = 0
+      while p < tg(t, T_NP) {
+        fp(fr, F_PNAME + p, tg(t, T_PNAME + p))
+        fp(fr, F_AFIRST + p, rg(r, R_AFIRST + p))
+        fp(fr, F_ACOUNT + p, rg(r, R_ACOUNT + p))
+        p = wrapping_add(p, 1)
+      }
+      fp(fr, F_NP, tg(t, T_NP))
+      fp(fr, F_PACK, tg(t, T_PACK))
+      instantiate(t, fr, -1)
+      put(W_NFRAME, fr)
+      # a definition may have asked for earlier ones again
+      r = 0
+    } else {
+      r = wrapping_add(r, 1)
+    }
+  }
+  ns_switch(0, 0)
+  return 0
+}
+
 # the deduced instances asked for function template t: emitted once, under the template's own name
 fn run_requests(t: i64) -> i64 {
   if tg(t, T_KIND) != TK_FUNC && tg(t, T_KIND) != TK_MEMFN {
@@ -1907,7 +2024,11 @@ fn run_requests(t: i64) -> i64 {
       fp(fr, F_PACK, tg(t, T_PACK))
       let elem = get(W_ELEM)
       put(W_ELEM, 0)
-      instantiate(t, fr, -1)
+      if names_closure(r) == 1 && tg(t, T_KIND) == TK_FUNC {
+        declare_late(t, fr, r)
+      } else {
+        instantiate(t, fr, -1)
+      }
       put(W_ELEM, elem)
       put(W_NFRAME, fr)
     }
@@ -2591,9 +2712,10 @@ fn same_model_name(a: i64, an: i64, off: i64, n: i64) -> i64 {
   return same_text(a, an, off, n)
 }
 
-fn set_argument(k: i64, ty: i64) -> i64 {
+fn set_argument(k: i64, ty: i64, lvalue: i64) -> i64 {
   if k < 16 {
     da[(DA_TY + k) & 63] = ty
+    da[(DA_LV + k) & 63] = lvalue
   }
   return 0
 }
@@ -2629,6 +2751,9 @@ fn match_parameter(t: i64, k: i64, ty0: i64) -> i64 {
     return 1
   }
   var ty = strip_ref(ty0)
+  if pp(t, k, P_FWD) == 1 {
+    ty = ty0
+  }
   var d = pp(t, k, P_DEPTH)
   if d == 0 && state::is_array(ty) == 1 {
     ty = state::ty_ptr(model::ty_base(ty))
@@ -2718,6 +2843,25 @@ fn takes(t: i64, nargs: i64) -> i64 {
   return i64(nargs == c)
 }
 
+# the type that argument a gives parameter k: a reference type for an lvalue given to `T &&`
+fn forwarded(t: i64, k: i64, a: i64) -> i64 {
+  let ty = da[(DA_TY + a) & 63]
+  if pp(t, k, P_FWD) == 1 && da[(DA_LV + a) & 63] == 1 && state::is_ref(ty) == 0 {
+    return state::ty_ref(ty)
+  }
+  return ty
+}
+
+fn say_bound(ty: i64) -> i64 {
+  if say_type(ty) == 0 {
+    return 0
+  }
+  if state::is_ref(ty) == 1 {
+    say_byte(38)
+  }
+  return 1
+}
+
 fn try_deduce(t: i64, nargs: i64) -> i64 {
   let np = tg(t, T_NP)
   var p = 0
@@ -2734,7 +2878,7 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
   }
   var k = 0
   while k < nargs && k < fixed {
-    if match_parameter(t, k, da[(DA_TY + k) & 63]) == 0 {
+    if match_parameter(t, k, forwarded(t, k, k)) == 0 {
       return 0
     }
     k = wrapping_add(k, 1)
@@ -2747,7 +2891,7 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
       return 0
     }
     da[(DA_KIND + pack) & 63] = 0
-    if match_parameter(t, fixed, da[(DA_TY + k) & 63]) == 0 || da[(DA_KIND + pack) & 63] != 1 {
+    if match_parameter(t, fixed, forwarded(t, fixed, k)) == 0 || da[(DA_KIND + pack) & 63] != 1 {
       return 0
     }
     pkt[count & 15] = da[(DA_VAL + pack) & 63]
@@ -2767,7 +2911,7 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
         if p > 0 || j > 0 {
           say_byte(44)
         }
-        if say_type(pkt[j & 15]) == 0 {
+        if say_bound(pkt[j & 15]) == 0 {
           return 0
         }
         j = wrapping_add(j, 1)
@@ -2783,7 +2927,7 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
       say_byte(44)
     }
     if how == 1 {
-      if say_type(da[(DA_VAL + p) & 63]) == 0 {
+      if say_bound(da[(DA_VAL + p) & 63]) == 0 {
         return 0
       }
     } else {
@@ -3131,6 +3275,7 @@ fn run() -> i64 {
     }
     i = e
   }
+  define_late()
   emit_token(n - 1)
   commit_output()
   return 0
