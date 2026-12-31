@@ -511,6 +511,10 @@ ccfn-promote_loop_loads
 ccfn-phi_join_reloads
 ccfn-forward_stores_through_joins
 ccfn-widen_sign_extensions
+ccfn-unswitch_loops
+ccfn-fold_constant_branches
+ccfn-simplify_cfg
+ccfn-eliminate_dead_code
 ccfn-fold_loop_bound_compares
 ccfn-merge_equality_chains
 ccfn-fold_branch_conditions

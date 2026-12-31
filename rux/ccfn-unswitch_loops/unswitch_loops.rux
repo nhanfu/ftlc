@@ -1,0 +1,857 @@
+# rux/ccfn-unswitch_loops: FTLC's unswitch_loops (src/ir/unswitch.cpp) on irlib.ir.
+#   unswitch_loops < IR.txt > IR.txt
+# A loop that branches on a value computed outside it is copied, and the branch is taken once before the loop.
+# One loop per function is done in a run. Loops with a switch are left alone.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+use irlib.cfg
+use irlib.loops
+
+const O_ALLOCA = 3
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+
+# the loop body (block positions, in FTLC's order), membership, and each body block's copy
+arena body: i64 slot 0 len 256
+arena mark: i64 slot 1 len 32768
+arena copy: i64 slot 2 len 32768
+arena work: i64 slot 3 len 4096
+arena seen: i64 slot 4 len 32768
+# value ids of the body and their copies
+arena vm: i64 slot 5 len 131072
+arena vs: i64 slot 6 len 131072
+# values read after the loop: value id, exit block, the phi made for them
+arena lv: i64 slot 7 len 128
+arena lx: i64 slot 8 len 128
+arena lp: i64 slot 9 len 128
+arena old: i64 slot 10 len 4096
+arena g: i64 slot 11 len 8
+
+const G_NB = 0
+const G_STAMP = 1
+const G_NOUT = 2
+const G_COND = 3
+
+fn live(i: i64) -> i64 {
+  return i64(ir::inst_get(i, ir::IN_DEAD) == 0)
+}
+
+fn inside(k: i64) -> i64 {
+  return i64(mark[k & 32767] == g[G_STAMP])
+}
+
+# the block that defines value id, -1 when none
+fn def_block(f: i64, id: i64) -> i64 {
+  let d = values::def(id)
+  if d < 0 {
+    return 0 - 1
+  }
+  let bi = ir::inst_get(d, ir::IN_BLK)
+  return bi - ir::fn_block(f, 0)
+}
+
+# 1 when operand oi is computed outside the loop, or by pure operations on such values (depth 4)
+fn invariant(f: i64, oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 1
+  }
+  work[0] = ir::op_get(oi, ir::OP_VAL) * 8 + 4
+  var sp = 1
+  var visits = 0
+  while sp > 0 {
+    sp -= 1
+    let id = work[sp & 4095] >> 3
+    let depth = work[sp & 4095] & 7
+    let d = values::def(id)
+    if d < 0 || inside(def_block(f, id)) == 0 {
+      continue
+    }
+    let op = ir::inst_get(d, ir::IN_OP)
+    if op == 0 {
+      continue
+    }
+    visits += 1
+    if visits > 500 || depth == 0 || !((9 <= op && op <= 40) || (59 <= op && op <= 66)) {
+      return 0
+    }
+    let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+    var m = 0
+    while m < ir::inst_get(d, ir::IN_NOPS) {
+      if ir::op_get(ob + m, ir::OP_KIND) == ir::K_REF {
+        if sp >= 4095 {
+          return 0
+        }
+        work[sp & 4095] = ir::op_get(ob + m, ir::OP_VAL) * 8 + depth - 1
+        sp += 1
+      }
+      m += 1
+    }
+  }
+  return 1
+}
+
+fn term_of(f: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n == 0 {
+    return 0 - 1
+  }
+  return ir::blk_inst(bi, n - 1)
+}
+
+# the live instructions of block k, or -1 when one of them bars copying
+fn weight(f: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  var n = 0
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let i = ir::blk_inst(bi, j)
+    if live(i) == 1 {
+      let op = ir::inst_get(i, ir::IN_OP)
+      if op == O_ALLOCA || op == O_SYSCALL || op == O_CALL || op == O_SWITCH {
+        return 0 - 1
+      }
+      n += 1
+    }
+    j += 1
+  }
+  return n
+}
+
+# the header h and the blocks that reach a latch without passing it; the size, or -1 when too big
+fn collect(f: i64, h: i64) -> i64 {
+  g[G_STAMP] = g[G_STAMP] + 1
+  g[G_NB] = 0
+  var size = weight(f, h)
+  if size < 0 || size > 100 {
+    return 0 - 1
+  }
+  mark[h & 32767] = g[G_STAMP]
+  body[0] = h
+  g[G_NB] = 1
+  var sp = 0
+  let hb = ir::fn_block(f, h)
+  let pb = ir::blk_get(hb, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < ir::blk_get(hb, ir::BK_NPREDS) {
+    let p = ir::pred_get(pb + j)
+    if cfg::dom_pre(h) <= cfg::dom_pre(p) && cfg::dom_post(h) >= cfg::dom_post(p) {
+      work[sp & 4095] = p
+      sp += 1
+    }
+    j += 1
+  }
+  var steps = 0
+  while sp > 0 {
+    sp -= 1
+    let x = work[sp & 4095]
+    steps += 1
+    if steps > 4000 {
+      return 0 - 1
+    }
+    if inside(x) == 1 {
+      continue
+    }
+    let w = weight(f, x)
+    let nb = g[G_NB]
+    size += w
+    if w < 0 || size > 100 || nb >= 255 {
+      return 0 - 1
+    }
+    mark[x & 32767] = g[G_STAMP]
+    body[nb & 255] = x
+    g[G_NB] = nb + 1
+    let xb = ir::fn_block(f, x)
+    let xp = ir::blk_get(xb, ir::BK_PRED_BEGIN)
+    var m = 0
+    while m < ir::blk_get(xb, ir::BK_NPREDS) {
+      if sp >= 4095 {
+        return 0 - 1
+      }
+      work[sp & 4095] = ir::pred_get(xp + m)
+      sp += 1
+      m += 1
+    }
+  }
+  return size
+}
+
+# the instructions of the copy in which the branch on value cv goes to successor s
+fn copy_size(f: i64, h: i64, cv: i64, s: i64) -> i64 {
+  var j = 0
+  while j < g[G_NB] {
+    seen[body[j & 255] & 32767] = 0
+    j += 1
+  }
+  seen[h & 32767] = 1
+  work[0] = h
+  var sp = 1
+  var n = 0
+  while sp > 0 {
+    sp -= 1
+    let b = work[sp & 4095]
+    n += weight(f, b)
+    let t = term_of(f, b)
+    let op = ir::inst_get(t, ir::IN_OP)
+    var decided = 0 - 1
+    if op == O_CONDBR {
+      let oc = ir::inst_get(t, ir::IN_OP_BEGIN)
+      if ir::op_get(oc, ir::OP_KIND) == ir::K_REF && ir::op_get(oc, ir::OP_VAL) == cv {
+        decided = s
+      }
+    }
+    var k = 0
+    var count = 0
+    if op == O_CONDBR {
+      count = 2
+    } else if op == O_BR {
+      count = 1
+    }
+    while k < count {
+      var to = ir::inst_get(t, ir::IN_TARGET0)
+      if k == 1 {
+        to = ir::inst_get(t, ir::IN_TARGET1)
+      }
+      if (decided < 0 || k == decided) && inside(to) == 1 && seen[to & 32767] == 0 && sp < 4095 {
+        seen[to & 32767] = 1
+        work[sp & 4095] = to
+        sp += 1
+      }
+      k += 1
+    }
+  }
+  return n
+}
+
+fn pure_arm(f: i64, a: i64, join: i64) -> i64 {
+  if a == join {
+    return 1
+  }
+  let bi = ir::fn_block(f, a)
+  let t = term_of(f, a)
+  if ir::blk_get(bi, ir::BK_NPREDS) != 1 || t < 0 || ir::inst_get(t, ir::IN_OP) != O_BR || ir::inst_get(t, ir::IN_TARGET0) != join {
+    return 0
+  }
+  var n = 0
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let i = ir::blk_inst(bi, j)
+    j += 1
+    if live(i) == 0 {
+      continue
+    }
+    n += 1
+    let op = ir::inst_get(i, ir::IN_OP)
+    if op != O_BR && !(op == 0 || (9 <= op && op <= 40) || (59 <= op && op <= 66) || op == 73 || (41 <= op && op <= 43)) {
+      return 0
+    }
+  }
+  return i64(n <= 5)
+}
+
+# a branch that if conversion would turn into selects
+fn select_shaped(f: i64, t: i64) -> i64 {
+  let s0 = ir::inst_get(t, ir::IN_TARGET0)
+  let s1 = ir::inst_get(t, ir::IN_TARGET1)
+  var join = s0
+  let t0 = term_of(f, s0)
+  if t0 >= 0 && ir::inst_get(t0, ir::IN_OP) == O_BR && ir::blk_get(ir::fn_block(f, s0), ir::BK_NPREDS) == 1 {
+    join = ir::inst_get(t0, ir::IN_TARGET0)
+  }
+  if pure_arm(f, s0, join) == 0 || pure_arm(f, s1, join) == 0 {
+    return 0
+  }
+  if s0 != join {
+    return 1
+  }
+  let t1 = term_of(f, s1)
+  return i64(t1 >= 0 && ir::inst_get(t1, ir::IN_OP) == O_BR)
+}
+
+# the block of the loop whose branch is taken out, or -1
+fn choose(f: i64, h: i64, size: i64) -> i64 {
+  var deepest = 0
+  var j = 0
+  while j < g[G_NB] {
+    let d = cfg::loop_depth(body[j & 255])
+    if d > deepest {
+      deepest = d
+    }
+    j += 1
+  }
+  var k = 0
+  while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+    if inside(k) == 0 {
+      k += 1
+      continue
+    }
+    let b = k
+    k += 1
+    let t = term_of(f, b)
+    if ir::inst_get(t, ir::IN_OP) != O_CONDBR {
+      continue
+    }
+    let oc = ir::inst_get(t, ir::IN_OP_BEGIN)
+    let s0 = ir::inst_get(t, ir::IN_TARGET0)
+    let s1 = ir::inst_get(t, ir::IN_TARGET1)
+    if ir::op_get(oc, ir::OP_KIND) != ir::K_REF || s0 == s1 || inside(s0) == 0 || inside(s1) == 0 {
+      continue
+    }
+    if invariant(f, oc) == 0 || select_shaped(f, t) == 1 || cfg::loop_depth(b) != deepest {
+      continue
+    }
+    let cv = ir::op_get(oc, ir::OP_VAL)
+    let copies = copy_size(f, h, cv, 0) + copy_size(f, h, cv, 1)
+    if copies - size <= 160 {
+      return b
+    }
+  }
+  return 0 - 1
+}
+
+# 1 when every value of the loop read after it has a block where a phi can join both copies; records them
+fn live_outs(f: i64) -> i64 {
+  g[G_NOUT] = 0
+  var o = 0
+  while o < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let at0 = o
+    o += 1
+    if inside(at0) == 1 {
+      continue
+    }
+    let ob = ir::fn_block(f, at0)
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let i = ir::blk_inst(ob, r)
+      r += 1
+      if live(i) == 0 {
+        continue
+      }
+      let b = ir::inst_get(i, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(i, ir::IN_NOPS) {
+        let oi = b + m
+        m += 1
+        if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+          continue
+        }
+        let id = ir::op_get(oi, ir::OP_VAL)
+        let db = def_block(f, id)
+        if db < 0 || inside(db) == 0 {
+          continue
+        }
+        var at = at0
+        if ir::inst_get(i, ir::IN_OP) == O_PHI {
+          at = ir::op_get(oi, ir::OP_PRED)
+          if inside(at) == 1 {
+            continue
+          }
+        }
+        var steps = 0
+        while at != 0 && inside(cfg::idom(at)) == 0 && steps < 32768 {
+          at = cfg::idom(at)
+          steps += 1
+        }
+        if at == 0 {
+          return 0
+        }
+        let ab = ir::fn_block(f, at)
+        let pb = ir::blk_get(ab, ir::BK_PRED_BEGIN)
+        var p = 0
+        while p < ir::blk_get(ab, ir::BK_NPREDS) {
+          if inside(ir::pred_get(pb + p)) == 0 {
+            return 0
+          }
+          p += 1
+        }
+        var q = 0
+        var have = 0
+        while q < g[G_NOUT] {
+          if lv[q & 127] == id && lx[q & 127] == at {
+            have = 1
+          }
+          q += 1
+        }
+        let n = g[G_NOUT]
+        if have == 0 {
+          if n >= 128 {
+            return 0
+          }
+          lv[n & 127] = id
+          lx[n & 127] = at
+          g[G_NOUT] = n + 1
+        }
+      }
+    }
+  }
+  return 1
+}
+
+fn mapped_value(id: i64) -> i64 {
+  if id >= 0 && id < 131072 && vs[id & 131071] == g[G_STAMP] {
+    return vm[id & 131071]
+  }
+  return id
+}
+
+fn set_value(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    ir::op_set(oi, ir::OP_VAL, mapped_value(ir::op_get(oi, ir::OP_VAL)))
+    ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  }
+  return 0
+}
+
+fn set_preds(f: i64, k: i64, n: i64) -> i64 {
+  edit::preds_begin(f, k)
+  var j = 0
+  while j < n {
+    edit::pred_push(f, k, old[j & 4095])
+    j += 1
+  }
+  return 0
+}
+
+fn mapped_block(k: i64) -> i64 {
+  if inside(k) == 1 {
+    return copy[k & 32767]
+  }
+  return k
+}
+
+fn clone_region(f: i64) -> i64 {
+  var j = 0
+  while j < g[G_NB] {
+    let b = body[j & 255]
+    copy[b & 32767] = edit::new_block(f)
+    j += 1
+  }
+  j = 0
+  while j < g[G_NB] {
+    let b = body[j & 255]
+    j += 1
+    let bi = ir::fn_block(f, b)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+    edit::run_begin()
+    var q = 0
+    while q < n {
+      if live(b0 + q) == 1 {
+        let c = edit::run_copy(b0 + q)
+        let id = ir::new_id(f)
+        if ir::inst_get(c, ir::IN_TY) >= 0 {
+          let was = ir::inst_get(c, ir::IN_ID)
+          vs[was & 131071] = g[G_STAMP]
+          vm[was & 131071] = id
+          ir::inst_set(c, ir::IN_ID, id)
+        }
+      }
+      q += 1
+    }
+    edit::run_end(f, copy[b & 32767])
+  }
+  j = 0
+  while j < g[G_NB] {
+    let b = body[j & 255]
+    j += 1
+    let nb = copy[b & 32767]
+    let bi = ir::fn_block(f, nb)
+    var q = 0
+    while q < ir::blk_get(bi, ir::BK_NINSTS) {
+      let c = ir::blk_inst(bi, q)
+      q += 1
+      let op = ir::inst_get(c, ir::IN_OP)
+      let from = ir::inst_get(c, ir::IN_OP_BEGIN)
+      let no = ir::inst_get(c, ir::IN_NOPS)
+      edit::ops_begin(c)
+      var m = 0
+      while m < no {
+        let added = edit::op_add_copy(c, from + m)
+        set_value(added)
+        if op == O_PHI {
+          ir::op_set(added, ir::OP_PRED, mapped_block(ir::op_get(added, ir::OP_PRED)))
+        }
+        m += 1
+      }
+      if op == O_BR || op == O_CONDBR {
+        ir::inst_set(c, ir::IN_TARGET0, mapped_block(ir::inst_get(c, ir::IN_TARGET0)))
+      }
+      if op == O_CONDBR {
+        ir::inst_set(c, ir::IN_TARGET1, mapped_block(ir::inst_get(c, ir::IN_TARGET1)))
+      }
+    }
+    let ob = ir::fn_block(f, b)
+    let np = ir::blk_get(ob, ir::BK_NPREDS)
+    let pb = ir::blk_get(ob, ir::BK_PRED_BEGIN)
+    var m = 0
+    while m < np && m < 4096 {
+      old[m & 4095] = mapped_block(ir::pred_get(pb + m))
+      m += 1
+    }
+    set_preds(f, nb, m)
+  }
+  return 0
+}
+
+# block s, a successor of body block b outside the loop, gains the copy of b as a predecessor
+fn join_exit(f: i64, s: i64, b: i64) -> i64 {
+  let at = edit::pred_index(f, s, b)
+  let c = copy[b & 32767]
+  let bi = ir::fn_block(f, s)
+  let n = ir::blk_get(bi, ir::BK_NPREDS)
+  if at < 0 || n > 4094 {
+    sys_exit(3)
+  }
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < n {
+    old[j & 4095] = ir::pred_get(pb + j)
+    j += 1
+  }
+  old[n & 4095] = c
+  set_preds(f, s, n + 1)
+  j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let i = ir::blk_inst(bi, j)
+    j += 1
+    if ir::inst_get(i, ir::IN_OP) == O_PHI && live(i) == 1 {
+      let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+      let no = ir::inst_get(i, ir::IN_NOPS)
+      edit::ops_begin(i)
+      var k = 0
+      while k < no {
+        edit::op_add_copy(i, ob + k)
+        k += 1
+      }
+      let added = edit::op_add_copy(i, ob + at)
+      set_value(added)
+      ir::op_set(added, ir::OP_PRED, c)
+    }
+  }
+  return 0
+}
+
+# the copy of value id in front of the loop, at the end of block pk, its operands first
+fn materialize(f: i64, pk: i64, id: i64) -> i64 {
+  var sp = 1
+  old[0] = id
+  old[1] = 0 - 1
+  var steps = 0
+  # each stack entry is a value id and the id reserved for its copy
+  while sp > 0 && steps < 1000 {
+    steps += 1
+    let at = (sp - 1) * 2
+    let v = old[at & 4095]
+    let d = values::def(v)
+    if d < 0 || inside(def_block(f, v)) == 0 {
+      sp -= 1
+      continue
+    }
+    if vs[v & 131071] == g[G_STAMP] {
+      sp -= 1
+      continue
+    }
+    if old[(at + 1) & 4095] < 0 {
+      old[(at + 1) & 4095] = ir::new_id(f)
+    }
+    let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+    var m = 0
+    var waits = 0
+    while m < ir::inst_get(d, ir::IN_NOPS) && waits == 0 {
+      let oi = ob + m
+      m += 1
+      if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+        let u = ir::op_get(oi, ir::OP_VAL)
+        if values::def(u) >= 0 && inside(def_block(f, u)) == 1 && vs[u & 131071] != g[G_STAMP] {
+          if sp >= 2000 {
+            sys_exit(3)
+          }
+          old[(sp * 2) & 4095] = u
+          old[(sp * 2 + 1) & 4095] = 0 - 1
+          sp += 1
+          waits = 1
+        }
+      }
+    }
+    if waits == 0 {
+      let pi = ir::fn_block(f, pk)
+      let n = ir::blk_get(pi, ir::BK_NINSTS)
+      edit::run_begin()
+      var q = 0
+      while q < n - 1 {
+        edit::run_copy(ir::blk_inst(pi, q))
+        q += 1
+      }
+      edit::run_copy(d)
+      edit::run_copy(ir::blk_inst(pi, n - 1))
+      edit::run_end(f, pk)
+      let nid = old[(at + 1) & 4095]
+      let cc = ir::blk_inst(ir::fn_block(f, pk), n - 1)
+      ir::inst_set(cc, ir::IN_ID, nid)
+      let from = ir::inst_get(cc, ir::IN_OP_BEGIN)
+      let no = ir::inst_get(cc, ir::IN_NOPS)
+      edit::ops_begin(cc)
+      var k = 0
+      while k < no {
+        set_value(edit::op_add_copy(cc, from + k))
+        k += 1
+      }
+      vs[v & 131071] = g[G_STAMP]
+      vm[v & 131071] = nid
+      sp -= 1
+    }
+  }
+  return mapped_value(id)
+}
+
+fn unswitch(f: i64, h: i64, entry: i64, b: i64) -> i64 {
+  let t = term_of(f, b)
+  let cv = ir::op_get(ir::inst_get(t, ir::IN_OP_BEGIN), ir::OP_VAL)
+  var pre = entry
+  if cfg::succs(f, entry) != 1 {
+    var i = 0
+    if ir::inst_get(term_of(f, entry), ir::IN_TARGET0) != h {
+      i = 1
+    }
+    pre = edit::split_edge(f, entry, i)
+    ir::new_id(f)
+  }
+  clone_region(f)
+  # the copy of the condition inside the copied loop
+  g[G_COND] = mapped_value(cv)
+  # the copies reach the same blocks after the loop
+  var j = 0
+  while j < g[G_NB] {
+    let x = body[j & 255]
+    j += 1
+    let xt = term_of(f, x)
+    let op = ir::inst_get(xt, ir::IN_OP)
+    var count = 0
+    if op == O_CONDBR {
+      count = 2
+    } else if op == O_BR {
+      count = 1
+    }
+    var k = 0
+    while k < count {
+      var s = ir::inst_get(xt, ir::IN_TARGET0)
+      if k == 1 {
+        s = ir::inst_get(xt, ir::IN_TARGET1)
+      }
+      if inside(s) == 0 {
+        join_exit(f, s, x)
+      }
+      k += 1
+    }
+  }
+  # phis for the values read after the loop
+  values::build_defs(f)
+  j = 0
+  while j < g[G_NOUT] {
+    let v = lv[j & 127]
+    let at = lx[j & 127]
+    let ty = ir::inst_get(values::def(v), ir::IN_TY)
+    let p = ir::insert_inst(f, ir::fn_block(f, at), 0, O_PHI)
+    ir::inst_set(p, ir::IN_TY, ty)
+    let ab = ir::fn_block(f, at)
+    let pb = ir::blk_get(ab, ir::BK_PRED_BEGIN)
+    var q = 0
+    while q < ir::blk_get(ab, ir::BK_NPREDS) {
+      let from = ir::pred_get(pb + q)
+      var val = v
+      if inside(from) == 0 {
+        val = mapped_value(v)
+      }
+      ir::op_add_ref(p, val)
+      ir::op_set(ir::inst_get(p, ir::IN_OP_BEGIN) + q, ir::OP_PRED, from)
+      q += 1
+    }
+    lp[j & 127] = ir::inst_get(p, ir::IN_ID)
+    values::build_defs(f)
+    j += 1
+  }
+  # point the later uses at those phis
+  var o = 0
+  let nblk = ir::fn_get(f, ir::FN_NBLOCKS)
+  while o < nblk - g[G_NB] {
+    let at0 = o
+    o += 1
+    if inside(at0) == 1 {
+      continue
+    }
+    let ob = ir::fn_block(f, at0)
+    var r = 0
+    while r < ir::blk_get(ob, ir::BK_NINSTS) {
+      let i = ir::blk_inst(ob, r)
+      r += 1
+      if live(i) == 0 {
+        continue
+      }
+      let id = ir::inst_get(i, ir::IN_ID)
+      var made = 0
+      var q = 0
+      while q < g[G_NOUT] {
+        if ir::inst_get(i, ir::IN_TY) >= 0 && lp[q & 127] == id {
+          made = 1
+        }
+        q += 1
+      }
+      if made == 1 {
+        continue
+      }
+      let from = ir::inst_get(i, ir::IN_OP_BEGIN)
+      var m = 0
+      while m < ir::inst_get(i, ir::IN_NOPS) {
+        let oi = from + m
+        m += 1
+        if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+          continue
+        }
+        var at = at0
+        if ir::inst_get(i, ir::IN_OP) == O_PHI {
+          at = ir::op_get(oi, ir::OP_PRED)
+          if inside(at) == 1 {
+            continue
+          }
+        }
+        var steps = 0
+        while at != 0 && inside(cfg::idom(at)) == 0 && steps < 32768 {
+          at = cfg::idom(at)
+          steps += 1
+        }
+        q = 0
+        while q < g[G_NOUT] {
+          if lv[q & 127] == ir::op_get(oi, ir::OP_VAL) && lx[q & 127] == at {
+            ir::op_set(oi, ir::OP_VAL, lp[q & 127])
+            ir::op_set(oi, ir::OP_DEF, 0 - 1)
+            q = g[G_NOUT]
+          }
+          q += 1
+        }
+      }
+    }
+  }
+  # the test before the loop: the condition, computed there when the loop computes it
+  values::build_defs(f)
+  # a new stamp keeps the membership marks and forgets the copy map
+  var z = 0
+  while z < g[G_NB] {
+    let bk = ir::fn_block(f, body[z & 255])
+    var y = 0
+    while y < ir::blk_get(bk, ir::BK_NINSTS) {
+      let x = ir::blk_inst(bk, y)
+      if ir::inst_get(x, ir::IN_TY) >= 0 {
+        vs[ir::inst_get(x, ir::IN_ID) & 131071] = 0
+      }
+      y += 1
+    }
+    z += 1
+  }
+  let c = materialize(f, pre, cv)
+  let br = term_of(f, pre)
+  ir::inst_set(br, ir::IN_OP, O_CONDBR)
+  ir::inst_set(br, ir::IN_TARGET0, h)
+  ir::inst_set(br, ir::IN_TARGET1, copy[h & 32767])
+  edit::ops_begin(br)
+  ir::op_add_ref(br, c)
+  let hc = copy[h & 32767]
+  let hcb = ir::fn_block(f, hc)
+  # the copied header is entered from the block before the loop
+  var m = 0
+  let np = ir::blk_get(hcb, ir::BK_NPREDS)
+  let pb = ir::blk_get(hcb, ir::BK_PRED_BEGIN)
+  while m < np && m < 4096 {
+    old[m & 4095] = ir::pred_get(pb + m)
+    m += 1
+  }
+  set_preds(f, hc, m)
+  # inside each version the branch is known
+  j = 0
+  while j < g[G_NB] {
+    let x = body[j & 255]
+    j += 1
+    var side = 0
+    while side < 2 {
+      var at = x
+      if side == 1 {
+        at = copy[x & 32767]
+      }
+      let xt = term_of(f, at)
+      if ir::inst_get(xt, ir::IN_OP) == O_CONDBR {
+        let oc = ir::inst_get(xt, ir::IN_OP_BEGIN)
+        var want = cv
+        if side == 1 {
+          want = g[G_COND]
+        }
+        if ir::op_get(oc, ir::OP_KIND) == ir::K_REF && ir::op_get(oc, ir::OP_VAL) == want {
+          loops::set_number(oc, 1 - side)
+        }
+      }
+      side += 1
+    }
+  }
+  return 0
+}
+
+fn function(f: i64) -> i64 {
+  values::build_defs(f)
+  cfg::dominators(f)
+  cfg::loop_depths(f)
+  let n = cfg::rpo(f)
+  cfg::dominators(f)
+  var at = 1
+  while at < n {
+    let h = cfg::rpo_at(at)
+    at += 1
+    let hb = ir::fn_block(f, h)
+    let pb = ir::blk_get(hb, ir::BK_PRED_BEGIN)
+    var latches = 0
+    var outside = 0
+    var entry = 0 - 1
+    var j = 0
+    while j < ir::blk_get(hb, ir::BK_NPREDS) {
+      let p = ir::pred_get(pb + j)
+      if cfg::dom_pre(h) <= cfg::dom_pre(p) && cfg::dom_post(h) >= cfg::dom_post(p) {
+        latches += 1
+      } else {
+        outside += 1
+        entry = p
+      }
+      j += 1
+    }
+    if latches == 0 || outside != 1 {
+      continue
+    }
+    let size = collect(f, h)
+    if size < 0 {
+      continue
+    }
+    let b = choose(f, h, size)
+    if b < 0 || live_outs(f) == 0 {
+      continue
+    }
+    unswitch(f, h, entry, b)
+    return 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
