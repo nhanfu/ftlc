@@ -1,0 +1,807 @@
+# rux/irlib/alias.rux: the module irlib.alias. FTLC's AliasInfo (src/ir/alias.cpp, alias.h), ported in pieces.
+# This piece is AliasInfo's first pass: the class of each address value, the escape flag of each class, the constant
+# offset and the stride of each address, and the queries class_of_id, escapes, addressable, is_local, offset_of_id and
+# stride_of_id. Not ported yet (README.md, "irlib.alias"): the roots and the argument-based addresses, the no-capture
+# facts, the write summaries, MemoryWrites, shared_index_form and buffer_owner.
+#
+# Input: the full format (IRREF_FULL=1), so a constant operand carries its value@%id and names its Const instruction.
+# Call analyze(fi) once per function; the queries then answer for that function until the next analyze.
+
+use irlib.ir
+use irlib.values
+use irlib.calls
+
+# the key and name texts the facts are read from: the full format's key=value pairs and the name memset
+data akeys {
+  K_FRESH = "fresh"
+  K_INT_ADDR = "int_addr"
+  K_RESTRICT = "restrict_params"
+  K_NOCAP = "no_capture"
+  K_ALLOC = "allocator"
+  K_SETJMP = "calls_setjmp"
+  K_MEMSET = "memset"
+}
+
+# operations that the reader's O_ constants do not name (the order of Op)
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_SHL = 19
+const O_EQ = 31
+const O_UGE = 40
+
+const VID = 262143
+const NCLS_MAX = 262144
+# an unknown offset is stored as 0; a known offset o is stored as o XOR MINV (the decoded value is unknown_offset)
+const MINV = 0 - 9223372036854775807 - 1
+
+# per value id: the class, the stored offset, the stride, the pointer-difference flag, and the flag that withdraws a
+# phi from its class. The class, offset and stride are rebuilt by each sweep; the two flags persist across sweeps.
+arena acls: i64 len 262144
+arena aoff: i64 len 262144
+arena astr: i64 len 262144
+arena apdiff: i64 len 262144
+arena anophi: i64 len 262144
+# per class: the escape flag (1 escapes, 2 a global nobody takes the address of), the class stride, and locality
+# (1 an alloca, 2 the sret result)
+arena aesc: i64 len 262144
+arena acst: i64 len 262144
+arena aloc: i64 len 262144
+# the phis of the sweep (aphi), and the phis that joined a class (acphi)
+arena aphi: i64 len 262144
+arena acphi: i64 len 262144
+# the class of each global (key 2 * index, plus 1 for a StrAddr), with the stamp of the sweep that made it
+arena agcls: i64 len 65536
+arena agst: i64 len 65536
+# scalars: see the S_ constants
+arena asc: i64 len 16
+
+const S_NCLS = 0
+const S_NPHI = 1
+const S_NCPHI = 2
+const S_RESULT = 3
+const S_PDIFF = 4
+const S_STAMP = 5
+const S_C = 6
+const S_FN = 7
+const S_N = 8
+
+# ---- matching the key and name texts
+
+# 1 when the n bytes of the input at off are the n bytes of akeys at lo
+fn same_key(off: i64, n: i64, lo: i64) -> i64 {
+  var i = 0
+  while i < n {
+    var c = 0
+    if 0 <= lo + i && lo + i < len(akeys) {
+      c = i64(akeys[lo + i])
+    }
+    if ir::inb(off + i) != c {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# the key record named (lo, ll) among begin .. begin+cnt-1, or -1
+fn key_in(begin: i64, cnt: i64, lo: i64, ll: i64) -> i64 {
+  var j = 0
+  while j < cnt {
+    let k = begin + j
+    if ir::key_get(k, ir::KY_KLEN) == ll && same_key(ir::key_get(k, ir::KY_KOFF), ll, lo) == 1 {
+      return k
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0 - 1
+}
+
+fn fkey(fi: i64, lo: i64, ll: i64) -> i64 {
+  return key_in(ir::fn_get(fi, ir::FN_KEY_BEGIN), ir::fn_get(fi, ir::FN_NKEYS), lo, ll)
+}
+
+fn ikey(ii: i64, lo: i64, ll: i64) -> i64 {
+  return key_in(ir::inst_get(ii, ir::IN_KEY_BEGIN), ir::inst_get(ii, ir::IN_NKEYS), lo, ll)
+}
+
+# the integer value of key ki, or dflt when ki is -1
+fn num_of(ki: i64, dflt: i64) -> i64 {
+  if ki < 0 {
+    return dflt
+  }
+  return ir::span_int(ir::key_get(ki, ir::KY_VOFF), ir::key_get(ki, ir::KY_VLEN))
+}
+
+# element k of the list "[a,b,...]" of key ki, or 0 when the key is absent or the list is shorter
+fn list_at(ki: i64, k: i64) -> i64 {
+  if ki < 0 {
+    return 0
+  }
+  let begin = ir::key_get(ki, ir::KY_VOFF)
+  var p = begin + 1
+  let end = begin + ir::key_get(ki, ir::KY_VLEN) - 1
+  var idx = 0
+  while p < end {
+    var v = 0
+    while p < end && ir::inb(p) != 44 {
+      v = wrapping_add(wrapping_mul(v, 10), ir::inb(p) - 48)
+      p = wrapping_add(p, 1)
+    }
+    if idx == k {
+      return v
+    }
+    idx = wrapping_add(idx, 1)
+    p = wrapping_add(p, 1)
+  }
+  return 0
+}
+
+# 1 when the name of function fi is memset
+fn is_memset(fi: i64) -> i64 {
+  if ir::fn_get(fi, ir::FN_NAME_LEN) != 6 {
+    return 0
+  }
+  return same_key(ir::fn_get(fi, ir::FN_NAME_OFF), 6, "K_MEMSET.off")
+}
+
+# ty_size of a type number of the full format (void i8 i16 i32 i64 f64 v2f64 f32 v128 v256 v512)
+fn tysize(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 || t == 7 {
+    return 4
+  }
+  if t == 4 || t == 5 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+# 1 for an integer comparison operation
+fn is_icmp(op: i64) -> i64 {
+  return i64(O_EQ <= op && op <= O_UGE)
+}
+
+# ---- operands: the value id, the operation and the immediate
+
+# the value id an operand reads (a value, or a constant with its @%id), or -1 for a plain number
+fn oid(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == ir::K_REF || (k == ir::K_NUM && ir::op_get(oi, ir::OP_CST) == 1) {
+    let id = ir::op_get(oi, ir::OP_VAL) & VID
+    if id < asc[S_N] {
+      return id
+    }
+  }
+  return 0 - 1
+}
+
+# the operation of an operand: that of its defining instruction; a plain number is a Const, or an FConst when it is
+# not an integer; -1 when unknown
+fn oop(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id >= 0 {
+    let di = values::def(id)
+    if di >= 0 {
+      return ir::inst_get(di, ir::IN_OP)
+    }
+  }
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == ir::K_NUM {
+    if values::is_int(oi) == 1 {
+      return ir::O_CONST
+    }
+    return ir::O_FCONST
+  }
+  if k == ir::K_NULL {
+    return ir::O_CONST
+  }
+  return 0 - 1
+}
+
+# the immediate of an operand (of an integer Const)
+fn oimm(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id >= 0 {
+    let di = values::def(id)
+    if di >= 0 {
+      return ir::inst_get(di, ir::IN_IMM)
+    }
+  }
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_NUM && values::is_int(oi) == 1 {
+    return values::int_of(oi)
+  }
+  return 0
+}
+
+# 1 when the operand is a Const (FTLC's is_const)
+fn is_const_op(oi: i64) -> i64 {
+  return i64(oop(oi) == ir::O_CONST)
+}
+
+# ---- the facts of an operand's value (0 or unknown for a plain number)
+
+fn op_class(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id < 0 {
+    return 0
+  }
+  return acls[(id) & VID]
+}
+
+fn op_stride(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id < 0 {
+    return 0
+  }
+  return astr[(id) & VID]
+}
+
+# the decoded offset of an operand's value (MINV, the unknown offset, for a plain number)
+fn op_offset(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id < 0 {
+    return MINV
+  }
+  return aoff[(id) & VID] ^ MINV
+}
+
+fn op_pdiff(oi: i64) -> i64 {
+  let id = oid(oi)
+  if id < 0 {
+    return 0
+  }
+  return apdiff[(id) & VID]
+}
+
+# operand k of instruction ii, and the number of operands
+fn opnd(ii: i64, k: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + k
+}
+
+fn nops(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+# ---- the callee of a Call and its facts
+
+# the flags of an instruction and of a function: 1 when the key is present with the value 1
+fn is_fresh(ii: i64) -> i64 {
+  return i64(num_of(ikey(ii, "K_FRESH.off", "K_FRESH.len"), 0) == 1)
+}
+
+fn is_int_addr(ii: i64) -> i64 {
+  return i64(num_of(ikey(ii, "K_INT_ADDR.off", "K_INT_ADDR.len"), 0) == 1)
+}
+
+fn calls_setjmp(fi: i64) -> i64 {
+  return i64(num_of(fkey(fi, "K_SETJMP.off", "K_SETJMP.len"), 0) == 1)
+}
+
+# ---- classes
+
+# a new class with escape flag esc; returns its number
+fn new_class(esc: i64) -> i64 {
+  let c = asc[S_NCLS]
+  if c >= NCLS_MAX {
+    ir::fail(4)
+  }
+  aesc[(c) & VID] = esc
+  acst[(c) & VID] = 0
+  aloc[(c) & VID] = 0
+  asc[S_NCLS] = c + 1
+  return c
+}
+
+# value id is an address of class c at offset 0; returns c
+fn own(id: i64, c: i64) -> i64 {
+  acls[(id) & VID] = c
+  aoff[(id) & VID] = MINV
+  return c
+}
+
+# the stride of a load or store ii: the class stride is the stride of its addresses when every access fits one
+# stride; -1 when the accesses do not agree
+fn note_stride(ii: i64) -> i64 {
+  let a = oid(opnd(ii, 0))
+  if a < 0 {
+    return 0
+  }
+  let st = astr[(a) & VID]
+  if st <= 0 {
+    return 0
+  }
+  let cl = acls[(a) & VID]
+  let cur = acst[(cl) & VID]
+  let m = ((aoff[(a) & VID] ^ MINV) % st + st) % st
+  if m + tysize(ir::inst_get(ii, ir::IN_MEM_TY)) > st {
+    acst[(cl) & VID] = 0 - 1
+  } else if cur == 0 {
+    acst[(cl) & VID] = st
+  } else if cur != st {
+    acst[(cl) & VID] = 0 - 1
+  }
+  return 0
+}
+
+# Call: an allocator callee makes a fresh class
+fn case_call(ii: i64, id: i64) -> i64 {
+  let g = calls::callee(ii)
+  if g >= 0 && num_of(fkey(g, "K_ALLOC.off", "K_ALLOC.len"), 0 - 1) > 0 {
+    return own(id, new_class(1))
+  }
+  return 0
+}
+
+# Arg: the sret result, or a restrict parameter
+fn case_arg(ii: i64, id: i64) -> i64 {
+  let fi = asc[S_FN]
+  let k = ir::inst_get(ii, ir::IN_IMM)
+  if k == 0 && calls::sret_size(fi) != 0 && calls_setjmp(fi) == 0 {
+    if asc[S_RESULT] == 0 {
+      let r = new_class(0)
+      aloc[(r) & VID] = 2
+      asc[S_RESULT] = r
+    }
+    own(id, asc[S_RESULT])
+    return 0
+  }
+  if 0 <= k && k < 1024 && list_at(fkey(fi, "K_RESTRICT.off", "K_RESTRICT.len"), k) == 1 {
+    own(id, new_class(1))
+  }
+  return 0
+}
+
+# GlobalAddr and StrAddr: one class per global; a GlobalAddr of a global nobody takes the address of is hidden (2)
+fn case_global(ii: i64, id: i64) -> i64 {
+  let g = ir::inst_get(ii, ir::IN_IMM)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if g < 0 {
+    own(id, new_class(0))
+    return 0
+  }
+  if g >= 32768 {
+    ir::fail(4)
+  }
+  let key = 2 * g + i64(op == ir::O_STRADDR)
+  var gc = 0
+  if agst[(key) & 65535] == asc[S_STAMP] {
+    gc = agcls[(key) & 65535]
+  }
+  if gc == 0 {
+    var esc = 1
+    if op == ir::O_GLOBALADDR && ir::glob_get(g, ir::GB_TAKEN) == 0 {
+      esc = 2
+    }
+    gc = new_class(esc)
+    agst[(key) & 65535] = asc[S_STAMP]
+    agcls[(key) & 65535] = gc
+  }
+  own(id, gc)
+  return 0
+}
+
+# Sub: the class of the first operand when the second has no class (and is a constant, or not an integer address)
+fn case_sub(ii: i64, id: i64) -> i64 {
+  if asc[S_PDIFF] == 1 && apdiff[(id) & VID] == 1 {
+    return 0
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  if op_class(ob + 1) == 0 {
+    if is_int_addr(ii) == 0 || is_const_op(ob + 1) == 1 {
+      acls[(id) & VID] = op_class(ob)
+      return acls[(id) & VID]
+    }
+    return 0
+  }
+  asc[S_PDIFF] = 1
+  apdiff[(id) & VID] = 1
+  return 0
+}
+
+# And: a mask that clears the low bits of an alloca address (an Add of the alloca and a constant) keeps the class
+fn case_and(ii: i64, id: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let p = oid(ob)
+  if p < 0 || oop(ob + 1) != ir::O_CONST {
+    return 0
+  }
+  let pi = values::def(p)
+  let mv = oimm(ob + 1)
+  let a = 0 - mv
+  if pi < 0 || mv >= 0 || (a & wrapping_add(a, 0 - 1)) != 0 || ir::inst_get(pi, ir::IN_OP) != ir::O_ADD {
+    return 0
+  }
+  let pb = ir::inst_get(pi, ir::IN_OP_BEGIN)
+  if oop(pb) == ir::O_ALLOCA && oop(pb + 1) == ir::O_CONST && oimm(pb + 1) == wrapping_add(a, 0 - 1) {
+    acls[(id) & VID] = acls[(p) & VID]
+    return acls[(id) & VID]
+  }
+  return 0
+}
+
+# 1 when a + b overflows i64
+fn add_overflows(a: i64, b: i64) -> i64 {
+  if b > 0 && a > 9223372036854775807 - b {
+    return 1
+  }
+  if b < 0 && a < MINV - b {
+    return 1
+  }
+  return 0
+}
+
+# Add: the class of the operand that has one. The offset of a constant addend, or the stride of a scaled index
+fn case_add(ii: i64, id: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let a = op_class(ob)
+  let d = op_class(ob + 1)
+  if (is_int_addr(ii) == 1 && is_const_op(ob + 1) == 0) || (asc[S_PDIFF] == 1 && apdiff[(id) & VID] == 1) {
+    return 0
+  }
+  var c = 0
+  if a != 0 && d == 0 {
+    c = a
+  } else if a == 0 && d != 0 {
+    c = d
+  }
+  if c == 0 {
+    return 0
+  }
+  acls[(id) & VID] = c
+  if oop(ob + 1) == ir::O_CONST && op_offset(ob) != MINV {
+    if add_overflows(op_offset(ob), oimm(ob + 1)) == 0 {
+      aoff[(id) & VID] = wrapping_add(op_offset(ob), oimm(ob + 1)) ^ MINV
+      astr[(id) & VID] = op_stride(ob)
+    }
+    return c
+  }
+  var side = 0
+  while side < 2 {
+    let b = ob + side
+    let x = ob + 1 - side
+    if op_class(b) == c && op_offset(b) != MINV && op_stride(b) == 0 {
+      var st = 0
+      let xi = values::op_def_inst(x)
+      if xi >= 0 && nops(xi) == 2 && oop(opnd(xi, 1)) == ir::O_CONST {
+        let m = oimm(opnd(xi, 1))
+        if ir::inst_get(xi, ir::IN_OP) == O_MUL && m > 0 {
+          st = m
+        }
+        if ir::inst_get(xi, ir::IN_OP) == O_SHL && 0 <= m && m < 32 {
+          st = 1 << m
+        }
+      }
+      if st > 0 {
+        aoff[(id) & VID] = op_offset(b) ^ MINV
+        astr[(id) & VID] = st
+        return c
+      }
+    }
+    side = side + 1
+  }
+  return c
+}
+
+# a phi joins a class when all its operands but the ones that are the phi itself (or the phi plus an offset) share
+# one class. The phi is recorded for the fixpoint either way.
+fn case_phi(ii: i64, id: i64) -> i64 {
+  asc[S_NPHI] = asc[S_NPHI] + 1
+  aphi[asc[S_NPHI] & VID] = ii
+  if ir::inst_get(ii, ir::IN_TY) != ir::TY_I64 || anophi[(id) & VID] == 1 {
+    return 0
+  }
+  var pc = 0
+  var ok = 1
+  var k = 0
+  while k < nops(ii) && ok == 1 {
+    let oi = opnd(ii, k)
+    var from_phi = i64(oid(oi) == id)
+    let oj = values::op_def_inst(oi)
+    if oj >= 0 && from_phi == 0 {
+      let oo = ir::inst_get(oj, ir::IN_OP)
+      if oo == ir::O_ADD && (oid(opnd(oj, 0)) == id || oid(opnd(oj, 1)) == id) {
+        from_phi = 1
+      }
+      if oo == O_SUB && oid(opnd(oj, 0)) == id {
+        from_phi = 1
+      }
+    }
+    if from_phi == 0 {
+      let oc = op_class(oi)
+      ok = i64(oc != 0 && (pc == 0 || oc == pc))
+      pc = oc
+    }
+    k = k + 1
+  }
+  if ok == 1 && pc != 0 {
+    acls[(id) & VID] = pc
+    asc[S_NCPHI] = asc[S_NCPHI] + 1
+    acphi[asc[S_NCPHI] & VID] = ii
+  }
+  return 0
+}
+
+# one instruction of the sweep: its class, offset and stride. Sets S_C to its class (the class the escape step uses)
+# and returns 1 when the escape step follows; a phi has none.
+fn sweep_inst(ii: i64) -> i64 {
+  let id = ir::inst_get(ii, ir::IN_ID) & VID
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if asc[S_PDIFF] == 1 && op != ir::O_LOAD && op != ir::O_STORE && op != ir::O_CALL {
+    var k = 0
+    while k < nops(ii) {
+      if op_pdiff(opnd(ii, k)) == 1 {
+        apdiff[(id) & VID] = 1
+      }
+      k = k + 1
+    }
+  }
+  var c = 0
+  if is_fresh(ii) == 1 {
+    c = own(id, new_class(1))
+    if op == ir::O_LOAD || op == ir::O_STORE {
+      note_stride(ii)
+    } else if op == ir::O_PHI {
+      asc[S_NPHI] = asc[S_NPHI] + 1
+      aphi[asc[S_NPHI] & VID] = ii
+      return 0
+    }
+  } else if op == ir::O_CALL {
+    c = case_call(ii, id)
+  } else if op == ir::O_ALLOCA {
+    own(id, new_class(0))
+    aloc[(asc[S_NCLS] - 1) & VID] = 1
+  } else if op == ir::O_ARG {
+    c = case_arg(ii, id)
+  } else if op == ir::O_GLOBALADDR || op == ir::O_STRADDR {
+    c = case_global(ii, id)
+  } else if op == O_SUB {
+    c = case_sub(ii, id)
+  } else if op == O_AND {
+    c = case_and(ii, id)
+  } else if op == ir::O_ADD {
+    c = case_add(ii, id)
+  } else if op == ir::O_LOAD || op == ir::O_STORE {
+    note_stride(ii)
+  } else if op == ir::O_PHI {
+    case_phi(ii, id)
+    return 0
+  }
+  asc[S_C] = c
+  return 1
+}
+
+# the escape step of instruction ii whose class is c: an operand escapes unless this use keeps it local
+fn escape_uses(ii: i64, c: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  var k = 0
+  while k < nops(ii) {
+    let oc = op_class(opnd(ii, k))
+    if oc != 0 && aesc[(oc) & VID] != 1 {
+      var ok = is_icmp(op)
+      if op == ir::O_LOAD || op == ir::O_STORE {
+        ok = i64(k == 0)
+      }
+      if op == ir::O_MEMCOPY {
+        ok = 1
+      }
+      if op == ir::O_ADD || op == O_SUB || op == O_AND {
+        ok = i64(c == oc)
+      }
+      if op == ir::O_CALL {
+        ok = 0
+        let g = calls::callee(ii)
+        if g >= 0 {
+          if list_at(fkey(g, "K_NOCAP.off", "K_NOCAP.len"), k) == 1 {
+            ok = 1
+          }
+          if ir::inst_get(ii, ir::IN_TY) <= 0 && calls::is_runtime(g) == 1 && is_memset(g) == 1 {
+            ok = 1
+          }
+        }
+      }
+      if ok == 0 {
+        aesc[(oc) & VID] = 1
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# every live instruction of the function, in block order: one sweep
+fn sweep_fn(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::is_live(ii) == 1 {
+        if sweep_inst(ii) == 1 {
+          escape_uses(ii, asc[S_C])
+        }
+      }
+      j = wrapping_add(j, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# the state of a sweep: the class 0 (unknown, escaping), no classes but it, no phis
+fn reset_sweep(n: i64) -> i64 {
+  var id = 0
+  while id < n {
+    acls[(id) & VID] = 0
+    aoff[(id) & VID] = 0
+    astr[(id) & VID] = 0
+    id = wrapping_add(id, 1)
+  }
+  aesc[(0) & VID] = 1
+  acst[(0) & VID] = 0
+  aloc[(0) & VID] = 0
+  asc[S_NCLS] = 1
+  asc[S_RESULT] = 0
+  asc[S_NPHI] = 0
+  asc[S_NCPHI] = 0
+  asc[S_STAMP] = asc[S_STAMP] + 1
+  return 0
+}
+
+# the fixpoint test after a sweep: 1 when nothing changed. A pointer difference reaches the phis it feeds; a phi whose
+# operands are in different classes leaves its class.
+fn held_check() -> i64 {
+  var held = 1
+  if asc[S_PDIFF] == 1 {
+    var q = 1
+    while q <= asc[S_NPHI] {
+      let p = aphi[(q) & VID]
+      let pid = ir::inst_get(p, ir::IN_ID) & VID
+      var k = 0
+      while k < nops(p) {
+        if op_pdiff(opnd(p, k)) == 1 && apdiff[(pid) & VID] == 0 {
+          apdiff[(pid) & VID] = 1
+          held = 0
+        }
+        k = k + 1
+      }
+      q = q + 1
+    }
+  }
+  var r = 1
+  while r <= asc[S_NCPHI] {
+    let p = acphi[(r) & VID]
+    let pid = ir::inst_get(p, ir::IN_ID) & VID
+    var k = 0
+    while k < nops(p) {
+      if op_class(opnd(p, k)) != acls[(pid) & VID] {
+        anophi[(pid) & VID] = 1
+        held = 0
+        break
+      }
+      k = k + 1
+    }
+    r = r + 1
+  }
+  return held
+}
+
+# the escape step of the phis: an operand of another class than the phi escapes
+fn phi_escapes() -> i64 {
+  var q = 1
+  while q <= asc[S_NPHI] {
+    let p = aphi[(q) & VID]
+    let pc = acls[ir::inst_get(p, ir::IN_ID) & VID]
+    var k = 0
+    while k < nops(p) {
+      let oc = op_class(opnd(p, k))
+      if oc != 0 && oc != pc {
+        aesc[(oc) & VID] = 1
+      }
+      k = k + 1
+    }
+    q = q + 1
+  }
+  return 0
+}
+
+# ---- the public functions
+
+# AliasInfo of function fi: the sweeps until the classes are stable, then the phi escapes. Call build_defs(fi) first
+# (this does it). Returns the number of sweeps.
+fn analyze(fi: i64) -> i64 {
+  values::build_defs(fi)
+  let n = ir::fn_get(fi, ir::FN_NEXT_ID) & VID
+  asc[S_FN] = fi
+  asc[S_N] = n
+  var id = 0
+  while id < n {
+    apdiff[(id) & VID] = 0
+    anophi[(id) & VID] = 0
+    id = wrapping_add(id, 1)
+  }
+  asc[S_PDIFF] = 0
+  var sweeps = 0
+  var more = 1
+  while more == 1 {
+    reset_sweep(n)
+    sweep_fn(fi)
+    sweeps = sweeps + 1
+    more = 1 - held_check()
+  }
+  phi_escapes()
+  return sweeps
+}
+
+# the class of value id (0 unknown, or an id the function does not define)
+fn class_of_id(id: i64) -> i64 {
+  if id < 0 || id >= asc[S_N] {
+    return 0
+  }
+  return acls[(id) & VID]
+}
+
+# 1 when class c may escape (the unknown class always does)
+fn escapes(c: i64) -> i64 {
+  return i64(c == 0 || aesc[(c) & VID] != 0)
+}
+
+# 1 when class c is addressable by the rest of the program (the unknown class is)
+fn addressable(c: i64) -> i64 {
+  return i64(c == 0 || aesc[(c) & VID] == 1)
+}
+
+# 1 when class c is an alloca (is_local_class)
+fn is_local(c: i64) -> i64 {
+  return i64(c != 0 && aloc[(c) & VID] == 1)
+}
+
+# 1 when class c is the sret result (is_result_class)
+fn is_result(c: i64) -> i64 {
+  return i64(c != 0 && aloc[(c) & VID] == 2)
+}
+
+# the number of classes of the last analyze (class 0 included)
+fn num_classes() -> i64 {
+  return asc[S_NCLS]
+}
+
+# the offset of value id: unknown_offset (MINV) when unknown or strided
+fn offset_of_id(id: i64) -> i64 {
+  if id < 0 || id >= asc[S_N] || astr[(id) & VID] != 0 {
+    return MINV
+  }
+  return aoff[(id) & VID] ^ MINV
+}
+
+# the stride of value id (0 when none) and the class stride check of AliasInfo::stride_of
+fn stride_of_id(id: i64) -> i64 {
+  if id < 0 || id >= asc[S_N] {
+    return 0
+  }
+  let s = astr[(id) & VID]
+  if s <= 0 || acst[(acls[(id) & VID]) & VID] != s {
+    return 0
+  }
+  return s
+}
+
+# the base of a strided value id: its decoded offset (AliasInfo::stride_of's c)
+fn stride_base_id(id: i64) -> i64 {
+  return aoff[id & VID] ^ MINV
+}

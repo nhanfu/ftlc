@@ -15,7 +15,7 @@ mkdir -p "$scratch" || exit 1
 trap 'rm -rf "$scratch"' EXIT
 [ -x "$bin" ] || { echo "FAIL no executable: $bin"; exit 1; }
 timeout 900 "$ruxc" --lib="$here/.." "$here/irprint.rux" "$scratch/irprint" > "$scratch/build.log" 2>&1 || { echo "FAIL build rux/irlib/irprint.rux"; cat "$scratch/build.log"; exit 1; }
-for t in cfgdump editcheck constprint; do
+for t in cfgdump editcheck constprint aliasdump; do
   timeout 900 "$ruxc" --lib="$here/.." "$here/$t.rux" "$scratch/$t" > "$scratch/build.log" 2>&1 || { echo "FAIL build rux/irlib/$t.rux"; cat "$scratch/build.log"; exit 1; }
 done
 # FTLC's analysis keys of the full format as cfgdump prints them; dom is printed only when FTLC numbered the tree
@@ -68,7 +68,12 @@ for dir in "$here/../ccir/tests" "$here/../ccir-ref/tests" "$here/../ccfull/test
     done
   done
 done
+# irlib.alias (aliasdump): the facts of two stages of tests/alias_facts.c, checked by hand (see README.md, irlib.alias)
+alias_bad=0
+IRREF_FULL=1 FTLC_NOCACHE=1 timeout 120 "$bin" lvn "$here/tests/alias_facts.c" --before > "$scratch/af1" 2>"$scratch/err" && timeout 60 "$scratch/aliasdump" < "$scratch/af1" > "$scratch/af1.out" 2>"$scratch/err" && cmp -s "$scratch/af1.out" "$here/tests/alias_facts.lvn.facts" || { alias_bad=$((alias_bad + 1)); echo "FAIL alias facts lvn"; }
+IRREF_FULL=1 FTLC_NOCACHE=1 timeout 120 "$bin" fold_unwritten_globals "$here/tests/alias_facts.c" --after > "$scratch/af2" 2>"$scratch/err" && timeout 60 "$scratch/aliasdump" < "$scratch/af2" > "$scratch/af2.out" 2>"$scratch/err" && cmp -s "$scratch/af2.out" "$here/tests/alias_facts.fold.facts" || { alias_bad=$((alias_bad + 1)); echo "FAIL alias facts fold"; }
 echo "irprint: $same same, $diff different, $refbad reference failures (plain input: $plain_same same, $plain_diff different)"
 echo "consts: $con_same same, $con_diff different"
 echo "cfg: $cfg_same same, $cfg_diff different; edit round trips: $edit_same same, $edit_diff different"
-[ "$diff" -eq 0 ] && [ "$refbad" -eq 0 ] && [ "$plain_diff" -eq 0 ] && [ "$cfg_diff" -eq 0 ] && [ "$edit_diff" -eq 0 ] && [ "$con_diff" -eq 0 ]
+echo "alias facts: $((2 - alias_bad)) of 2 same"
+[ "$diff" -eq 0 ] && [ "$refbad" -eq 0 ] && [ "$plain_diff" -eq 0 ] && [ "$cfg_diff" -eq 0 ] && [ "$edit_diff" -eq 0 ] && [ "$con_diff" -eq 0 ] && [ "$alias_bad" -eq 0 ]
