@@ -376,6 +376,121 @@ fn build_fn_table() -> i64 {
   return 0
 }
 
+# ---- function pointer tables
+
+fn ft_match_name(p: i64, e: i64) -> i64 {
+  let cnt = st_get(G_NUSER)
+  var s = 1
+  while s <= cnt {
+    let fi = fslot[(s) & 8191]
+    let nl = ir::fn_get(fi, ir::FN_NAME_LEN)
+    if nl > 0 && p + nl <= e {
+      if fn_name_eq(fi, p, nl) == 1 {
+        let c = ir::inb(p + nl)
+        if c == 44 || c == 93 {
+          return s
+        }
+      }
+    }
+    s = s + 1
+  }
+  return NONE
+}
+
+fn parse_fnptr_table(fi: i64, slot: i64) -> i64 {
+  ft_off[(slot) & 8191] = st_get(G_FTN)
+  ft_len[(slot) & 8191] = 0
+  let k = ir::fn_key(fi, "KN_FNPTR_TABLE.off", "KN_FNPTR_TABLE.len")
+  if k < 0 {
+    return 0
+  }
+  let off = ir::kv_off(k)
+  let n = ir::kv_len(k)
+  if n < 2 || ir::inb(off) != 91 || ir::inb(off + n - 1) != 93 {
+    fail(3)
+  }
+  let e = off + n
+  var p = off + 1
+  var count = 0
+  while p < e {
+    if ir::inb(p) == 93 {
+      p = e
+    } else {
+      let s = ft_match_name(p, e)
+      if s == NONE {
+        fail(3)
+      }
+      let nl = ir::fn_get(fslot[(s) & 8191], ir::FN_NAME_LEN)
+      let at = st_get(G_FTN) + count
+      if at >= 131072 {
+        fail(4)
+      }
+      tbl_ent[(at) & 131071] = s
+      count = count + 1
+      p = p + nl
+      if p < e && ir::inb(p) == 44 {
+        p = p + 1
+      }
+    }
+  }
+  ft_len[(slot) & 8191] = count
+  st_set(G_FTN, st_get(G_FTN) + count)
+  return 0
+}
+
+fn scan_fnptr_meta() -> i64 {
+  st_set(G_FTN, 0)
+  let nuser = st_get(G_NUSER)
+  var slot = 1
+  while slot <= nuser {
+    let fi = fslot[(slot) & 8191]
+    fd_arg[(slot) & 8191] = key_int(fi, "KN_DISPATCH_ARG.off", "KN_DISPATCH_ARG.len", NONE)
+    ft_unck[(slot) & 8191] = key_is1(fi, "KN_FNPTR_UNCHECKED.off", "KN_FNPTR_UNCHECKED.len")
+    parse_fnptr_table(fi, slot)
+    slot = slot + 1
+  }
+  return 0
+}
+
+fn build_tables() -> i64 {
+  let nuser = st_get(G_NUSER)
+  var s = 0
+  while s <= nuser {
+    ft_base[(s) & 8191] = NONE
+    s = s + 1
+  }
+  var total = 0
+  var tn = 0
+  var slot = 0
+  while slot <= nuser {
+    let fb = fmeta[(slot * 4 + FM_FIXB) & 32767]
+    let fc = fmeta[(slot * 4 + FM_FIXC) & 32767]
+    var j = fb
+    while j < fb + fc {
+      if fix_kind[(j) & 131071] == FIX_TABLEBASE {
+        let g = fix_idx[(j) & 131071]
+        if g < 0 || g > nuser || ft_len[(g) & 8191] <= 0 {
+          fail(3)
+        }
+        if ft_base[(g) & 8191] == NONE {
+          ft_base[(g) & 8191] = total
+          if tn >= 8192 {
+            fail(4)
+          }
+          ft_order[(tn) & 8191] = g
+          tn = tn + 1
+          total = total + ft_len[(g) & 8191]
+        }
+      }
+      j = j + 1
+    }
+    slot = slot + 1
+  }
+  st_set(G_TBLN, tn)
+  st_set(G_TBLSIZE, total)
+  return 0
+}
+
 # ---- entry function
 
 fn emit_call_slot(slot: i64) -> i64 {
@@ -1086,6 +1201,50 @@ fn emit_global_entry(init_v: i64) -> i64 {
   return 0
 }
 
+fn emit_table_section() -> i64 {
+  let size = st_get(G_TBLSIZE)
+  if size <= 0 {
+    return 0
+  }
+  secb_reset()
+  secb_uleb(1)
+  secb_put(0x70)
+  secb_put(0)
+  secb_uleb(size)
+  out_section(4)
+  return 0
+}
+
+fn emit_element_section() -> i64 {
+  let size = st_get(G_TBLSIZE)
+  if size <= 0 {
+    return 0
+  }
+  secb_reset()
+  secb_uleb(1)
+  secb_put(0)
+  secb_put(0x41)
+  secb_put(0)
+  secb_put(0x0B)
+  secb_uleb(size)
+  let impn = st_get(G_IMPN)
+  let tn = st_get(G_TBLN)
+  var i = 0
+  while i < tn {
+    let g = ft_order[(i) & 8191]
+    let off = ft_off[(g) & 8191]
+    let len = ft_len[(g) & 8191]
+    var k = 0
+    while k < len {
+      secb_uleb(impn + tbl_ent[(off + k) & 131071])
+      k = k + 1
+    }
+    i = i + 1
+  }
+  out_section(9)
+  return 0
+}
+
 fn emit_memory_and_globals() -> i64 {
   let heap_base = st_get(G_HEAPB)
   let maxmem = mod_key_int("KN_MAX_MEMORY.off", "KN_MAX_MEMORY.len", 0)
@@ -1189,6 +1348,20 @@ fn resolve_fix_to_cb(j: i64) -> i64 {
   }
   if kd == FIX_HEAPBASE {
     cb_sleb(st_get(G_HEAPB))
+    return 0
+  }
+  if kd == FIX_TYPEF {
+    if ix < 0 || ix > st_get(G_NUSER) {
+      fail(3)
+    }
+    cb_uleb(work[(FUN_TYPE_OFF + ix) & 131071])
+    return 0
+  }
+  if kd == FIX_TABLEBASE {
+    if ft_base[(ix) & 8191] == NONE {
+      fail(3)
+    }
+    cb_sleb(ft_base[(ix) & 8191] + ad)
     return 0
   }
   fail(3)
@@ -1383,8 +1556,10 @@ fn write_module_bytes() -> i64 {
   emit_type_section()
   emit_import_section()
   emit_func_section()
+  emit_table_section()
   emit_memory_and_globals()
   emit_export_section()
+  emit_element_section()
   emit_code_section()
   emit_data_section()
   emit_name_section()
@@ -1396,6 +1571,7 @@ fn run_program() -> i64 {
   ir::read_all()
   scan_metadata()
   build_fn_table()
+  scan_fnptr_meta()
   gen_entry()
   let nuser = st_get(G_NUSER)
   var s = 1
@@ -1403,6 +1579,7 @@ fn run_program() -> i64 {
     gen_function(fslot[(s) & 8191], s)
     s = s + 1
   }
+  build_tables()
   build_imports()
   build_types()
   compute_layout()
