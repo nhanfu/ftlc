@@ -21,13 +21,14 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 
 - **Nhánh:** `claude/ftlc-port-cloud-lint`
 - **Giữ:** `rux/cclint/` (cảnh báo C và lint của front end FTLC). Chỉ đọc parser/sema.
-- **Trạng thái (31/12 12:58):** `sẵn sàng gộp` commit `d1cbb03` (chỉ thêm `rux/cclint/`). 25 phép kiểm tra cho C, thêm
-  `-Wformat` (printf/scanf), `array-bounds`, `int-division`, `discarded-qualifiers`, `read-only-assignment`.
-  21/21 test giống FTLC, chạy được trên `rux-port` `0308341`. 698 file `.c` trong repo bị từ chối (mã 3), chủ yếu vì
-  dòng tiền xử lý.
-- **Còn lại:** `unused-function`, cảnh báo C++, `lifetime.cpp`, đầu vào có tiền xử lý.
-- **Lệnh kiểm:** `RUL_LANG=<rul-lang> FTLC=<ftlc> sh rux/cclint/check.sh` (không có `FTLC` thì so với file `.expected`).
-- **Đề nghị với local:** chưa cần gì.
+- **Trạng thái (31/12 13:04):** `sẵn sàng gộp` commit `ac3d589` (chỉ đổi `rux/cclint/`). Đọc được file có `#define`/`#if`
+  qua `rux/pp` (không sửa: `rux/cclint/pp/build.sh` biên dịch các part của pp với phần xuất thay bằng vị trí token).
+  23/23 test giống FTLC trên `rux-port` `647b050`; 1246 file `.c` khớp dòng cảnh báo.
+- **Còn lại:** parser của cclint chưa đọc con trỏ hàm, bit-field, designated initializer, compound literal, attribute;
+  đây là phần lớn file bị từ chối. Cảnh báo C++ chưa port.
+- **Lệnh kiểm:** `RUL_LANG=<rul-lang> FTLC=<ftlc> sh rux/cclint/check.sh`.
+- **Đề nghị với local:** `build.sh` chép `rux/pp/parts/core.rux` rồi thay dòng `part parts.output`; nếu đổi tên part đó
+  hay chữ ký `write_tok`/`flush`/`newline` thì báo ở `local.md`.
 
 ## 3. Công cụ nhỏ
 
