@@ -209,8 +209,80 @@ fn bind_ref(e: i64, rty: i64) -> i64 {
     }
     return ast::un(model::NK_ADDROF, state::ty_ptr(ast::ty(e)), e)
   }
+  if is_prvalue(e) == 1 {
+    # a temporary bound to a reference: its own object. Destructors of temporaries are not modelled
+    if state::is_struct(base) == 1 && state::cls_has_dtor(base) == 1 {
+      state::fail()
+    }
+    let ms = pending_temp_decl(base)
+    var v = e
+    if state::is_struct(base) == 0 {
+      v = cast_to(decay(e), base)
+    } else if state::same_type(ast::ty(e), base) == 0 {
+      state::fail()
+    }
+    pending_stmt(mk_assign(base, var_node(ms, base), v))
+    return ast::un(model::NK_ADDROF, state::ty_ptr(base), var_node(ms, base))
+  }
   state::fail()
   return -1
+}
+
+# the object passed for a `T` parameter; the callee destroys it
+fn param_value(p: i64, pt: i64) -> i64 {
+  if is_ctor_expr(p) == 1 {
+    let ms = pending_temp_decl(pt)
+    pending_stmt(call_fd(ast::fn_id(p), ast::a(p), addr_of(var_node(ms, pt))))
+    return var_node(ms, pt)
+  }
+  if state::same_type(ast::ty(p), pt) == 0 {
+    return cast_to(decay(p), pt)
+  }
+  if ast::kind(p) == model::NK_CALL && state::is_xvalue(p) == 0 {
+    return p
+  }
+  # a temporary built for this argument: the callee takes it over
+  if ast::kind(p) == model::NK_VAR && ast::aux(p) == 2 {
+    state::live_drop(ast::sym(p))
+    return p
+  }
+  var fd = state::find_copy_ctor(pt)
+  let mfd = state::find_move_ctor(pt)
+  if mfd >= 0 {
+    if is_rvalue(p) == 1 {
+      fd = mfd
+    } else if fd < 0 {
+      state::fail()
+    }
+  }
+  if fd >= 0 {
+    let ms = pending_temp_decl(pt)
+    ast::set_next(p, -1)
+    pending_stmt(call_fd(fd, p, addr_of(var_node(ms, pt))))
+    return var_node(ms, pt)
+  }
+  if state::has_deep_member(pt) == 1 {
+    state::fail()
+  }
+  return p
+}
+
+# 1 when e is a value without an object of its own: a literal, a call result by value or arithmetic
+fn is_prvalue(e: i64) -> i64 {
+  let k = ast::kind(e)
+  return i64(k == model::NK_INT || k == model::NK_FLOAT || k == model::NK_CALL || k == model::NK_CAST
+      || (k >= model::NK_NEG && k <= model::NK_LOGNOT) || (k >= model::NK_ADD && k <= model::NK_LOGOR))
+}
+
+# 1 when e may bind to a `T&&` parameter: a prvalue, a temporary object or an xvalue
+fn is_rvalue(e: i64) -> i64 {
+  if state::is_xvalue(e) == 1 {
+    return 1
+  }
+  if ast::kind(e) == model::NK_VAR && ast::aux(e) == 2 {
+    return 1
+  }
+  return is_prvalue(e)
 }
 
 fn is_lvalue(e: i64) -> i64 {
@@ -949,9 +1021,17 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
   while p >= 0 {
     if k < np {
       let pt = state::fn_param_ty(fd, hidden + k)
-      let r = rank_arg(ast::ty(p), pt)
+      var r = rank_arg(ast::ty(p), pt)
       if r < 0 {
         return -1
+      }
+      # `T&&` takes only rvalues and takes them ahead of `const T&`
+      if state::param_is_rref(state::fng(fd, state::F_PFIRST) + hidden + k) == 1 {
+        if is_rvalue(p) == 0 {
+          return -1
+        }
+      } else if state::is_ref(pt) == 1 && is_rvalue(p) == 1 {
+        r = r + 1
       }
       score = score + r
     } else {
@@ -1159,6 +1239,8 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
       let pt = state::fn_param_ty(fd, hidden + k)
       if state::is_ref(pt) == 1 {
         arg = bind_ref(p, pt)
+      } else if state::is_struct(pt) == 1 {
+        arg = param_value(p, pt)
       } else {
         arg = cast_to(decay(p), pt)
       }
@@ -1203,7 +1285,11 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
   ast::set_a(c, head)
   ast::set_fn(c, fd)
   if state::is_ref(rty) == 1 {
-    return ast::un(model::NK_DEREF, model::ty_base(rty), c)
+    let d = ast::un(model::NK_DEREF, model::ty_base(rty), c)
+    if state::fn_is_rret(fd) == 1 {
+      state::xvalue_add(d)
+    }
+    return d
   }
   return c
 }
@@ -1714,12 +1800,39 @@ fn parse_type_name_only() -> i64 {
   return typ::spec_parse()
 }
 
+# `static_cast<T&>(x)` and `static_cast<T&&>(x)`: the object x seen as T (its class or a base of it)
+fn ref_cast(e: i64, t: i64) -> i64 {
+  let rref = state::g(state::W_DECL_RREF)
+  let base = model::ty_base(t)
+  let et = ast::ty(e)
+  let k = ast::kind(e)
+  if k != model::NK_VAR && k != model::NK_DEREF && k != model::NK_MEMBER {
+    state::fail()
+  }
+  var r = -1
+  if state::same_type(et, base) == 1 {
+    r = ast::un(model::NK_DEREF, base, ast::un(model::NK_ADDROF, state::ty_ptr(base), e))
+  } else if state::is_struct(et) == 1 && state::is_struct(base) == 1 && state::derives_from(et, base) == 1 {
+    let a = ast::un(model::NK_ADDROF, state::ty_ptr(et), e)
+    r = ast::un(model::NK_DEREF, base, ast::un(model::NK_CAST, state::ty_ptr(base), a))
+  } else {
+    state::fail()
+  }
+  if rref == 1 {
+    state::xvalue_add(r)
+  }
+  return r
+}
+
 fn convert_cast(e0: i64, t: i64) -> i64 {
   let e = mat(e0)
   if state::is_void(t) == 1 {
     return ast::un(model::NK_CAST, model::TK_VOID, e)
   }
-  if state::is_ref(t) == 1 || state::is_struct(t) == 1 || state::is_struct(ast::ty(e)) == 1 {
+  if state::is_ref(t) == 1 {
+    return ref_cast(e, t)
+  }
+  if state::is_struct(t) == 1 || state::is_struct(ast::ty(e)) == 1 {
     state::fail()
   }
   return cast_to(decay(e), t)

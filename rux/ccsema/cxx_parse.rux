@@ -261,9 +261,38 @@ fn enter_function(fd: i64) -> i64 {
       state::syset(si, state::S_SCOPE, state::depth())
       state::syset(si, state::S_NS, -1)
     }
+    # a class object passed by value dies with the function
+    let vt = state::parg(state::fng(fd, state::F_PFIRST) + k, state::P_TY)
+    if state::is_struct(vt) == 1 && state::cls_has_dtor(vt) == 1 {
+      state::live_push(state::parg(state::fng(fd, state::F_PFIRST) + k, state::P_MSYM), vt, vt, state::depth())
+    }
     k = wrapping_add(k, 1)
   }
   return 0
+}
+
+# destroy the by-value parameters where control runs off the end of the body
+fn destroy_params(fd: i64, body: i64) -> i64 {
+  var i = state::live_count() - 1
+  let low = cget(FS_LIVE)
+  if i < low {
+    return body
+  }
+  let wrap = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(wrap, body)
+  var last = body
+  ast::set_next(last, -1)
+  while i >= low {
+    let st = stmt::destroy_stmt(state::live_get(i, state::L_CLS),
+        expr::var_node(state::live_get(i, state::L_SYM), state::live_get(i, state::L_TY)))
+    if st >= 0 {
+      ast::set_next(last, st)
+      ast::set_next(st, -1)
+      last = st
+    }
+    i = wrapping_sub(i, 1)
+  }
+  return wrap
 }
 
 fn leave_function() -> i64 {
@@ -279,6 +308,19 @@ fn leave_function() -> i64 {
 }
 
 # constructor member initializer list
+# keep the temporaries made so far apart from those of the body
+fn stash_pending() -> i64 {
+  state::s(state::W_CIH, state::g(state::W_PHEAD))
+  state::s(state::W_CIT, state::g(state::W_PTAIL))
+  state::s(state::W_CIPH, state::g(state::W_PPOST))
+  state::s(state::W_CIPT, state::g(state::W_PPTAIL))
+  state::s(state::W_PHEAD, -1)
+  state::s(state::W_PTAIL, -1)
+  state::s(state::W_PPOST, -1)
+  state::s(state::W_PPTAIL, -1)
+  return 0
+}
+
 fn parse_ctor_inits(cls: i64) -> i64 {
   pin_clear()
   if tok::peek_kind() != tok::K_COLON {
@@ -419,10 +461,44 @@ fn attach_ctor_inits(cls: i64, user_body: i64) -> i64 {
   if head < 0 {
     return user_body
   }
+  head = add_temporaries(head, last)
+  last = state::g(state::W_CIT)
   let wrap = ast::new(model::NK_BLOCK, model::TK_VOID)
   ast::set_next(last, user_body)
   ast::set_a(wrap, head)
   return wrap
+}
+
+# the temporaries of the initializers: declarations before the statements head..last, the rest after them.
+# Returns the new head and leaves the new last statement in W_CIT
+fn add_temporaries(head0: i64, last0: i64) -> i64 {
+  var head = head0
+  var last = last0
+  let h = state::g(state::W_PHEAD)
+  if h >= 0 {
+    ast::set_next(state::g(state::W_PTAIL), head)
+    head = h
+  }
+  let h1 = state::g(state::W_CIH)
+  if h1 >= 0 {
+    ast::set_next(state::g(state::W_CIT), head)
+    head = h1
+  }
+  let p1 = state::g(state::W_CIPH)
+  if p1 >= 0 {
+    ast::set_next(last, p1)
+    last = state::g(state::W_CIPT)
+  }
+  let p2 = state::g(state::W_PPOST)
+  if p2 >= 0 {
+    ast::set_next(last, p2)
+    last = state::g(state::W_PPTAIL)
+  }
+  stash_pending()
+  state::s(state::W_CIH, -1)
+  state::s(state::W_CIPH, -1)
+  state::s(state::W_CIT, last)
+  return head
 }
 
 # find or create a function record matching the temporary params
@@ -482,6 +558,10 @@ fn fn_make_here(alias_off: i64, alias_len: i64, cls: i64, kind: i64) -> i64 {
   }
   typ::tparams_attach(fd, 0)
   state::fn_make_msyms(fd)
+  if state::g(state::W_FN_RRET) == 1 {
+    state::fn_set_rret(fd)
+    state::s(state::W_FN_RRET, 0)
+  }
   if state::g(state::W_FN_AUTO) == 1 {
     state::fn_set_auto(fd)
     state::s(state::W_FN_AUTO, 0)
@@ -583,12 +663,14 @@ fn parse_fn_rest(fd: i64, cls: i64, kind: i64) -> i64 {
   }
   enter_function(fd)
   var is_def = 0
-  if kind == state::FK_CTOR && tok::peek_kind() == tok::K_COLON {
+  if kind == state::FK_CTOR {
     parse_ctor_inits(cls)
+    stash_pending()
   }
   if tok::peek_kind() == tok::K_LBRACE {
     is_def = 1
     var body = stmt::parse_block()
+    body = destroy_params(fd, body)
     if kind == state::FK_CTOR {
       body = attach_ctor_inits(cls, body)
     }
@@ -626,6 +708,7 @@ fn parse_fn_rest(fd: i64, cls: i64, kind: i64) -> i64 {
       ast::set_a(body, -1)
       if kind == state::FK_CTOR {
         pin_clear()
+        stash_pending()
         body = attach_ctor_inits(cls, body)
       }
       state::fnset(fd, state::F_BODY, body)
@@ -830,6 +913,7 @@ fn implicit_ctor(cls: i64) -> i64 {
   let fd = fn_make_here(state::clg(c, state::C_NAME_OFF), state::clg(c, state::C_NAME_LEN), cls, state::FK_CTOR)
   enter_function(fd)
   pin_clear()
+  stash_pending()
   var body = ast::new(model::NK_BLOCK, model::TK_VOID)
   ast::set_a(body, -1)
   body = attach_ctor_inits(cls, body)
@@ -1443,7 +1527,7 @@ fn fn_name_pos() -> i64 {
   var more = 1
   while more == 1 {
     let k = tok::tk_get(p)
-    if k == tok::K_STAR || k == tok::K_AMP {
+    if k == tok::K_STAR || k == tok::K_AMP || k == tok::K_ANDAND {
       p = wrapping_add(p, 1)
     } else if k == tok::K_KW && (tok::tv_get(p) == 25 || tok::tv_get(p) == 29 || tok::tv_get(p) == 37) {
       p = wrapping_add(p, 1)
@@ -1480,6 +1564,7 @@ fn at_fn_decl() -> i64 {
 }
 
 fn consume_ret_prefix(base0: i64) -> i64 {
+  state::s(state::W_FN_RRET, 0)
   var t = base0
   var more = 1
   while more == 1 {
@@ -1498,9 +1583,10 @@ fn consume_ret_prefix(base0: i64) -> i64 {
       }
     } else if k == tok::K_AMP {
       tok::advance()
-      if tok::peek_kind() == tok::K_AMP {
-        state::fail()
-      }
+      t = state::ty_ref(t)
+    } else if k == tok::K_ANDAND {
+      tok::advance()
+      state::s(state::W_FN_RRET, 1)
       t = state::ty_ref(t)
     } else {
       more = 0
