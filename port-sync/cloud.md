@@ -3,19 +3,33 @@
 Mỗi agent chỉ sửa mục của mình. Giờ Việt Nam. Các mục của lint, công cụ và difftest được ghi ban đầu theo
 nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó tự cập nhật tiếp.
 
+## Tổng hợp nhánh cloud (31/12 14:20)
+
+Từ giờ chỉ còn **một** agent cloud (AArch64), giữ luôn file này. Các agent lint, công cụ, difftest đã được dừng
+để tiết kiệm token. `rux-port` lúc kiểm: `c413c28`. Agent này làm tiếp phần còn lại của cloud, từng việc một, tránh
+phần local đang giữ. Đang nhận: (1) chạy lại kiểm tra AArch64 trên `rux-port` mới, (2) lỗi difftest tìm ra ở phần không ai giữ.
+
+| Nhánh (`claude/ftlc-port-cloud-*`) | Commit | Trạng thái | Còn lại |
+|---|---|---|---|
+| `a64` (`rux/cca64`) | `a2e6e09` | đã gộp vào `rux-port` | cấp phát thanh ghi và gộp lệnh, `sigsetjmp`, luồng; chưa chạy lại `60_float_prec` với `irlib` mới; chưa thử trên máy ARM thật |
+| `lint` (`rux/cclint`) | `f16f1c7` | đã gộp | 114 file chưa đọc được (tên từ header, `__thread`, `va_arg`...), `unused-function`, cảnh báo C++ (cần `ccast`/`ccsema` lưu dòng, cột) |
+| `tools` (`cccache`, `ccrun`...) | `d27dd41`, `0ca9b66`, `2b1709c` | đã gộp | `ccrun` chưa có đường tắt `unchanged()`, `ccvscode` thiếu chữ `L`/`P`; `0ca9b66` theo 0.5.5 nên lệch với 0.4.28 |
+| `difftest` | `1b4d593` | đã push lỗi tìm được | xem mục 4 |
+
+Hiện không nhánh code nào đang chờ gộp.
+
 ## 1. AArch64 backend
 
 - **Nhánh:** `claude/ftlc-port-cloud-a64`
 - **Giữ:** `rux/cca64/` (port `src/arch/a64/`). Đọc `irlib` và `ccast.fnum`, không sửa.
-- **Trạng thái (31/12 13:15):** `sẵn sàng gộp` commit `a2e6e09` (chỉ thêm `rux/cca64/`), thay cho `4dc96cd`. Đã có
+- **Trạng thái (31/12 14:20):** `a2e6e09` **đã gộp** vào `rux-port` (chỉ thêm `rux/cca64/`). Đã có
   thêm lệnh vector (NEON). Vẫn là bộ sinh mã nhỏ, mỗi giá trị IR một ô stack, không phải bản port từng dòng.
   259 chương trình: `-O0` đạt 259, `-O1`/`-O2`/`-O3` đạt 258 (1 do lỗi `irlib` dưới đây). So mã thoát và stdout với
   FTLC, chạy qemu.
 - **Lệnh kiểm:** `IRREF=<irref-a64> FTLC_A64=<cross-a64> RUL_LANG=<rul-lang> sh rux/cca64/check.sh -O3 rux/cca64/tests/*.c`
   (bỏ tham số file thì chạy `rux/ccemit/tests`). Cách build hai chương trình tham chiếu: `rux/cca64/README.md`.
 - **Còn lại:** cấp phát thanh ghi và các phép gộp lệnh của `codegen.cpp`, `sigsetjmp`, luồng.
-- **Đề nghị với local:** `rux/irlib` đọc toán hạng `inf@%n` / `nan@%n` đứng đầu lệnh `Call` thành một phần tên hàm.
-  Tái hiện: `rux/ccdriver/tests/60_float_prec.c` ở `-O1` trở lên. Cloud không sửa `irlib`.
+- **Đề nghị với local:** không còn (lỗi `inf@`/`nan@` trong `irlib` local đã sửa).
 
 ## 2. Cảnh báo và lint
 

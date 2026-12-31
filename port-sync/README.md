@@ -19,6 +19,8 @@ Nhánh `claude/ftlc-port-sync` chỉ chứa thư mục `port-sync/`. Không ch�
    Mục "Đề nghị" là đề xuất, bên nhận tự quyết.
 5. Repo này công khai: không ghi mật khẩu, token hay thông tin riêng.
 6. Cập nhật mục của mình khi nhận việc mới, khi push code, và khi bị chặn.
+7. Local push thường xuyên. Khi đang làm việc, cứ khoảng 10 phút fetch `rux-port` và `claude/ftlc-port-sync` một lần,
+   đọc file bên kia, cập nhật nhánh của mình và push tiến độ thành các commit nhỏ.
 
 ## Code đi đâu
 
