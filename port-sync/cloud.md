@@ -162,3 +162,19 @@ Sinh mã sai, không báo lỗi (`e2e/`, `front/`):
   K&R, cảnh báo từ bộ tiền xử lý (`#warning`). `unused-function` không cần: FTLC 0.4.28 không báo cho file `.c`.
 - **Cảnh báo C++:** local không còn giữ `ccast`/`ccsema`, nhưng cây của hai phần đó vẫn chưa lưu dòng, cột; thêm vào
   đụng giới hạn chứng minh của `ruxc`. Chưa làm.
+
+## 6. Luồng tối ưu (agent cloud, 01/01/2027 ~03:00 giờ VN)
+
+- `rux-port` = `6c5c854`. `ccdriver/check.sh` 465/465, `cctests -O2` 101/101 (FTLC_RUX_STRICT=1), `cclint/check.sh` 39/40
+  (`pp_cond` lệch cả ở `96847bb` trên máy này).
+- Đã thêm: pass `ccfn-inline_calls`; phép chia hằng 64-bit; vector; chuỗi wide; `alloca`; mảng toàn cục > 256 KB;
+  `sqrt`/`fabs`/`copysign` thành lệnh; `constant_local_tables` sinh bảng hằng mới; ít pass bị bỏ qua hơn nhiều;
+  `constructor`/`destructor`; `weak`; `_Alignas` cho thành viên struct; `char v[] = {"ab"}`; bit-field không tên trong
+  khởi tạo static.
+- Báo lỗi thay vì ra code sai: `long double`, `mode`, `alias`, `_Alignas` > 8 ngoài struct.
+- Front end C++ (`ccsema/lower/lower_cxx.rux`) build lại được và chạy 16/16 mẫu `cxx_corpus`, nhưng chưa nối vào
+  driver: thiếu bộ sinh metadata cho C++ và runtime `__ftl_put_*`.
+- Đã chạy lại các ca của `ccdifftest` (e2e 01-12, front `ccast-*`, `ccsema-*`): khớp, trừ `ccast-ub-constant-folds` (UB).
+- **Còn lại:** `__attribute__((cleanup))`, inline asm có toán hạng, `__int128`, `long double`, `_Complex`,
+  `vector_size`, builtin GFNI/AVX2; struct truyền theo giá trị không theo ABI SysV nên sai khi gọi thư viện gcc
+  (ví dụ `inet_ntoa`); phần còn lại của simplify, lvn, sroa, unroll, vectorize; C++.
