@@ -402,7 +402,7 @@ const env = {
   },
   free(p) { jsFree(p); },
   putchar(c) { stdoutWrite(String.fromCharCode(P(c) & 255)); return P(c) & 255; },
-  puts(s) { stdoutWrite(rdstr(s) + '\n'); return 1; },
+  puts(s) { const t = rdstr(s); stdoutWrite(t + '\n'); return t.length + 1; },
   fflush(f) { return 0; },
   fputs(s, fp) {
     fileWrite(fp, Buffer.from(rdstr(s), 'latin1'));
