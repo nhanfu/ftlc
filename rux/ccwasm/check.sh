@@ -53,8 +53,9 @@ run_case volatile rux/ccwasm/tests/volatile.ir 15
 run_case switch_span rux/ccwasm/tests/switch_span.ir 10
 run_case global_zero_meta rux/ccwasm/tests/global_zero_meta.ir 42
 run_case vector rux/ccwasm/tests/vector.ir 33
-# unsupported vector forms are refused with exit 3 (control_ok.ir is the accepted form of the same shapes)
-for f in rux/ccwasm/tests/vector_refuse/*.ir; do
+run_case setjmp rux/ccwasm/tests/setjmp.ir 42
+# unsupported vector and setjmp forms are refused with exit 3 (control_ok.ir is the accepted form of the same shapes)
+for f in rux/ccwasm/tests/vector_refuse/*.ir rux/ccwasm/tests/setjmp_refuse/*.ir; do
   name=$(basename "$f" .ir)
   if [ "$name" = control_ok ]; then
     if "$WORK/ccwasm" < "$f" > "$WORK/$name.wasm"; then

@@ -663,7 +663,7 @@ fn edge_event(fi: i64, b: i64, k: i64) -> i64 {
   if has_phis_node(fi, t) == 1 {
     e_push(EV_COPIES, 0, b, k)
   }
-  e_push(EV_SETSTATE, 0, rpo_of(t), 0)
+  e_push(EV_SETSTATE, 0, stfirst[(rpo_of(t)) & 32767], 0)
   e_push(EV_BR, 0, e_depth(EV_LOOP, cfg_get(CFG_ORDER + 0)), 0)
   return 0
 }
@@ -731,6 +731,8 @@ fn d_table(fi: i64, x: i64, on: i64) -> i64 {
 }
 
 const SST_SLOTN = 21
+const SST_RESN = 22
+const SST_SJ = 23
 
 fn d_terminator(fi: i64, x: i64) -> i64 {
   let op = term_op(fi, x)
@@ -944,7 +946,127 @@ fn reset_events() -> i64 {
   return 0
 }
 
-# dispatch_loop without setjmp segments (used for irreducible CFGs for now)
+# ---- setjmp segments (FTLC structure_setjmp: dispatch_loop with setjmp cut points)
+
+# 1 when a defined function (one with blocks) has the name at (off, n)
+fn defined_named(off: i64, n: i64) -> i64 {
+  let nf = ir::gl_get(ir::G_NFUNC)
+  var fi = 0
+  while fi < nf {
+    if ir::fn_get(fi, ir::FN_NAME_LEN) == n && ir::fn_get(fi, ir::FN_NBLOCKS) > 0 {
+      let no = ir::fn_get(fi, ir::FN_NAME_OFF)
+      var same = 1
+      var i = 0
+      while i < n {
+        if ir::inb(no + i) != ir::inb(off + i) {
+          same = 0
+        }
+        i = i + 1
+      }
+      if same == 1 {
+        return 1
+      }
+    }
+    fi = fi + 1
+  }
+  return 0
+}
+
+# 1 for a Call of setjmp, sigsetjmp or _setjmp (glibc's setjmp macro, as the C front end spells it). FTLC's runtime
+# setjmp is flagged is_runtime; an undefined callee of one of these names is the same runtime function (the C front
+# end sends no flags). A defined function with the name and no runtime flag is a user function: refused.
+fn is_setjmp_inst(ii: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_OP) != O_CALL {
+    return 0
+  }
+  let off = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  let n = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  var named = 0
+  if same_in(off, n, "S_SETJMP.off", "S_SETJMP.len") == 1 {
+    named = 1
+  }
+  if same_in(off, n, "S_SIGSETJMP.off", "S_SIGSETJMP.len") == 1 {
+    named = 1
+  }
+  if same_in(off, n, "S_UNDERSETJMP.off", "S_UNDERSETJMP.len") == 1 {
+    named = 1
+  }
+  if named == 0 {
+    return 0
+  }
+  if inst_key_int(ii, "KN_CALLEE_IS_RUNTIME.off", "KN_CALLEE_IS_RUNTIME.len", 0) == 1 {
+    return 1
+  }
+  if defined_named(off, n) == 1 {
+    fail(3)
+  }
+  return 1
+}
+
+# 1 when the function calls setjmp (its calls_setjmp fact, or a setjmp call in its body)
+fn fn_has_setjmp(fi: i64) -> i64 {
+  if key_is1(fi, "KN_CALLS_SETJMP.off", "KN_CALLS_SETJMP.len") == 1 {
+    return 1
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let n = ir::blk_get(bi, ir::BK_NINSTS)
+    var pos = 0
+    while pos < n {
+      if is_setjmp_inst(ir::blk_inst(bi, pos)) == 1 {
+        return 1
+      }
+      pos = pos + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+# the setjmp calls of block b (0 unless the function calls setjmp)
+fn sj_cuts(fi: i64, b: i64) -> i64 {
+  if sst_get(SST_SJ) != 1 {
+    return 0
+  }
+  let bi = ir::fn_block(fi, b)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var c = 0
+  var pos = 0
+  while pos < n {
+    if is_setjmp_inst(ir::blk_inst(bi, pos)) == 1 {
+      c = c + 1
+    }
+    pos = pos + 1
+  }
+  return c
+}
+
+# records the resume state of each setjmp call of block b: the state after the j-th call is first + j
+fn record_resume(fi: i64, b: i64, first: i64) -> i64 {
+  let bi = ir::fn_block(fi, b)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var j = 0
+  var pos = 0
+  while pos < n {
+    let ii = ir::blk_inst(bi, pos)
+    if is_setjmp_inst(ii) == 1 {
+      let k = sst_get(SST_RESN)
+      if k < 0 || k >= 4096 {
+        fail(4)
+      }
+      rscall[(k) & 4095] = ii
+      rsstate[(k) & 4095] = first + j
+      sst_set(SST_RESN, k + 1)
+      j = j + 1
+    }
+    pos = pos + 1
+  }
+  return 0
+}
+
+# dispatch_loop: one state per block (and one per setjmp call after it) in the order of the CFG
 fn dispatch_loop_structure(fi: i64) -> i64 {
   reset_events()
   sst_set(SST_DISPATCH, 1)
@@ -953,14 +1075,27 @@ fn dispatch_loop_structure(fi: i64) -> i64 {
     fail(3)
   }
   let head = cfg_get(CFG_ORDER + 0)
-  let states = order_n
+  var states = 0
+  var k = 0
+  while k < order_n {
+    let b = cfg_get(CFG_ORDER + k)
+    stfirst[(k) & 32767] = states
+    states = states + 1 + sj_cuts(fi, b)
+    k = k + 1
+  }
   sst_set(SST_STATES, states)
+  sst_set(SST_RESN, 0)
   e_push(EV_SETSTATE, 0, 0, 0)
   e_open(EV_LOOP, head, head, 0)
-  var k = order_n
+  k = order_n
   while k > 0 {
     k = k - 1
     let b = cfg_get(CFG_ORDER + k)
+    var q = 0
+    while q < sj_cuts(fi, b) {
+      e_open(EV_BLOCK, b, NONE, 0)
+      q = q + 1
+    }
     e_open(EV_BLOCK, b, b, 0)
   }
   let base = sst_get(SST_TABN)
@@ -974,7 +1109,19 @@ fn dispatch_loop_structure(fi: i64) -> i64 {
   while k < order_n {
     let b = cfg_get(CFG_ORDER + k)
     e_close()
-    e_push(EV_CODE, 0, b, 0)
+    let c = sj_cuts(fi, b)
+    if c == 0 {
+      e_push(EV_CODE, 0, b, 0)
+    } else {
+      record_resume(fi, b, stfirst[(k) & 32767] + 1)
+      e_push(EV_CODE, 0, b, 1)
+      var q = 1
+      while q <= c {
+        e_close()
+        e_push(EV_CODE, 0, b, q + 1)
+        q = q + 1
+      }
+    }
     let op = term_op(fi, b)
     if op == O_BR {
       edge_event(fi, b, 0)
@@ -986,23 +1133,23 @@ fn dispatch_loop_structure(fi: i64) -> i64 {
       e_close()
     } else if op == O_SWITCH {
       let m = succ_count(b)
-      var q = m
-      while q > 0 {
-        q = q - 1
+      var q2 = m
+      while q2 > 0 {
+        q2 = q2 - 1
         e_open(EV_BLOCK, 0, NONE, 0)
       }
       let at = sst_get(SST_TABN)
-      q = 0
-      while q < m {
-        tab_push(q)
-        q = q + 1
+      q2 = 0
+      while q2 < m {
+        tab_push(q2)
+        q2 = q2 + 1
       }
       e_push(EV_BRTABLE, 0, b, at)
-      q = 0
-      while q < m {
+      q2 = 0
+      while q2 < m {
         e_close()
-        edge_event(fi, b, q)
-        q = q + 1
+        edge_event(fi, b, q2)
+        q2 = q2 + 1
       }
     } else if op == O_RET {
       e_push(EV_RETURN, 0, b, 0)
@@ -1021,16 +1168,15 @@ fn dispatch_loop_structure(fi: i64) -> i64 {
 fn structure_fn(fi: i64) -> i64 {
   reset_events()
   sst_set(SST_FI, fi)
-  if key_is1(fi, "KN_CALLS_SETJMP.off", "KN_CALLS_SETJMP.len") == 1 {
-    fail(3)
-  }
+  let sj = fn_has_setjmp(fi)
+  sst_set(SST_SJ, sj)
   let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
   sst_set(SST_NB, nb)
   if nb <= 0 {
     fail(3)
   }
   let t0 = term_op(fi, 0)
-  if nb == 1 && (t0 == O_RET || t0 == O_UNREACHABLE) {
+  if sj == 0 && nb == 1 && (t0 == O_RET || t0 == O_UNREACHABLE) {
     e_push(EV_CODE, 0, 0, 0)
     if t0 == O_RET {
       e_push(EV_RETURN, 0, 0, 0)
@@ -1041,7 +1187,7 @@ fn structure_fn(fi: i64) -> i64 {
   }
   build_succs(fi)
   let red = analyze_cfg(nb)
-  if red == 1 {
+  if sj == 0 && red == 1 {
     run_dom(fi, nb, nb)
     return 0
   }

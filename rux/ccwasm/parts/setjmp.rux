@@ -1,0 +1,220 @@
+# rux/ccwasm/parts/setjmp.rux: setjmp and longjmp of FTLC src/arch/wasm/codegen.cpp (longjmp_catcher, record_setjmp,
+# the __ftl_wasm_longjmp intrinsic) and the exception tag of os/wasi/wasm.cpp.
+#
+# A function that calls setjmp runs its dispatch loop inside a try_table that catches the jmp_tag exception. Each
+# setjmp call records its environment (the jb at its first operand): the frame pointer at 0, the resume state at 8
+# (i32), the value at 12 (i32), the stack pointer at 16 and the function id at 24. A longjmp stores its value at 12 and
+# throws the environment address. The catching frame checks that the environment is its own (frame and function),
+# restores the stack pointer and the state, copies the value into the setjmp call's result and re-enters the dispatch
+# loop. Any other frame rethrows. The module's entry catches an escaping longjmp and traps.
+
+const JB_FRAME = 0
+const JB_STATE = 8
+const JB_VALUE = 12
+const JB_SP = 16
+const JB_FUNCTION = 24
+
+# the stack pointer is global 0 (gget(0), as in prologue)
+const GLOBAL_SP = 0
+
+fn addr_load(off: i64) -> i64 {
+  if addr_type() == WT_I64 {
+    mem_op(OP_I64LOAD, 8, off)
+  } else {
+    mem_op(OP_I32LOAD, 4, off)
+  }
+  return 0
+}
+
+fn addr_store(off: i64) -> i64 {
+  if addr_type() == WT_I64 {
+    mem_op(OP_I64STORE, 8, off)
+  } else {
+    mem_op(OP_I32STORE, 4, off)
+  }
+  return 0
+}
+
+# FNV-1a of the function name as the signed i32 FTLC uses (function_id)
+fn function_id(fi: i64) -> i64 {
+  let no = ir::fn_get(fi, ir::FN_NAME_OFF)
+  let nl = ir::fn_get(fi, ir::FN_NAME_LEN)
+  var h = 2166136261
+  var k = 0
+  while k < nl {
+    h = ((h ^ ir::inb(no + k)) * 16777619) % 4294967296
+    k = k + 1
+  }
+  if h >= 2147483648 {
+    h = h - 4294967296
+  }
+  return h
+}
+
+# the environment of a setjmp call: the jb address is its first operand
+fn record_setjmp(fi: i64, ii: i64) -> i64 {
+  var st = NONE
+  let nr = sst_get(SST_RESN)
+  var k = 0
+  while k < nr {
+    if rscall[(k) & 4095] == ii {
+      st = rsstate[(k) & 4095]
+    }
+    k = k + 1
+  }
+  if st == NONE {
+    fail(3)
+  }
+  let a = op_ref(ii, 0)
+  emit_get(a, addr_type())
+  lget(st_get(G_FP))
+  addr_store(JB_FRAME)
+  emit_get(a, addr_type())
+  i32c(st)
+  mem_op(OP_I32STORE, 4, JB_STATE)
+  emit_get(a, addr_type())
+  gget(GLOBAL_SP)
+  addr_store(JB_SP)
+  emit_get(a, addr_type())
+  i32c(function_id(fi))
+  mem_op(OP_I32STORE, 4, JB_FUNCTION)
+  return 0
+}
+
+# piece p (1-based) of block blk: the instructions before its p-th setjmp call, then that call's record. The
+# instructions after the last setjmp call belong to the last piece, which also holds the terminator's code.
+fn emit_code_piece(fi: i64, blk: i64, piece: i64) -> i64 {
+  let bi = ir::fn_block(fi, blk)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var cur = 1
+  var pos = 0
+  while pos < n {
+    let ii = ir::blk_inst(bi, pos)
+    let op = e_op(ii)
+    if cur == piece && e_dead(ii) == 0 && op != O_PHI && is_terminator_op(op) == 0 {
+      st_set(G_D0, 0)
+      st_set(G_D0 + 1, 0)
+      st_set(G_D0 + 2, 0)
+      st_set(G_D0 + 3, 0)
+      st_set(G_D0 + 4, 0)
+      emit_one(ii)
+      st_set(G_D0, 0)
+      st_set(G_D0 + 1, 0)
+      st_set(G_D0 + 2, 0)
+      st_set(G_D0 + 3, 0)
+      st_set(G_D0 + 4, 0)
+    }
+    if is_setjmp_inst(ii) == 1 {
+      if cur == piece {
+        record_setjmp(fi, ii)
+      }
+      cur = cur + 1
+    }
+    pos = pos + 1
+  }
+  return 0
+}
+
+# FTLC longjmp_catcher: the dispatch loop (the events after SetState) inside a try_table that catches jmp_tag
+fn longjmp_catcher(fi: i64) -> i64 {
+  let state = sst_get(SST_STATELOC)
+  let caught = new_local(addr_type())
+  i32c(0)
+  lset(state)
+  opc(OP_LOOP)
+  opc(OP_EMPTY)
+  opc(OP_BLOCK)
+  cb_put(addr_type())
+  opc(OP_TRYTABLE)
+  opc(OP_EMPTY)
+  cb_uleb(1)
+  cb_put(0)
+  cb_uleb(0)
+  cb_uleb(0)
+  let evn = sst_get(SST_EVN)
+  var k = 1
+  while k < evn {
+    emit_event(k)
+    k = k + 1
+  }
+  opc(OP_END)
+  opc(OP_UNREACHABLE)
+  opc(OP_END)
+  lset(caught)
+  # not this frame's environment (frame or function differs): rethrow
+  lget(caught)
+  addr_load(JB_FRAME)
+  lget(st_get(G_FP))
+  int_opc(OP_I32NE, addr_type(), OP_I64CMP)
+  lget(caught)
+  mem_op(OP_I32LOAD, 4, JB_FUNCTION)
+  i32c(function_id(fi))
+  opc(OP_I32NE)
+  opc(OP_I32OR)
+  opc(OP_IF)
+  opc(OP_EMPTY)
+  lget(caught)
+  opc(OP_THROW)
+  cb_uleb(0)
+  opc(OP_END)
+  lget(caught)
+  addr_load(JB_SP)
+  gset(GLOBAL_SP)
+  lget(caught)
+  mem_op(OP_I32LOAD, 4, JB_STATE)
+  lset(state)
+  var r = 0
+  let nr = sst_get(SST_RESN)
+  while r < nr {
+    let ii = rscall[(r) & 4095]
+    let l = loc_get(e_id(ii))
+    if l >= 0 {
+      lget(state)
+      i32c(rsstate[(r) & 4095])
+      opc(OP_I32EQ)
+      opc(OP_IF)
+      opc(OP_EMPTY)
+      lget(caught)
+      mem_op(OP_I32LOAD, 4, JB_VALUE)
+      lset(l)
+      opc(OP_END)
+    }
+    r = r + 1
+  }
+  cb_put(OP_BR)
+  cb_uleb(0)
+  opc(OP_END)
+  opc(OP_UNREACHABLE)
+  return 0
+}
+
+# longjmp(env, value) of the C front end: the runtime longjmp of FTLC, which passes max(value, 1) on
+fn emit_longjmp_c(ii: i64) -> i64 {
+  if e_nops(ii) != 2 {
+    fail(3)
+  }
+  emit_get(op_ref(ii, 0), addr_type())
+  emit_get(op_ref(ii, 1), WT_I32)
+  emit_get(op_ref(ii, 1), WT_I32)
+  opc(OP_I32EQZ)
+  opc(OP_I32ADD)
+  mem_op(OP_I32STORE, 4, JB_VALUE)
+  emit_get(op_ref(ii, 0), addr_type())
+  opc(OP_THROW)
+  cb_uleb(0)
+  return 0
+}
+
+# __ftl_wasm_longjmp(env, value): store the value in the environment and throw it
+fn emit_longjmp_intrinsic(ii: i64) -> i64 {
+  if e_nops(ii) != 2 {
+    fail(3)
+  }
+  emit_get(op_ref(ii, 0), addr_type())
+  emit_get(op_ref(ii, 1), WT_I32)
+  mem_op(OP_I32STORE, 4, JB_VALUE)
+  emit_get(op_ref(ii, 0), addr_type())
+  opc(OP_THROW)
+  cb_uleb(0)
+  return 0
+}
