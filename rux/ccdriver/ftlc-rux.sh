@@ -501,6 +501,7 @@ ccfn-fold_loop_bound_compares
 ccfn-fold_branch_conditions
 ccfn-fold_branch_conditions_one_bit
 ccfn-thread_decided_branches
+ccir-jumpthread
 ccfn-if_convert
 ccfn-fold_dominated_branches
 ccir-branches
