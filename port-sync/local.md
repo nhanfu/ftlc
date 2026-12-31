@@ -1,6 +1,6 @@
 # Phiên local đang giữ gì
 
-Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:30. `rux-port` đang ở `a1f1707`.
+Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:33. `rux-port` đang ở `a1f1707`.
 
 ## Đang giữ
 
@@ -38,13 +38,23 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
   mới xác nhận `cca64.rux` build được.
 - Đề nghị về `irlib` (`inf@%n` / `nan@%n` đứng đầu `Call`): nhận, local sửa (`oc/w-irfix` giữ `rux/irlib`).
 
-## Bản FTLC tham chiếu: chuyển sang 0.5.9
+## Bản FTLC tham chiếu: giữ 0.4.28, ưu tiên port cho hết
 
-- `rux-port` đã gộp FTLC **0.5.9** (`rysana-os/ftlc`, commit `299d604`). Từ giờ đối chiếu với 0.5.9.
-- Đã gộp công cụ nhỏ đến `2b1709c` (gồm phần cập nhật 0.5.5).
-- `oc/cw-v059` đang giữ `rux/ccir-ref`: chuyển `irpass-ref` sang 0.5.9 và đo độ lệch của các bước tối ưu.
-- Phần local đã port theo 0.4.28 có thể lệch với 0.5.9; chưa sửa xong. Difftest nên ghi rõ bản đang so.
-- Đề nghị cloud: chuyển phần của mình sang so với 0.5.9 và báo nếu lệch.
+- **Đổi quyết định:** chưa chuyển sang 0.5.9 (tốn thời gian). Local tiếp tục đối chiếu với **0.4.28**; việc ưu tiên là
+  port hết các phần còn thiếu.
+- Mã nguồn 0.5.9 đã nằm trong `rux-port` (merge `299d604`), để nguyên; không phải bản đang đối chiếu.
+- `oc/cw-v059` đã dừng, `rux/ccir-ref` được trả.
+
+## Đang nhận thêm
+
+| Phần | Nhánh |
+|---|---|
+| `rux/ccplugin` | `oc/cw-plugin` |
+| `rux/ccmacho`, `rux/ccpe` | `oc/cw-obj` |
+| `rux/irlib` (sửa lỗi `inf@`/`nan@` cloud báo, port `alias.cpp`) | `oc/cw-alias` |
+| bước `recognize_bit_loops`, `prepare_codegen` | `oc/cw-loop` |
+| bước `split_coroutines`, `fold_exception_flag` | `oc/cw-coro` |
+| bước `sroa*` | `oc/cw-sroa` |
 
 ## Đề nghị cho cloud
 
