@@ -597,9 +597,10 @@ ccfn-merge_constant_stores
 ccfn-order_blocks
 ccfn-merge_zero_stores
 ccfn-merge_duplicate_phis
+ccfn-fold_known_compares
 ccfn-simplify
-ccfn-local_value_numbering
-ccfn-simplify
+ccfn-fold_constant_branches
+ccfn-simplify_cfg
 ccfn-eliminate_dead_code
 ccfn-sink_into_arms
 ccfn-drop_stores_of_loaded_values
