@@ -531,6 +531,26 @@ ensure_start() {
   fi
 }
 
+ARC_N=0
+add_archive() {
+  local lib m obj list
+  lib=$1
+  list=$(ar t "$lib" 2>/dev/null) || {
+    echo "ftlc-rux.sh: cannot read archive $lib" >&2
+    exit 2
+  }
+  for m in $list; do
+    [ -n "$m" ] || continue
+    ARC_N=$((ARC_N + 1))
+    obj="$WORK/arc-$ARC_N.o"
+    if ! ar p "$lib" "$m" > "$obj"; then
+      echo "ftlc-rux.sh: cannot extract $m from $lib" >&2
+      exit 2
+    fi
+    printf '%s\n' "$obj" >> "$WORK/objects"
+  done
+}
+
 OUT_OPEN=
 if [ "$MODE" = "pre" ] && [ -z "$OUT" ]; then
   OUT_OPEN=1
@@ -644,7 +664,10 @@ while IFS= read -r src; do
       ( assemble_to_obj "$src" "$obj" ) < /dev/null &
       queue_job "$!"
       ;;
-    *.o|*.a)
+    *.a)
+      add_archive "$src"
+      ;;
+    *.o)
       printf '%s\n' "$src" >> "$WORK/objects"
       ;;
     *)
@@ -668,8 +691,43 @@ while IFS= read -r a; do
 done < "$WORK/libdirs"
 while IFS= read -r a; do
   [ -n "$a" ] || continue
-  set -- "$@" "$a"
+  case $a in
+    -lc|-lm)
+      set -- "$@" "$a"
+      ;;
+    -l*)
+      lname=${a#-l}
+      found=
+      while IFS= read -r ld; do
+        [ -n "$ld" ] || continue
+        ldir=${ld#-L}
+        if [ -f "$ldir/lib$lname.a" ]; then
+          add_archive "$ldir/lib$lname.a"
+          found=1
+          break
+        fi
+      done < "$WORK/libdirs"
+      if [ -z "$found" ]; then
+        set -- "$@" "$a"
+      fi
+      ;;
+    *)
+      set -- "$@" "$a"
+      ;;
+  esac
 done < "$WORK/libs"
+# archives from -l were appended to objects; add them now
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  case $a in
+    "$WORK"/arc-*.o)
+      case " $* " in
+        *" $a "*) ;;
+        *) set -- "$@" "$a" ;;
+      esac
+      ;;
+  esac
+done < "$WORK/objects"
 set -- "$@" -lc -lm
 
 if [ "$ASLD" = 1 ]; then
