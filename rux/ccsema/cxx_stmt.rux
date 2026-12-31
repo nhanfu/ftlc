@@ -140,11 +140,91 @@ fn append_list(head: i64, extra: i64) -> i64 {
   return head
 }
 
+# destroy the live objects above mark (the newest first) after statement last; the new last one
+fn destroy_down_to(mark: i64, last: i64) -> i64 {
+  var tail = last
+  var i = state::live_count()
+  while i > mark {
+    i = wrapping_sub(i, 1)
+    let obj = expr::var_node(state::live_get(i, state::L_SYM), state::live_get(i, state::L_TY))
+    let st = destroy_stmt(state::live_get(i, state::L_CLS), obj)
+    if st >= 0 {
+      ast::set_next(st, -1)
+      ast::set_next(tail, st)
+      tail = st
+    }
+  }
+  state::live_truncate(mark)
+  return tail
+}
+
+# the temporaries of an expression statement die with it
+fn end_temps(st: i64, mark: i64) -> i64 {
+  if state::live_count() <= mark {
+    return st
+  }
+  if ast::kind(st) != model::NK_EXPR {
+    # a declaration of arithmetic variables cannot keep a temporary alive either
+    if ast::kind(st) != model::NK_BLOCK {
+      return st
+    }
+    var d = ast::a(st)
+    while d >= 0 {
+      if ast::kind(d) != model::NK_DECL {
+        return st
+      }
+      if state::is_arith(model::sy_get(ast::sym(d), model::SY_TY)) != 1 {
+        return st
+      }
+      d = ast::next(d)
+    }
+  }
+  var i = state::live_count()
+  while i > mark {
+    i = wrapping_sub(i, 1)
+    if model::sy_get(state::live_get(i, state::L_SYM), model::SY_NAME_LEN) != 0 {
+      return st
+    }
+  }
+  return destroy_down_to(mark, st)
+}
+
+# a loop or if body that is not a block: what it builds is built (and destroyed) inside it
+fn parse_body_stmt() -> i64 {
+  let pm = expr::pending_mark()
+  let lm = state::live_count()
+  let st = parse_stmt()
+  ast::set_next(st, -1)
+  var first = state::g(state::W_PHEAD)
+  if pm >= 0 {
+    first = ast::next(pm)
+  }
+  let last = end_temps(st, lm)
+  if first < 0 && last == st {
+    return st
+  }
+  var head = st
+  if first >= 0 {
+    let pt = state::g(state::W_PTAIL)
+    if pm < 0 {
+      state::s(state::W_PHEAD, -1)
+      state::s(state::W_PTAIL, -1)
+    } else {
+      ast::set_next(pm, -1)
+      state::s(state::W_PTAIL, pm)
+    }
+    ast::set_next(pt, st)
+    head = first
+  }
+  let blk = stmt_new(model::NK_BLOCK)
+  ast::set_a(blk, head)
+  return blk
+}
+
 # parse a brace block and emit its item cleanups at the end
 fn parse_block() -> i64 {
   if tok::peek_kind() != tok::K_LBRACE {
-    # single statement body for a loop/if
-    return parse_stmt()
+    return parse_body_stmt()
   }
   tok::advance()
   let blk = stmt_new(model::NK_BLOCK)
@@ -157,6 +237,7 @@ fn parse_block() -> i64 {
     if tok::peek_kind() == tok::K_EOF {
       state::fail()
     }
+    let lm = state::live_count()
     let st0 = parse_stmt()
     ast::set_next(st0, -1)
     var st = st0
@@ -173,7 +254,7 @@ fn parse_block() -> i64 {
     } else {
       ast::set_next(last, st)
     }
-    last = st0
+    last = end_temps(st0, lm)
     if state::g(state::W_PPOST) >= 0 {
       let ph = state::g(state::W_PPOST)
       let pt = state::g(state::W_PPTAIL)
@@ -388,8 +469,10 @@ fn parse_local_decl() -> i64 {
         re = expr::parse_assign()
       }
       if state::is_ref(ast::ty(re)) == 0 && ast::kind(re) != model::NK_ADDROF {
-        # only lvalues (or another reference's address expression) bind
-        if expr::is_lvalue(re) == 0 {
+        # lvalues (or another reference's address expression) bind, and temporaries, which then
+        # live as long as the reference
+        re = expr::mat(re)
+        if expr::is_lvalue(re) == 0 && state::is_prvalue(re) == 0 {
           state::fail()
         }
       }
@@ -748,7 +831,9 @@ fn parse_while() -> i64 {
     state::fail()
   }
   tok::advance()
-  let c = expr::to_cond(expr::parse_expr())
+  let pm = expr::pending_mark()
+  let lm = state::live_count()
+  let c = expr::pending_wrap(pm, lm, expr::to_cond(expr::parse_expr()))
   if tok::peek_kind() != tok::K_RP {
     state::fail()
   }
@@ -775,7 +860,9 @@ fn parse_do() -> i64 {
     state::fail()
   }
   tok::advance()
-  let c = expr::to_cond(expr::parse_expr())
+  let pm = expr::pending_mark()
+  let lm = state::live_count()
+  let c = expr::pending_wrap(pm, lm, expr::to_cond(expr::parse_expr()))
   if tok::peek_kind() != tok::K_RP {
     state::fail()
   }
@@ -823,7 +910,9 @@ fn parse_for() -> i64 {
     tok::advance()
     cond = ast::new(model::NK_EMPTY, model::TK_VOID)
   } else {
-    cond = expr::to_cond(expr::parse_expr())
+    let pm = expr::pending_mark()
+    let lm = state::live_count()
+    cond = expr::pending_wrap(pm, lm, expr::to_cond(expr::parse_expr()))
     if tok::peek_kind() != tok::K_SEMI {
       state::fail()
     }
@@ -834,7 +923,9 @@ fn parse_for() -> i64 {
     tok::advance()
     step = ast::new(model::NK_EMPTY, model::TK_VOID)
   } else {
-    step = expr::parse_expr()
+    let pm = expr::pending_mark()
+    let lm = state::live_count()
+    step = expr::pending_wrap(pm, lm, expr::parse_expr())
     if tok::peek_kind() != tok::K_RP {
       state::fail()
     }
@@ -849,13 +940,16 @@ fn parse_for() -> i64 {
   ast::set_b(n, init)
   ast::set_c(n, body)
   ast::set_d(n, step)
-  # restore for-scope symbols (no destructor cleanup for the scalar test initializers)
+  var out = n
   if state::live_count() > live_mark {
-    state::live_truncate(live_mark)
+    out = stmt_new(model::NK_BLOCK)
+    ast::set_a(out, n)
+    ast::set_next(n, -1)
+    destroy_down_to(live_mark, n)
   }
   state::s(state::W_NSYM, sym_mark)
   state::s(state::W_DEPTH, saved_depth)
-  return n
+  return out
 }
 
 fn parse_jump(kind: i64) -> i64 {

@@ -215,11 +215,14 @@ fn bind_ref(e: i64, rty: i64) -> i64 {
     return ast::un(model::NK_ADDROF, state::ty_ptr(ast::ty(e)), e)
   }
   if state::is_prvalue(e) == 1 {
-    # a temporary bound to a reference: its own object. Destructors of temporaries are not modelled
+    # a temporary bound to a reference: its own object, destroyed with the statement (when it
+    # has a destructor, the value's bytes move in)
+    var ms = -1
     if state::is_struct(base) == 1 && state::cls_has_dtor(base) == 1 {
-      state::fail()
+      ms = pending_temp_obj(base)
+    } else {
+      ms = pending_temp_decl(base)
     }
-    let ms = pending_temp_decl(base)
     var v = e
     if state::is_struct(base) == 0 {
       v = cast_to(decay(e), base)
@@ -585,6 +588,58 @@ fn parse_delete_expr() -> i64 {
   ast::set_b(c, body)
   ast::set_c(c, zero)
   return comma2(seq, c)
+}
+
+# Temporaries are built by pending statements that run ahead of the whole statement. An operand
+# that runs only sometimes, or again and again, takes its own calls along: they move into it.
+fn pending_mark() -> i64 {
+  if state::g(state::W_PHEAD) < 0 {
+    return -1
+  }
+  return state::g(state::W_PTAIL)
+}
+
+fn pending_wrap(mark: i64, live: i64, e: i64) -> i64 {
+  var prev = mark
+  var p = state::g(state::W_PHEAD)
+  if mark >= 0 {
+    p = ast::next(mark)
+  }
+  var acc = -1
+  while p >= 0 {
+    let nx = ast::next(p)
+    if ast::kind(p) == model::NK_EXPR {
+      if prev < 0 {
+        state::s(state::W_PHEAD, nx)
+      } else {
+        ast::set_next(prev, nx)
+      }
+      if nx < 0 {
+        state::s(state::W_PTAIL, prev)
+      }
+      let x = ast::a(p)
+      if acc < 0 {
+        acc = x
+      } else {
+        acc = ast::bin(model::NK_COMMA, ast::ty(x), acc, x)
+      }
+    } else {
+      prev = p
+    }
+    p = nx
+  }
+  if acc < 0 {
+    return e
+  }
+  # an object with a destructor built here would have to be destroyed here too
+  if state::live_count() > live {
+    state::fail()
+  }
+  let v = mat(e)
+  if state::is_struct(ast::ty(v)) == 1 {
+    state::fail()
+  }
+  return ast::bin(model::NK_COMMA, ast::ty(v), acc, v)
 }
 
 fn pending_stmt(e: i64) -> i64 {
@@ -1650,8 +1705,11 @@ fn parse_primary() -> i64 {
         a = ast::next(a)
       }
       deduce_template(fd, toff, tlen, args)
-      if fd < 0 && libc::declare_libc(toff, tlen) >= 0 {
-        fd = pick_fn_name(toff, tlen, args)
+      # `&&` evaluates both sides: the declaring call has to be nested
+      if fd < 0 {
+        if libc::declare_libc(toff, tlen) >= 0 {
+          fd = pick_fn_name(toff, tlen, args)
+        }
       }
       if fd < 0 {
         state::fail()
@@ -2607,7 +2665,12 @@ fn parse_bin(minp: i64) -> i64 {
     } else {
       let bk = bin_kind(k)
       tok::advance()
-      let rhs = parse_bin(p + 1)
+      let pm = pending_mark()
+      let lm = state::live_count()
+      var rhs = parse_bin(p + 1)
+      if bk == model::NK_LOGAND || bk == model::NK_LOGOR {
+        rhs = pending_wrap(pm, lm, rhs)
+      }
       let oc = op_try_bin(k, lhs, rhs)
       if oc >= 0 {
         lhs = oc
@@ -2625,13 +2688,19 @@ fn parse_cond() -> i64 {
     return c
   }
   tok::advance()
+  c = mat(c)
+  let tm = pending_mark()
+  let tl = state::live_count()
   var t = parse_expr()
+  t = pending_wrap(tm, tl, t)
   if tok::peek_kind() != tok::K_COLON {
     state::fail()
   }
   tok::advance()
+  let fm = pending_mark()
+  let fl = state::live_count()
   var f = parse_cond()
-  c = mat(c)
+  f = pending_wrap(fm, fl, f)
   t = mat(t)
   f = mat(f)
   if state::is_array(ast::ty(t)) == 1 {
