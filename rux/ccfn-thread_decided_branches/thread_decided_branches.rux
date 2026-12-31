@@ -1,6 +1,9 @@
 # rux/ccfn-thread_decided_branches/thread_decided_branches.rux: FTLC's pass thread_decided_branches(Function&)
 # (src/ir/jumpthread.cpp, copy_joins = false), on the IR that irlib.ir reads and prints.
 #
+# Not ported: the sinking step that FTLC runs before threading (it moves work out of a CondBr block into its
+# successors). Where that step could fire, this program exits 3 instead of threading. See BUGS.md.
+#
 # Build: ruxc --lib=<worktree>/rux rux/ccfn-thread_decided_branches/thread_decided_branches.rux OUT
 # Exit status: 0 ok; 3 unsupported input/construct; 4 arena too small; 1 read/write error.
 
@@ -33,6 +36,7 @@ arena in_b: i64 slot 21 len 262144
 arena small: i64 slot 22 len 512
 arena fnd: i64 slot 23 len 65536
 arena walkb: i64 slot 24 len 65536
+arena clmark: i64 slot 25 len 131072
 
 const MNI = 131071
 const MNB = 32767
@@ -444,8 +448,26 @@ fn erase_operand_at(ii: i64, k: i64) -> i64 {
 }
 
 fn add_operand_val(ii: i64, val: i64) -> i64 {
-  let at = ir::gl_get(G_NOPS)
+  let n = nops_at(ii)
+  let oldb = ob_at(ii)
+  var at = ir::gl_get(G_NOPS)
   if at < 0 || at >= NOPS { fail(4) }
+  if n == 0 || oldb + n != at {
+    # the instruction's operands must stay one contiguous run that ends at the append cursor: move them there
+    # first (in order, so a phi keeps its per-predecessor positions)
+    if at + n + 1 > NOPS { fail(4) }
+    var m = 0
+    while m < n {
+      var f = 0
+      while f < 8 {
+        ir::op_set(at + m, f, ir::op_get(oldb + m, f))
+        f = f + 1
+      }
+      m = m + 1
+    }
+    ir::inst_set(ii, IN_OP_BEGIN, at)
+    at = at + n
+  }
   ir::gl_set(G_NOPS, at + 1)
   ir::op_set(at, OP_KIND, K_REF)
   ir::op_set(at, OP_VAL, 0)
@@ -455,7 +477,6 @@ fn add_operand_val(ii: i64, val: i64) -> i64 {
   ir::op_set(at, OP_CST, 0)
   ir::op_set(at, OP_DEF, 0 - 1)
   write_val(at, val)
-  let n = nops_at(ii)
   ir::inst_set(ii, IN_NOPS, n + 1)
   return at
 }
@@ -2336,10 +2357,81 @@ fn thread_whole(b: i64) -> i64 {
   return 1
 }
 
+# The condition's own instructions in block b: clmark[ii] = 1 for the value the condition reads and every
+# non-phi instruction of b it depends on (transitively). Everything else in b is "work".
+fn cl_mark_closure(b: i64, t: i64) -> i64 {
+  var cur = bget(b, BF_HEAD)
+  while cur >= 0 {
+    clmark[cur & MNI] = 0
+    cur = in_nxt[cur & MNI]
+  }
+  let c = vnode(opnd(t, 0))
+  if c >= 0 && ir::inst_get(c, IN_BLK) == b { clmark[c & MNI] = 1 }
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    cur = bget(b, BF_HEAD)
+    while cur >= 0 {
+      if clmark[cur & MNI] == 1 && op_at(cur) != O_PHI {
+        var k = 0
+        while k < nops_at(cur) {
+          let n = vnode(opnd(cur, k))
+          if n >= 0 && ir::inst_get(n, IN_BLK) == b && op_at(n) != O_PHI && clmark[n & MNI] == 0 {
+            clmark[n & MNI] = 1
+            changed = 1
+          }
+          k = k + 1
+        }
+      }
+      cur = in_nxt[cur & MNI]
+    }
+  }
+  return 0
+}
+
+# FTLC sinks work out of a conditional decision block before it threads (jumpthread.cpp, the sinking loop in
+# thread_decided_branches). This port does not sink. So it refuses (exit 3) any input where that sinking could
+# fire: a CondBr block with two or more predecessors whose non-condition instructions are 1..6 loads, stores or
+# decision ops. The test is a superset of FTLC's conditions, so the port never threads a block FTLC would have
+# sunk first.
+fn sink_may_apply() -> i64 {
+  let nb = sc[SC_NB & 255]
+  var bi = 0
+  while bi < nb {
+    let b = order[bi & MNB]
+    bi = bi + 1
+    if bget(b, BF_PN) >= 2 && b != order[0 & MNB] {
+      let t = term_of(b)
+      if t >= 0 && op_at(t) == O_CONDBR && bget(b, BF_SN) == 2 && succ_at(b, 0) != succ_at(b, 1)
+        && bget(b, BF_SIZE) <= 15 {
+        cl_mark_closure(b, t)
+        var work = 0
+        var sinkable = 1
+        var cur = bget(b, BF_HEAD)
+        while cur >= 0 {
+          if cur != t && op_at(cur) != O_PHI {
+            if clmark[cur & MNI] == 0 {
+              work = work + 1
+              let o = op_at(cur)
+              if o != O_LOAD && o != O_STORE && decision_op(o) == 0 { sinkable = 0 }
+            } else {
+              if decision_op(op_at(cur)) == 0 { sinkable = 0 }
+            }
+          }
+          cur = in_nxt[cur & MNI]
+        }
+        if sinkable == 1 && work >= 1 && work <= 6 && bget(b, BF_SIZE) - work <= 9 { return 1 }
+      }
+    }
+  }
+  return 0
+}
+
 fn pass_fn(fi: i64) -> i64 {
   load_fn(fi)
   let folded = folded_compare_scan()
   sc[SC_FOLDED & 255] = folded
+  if sink_may_apply() == 1 { fail(3) }
   sc[SC_SUNK & 255] = 0
   var any_edge = 0
   let nb0 = sc[SC_NB & 255]
@@ -2495,6 +2587,11 @@ fn pass_fn(fi: i64) -> i64 {
                       let qt = term_of(qb)
                       ir::inst_set(qt, IN_OP, op_at(t))
                       ir::inst_set(qt, IN_NOPS, 0)
+                      if op_at(t) == O_SWITCH {
+                        ir::inst_set(qt, IN_SW_DEFAULT, ir::inst_get(t, IN_SW_DEFAULT))
+                        ir::inst_set(qt, IN_SW_BEGIN, ir::inst_get(t, IN_SW_BEGIN))
+                        ir::inst_set(qt, IN_NCASE, ir::inst_get(t, IN_NCASE))
+                      }
                       add_operand_val(qt, cond)
                       if cond >= 0 && cond < NVAL { uses_arr[cond & MV] = uses_arr[cond & MV] + 1 }
                       succ_clear(qb)
