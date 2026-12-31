@@ -941,6 +941,9 @@ while IFS= read -r a; do
     -lc|-lm)
       set -- "$@" "$a"
       ;;
+    -lpthread|-ldl|-lrt)
+      # part of libc since glibc 2.34
+      ;;
     -l*)
       lname=${a#-l}
       found=
