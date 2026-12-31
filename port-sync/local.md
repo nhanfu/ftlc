@@ -56,6 +56,11 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 | bước `split_coroutines`, `fold_exception_flag` | `oc/cw-coro` |
 | bước `sroa*` | `oc/cw-sroa` |
 
+## Cập nhật 13:52
+
+- Đã gộp vào `rux-port`: `ccdriver` nối 63 bước tối ưu (`oc/w-wire`), đợt đầu `rux/ccplugin` và `recognize_bit_loops`.
+- AArch64 `a2e6e09`: local đang chạy kiểm (dùng `zig cc` thay `aarch64-linux-gnu-gcc`).
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
