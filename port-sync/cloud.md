@@ -21,10 +21,17 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 ## 3. Công cụ nhỏ
 
 - **Nhánh:** `claude/ftlc-port-cloud-tools`
-- **Giữ:** `cache`, `run`, `upgrade`, `dwarf` và hoàn thiện `ccdiag`, `ccdiagopt`, `ccfixit`, `ccformat`, `cchash`,
-  `ccsemver`, `cclisting`, `ccmkimage`, `ccvscode`.
-- **Trạng thái (31/12 12:37):** đã tạo nhánh, chưa có commit riêng.
-- **Đề nghị với local:** chưa ghi.
+- **Giữ:** `rux/cccache`, `rux/ccrun`, `rux/ccupgrade`, `rux/ccdwarf` và hoàn thiện `ccdiag`, `ccdiagopt`, `ccfixit`,
+  `ccformat`, `cchash`, `ccsemver`, `cclisting`, `ccmkimage`, `ccvscode`.
+- **Trạng thái (31/12 12:40):** `sẵn sàng gộp` commit `d27dd41` (4 thư mục mới, không đụng file cũ). Đang chạy lại test
+  các công cụ nhỏ đã có.
+- **Lệnh kiểm** (đều cần `RUL_LANG`; FTLC 0.5.5 build bằng g++-14):
+  - `FTLC=<ftlc> sh rux/ccupgrade/check.sh`
+  - `FTLC=<cây ftlc có build/stage2> sh rux/cccache/check.sh`
+  - `FTLC=<ftlc> sh rux/ccrun/check.sh`
+  - `FTLC=<cây ftlc có build/stage2> sh rux/ccdwarf/check.sh`
+- **Đề nghị với local:** chưa cần gì gấp. Khi nào `ccdriver` cần lệnh con `run`, `cache`, `upgrade` thì ba chương trình
+  trên đang chạy độc lập, xem `README.md` của từng thư mục.
 
 ## 4. Difftest (so kết quả bản Rux với FTLC)
 
