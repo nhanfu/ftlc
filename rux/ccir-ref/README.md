@@ -86,6 +86,19 @@ need scalar allocas promoted to SSA; those passes run FTLC's own
 needing `m.written_globals` run `fold_unwritten_globals(m)` as a prerequisite
 before the snapshot.  The per-pass prerequisite is listed in the tables.
 
+### IRREF_PREP: run earlier passes first
+
+Many passes change nothing on the state above because they expect what earlier pipeline passes leave. `IRREF_PREP=a,b,c`
+(names from `--list`) runs those passes, in order, before the before snapshot. `cmp.sh` passes it through. Found so far:
+
+| Pass | IRREF_PREP that makes it change IR |
+|---|---|
+| `merge_equality_chains` | `canonicalize_constants` |
+| `search_sorted_tables` | `local_value_numbering,simplify,simplify_cfg,form_switches,local_value_numbering,simplify,hoist_loop_invariants,eliminate_dead_code,simplify_cfg` |
+| `fill_loops_as_memset` | `local_value_numbering,simplify,simplify_cfg,hoist_loop_invariants,eliminate_dead_code,simplify_cfg` (and a source that calls `memset`, `long` counter) |
+
+Before reporting that no input changes a pass, try the passes that `src/ir/pipeline.cpp` runs before its call.
+
 The tool processes functions in `m.funcs` order, one at a time; module passes
 run once.  All FTLC verification/memo modes behave as in the reference build
 (they are off by default).
@@ -292,6 +305,8 @@ Function group (on the `func` line):
 | `allocator`, `dispatch_arg` | -1 | numbers |
 | `dispatch_targets` | 0 | number |
 | `byval_plan` | -1 | number |
+| `ret_pieces` | empty | list `offset:mem:sign` (`mem` is the type number, the order of `Ty`) |
+| `arg_pieces` | empty | list `param:align:offset:mem:sign` |
 | `inline_id` | `~0` | number |
 | `lowered_scan` | 0 | number |
 | `target_isa`, `low_isa`, `asm_impossible_at` | 0 | hex |
@@ -347,8 +362,7 @@ Naked 4096, Avx512 8192, NoPopcnt 16384, RaisesIsa 32768
 `lvn.cpp` (line 1062) test `Const` on their own.
 
 Not printed: epoch counters (`cfg_epoch`, `ir_epoch`, `rpo_epoch` and the
-rest), `Function::lines` and `debug_vars` (debug information), the ABI piece
-lists (`ret_pieces`, `arg_pieces`), `dom_children`, `Module::const_pool`,
+rest), `Function::lines` and `debug_vars` (debug information), `dom_children`, `Module::const_pool`,
 `host_imports`, `host_exports`, `fn_ids`.  These are not read by the passes
 in the table below.
 
