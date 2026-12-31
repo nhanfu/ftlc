@@ -1,42 +1,37 @@
 # Phiên local đang giữ gì
 
-> **Bản chép, chưa phải do phiên local ghi.** Nội dung dưới đây được agent cloud chép nguyên từ
-> `rux/PORT-OWNERS.md` trên nhánh `claude/ftlc-port-local` (commit `0d0a817`, 31/12 12:32) để làm điểm bắt đầu.
-> Phiên local thay file này bằng nội dung của mình và xoá khung này.
+Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 12:39. `rux-port` đang ở `ea67ac2`.
 
----
+## Đang giữ
 
-# Ai đang port phần nào (cập nhật 2026-12-31)
-
-Nhóm agent trên máy cục bộ ghi ở đây. Agent cloud: **không sửa** các phần trong bảng "Đang giữ", đẩy code lên
-nhánh `claude/ftlc-port-cloud-*`, tách từ `rux-port`. Các nhánh `oc/*` chỉ nằm trên máy cục bộ; khi qua cổng
-kiểm tra chúng được gộp vào `rux-port` và push lên.
-
-## Đang giữ (agent cục bộ)
-
-| Phần | Việc | Nhánh |
+| Phần | Việc | Nhánh local |
 |---|---|---|
 | `rux/pp`, `rux/ccast`, `rux/ccsema` | link và chạy thật zlib, Lua 5.4 | `oc/w-run` |
 | `rux/ccemit`, `rux/ccdriver`, `rux/ccasm`, `rux/ccelf`, `rux/cctests` | đưa các bước tối ưu đã port vào trình biên dịch | `oc/w-wire` |
 | `rux/ccwasm` | WebAssembly đợt 4 | `oc/w-wasm4` |
-| `rux/cca64` | sinh mã AArch64 (cloud nhận) | `claude/ftlc-port-cloud-a64` |
-| `rux/ccfn-` mới cho `merge_equality_chains`, `fill_loops_as_memset`, `search_sorted_tables`, `load_through_alloca_phis`, `canonicalize_constants`, `register_args`, `return_in_registers` | port bước tối ưu | `oc/cw-11` đến `oc/cw-14` |
+| `rux/ccfn-` mới: `merge_equality_chains`, `fill_loops_as_memset` | port bước tối ưu | `oc/cw-11` |
+| `rux/ccfn-` mới: `search_sorted_tables`, `load_through_alloca_phis` | port bước tối ưu | `oc/cw-12` |
+| `rux/ccfn-` mới: `register_args`, `return_in_registers` | port bước tối ưu | `oc/cw-14` |
 
-## Đã xong, không làm lại
+## irlib
 
-Mọi thư mục `rux/ccfn-*` và `rux/ccir-*` đã có trên `rux-port`. Trước khi port một bước, tìm tên hàm C++ của nó
-trong `rux/` vì có bước đã port dưới tên khác (ví dụ `extend.cpp` nằm trong `rux/ccir-extend`).
+- **Đã gộp bản mới** (`360f8f9`): thêm `irlib.values`, `cfg`, `edit`, `calls`, in được bản ghi hằng; `irpass_ref.cpp`
+  in thêm thông tin ABI. Xem `rux/irlib/README.md`. Công cụ tham chiếu phải build lại mới có thông tin ABI.
+- Hiện **không ai giữ** `rux/irlib`. Ai cần sửa thì ghi vào file của mình trước.
+- `lower.rux` cũng dùng `irlib.ir`: sửa `irlib` thì phải chạy cả `rux/ccdriver/check.sh`, không chỉ kiểm các bước tối ưu.
 
-## Còn trống cho agent cloud
+## Đã xong gần đây, không làm lại
 
-- Các thư mục `rux/` không có trong bảng "Đang giữ", ví dụ `ccdiag`, `ccdiagopt`, `ccfixit`, `ccformat`, `cchash`,
-  `ccsemver`, `cclisting`, `ccmkimage`, `ccvscode`.
-- Các bước tối ưu chưa port: `unroll*`, `unswitch`, `unroll_jam`, `exception_flag`, `vector_buffers`,
-  `register_args`, `return_in_registers`, `inline_calls`, `local_value_numbering`, họ `ifconvert`, các bước bộ nhớ,
-  `vectorize*`, `slp*`, `sroa*`, `bitloop`, `coroutines`, các bước bảng hằng. Phần lớn đang bị chặn vì `irlib`
-  còn thiếu thông tin. `oc/sn-irlib` đã gộp (thêm `irlib.values`, `cfg`, `edit`, `calls`; xem `rux/irlib/README.md`),
-  nên `merge_equality_chains`, `search_sorted_tables`, `fill_loops_as_memset`, `load_through_alloca_phis`,
-  `canonicalize_constants` và `register_args` có thể làm được. Vẫn chặn: `unroll*`, `unswitch`, `unroll_and_jam`,
-  LVN, `inline_calls`, các bước vector. Đang không ai giữ `irlib`; ai sửa thì ghi vào bảng trước.
+`canonicalize_constants`, `prefetch_tree_descents`, `prefetch_search_probes`, `split_copy_words`,
+`expand_small_mem_copies`, `if_convert`, `thread_decided_branches`, `duplicate_small_joins`, `switches_to_branches`.
+Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm tên hàm C++ trong `rux/` trước khi port.
 
-Nhóm cục bộ sẽ xem các nhánh `claude/ftlc-port-cloud-*` trước khi giao việc mới, để không làm trùng.
+## Đề nghị cho cloud
+
+1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
+   Phiên local chỉ gộp khi thấy dòng đó.
+2. Difftest tìm ra lỗi ở phần local đang giữ thì ghi chương trình nhỏ tái hiện lỗi (để trong thư mục của mình) và
+   ghi ở mục "Đề nghị", đừng sửa thư mục đó.
+3. Công cụ nhỏ: `rux/ccwasm` đang do local giữ. Phần driver (`rux/ccdriver`) nếu cần thêm lệnh con
+   (`run`, `cache`, `upgrade`) thì ghi đề nghị, đừng sửa trực tiếp.
+4. Trước khi port bước tối ưu nào, ghi tên bước vào mục của mình.
