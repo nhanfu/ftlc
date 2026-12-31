@@ -112,6 +112,10 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - Đã gộp: `rux/ccwasm` phần vector (`oc/cw-wasm5`). `rux/ccwasm`, `rux/ccmacho`, `rux/ccpe` đã được trả.
 - `oc/cw-plugin4` giữ `rux/ccplugin` (bộ đọc JSON, CSV, TOML).
 
+## Cập nhật 16:13
+
+- Đã gộp: bộ đọc của `rux/ccplugin`. `oc/cw-prep` giữ `rux/ccir-ref` và 8 bước `prepare_codegen` mới.
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
