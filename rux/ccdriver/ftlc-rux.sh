@@ -38,12 +38,37 @@ ASLD=${FTLC_RUX_AS_LD:-${FTLC_RUX_USE_AS_LD:-0}}
 
 mkdir -p "$BUILD" "$TMPDIR" || exit 2
 
+has_newer_rux() {
+  local bin dir file sub base
+  bin=$1
+  dir=$2
+  [ -d "$dir" ] || return 1
+  for file in "$dir"/*.rux; do
+    [ -f "$file" ] || continue
+    [ "$file" -nt "$bin" ] && return 0
+  done
+  for sub in "$dir"/*/; do
+    [ -d "$sub" ] || continue
+    sub=${sub%/}
+    [ -L "$sub" ] && continue
+    base=${sub##*/}
+    case $base in
+      tests|corpus|inc|typing_tests) continue ;;
+    esac
+    has_newer_rux "$bin" "$sub" && return 0
+  done
+  return 1
+}
+
 is_stale() {
-  local bin
+  local bin dir
   bin=$1
   shift
   [ -x "$bin" ] || return 0
-  [ -n "$(find "$@" -name '*.rux' -newer "$bin" -print -quit 2>/dev/null)" ]
+  for dir in "$@"; do
+    has_newer_rux "$bin" "$dir" && return 0
+  done
+  return 1
 }
 
 build_prog() {
@@ -63,10 +88,10 @@ build_prog() {
   fi
 }
 
-pass_src() {
+pass_source() {
   case $1 in
-    ccfn-*) echo "$ROOT/rux/$1/${1#ccfn-}.rux" ;;
-    ccir-*) echo "$ROOT/rux/$1/$1.rux" ;;
+    ccfn-*) PASS_SRC="$ROOT/rux/$1/${1#ccfn-}.rux" ;;
+    ccir-*) PASS_SRC="$ROOT/rux/$1/$1.rux" ;;
     *) return 1 ;;
   esac
 }
@@ -86,8 +111,9 @@ with_prog() {
     ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
     p_*)
       pass=${name#p_}
-      src=$(pass_src "$pass") || exit 2
-      "$action" "$name" "$src" "$(dirname "$src")" "$ROOT/rux/irlib"
+      pass_source "$pass" || exit 2
+      src=$PASS_SRC
+      "$action" "$name" "$src" "${src%/*}" "$ROOT/rux/irlib"
       ;;
     *)
       echo "ftlc-rux.sh: unknown program $name" >&2
@@ -234,20 +260,53 @@ ensure_pp() {
   fi
 }
 
+prepare_passes() {
+  local p src fullset
+  [ -f "$WORK/pass.names" ] && return 0
+  opt_passes > "$WORK/pass.names" || exit 2
+  : > "$WORK/pass.srcs" || exit 2
+  set --
+  while IFS= read -r p; do
+    [ -n "$p" ] || continue
+    pass_source "$p" || exit 2
+    src=$PASS_SRC
+    printf '%s %s\n' "$p" "$src" >> "$WORK/pass.srcs" || exit 2
+    set -- "$@" "$src"
+  done < "$WORK/pass.names"
+  if [ $# -gt 0 ]; then
+    grep -l -E '^use irlib\.ir|irref-full|W_IRREF|G_FULL' "$@" \
+      > "$WORK/pass.full" 2>/dev/null || :
+  else
+    : > "$WORK/pass.full"
+  fi
+  fullset=
+  while IFS= read -r src; do
+    fullset="$fullset|$src|"
+  done < "$WORK/pass.full"
+  : > "$WORK/passes" || exit 2
+  while read -r p src; do
+    case $fullset in
+      *"|$src|"*) printf '%s full\n' "$p" ;;
+      *) printf '%s plain\n' "$p" ;;
+    esac
+  done < "$WORK/pass.srcs" > "$WORK/passes" || exit 2
+}
+
 ensure_compiler() {
-  local passes extra p
+  local extra p
   if [ -n "${PROGRAMS_COMPILER:-}" ]; then
     return 0
   fi
   extra=
   if [ "$OPT_LEVEL" -ge 1 ]; then
-    passes=$(opt_passes)
-    for p in $passes; do
+    prepare_passes
+    while IFS= read -r p; do
+      [ -n "$p" ] || continue
       case " $extra " in
         *" p_$p "*) ;;
         *) extra="$extra p_$p" ;;
       esac
-    done
+    done < "$WORK/pass.names"
   fi
   build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
   PROGRAMS_COMPILER=1
@@ -257,28 +316,9 @@ build_pass() {
   local name src
   name=$1
   [ -x "$BUILD/p_$name" ] && return 0
-  src=$(pass_src "$name") || exit 2
-  build_prog "p_$name" "$src" "$(dirname "$src")" "$ROOT/rux/irlib"
-}
-
-run_pass() {
-  local pname src BUILD_PASS_TMP rc
-  pname=$1
-  src=$(pass_src "$pname") || exit 2
-  build_pass "$pname"
-  BUILD_PASS_TMP="$U/pass.$pname.ir"
-  rc=0
-  if grep -q '^use irlib.ir' "$src" || grep -q 'irref-full\|W_IRREF\|G_FULL' "$src"; then
-    { cat "$U/unit.meta" "$U/unit.ir"; } | "$BUILD/p_$pname" > "$BUILD_PASS_TMP" || rc=$?
-  else
-    "$BUILD/p_$pname" < "$U/unit.ir" > "$BUILD_PASS_TMP" || rc=$?
-  fi
-  if [ "$rc" -ne 0 ]; then
-    rm -f "$BUILD_PASS_TMP"
-    return 0
-  fi
-  mv "$BUILD_PASS_TMP" "$U/unit.ir" || exit 2
-  return 0
+  pass_source "$name" || exit 2
+  src=$PASS_SRC
+  build_prog "p_$name" "$src" "${src%/*}" "$ROOT/rux/irlib"
 }
 
 opt_passes() {
@@ -351,10 +391,14 @@ EOF_PASSES
 }
 
 run_pp() {
-  local src out rename a
+  local src out rename a srcdir
   src=$1
   out=$2
   rename=$3
+  case $src in
+    */*) srcdir=${src%/*} ;;
+    *) srcdir=. ;;
+  esac
   set --
   while IFS= read -r a; do
     [ -n "$a" ] || continue
@@ -364,7 +408,7 @@ run_pp() {
     set -- "$@" "-Dmain=__rux_user_main"
   fi
   "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
-    -I "$(dirname "$src")" "$@" \
+    -I "$srcdir" "$@" \
     -I "$ROOT/rux/ccast/inc" \
     -I /usr/include/x86_64-linux-gnu -I /usr/include \
     "$src" > "$out"
@@ -374,14 +418,12 @@ UNIT_N=0
 U=
 
 compile_to_asm() {
-  local src asm_out base stem dst i np st name CEMIT_FLAGS
+  local src asm_out np st name CEMIT_FLAGS IR IRN tmp rc p tag
   src=$1
   asm_out=$2
   UNIT_N=$((UNIT_N + 1))
-  U="$WORK/u$UNIT_N"
+  if [ $# -ge 3 ]; then U=$3; else U="$WORK/u$UNIT_N"; fi
   mkdir -p "$U" || return 2
-
-  ensure_compiler
 
   case $src in
     *.c|*.S) run_pp "$src" "$U/unit.i" 1 || return $? ;;
@@ -404,40 +446,52 @@ compile_to_asm() {
       [ -n "$name" ] || continue
       printf ' %s();' "$name"
     done < "$U/fndefs"
-    printf ' return 0; }\n'
+    printf ' return 0; }\n\n'
   } > "$U/synth.c" || return 2
-  { cat "$U/synth.c"; printf '\n'; cat "$U/unit.pf.c"; } > "$U/lower.c" || return 2
+  cat "$U/synth.c" "$U/unit.pf.c" > "$U/lower.c" || return 2
 
   "$BUILD/lower" < "$U/lower.c" > "$U/raw.ir" || return $?
-  sed -E 's/@__rux_pf_[0-9]+/@printf/g' "$U/raw.ir" > "$U/renamed.ir" || return 2
   awk '
+    { gsub(/@__rux_pf_[0-9]+/, "@printf") }
     /^func main\(/ { skip = 1; next }
     skip == 1 { if ($0 == "}") { skip = 0 } next }
-    { print }
-  ' "$U/renamed.ir" | sed '/./,$!d' > "$U/nomain.ir" || return 2
-  sed 's/__rux_user_main/main/g' "$U/nomain.ir" > "$U/unit.ir" || return 2
+    !started && $0 == "" { next }
+    { gsub(/__rux_user_main/, "main"); print; started = 1 }
+  ' "$U/raw.ir" > "$U/unit.ir" || return 2
   cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
+  IR="$U/unit.ir"
+  IRN="$U/unit.next.ir"
 
   if [ "$OPT_LEVEL" -ge 1 ]; then
-    for p in $(opt_passes); do
-      run_pass "$p" || return $?
-    done
+    while read -r p tag; do
+      [ -n "$p" ] || continue
+      [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
+      rc=0
+      if [ "$tag" = full ]; then
+        cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" || rc=$?
+      else
+        "$BUILD/p_$p" < "$IR" > "$IRN" || rc=$?
+      fi
+      if [ "$rc" -eq 0 ]; then
+        tmp=$IR
+        IR=$IRN
+        IRN=$tmp
+      fi
+    done < "$WORK/passes"
   fi
 
-  "$BUILD/va" < "$U/unit.ir" > "$U/unit.va.ir" || return $?
-  mv "$U/unit.va.ir" "$U/unit.ir" || return 2
+  "$BUILD/va" < "$IR" > "$IRN" || return $?
+  IR=$IRN
   CEMIT_FLAGS=
   if [ "$OPT_LEVEL" -ge 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
-  cat "$U/unit.meta" "$U/unit.ir" > "$U/unit.full.ir" || return 2
-  if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.full.ir" > "$U/unit.s" 2>/dev/null; then
-    if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$U/unit.ir" "$U/unit.orig.ir"; then
-      "$BUILD/va" < "$U/unit.orig.ir" > "$U/unit.orig.va.ir" || return $?
-      cat "$U/unit.meta" "$U/unit.orig.va.ir" > "$U/unit.full.ir" || return 2
-      "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.full.ir" > "$U/unit.s" || return $?
+  if ! cat "$U/unit.meta" "$IR" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" 2>/dev/null; then
+    if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
+      "$BUILD/va" < "$U/unit.orig.ir" > "$IRN" || return $?
+      cat "$U/unit.meta" "$IRN" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
     else
-      "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.full.ir" > "$U/unit.s" || return $?
+      cat "$U/unit.meta" "$IR" | "$BUILD/ccemit" $CEMIT_FLAGS > "$U/unit.s" || return $?
     fi
   fi
   cp "$U/unit.s" "$asm_out" || return 2
@@ -510,6 +564,7 @@ case $MODE in
     exit 0
     ;;
   asm)
+    ensure_compiler
     while IFS= read -r src; do
       [ -n "$src" ] || continue
       base=$(basename "$src")
