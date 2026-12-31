@@ -4,7 +4,7 @@
 
 ```
 C sources -> rux/pp -> fixups -> rux/ccdriver/meta.rux (data model)
-          -> rux/ccsema/lower/lower.rux -> (-O1: IR passes) -> rux/ccdriver/va.rux
+          -> rux/ccsema/lower/lower.rux -> (-O1: IR passes, inline.rux) -> rux/ccdriver/va.rux
           -> rux/ccemit -> rux/ccasm -> rux/ccelf
 ```
 
@@ -95,6 +95,13 @@ did not change the IR of the real corpus and benchmarks. This trim cut the
 `-O1` multi-file project compile time roughly in half with essentially the
 same generated code on the benchmarks; the remaining pass count is 19
 entries instead of 60.
+
+After the pass chain, `rux/ccdriver/inline.rux` (built with `irlib.ir`)
+inlines calls to small pure single-block functions defined in the module:
+at most 16 arithmetic/conversion instructions with no loads, stores, calls or
+control flow, with parameters substituted at the call operands.  It removes
+the per-call overhead of helper functions such as `sha256`'s `ror32` and leaves
+the rest of the IR unchanged.
 
 Passes whose program reads the plain lowering text get the current IR
 directly. Passes that use `irlib.ir` or the full-format reader get the
@@ -246,8 +253,8 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 79 single-file programs plus the five multi-file projects under `tests/`
-(84 programs x 3 optimisation levels = 252 checks) cover return values,
+The 94 single-file programs plus the five multi-file projects under `tests/`
+(99 programs x 3 optimisation levels = 297 checks) cover return values,
 `#define`, local `#include` (macros and a header function), arithmetic,
 branches, loops, calls/recursion, pointers, switch, integer widths,
 `putchar`/`abs`/`exit` (including a `void exit` declaration), globals, static
@@ -268,7 +275,13 @@ variadic libc calls (`fprintf`, `sprintf`, `snprintf`, `scanf`, `fscanf`,
 `sscanf`) and a user-defined variadic function with `int`, `long`, `double`,
 `char *` and more than six arguments; the last three exercise a `const int`
 array bound, `argc`/`argv` startup values, and function-pointer dispatch with
-a prefix-named function. The last four are real kernels: a faithful SHA-256
+a prefix-named function. Fifteen further programs added in the second round
+cover a JSON parser, stdio file operations, arbitrary-precision decimal
+arithmetic, a backtracking regex matcher, Huffman coding, a chained hash table,
+extended math functions, four sorting algorithms, bit operations/rotates,
+base64 and CRC32, Dijkstra with a binary heap, printf/scanf format edge cases,
+`va_copy`/`vprintf` forwarding, fnmatch/strftime/strtol, and C initializer and
+control-flow shapes. The last four kernels include a faithful SHA-256
 (streaming update/final), a DEFLATE inflate (stored, fixed and dynamic
 Huffman blocks), a CoreMark-like integer kernel (list sort, matrix multiply,
 state machine, CRC16, qsort) and a Dhrystone-like benchmark (records, recursion,

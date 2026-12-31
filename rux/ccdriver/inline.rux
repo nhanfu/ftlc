@@ -1,0 +1,395 @@
+# rux/ccdriver/inline.rux: inline small pure single-block functions in the
+# driver's IR before ccemit.  This is a conservative local pass: a callee is
+# inlined only when it is defined in the module, has one block, at most 16
+# pure value instructions, no loads/stores/calls/control flow, and returns a
+# value computed by one of them (or nothing).  The call is replaced by the
+# callee's pure instructions with parameter operands substituted.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+# per-value state while a candidate is validated and cloned
+arena vkind: i64 slot 0 len 262144
+arena vval: i64 slot 1 len 262144
+
+const NFUNC = 4096
+const NINST = 131072
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_FCONST = 1
+const O_ARG = 2
+const O_GLOBALADDR = 4
+const O_STRADDR = 5
+const O_COPY = 8
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_SDIV = 12
+const O_UDIV = 13
+const O_SREM = 14
+const O_UREM = 15
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_NEG = 29
+const O_NOT = 30
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_UGE = 40
+const O_FADD = 41
+const O_FSUB = 42
+const O_FMUL = 43
+const O_FDIV = 44
+const O_FNEG = 45
+const O_FSQRT = 46
+const O_FEQ = 53
+const O_FNE = 54
+const O_FLT = 55
+const O_FLE = 56
+const O_FGT = 57
+const O_FGE = 58
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const O_SITOF = 66
+const O_UITOF = 67
+const O_FTOSI = 68
+const O_FROUND32 = 69
+const O_FEXT = 70
+const O_FTRUNC = 71
+const O_SELECT = 73
+const O_RET = 92
+
+fn pure_op(op: i64) -> i64 {
+  if op == O_CONST || op == O_FCONST || op == O_GLOBALADDR || op == O_STRADDR || op == O_COPY {
+    return 1
+  }
+  if O_ADD <= op && op <= O_SHR {
+    return 1
+  }
+  if op == O_NEG || op == O_NOT {
+    return 1
+  }
+  if O_EQ <= op && op <= O_FSQRT {
+    return 1
+  }
+  if O_FEQ <= op && op <= O_FTRUNC {
+    return 1
+  }
+  if op == O_SELECT {
+    return 1
+  }
+  return 0
+}
+
+fn name_eq(ao: i64, an: i64, bo: i64, bn: i64) -> i64 {
+  if an != bn {
+    return 0
+  }
+  var i = 0
+  while i < an {
+    if ir::inb(ao + i) != ir::inb(bo + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn find_fn(noff: i64, nlen: i64) -> i64 {
+  var f = 0
+  let nf = ir::gl_get(ir::G_NFUNC)
+  while f < nf {
+    if name_eq(noff, nlen, ir::fn_get(f, ir::FN_NAME_OFF), ir::fn_get(f, ir::FN_NAME_LEN)) == 1 {
+      return f
+    }
+    f = f + 1
+  }
+  return 0 - 1
+}
+
+fn gk(id: i64) -> i64 {
+  if 0 <= id && id < 262144 {
+    return vkind[id]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn gv(id: i64) -> i64 {
+  if 0 <= id && id < 262144 {
+    return vval[id]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn sk(id: i64, v: i64) -> i64 {
+  if 0 <= id && id < 262144 {
+    vkind[id] = v
+    return 0
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn sv(id: i64, v: i64) -> i64 {
+  if 0 <= id && id < 262144 {
+    vval[id] = v
+    return 0
+  }
+  ir::fail(4)
+  return 0
+}
+
+# clear the per-value marks of the live instructions of candidate tf
+fn clear_cand(tbi: i64) -> i64 {
+  let tn = ir::blk_get(tbi, ir::BK_NINSTS)
+  var j = 0
+  while j < tn {
+    let ii = ir::blk_inst(tbi, j)
+    let id = ir::inst_get(ii, ir::IN_ID)
+    sk(id, 0)
+    sv(id, 0)
+    j = j + 1
+  }
+  return 0
+}
+
+# Validate candidate tf for call ci; on success vkind/vval hold the parameter
+# mapping (1, arg index) and clones/existing results (2, later new id).
+fn prepare_call(tf: i64, ci: i64) -> i64 {
+  if tf < 0 || tf >= NFUNC {
+    return 0
+  }
+  if ir::fn_get(tf, ir::FN_NBLOCKS) != 1 {
+    return 0
+  }
+  let nargs = ir::inst_get(ci, ir::IN_NOPS)
+  if ir::fn_get(tf, ir::FN_NPARAMS) != nargs {
+    return 0
+  }
+  let cty = ir::inst_get(ci, ir::IN_TY)
+  let tbi = ir::fn_block(tf, 0)
+  let tn = ir::blk_get(tbi, ir::BK_NINSTS)
+  clear_cand(tbi)
+  var j = 0
+  var nbody = 0
+  var last_ret = 0 - 1
+  var last_pos = 0 - 1
+  var ok = 1
+  while j < tn && ok == 1 {
+    let tii = ir::blk_inst(tbi, j)
+    if ir::inst_get(tii, ir::IN_DEAD) == 0 {
+      let op = ir::inst_get(tii, ir::IN_OP)
+      let id = ir::inst_get(tii, ir::IN_ID)
+      last_pos = j
+      if op == O_ARG {
+        let pi = ir::inst_get(tii, ir::IN_IMM)
+        if pi < 0 || nargs <= pi || id < 0 || id >= 262144 {
+          ok = 0
+        } else {
+          sk(id, 1)
+          sv(id, pi)
+        }
+      } else if op == O_RET {
+        last_ret = j
+        let rn = ir::inst_get(tii, ir::IN_NOPS)
+        if cty >= 0 {
+          if rn != 1 {
+            ok = 0
+          } else {
+            let oi = ir::inst_get(tii, ir::IN_OP_BEGIN)
+            if ir::op_get(oi, ir::OP_KIND) != K_REF {
+              ok = 0
+            } else {
+              let rv = ir::op_get(oi, ir::OP_VAL)
+              if rv < 0 || rv >= 262144 {
+                ok = 0
+              } else if gk(rv) != 2 {
+                ok = 0
+              }
+            }
+          }
+        } else if rn != 0 {
+          ok = 0
+        }
+      } else if pure_op(op) == 1 {
+        nbody = nbody + 1
+        if nbody > 16 || ir::inst_get(tii, ir::IN_TY) < 0 || id < 0 || 262144 <= id || last_ret >= 0 {
+          ok = 0
+        } else {
+          let ob = ir::inst_get(tii, ir::IN_OP_BEGIN)
+          let nn = ir::inst_get(tii, ir::IN_NOPS)
+          var k = 0
+          while k < nn && ok == 1 {
+            let oi = ob + k
+            let kind = ir::op_get(oi, ir::OP_KIND)
+            if kind == K_NUM {
+            } else if kind == K_REF {
+              let ov = ir::op_get(oi, ir::OP_VAL)
+              if ov < 0 || ov >= 262144 {
+                ok = 0
+              } else if gk(ov) == 0 {
+                ok = 0
+              } else if gk(ov) == 1 {
+                let coi = ir::inst_get(ci, ir::IN_OP_BEGIN) + gv(ov)
+                let ck = ir::op_get(coi, ir::OP_KIND)
+                if ck != K_REF && ck != K_NUM {
+                  ok = 0
+                }
+              }
+            } else {
+              ok = 0
+            }
+            k = k + 1
+          }
+          if ok == 1 {
+            sk(id, 2)
+            sv(id, 0)
+          }
+        }
+      } else {
+        ok = 0
+      }
+    }
+    j = j + 1
+  }
+  if ok == 1 && (last_ret < 0 || last_ret != last_pos || nbody == 0) {
+    ok = 0
+  }
+  if ok == 0 {
+    clear_cand(tbi)
+    return 0
+  }
+  return 1
+}
+
+fn copy_fields(src: i64, dst: i64) -> i64 {
+  ir::inst_set(dst, ir::IN_MEM_TY, ir::inst_get(src, ir::IN_MEM_TY))
+  ir::inst_set(dst, ir::IN_MEM_SIGNED, ir::inst_get(src, ir::IN_MEM_SIGNED))
+  ir::inst_set(dst, ir::IN_TBAA, ir::inst_get(src, ir::IN_TBAA))
+  ir::inst_set(dst, ir::IN_IMM, ir::inst_get(src, ir::IN_IMM))
+  ir::inst_set(dst, ir::IN_HAS_IMM, ir::inst_get(src, ir::IN_HAS_IMM))
+  ir::inst_set(dst, ir::IN_HEXIMM, ir::inst_get(src, ir::IN_HEXIMM))
+  ir::inst_set(dst, ir::IN_HAS_HEX, ir::inst_get(src, ir::IN_HAS_HEX))
+  ir::inst_set(dst, ir::IN_CALLEE_ATTRS, ir::inst_get(src, ir::IN_CALLEE_ATTRS))
+  ir::inst_set(dst, ir::IN_CALLEE_RET, ir::inst_get(src, ir::IN_CALLEE_RET))
+  ir::inst_set(dst, ir::IN_TABLE, ir::inst_get(src, ir::IN_TABLE))
+  ir::inst_set(dst, ir::IN_CVAL_OFF, ir::inst_get(src, ir::IN_CVAL_OFF))
+  ir::inst_set(dst, ir::IN_CVAL_LEN, ir::inst_get(src, ir::IN_CVAL_LEN))
+  return 0
+}
+
+# clone the pure body of tf into caller fi at pos before its call; ci is the
+# call instruction's index (already validated by prepare_call).
+fn inline_call(fi: i64, bi: i64, pos: i64, tf: i64) -> i64 {
+  let ci = ir::blk_inst(bi, pos)
+  let cob = ir::inst_get(ci, ir::IN_OP_BEGIN)
+  let cty = ir::inst_get(ci, ir::IN_TY)
+  let cid = ir::inst_get(ci, ir::IN_ID)
+  let tbi = ir::fn_block(tf, 0)
+  let tn = ir::blk_get(tbi, ir::BK_NINSTS)
+  var ins = 0
+  var ret_old = 0 - 1
+  var j = 0
+  while j < tn {
+    let tii = ir::blk_inst(tbi, j)
+    if ir::inst_get(tii, ir::IN_DEAD) == 0 {
+      let op = ir::inst_get(tii, ir::IN_OP)
+      if op == O_ARG {
+      } else if op == O_RET {
+        let rob = ir::inst_get(tii, ir::IN_OP_BEGIN)
+        ret_old = ir::op_get(rob, ir::OP_VAL)
+      } else {
+        let ni = ir::insert_inst(fi, bi, pos + ins, op)
+        ir::inst_set(ni, ir::IN_TY, ir::inst_get(tii, ir::IN_TY))
+        copy_fields(tii, ni)
+        let ob = ir::inst_get(tii, ir::IN_OP_BEGIN)
+        let nn = ir::inst_get(tii, ir::IN_NOPS)
+        var k = 0
+        while k < nn {
+          let oi = ob + k
+          let kind = ir::op_get(oi, ir::OP_KIND)
+          if kind == K_NUM {
+            ir::op_add_num(ni, ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+          } else {
+            let ov = ir::op_get(oi, ir::OP_VAL)
+            if gk(ov) == 1 {
+              let coi = cob + gv(ov)
+              if ir::op_get(coi, ir::OP_KIND) == K_REF {
+                ir::op_add_ref(ni, ir::op_get(coi, ir::OP_VAL))
+              } else {
+                ir::op_add_num(ni, ir::op_get(coi, ir::OP_OFF), ir::op_get(coi, ir::OP_LEN))
+              }
+            } else {
+              ir::op_add_ref(ni, gv(ov))
+            }
+          }
+          k = k + 1
+        }
+        let tid = ir::inst_get(tii, ir::IN_ID)
+        sk(tid, 2)
+        sv(tid, ir::inst_get(ni, ir::IN_ID))
+        ins = ins + 1
+      }
+    }
+    j = j + 1
+  }
+  if cty >= 0 && 0 <= ret_old {
+    let nw = gv(ret_old)
+    ir::replace_uses(fi, cid, nw)
+  }
+  let ci2 = ir::blk_inst(bi, pos + ins)
+  ir::kill_inst(ci2)
+  clear_cand(tbi)
+  return ins
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  let nf = ir::gl_get(ir::G_NFUNC)
+  while fi < nf {
+    let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+    var b = 0
+    while b < nb {
+      let bi = ir::fn_block(fi, b)
+      var pos = ir::blk_get(bi, ir::BK_NINSTS) - 1
+      while pos >= 0 {
+        let ii = ir::blk_inst(bi, pos)
+        if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == 74 {
+          let tf = find_fn(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN))
+          if tf >= 0 {
+            if prepare_call(tf, ii) == 1 {
+              inline_call(fi, bi, pos, tf)
+            }
+          }
+        }
+        pos = pos - 1
+      }
+      b = b + 1
+    }
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

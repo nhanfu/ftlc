@@ -107,6 +107,7 @@ with_prog() {
     ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
+    inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
     ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
     p_*)
@@ -327,6 +328,7 @@ ensure_compiler() {
   extra=
   if [ "$OPT_LEVEL" -ge 1 ]; then
     prepare_passes
+    extra=" inline"
     while IFS= read -r p; do
       [ -n "$p" ] || continue
       case " $extra " in
@@ -464,6 +466,14 @@ compile_to_asm() {
         IRN=$tmp
       fi
     done < "$WORK/passes"
+  fi
+
+  if [ "$OPT_LEVEL" -ge 1 ]; then
+    if "$BUILD/inline" < "$IR" > "$IRN"; then
+      tmp=$IR
+      IR=$IRN
+      IRN=$tmp
+    fi
   fi
 
   "$BUILD/va" < "$IR" > "$IRN" || return $?
