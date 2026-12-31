@@ -155,6 +155,33 @@ trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 JOBS=${FTLC_RUX_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
 case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
 
+JOB_PIDS=
+JOB_N=0
+wait_jobs() {
+  local pid rc status
+  rc=0
+  for pid in $JOB_PIDS; do
+    wait "$pid"
+    status=$?
+    if [ "$status" -ne 0 ] && [ "$rc" -eq 0 ]; then
+      rc=$status
+    fi
+  done
+  JOB_PIDS=
+  JOB_N=0
+  if [ "$rc" -ne 0 ]; then
+    exit "$rc"
+  fi
+}
+
+queue_job() {
+  JOB_PIDS="$JOB_PIDS $1"
+  JOB_N=$((JOB_N + 1))
+  if [ "$JOB_N" -ge "$JOBS" ]; then
+    wait_jobs
+  fi
+}
+
 build_parallel() {
   local name list rc
   [ $# -gt 0 ] || return 0
@@ -565,41 +592,51 @@ case $MODE in
     ;;
   asm)
     ensure_compiler
+    n=0
     while IFS= read -r src; do
       [ -n "$src" ] || continue
-      base=$(basename "$src")
+      n=$((n + 1))
+      base=${src##*/}
       stem=${base%.*}
+      if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.s"; fi
       case $src in
         *.c|*.S)
-          if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.s"; fi
-          compile_to_asm "$src" "$dst" || exit $?
+          ( compile_to_asm "$src" "$dst" "$WORK/u$n" ) < /dev/null &
+          queue_job "$!"
           ;;
         *)
-          if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.s"; fi
-          cp "$src" "$dst" || exit 2
+          ( cp "$src" "$dst" ) < /dev/null &
+          queue_job "$!"
           ;;
       esac
     done < "$WORK/inputs"
+    wait_jobs
     exit 0
     ;;
   compile)
     ensure_compiler
+    n=0
     while IFS= read -r src; do
       [ -n "$src" ] || continue
-      base=$(basename "$src")
+      n=$((n + 1))
+      base=${src##*/}
       stem=${base%.*}
       if [ -n "$OUT" ]; then dst=$OUT; else dst="$stem.o"; fi
-      tmpobj="$WORK/asm-$stem.o"
       case $src in
         *.c|*.S)
-          compile_to_asm "$src" "$WORK/asm-$stem.s" || exit $?
-          assemble_to_obj "$WORK/asm-$stem.s" "$dst" || exit $?
+          ( compile_to_asm "$src" "$WORK/asm-$n.s" "$WORK/u$n" &&
+            assemble_to_obj "$WORK/asm-$n.s" "$dst" ) < /dev/null &
+          queue_job "$!"
           ;;
         *.s)
-          assemble_to_obj "$src" "$dst" || exit $?
+          ( assemble_to_obj "$src" "$dst" ) < /dev/null &
+          queue_job "$!"
           ;;
         *.o|*.a)
-          if [ "$src" != "$dst" ]; then cp "$src" "$dst" || exit 2; fi
+          if [ "$src" != "$dst" ]; then
+            ( cp "$src" "$dst" ) < /dev/null &
+            queue_job "$!"
+          fi
           ;;
         *)
           echo "ftlc-rux.sh: cannot compile $src" >&2
@@ -607,6 +644,7 @@ case $MODE in
           ;;
       esac
     done < "$WORK/inputs"
+    wait_jobs
     exit 0
     ;;
 esac
@@ -624,14 +662,16 @@ while IFS= read -r src; do
   case $src in
     *.c|*.S)
       obj="$WORK/link-$n.o"
-      compile_to_asm "$src" "$WORK/link-$n.s" || exit $?
-      assemble_to_obj "$WORK/link-$n.s" "$obj" || exit $?
       printf '%s\n' "$obj" >> "$WORK/objects"
+      ( compile_to_asm "$src" "$WORK/link-$n.s" "$WORK/u$n" &&
+        assemble_to_obj "$WORK/link-$n.s" "$obj" ) < /dev/null &
+      queue_job "$!"
       ;;
     *.s)
       obj="$WORK/link-$n.o"
-      assemble_to_obj "$src" "$obj" || exit $?
       printf '%s\n' "$obj" >> "$WORK/objects"
+      ( assemble_to_obj "$src" "$obj" ) < /dev/null &
+      queue_job "$!"
       ;;
     *.o|*.a)
       printf '%s\n' "$src" >> "$WORK/objects"
@@ -642,6 +682,7 @@ while IFS= read -r src; do
       ;;
   esac
 done < "$WORK/inputs"
+wait_jobs
 
 ensure_start
 
