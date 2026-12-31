@@ -24,6 +24,7 @@ n_sect, then n_sect times  blob name, address, virtual size, flags, blob bytes
                            the sections in order: .text, .rdata, .data (their bytes as the writer has them)
 n_lib, then n_lib times    blob dll name, IAT address (absolute), n_names, then n_names blobs (the names, as imported)
 n_sym, then n_sym times    text position, blob name (the local symbols of FTLC_SYMS=1)
+n_exp, then n_exp times    text position, blob name (the exports: position in .text from its start)
 ```
 
 The bytes of a section may be padded to a multiple of 512, as they are in a PE file: the padding is zeros in both.
@@ -41,12 +42,13 @@ Given the image, `ccpe` writes the same bytes as `write_pe`:
   offsets, the lookup table, and the same table copied into the import address table of the input section that holds
   the IAT (`parts/body.rux`);
 - the section table and the file offsets (512-byte aligned, `.idata` last);
-- the COFF symbol table and its string table for the local symbols (`parts/body.rux`).
+- the COFF symbol table and its string table for the local symbols (`parts/body.rux`);
+- the export directory (`parts/exports.rux`) when there are exports: the directory, the address table, the name
+  pointers, the ordinals, and the names sorted as `write_pe` sorts them; the directory's RVA and size go in data
+  directory 0.
 
 ## What is not ported
 
-- exports: `write_pe` writes an export directory when the image has exports (`img.exports`). The image has no exports
-  field, so `ccpe` writes none;
 - `-g` debug sections: `write_pe` adds one long-named section per debug part (`dwarf_sections`) with `/offset` names in
   the string table. Not ported;
 - the placement and relocation that `elf.cpp` does before `write_pe` (the string pool, the globals, the TLS image and the
@@ -73,4 +75,4 @@ the published `ftlc-x64-windows`, which the build here does not reproduce byte f
 ## Status
 
 The writer is byte-exact for the programs of `tests/src` in the four variants above, with imports from KERNEL32 and
-the TLS and data of `big.c`. Exports and `-g` debug sections are not ported (see above).
+the TLS and data of `big.c`, and exports (`exports.c`). `-g` debug sections are not ported (see above).

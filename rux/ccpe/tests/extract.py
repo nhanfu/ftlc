@@ -119,6 +119,21 @@ def main():
     for value, nm in syms:
         u64(value)
         blob(nm)
+    # exports: the export directory (its names, functions and ordinals); each text position is from the .text RVA
+    text_rva = by[".text"][1]
+    exports = []
+    exp_rva = dirs[0][0] if ndd > 0 else 0
+    if exp_rva:
+        nfuncs, nnames, aof, aon, aono = struct.unpack("<IIIII", rva_bytes(exp_rva + 20, 20))
+        for i in range(nnames):
+            name_rva = struct.unpack("<I", rva_bytes(aon + 4 * i, 4))[0]
+            ordinal = struct.unpack("<H", rva_bytes(aono + 2 * i, 2))[0]
+            func_rva = struct.unpack("<I", rva_bytes(aof + 4 * ordinal, 4))[0]
+            exports.append((func_rva - text_rva, cstr(rva_bytes(name_rva, 256))))
+    u64(len(exports))
+    for pos, nm in exports:
+        u64(pos)
+        blob(nm)
     open(dst, "wb").write(bytes(out))
 
 
