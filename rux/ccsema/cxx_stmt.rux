@@ -8,6 +8,7 @@ use ccsema.cxx_type as typ
 use ccsema.cxx_expr as expr
 use ccsema.cxx_decl as decl
 use ccsema.cxx_ops as ops
+use ccsema.cxx_static as static_init
 use ccsema.cxx_over as over
 
 fn stmt_new(k: i64) -> i64 {
@@ -49,14 +50,7 @@ fn element_of(ms: i64, ty: i64, k: i64) -> i64 {
 
 # the elements die last first
 fn destroy_elements(cls: i64, obj: i64) -> i64 {
-  let ty = ast::ty(obj)
-  let ms = ast::sym(obj)
-  var c = -1
-  var k = model::ty_count_of(ty)
-  while k > 0 {
-    k = wrapping_sub(k, 1)
-    c = ops::comma_join(c, ops::destroy_object(cls, element_of(ms, ty, k)))
-  }
+  let c = destroy_value(cls, obj)
   if c < 0 {
     return -1
   }
@@ -188,6 +182,19 @@ fn construct_array(ms: i64, ty0: i64) -> i64 {
     tok::advance()
   }
   return init
+}
+
+# the destructor calls for the object array obj as one expression; -1 none
+fn destroy_value(cls: i64, obj: i64) -> i64 {
+  let ty = ast::ty(obj)
+  let ms = ast::sym(obj)
+  var c = -1
+  var k = model::ty_count_of(ty)
+  while k > 0 {
+    k = wrapping_sub(k, 1)
+    c = ops::comma_join(c, ops::destroy_object(cls, element_of(ms, ty, k)))
+  }
+  return c
 }
 
 # statement for a destructor call on object lvalue expr
@@ -443,12 +450,54 @@ fn parse_block() -> i64 {
   return blk
 }
 
+# the guarded construction of the function-local static object ms of class ty
+fn static_object(ms: i64, ty: i64) -> i64 {
+  let gid = state::glob_next()
+  let start = model::text_begin()
+  state::mput_byte(95)
+  state::mput_byte(103)
+  state::mput_byte(46)
+  state::mput_byte(48 + ((gid / 100) % 10))
+  state::mput_byte(48 + ((gid % 100) / 10))
+  state::mput_byte(48 + (gid % 10))
+  let flag = state::msym_new(start, state::text_len_from(start), model::SYK_VAR, model::TK_INT)
+  model::sy_set(flag, model::SY_GLOBAL, 1)
+  model::sy_set(flag, model::SY_GID, gid)
+  var args = -1
+  if tok::peek_kind() == tok::K_LP {
+    args = expr::parse_args()
+  } else if tok::peek_kind() == tok::K_LBRACE {
+    args = expr::parse_brace_args()
+  }
+  let build = ops::construct_object(ty, expr::var_node(ms, ty), args)
+  let mark = ast::bin(model::NK_ASSIGN, model::TK_INT, expr::var_node(flag, model::TK_INT),
+      expr::mk_int(1, model::TK_INT))
+  let kill = ops::destroy_object(ty, expr::var_node(ms, ty))
+  if kill >= 0 {
+    let skip = ast::un(model::NK_CAST, model::TK_VOID, expr::mk_int(0, model::TK_INT))
+    let when = ast::new(model::NK_COND, model::TK_VOID)
+    ast::set_a(when, expr::var_node(flag, model::TK_INT))
+    ast::set_b(when, kill)
+    ast::set_c(when, skip)
+    static_init::add_local_dtor(when)
+  }
+  let st = stmt_new(model::NK_IF)
+  let unset = ast::bin(model::NK_EQ, model::TK_INT, expr::var_node(flag, model::TK_INT),
+      expr::mk_int(0, model::TK_INT))
+  ast::set_a(st, unset)
+  ast::set_b(st, ops::expr_stmt(ops::comma_join(mark, build)))
+  ast::set_c(st, -1)
+  ast::set_next(st, -1)
+  return st
+}
+
 # `static T name = constant;` in a function: a global with a name of its own, seen only here
 fn parse_static_local(base: i64) -> i64 {
   var more = 1
+  var runs = -1
   while more == 1 {
     let ty = typ::declarator(base, 0)
-    if state::is_struct(ty) == 1 || state::is_ref(ty) == 1 {
+    if state::is_ref(ty) == 1 {
       state::fail()
     }
     let noff = state::g(state::W_DNAME_OFF)
@@ -474,7 +523,13 @@ fn parse_static_local(base: i64) -> i64 {
     let mo = state::mcopy_tok(noff, nlen)
     let si = state::sym_add(mo, nlen, ms, ty)
     state::syset(si, state::S_SCOPE, state::depth())
-    if tok::peek_kind() == tok::K_ASSIGN {
+    if state::is_struct(ty) == 1 {
+      # built the first time control passes here, destroyed when the program ends
+      if static_init::run_mode() != 1 {
+        state::fail()
+      }
+      runs = ops::stmt_join(runs, static_object(ms, ty))
+    } else if tok::peek_kind() == tok::K_ASSIGN {
       tok::advance()
       # a value only known at run time would need a guard: refused
       if state::keep_initializer(ms, ty, expr::parse_assign()) == 0 {
@@ -492,7 +547,7 @@ fn parse_static_local(base: i64) -> i64 {
   }
   tok::advance()
   let blk = stmt_new(model::NK_BLOCK)
-  ast::set_a(blk, -1)
+  ast::set_a(blk, runs)
   return blk
 }
 
