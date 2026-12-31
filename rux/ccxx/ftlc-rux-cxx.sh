@@ -43,7 +43,7 @@ build ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib"
 WORK=$(mktemp -d "$TMPDIR/ftlc-rux-cxx.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 case $SRC in */*) srcdir=${SRC%/*} ;; *) srcdir=. ;; esac
-"$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-cpp.txt" -I "$srcdir" $OPTS -I "$ROOT/rux/ccast/inc" \
+"$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-cpp.txt" -I "$srcdir" $OPTS -I "$ROOT/rux/ccxx/inc" -I "$ROOT/rux/ccast/inc" \
   -I /usr/include/x86_64-linux-gnu -I /usr/include "$SRC" > "$WORK/unit.ii" || exit $?
 # a call that needs a new instance of a function template ends the front end with status 10 and the request on its
 # output; it runs again with every request in front of the unit
