@@ -507,32 +507,8 @@ compile_to_asm() {
   esac
 
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" || return 2
-  "$BUILD/meta" < "$U/unit.c" > "$U/unit.meta" || return $?
-
-  decls=
-  calls=
-  while IFS= read -r line; do
-    case $line in
-      '; module '*)
-        for tok in $line; do
-          case $tok in
-            fndef=*)
-              rest=${tok#fndef=}
-              name=${rest#*:}
-              name=${name#*:}
-              [ -n "$name" ] || continue
-              decls="${decls}int ${name}();
-"
-              calls="${calls} ${name}();"
-              ;;
-          esac
-        done
-        printf '%sint main(void) {%s return 0; }\n\n' "$decls" "$calls" > "$U/synth.c" || return 2
-        break
-        ;;
-    esac
-  done < "$U/unit.meta"
-  { cat "$U/synth.c"; "$BUILD/pf" < "$U/unit.c"; } | "$BUILD/lower" > "$U/raw.ir" || return $?
+  "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" || return $?
+  "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
   if [ "$OPT_LEVEL" -ge 1 ]; then
     sed -e '/^func main(/,/^}/d' -e '/./,$!d' -e 's/@__rux_pf_[0-9][0-9]*/@printf/g' "$U/raw.ir" > "$U/unit.ir" || return 2
     cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
