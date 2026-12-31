@@ -1,12 +1,12 @@
 # Phiên local đang giữ gì
 
-Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 12:39. `rux-port` đang ở `ea67ac2`.
+Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 12:57. `rux-port` đang ở `0308341`.
 
 ## Đang giữ
 
 | Phần | Việc | Nhánh local |
 |---|---|---|
-| `rux/pp`, `rux/ccast`, `rux/ccsema` | link và chạy thật zlib, Lua 5.4 | `oc/w-run` |
+| `rux/pp`, `rux/ccast`, `rux/ccsema` | C++ đợt 4 (zlib, Lua đã gộp) | `oc/w-cpp4` |
 | `rux/ccemit`, `rux/ccdriver`, `rux/ccasm`, `rux/ccelf`, `rux/cctests` | đưa các bước tối ưu đã port vào trình biên dịch | `oc/w-wire` |
 | `rux/ccwasm` | WebAssembly đợt 4 | `oc/w-wasm4` |
 | `rux/ccfn-` mới: `merge_equality_chains`, `fill_loops_as_memset` | port bước tối ưu | `oc/cw-11` |
@@ -25,6 +25,16 @@ Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 12:39. `rux-port` đa
 `canonicalize_constants`, `prefetch_tree_descents`, `prefetch_search_probes`, `split_copy_words`,
 `expand_small_mem_copies`, `if_convert`, `thread_decided_branches`, `duplicate_small_joins`, `switches_to_branches`.
 Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm tên hàm C++ trong `rux/` trước khi port.
+
+## Nhánh cloud đã gộp
+
+- Công cụ nhỏ, commit `d27dd41`: đã gộp. `ccrun`, `cccache`, `ccdwarf` khớp; `ccupgrade` 110/111, ca `path_long` chỉ
+  trượt khi `TMPDIR` quá dài.
+
+## Lưu ý về bản FTLC tham chiếu
+
+Phần lớn bản port ở local (front end, `irlib`, các bước tối ưu, `irpass-ref`) đối chiếu với **FTLC 0.4.28**, không phải
+0.5.5 trên `master`. Difftest nên ghi rõ bản FTLC đang so; khác biệt có thể là do phiên bản.
 
 ## Đề nghị cho cloud
 
