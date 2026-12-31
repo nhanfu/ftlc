@@ -44,7 +44,8 @@ parameters. Module dependencies point one way:
 | `fp` | floating constants, arithmetic, conversions and comparisons | `defs`, `out`, `base`, `meta` |
 | `ops` | opcode and instruction emission, immediate and peephole helpers | `defs`, `out`, `base`, `fp` |
 | `abi` | System V arguments, calls, returns, function pointers and `va_list` wrapping | `defs`, `out`, `base`, `meta`, `scan`, `fp`, `regalloc` |
-| `emit` | functions, blocks, edges, Phi copies, branch layout and compare-branch folding | `defs`, `out`, `base`, `fp`, `ops`, `abi`, `regalloc` |
+| `branch` | branches, compare-branch folding, Phi-edge copies and fallthrough branch layout | `defs`, `out`, `base`, `fp`, `ops`, `abi` |
+| `emit` | functions, blocks and instruction dispatch | `defs`, `out`, `base`, `fp`, `ops`, `abi`, `branch`, `regalloc` |
 | `core` | arenas, `data d0` and `run_program` | all of the above |
 
 The functions that formed cycles between the old part files were moved to
@@ -145,6 +146,9 @@ that same source. Last run: 86 passed, 0 failed.
   function is only declared, with the same signature. A value that matches no
   id is called indirectly through its address, so function pointers that came
   from another object or from ccsema's id-to-address conversion work too.
+- Branch layout falls through to the next block when one branch target is the
+  next emitted block, omitting the redundant `jmp` (and orienting `CondBr`
+  with the inverted condition when only the taken target falls through).
 - Stack frames are 16-byte aligned at calls; `--regalloc` saves and restores
   the callee-saved registers it uses. At `-O1` single-use integer compares are
   fused into `CondBr`, arithmetic and comparisons use immediate operands when
