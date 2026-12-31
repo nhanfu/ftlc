@@ -1,0 +1,1036 @@
+# rux/ccfn-vectorize/vectorize.rux: FTLC's pass vectorize_loops
+# (src/ir/vectorize.cpp, FTLC 0.4.28), on the IR that irlib.ir reads and prints.
+#
+#   vectorize_loops < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-vectorize/vectorize.rux OUT
+#
+# Ported so far: the simplest integer fill loop (an i64 counter stepping by 1,
+# a[i] = constant or invariant i32 value), with the FTLC guard, vector loop,
+# scalar tail and exit joining. Any other self-loop shape exits 3 (no output).
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+use irlib.edit
+
+arena vm: i64 slot 0 len 262144
+arena st: i64 slot 1 len 64
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_FCONST = 1
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_OR = 17
+const O_SHL = 19
+const O_SLT = 33
+const O_SGE = 36
+const O_ULT = 37
+const O_PHI = 76
+const O_SPLAT = 78
+const O_BR = 89
+const O_CONDBR = 90
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_V256 = 9
+const IN_ID = 0
+const IN_TY = 1
+const IN_OP = 2
+const IN_MEM_TY = 3
+const IN_MEM_SIGNED = 4
+const IN_TBAA = 5
+const IN_IMM = 6
+const IN_HAS_IMM = 7
+const IN_OP_BEGIN = 12
+const IN_NOPS = 13
+const IN_TARGET0 = 14
+const IN_TARGET1 = 15
+const IN_BLK = 21
+const BK_FBASE = 7
+const FN_NBLOCKS = 6
+const BK_PRED_BEGIN = 1
+const BK_NPREDS = 2
+const BK_INST_BEGIN = 3
+const BK_NINSTS = 4
+const BK_ID = 0
+const OP_KIND = 0
+const OP_VAL = 1
+const OP_OFF = 2
+const OP_LEN = 3
+const OP_PRED = 4
+const OP_CST = 5
+const OP_DEF = 6
+const G_NOPS = 6
+const G_NPRED = 9
+const NINST = 131072
+const NOPS = 262144
+const NPRED = 131072
+
+# st slots
+const S_FI = 0
+const S_BODY = 1
+const S_PRE = 2
+const S_EXIT = 3
+const S_CMP = 4
+const S_IV = 5
+const S_NEXT = 6
+const S_TERM = 7
+const S_SHIFT = 8
+const S_ADDR = 9
+const S_STORE = 10
+const S_START = 11
+const S_BOUND = 12
+const S_BASE = 13
+const S_VALUE = 14
+const S_BACK = 15
+const S_PREIDX = 16
+const S_LIVEOUT = 17
+const S_UNSIGN = 18
+const S_STEP = 19
+const S_G = 20
+const S_V = 21
+const S_M = 22
+const S_SPLAT = 23
+const S_B = 24
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+# ---- operand helpers
+
+fn op_kind(oi: i64) -> i64 {
+  return ir::op_get(oi, OP_KIND)
+}
+
+fn op_val(oi: i64) -> i64 {
+  return ir::op_get(oi, OP_VAL)
+}
+
+fn op_is_ref(oi: i64) -> i64 {
+  if op_kind(oi) == K_REF {
+    return 1
+  }
+  return 0
+}
+
+# an integer constant operand: 1 and its value in stv (uses st[30])
+fn tok_i64(off: i64, n: i64) -> i64 {
+  var i = 0
+  var neg = 0
+  if n <= 0 || n > 18 {
+    return 0
+  }
+  if ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  if i >= n {
+    return 0
+  }
+  var v = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    v = v * 10 + (c - 48)
+    i = i + 1
+  }
+  if neg == 1 {
+    v = 0 - v
+  }
+  return v
+}
+
+fn o_const(oi: i64) -> i64 {
+  if op_kind(oi) == K_NUM {
+    let off = ir::op_get(oi, OP_OFF)
+    let n = ir::op_get(oi, OP_LEN)
+    var i = 0
+    if n <= 0 || n > 18 {
+      return 0
+    }
+    if ir::inb(off) == 45 {
+      i = 1
+    }
+    if i >= n {
+      return 0
+    }
+    while i < n {
+      let c = ir::inb(off + i)
+      if c < 48 || c > 57 {
+        return 0
+      }
+      i = i + 1
+    }
+    return 1
+  }
+  if op_kind(oi) == K_REF {
+    let ii = values::def(op_val(oi))
+    if ii >= 0 && ir::inst_get(ii, IN_OP) == O_CONST {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn o_int(oi: i64) -> i64 {
+  if op_kind(oi) == K_NUM {
+    return tok_i64(ir::op_get(oi, OP_OFF), ir::op_get(oi, OP_LEN))
+  }
+  if op_kind(oi) == K_REF {
+    let ii = values::def(op_val(oi))
+    if ii >= 0 && ir::inst_get(ii, IN_OP) == O_CONST {
+      return ir::inst_get(ii, IN_IMM)
+    }
+  }
+  return 0
+}
+
+fn o_ref(oi: i64) -> i64 {
+  if op_kind(oi) == K_REF {
+    return op_val(oi)
+  }
+  return 0 - 1
+}
+
+fn oi_of(ii: i64, k: i64) -> i64 {
+  return ir::inst_get(ii, IN_OP_BEGIN) + k
+}
+
+fn inst_ty(ii: i64) -> i64 {
+  return ir::inst_get(ii, IN_TY)
+}
+
+fn block_of_inst(ii: i64) -> i64 {
+  let bi = ir::inst_get(ii, IN_BLK)
+  let bb = ir::fn_get(st[S_FI], 5)
+  return bi - bb
+}
+
+# ---- appending operands to an existing instruction (rebuilds a contiguous list)
+
+fn copy_op_record(dst: i64, src: i64) -> i64 {
+  ir::op_set(dst, OP_KIND, op_kind(src))
+  ir::op_set(dst, OP_VAL, ir::op_get(src, OP_VAL))
+  ir::op_set(dst, OP_OFF, ir::op_get(src, OP_OFF))
+  ir::op_set(dst, OP_LEN, ir::op_get(src, OP_LEN))
+  ir::op_set(dst, OP_PRED, ir::op_get(src, OP_PRED))
+  ir::op_set(dst, OP_CST, ir::op_get(src, OP_CST))
+  ir::op_set(dst, OP_DEF, 0 - 1)
+  return 0
+}
+
+fn set_op_const(dst: i64, v: i64) -> i64 {
+  ir::op_set(dst, OP_KIND, K_NUM)
+  ir::op_set(dst, OP_VAL, 0)
+  ir::op_set(dst, OP_OFF, 0)
+  ir::op_set(dst, OP_LEN, 0)
+  ir::op_set(dst, OP_PRED, 0)
+  ir::op_set(dst, OP_CST, 0)
+  ir::op_set(dst, OP_DEF, 0 - 1)
+  ir::op_set(dst, OP_OFF, 0)
+  return 0
+}
+
+# append one new operand slot to instruction ii's operand list; returns its index
+fn phi_extend(ii: i64, pred: i64) -> i64 {
+  let ob = ir::inst_get(ii, IN_OP_BEGIN)
+  let n = ir::inst_get(ii, IN_NOPS)
+  let nb = ir::gl_get(G_NOPS)
+  if nb < 0 || nb + n + 1 > NOPS {
+    fail(4)
+  }
+  var j = 0
+  while j < n {
+    copy_op_record(nb + j, ob + j)
+    j = j + 1
+  }
+  ir::op_set(nb + n, OP_KIND, K_REF)
+  ir::op_set(nb + n, OP_VAL, 0)
+  ir::op_set(nb + n, OP_OFF, 0)
+  ir::op_set(nb + n, OP_LEN, 0)
+  ir::op_set(nb + n, OP_PRED, pred)
+  ir::op_set(nb + n, OP_CST, 0)
+  ir::op_set(nb + n, OP_DEF, 0 - 1)
+  ir::gl_set(G_NOPS, nb + n + 1)
+  ir::inst_set(ii, IN_OP_BEGIN, nb)
+  ir::inst_set(ii, IN_NOPS, n + 1)
+  return nb + n
+}
+
+fn phi_append_clone(ii: i64, src: i64, pred: i64) -> i64 {
+  let at = phi_extend(ii, pred)
+  copy_op_record(at, src)
+  ir::op_set(at, OP_PRED, pred)
+  return 0
+}
+
+fn phi_add_ref(ii: i64, pred: i64, val: i64) -> i64 {
+  let at = phi_extend(ii, pred)
+  ir::op_set(at, OP_KIND, K_REF)
+  ir::op_set(at, OP_VAL, val)
+  return 0
+}
+
+# replace all operands of an existing instruction with refs/nums described by a small list
+# list is encoded in st scratch? Instead we use clear_ops then add_ref/add_num.
+
+fn clear_ops(ii: i64) -> i64 {
+  ir::inst_set(ii, IN_OP_BEGIN, ir::gl_get(G_NOPS))
+  ir::inst_set(ii, IN_NOPS, 0)
+  return 0
+}
+
+# ---- new instruction creation
+
+fn mk_inst(k: i64, op: i64, ty: i64) -> i64 {
+  let fi = st[S_FI]
+  let bi = ir::fn_block(fi, k)
+  let n = ir::blk_get(bi, BK_NINSTS)
+  let ii = ir::insert_inst(fi, bi, n, op)
+  ir::inst_set(ii, IN_TY, ty)
+  return ii
+}
+
+fn mk_before_term(k: i64, op: i64, ty: i64) -> i64 {
+  let fi = st[S_FI]
+  let bi = ir::fn_block(fi, k)
+  let n = ir::blk_get(bi, BK_NINSTS)
+  var pos = n
+  if n > 0 {
+    let last = ir::blk_inst(bi, n - 1)
+    let lop = ir::inst_get(last, IN_OP)
+    if 89 <= lop && lop <= 93 {
+      pos = n - 1
+    }
+  }
+  let ii = ir::insert_inst(fi, bi, pos, op)
+  ir::inst_set(ii, IN_TY, ty)
+  return ii
+}
+
+fn find_inst_in(fi: i64, k: i64, target: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  var j = 0
+  while j < ir::blk_get(bi, BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    if ir::inst_get(ii, IN_ID) == target {
+      return ii
+    }
+    j = j + 1
+  }
+  return 0 - 1
+}
+
+fn add_ref(ii: i64, v: i64) -> i64 {
+  return ir::op_add_ref(ii, v)
+}
+
+fn add_const(ii: i64, v: i64) -> i64 {
+  let off = values::num_text(v)
+  let ln = ir::text_len(off)
+  return ir::op_add_num(ii, off, ln)
+}
+
+fn add_clone(ii: i64, src: i64) -> i64 {
+  if op_kind(src) == K_REF {
+    return ir::op_add_ref(ii, op_val(src))
+  }
+  if op_kind(src) == K_NUM {
+    return ir::op_add_num(ii, ir::op_get(src, OP_OFF), ir::op_get(src, OP_LEN))
+  }
+  return ir::op_add_ref(ii, 0)
+}
+
+fn inst_id(ii: i64) -> i64 {
+  return ir::inst_get(ii, IN_ID)
+}
+
+fn set_mem(ii: i64, mem: i64) -> i64 {
+  ir::inst_set(ii, IN_MEM_TY, mem)
+  return 0
+}
+
+# ---- block predecessor helpers
+
+fn block_id(k: i64) -> i64 {
+  let bi = ir::fn_block(st[S_FI], k)
+  return ir::blk_get(bi, BK_ID)
+}
+
+fn pred_count(k: i64) -> i64 {
+  let bi = ir::fn_block(st[S_FI], k)
+  return ir::blk_get(bi, BK_NPREDS)
+}
+
+fn pred_at(k: i64, j: i64) -> i64 {
+  let bi = ir::fn_block(st[S_FI], k)
+  return ir::pred_get(ir::blk_get(bi, BK_PRED_BEGIN) + j)
+}
+
+fn pred_append(k: i64, p: i64) -> i64 {
+  let bi = ir::fn_block(st[S_FI], k)
+  let oldpb = ir::blk_get(bi, BK_PRED_BEGIN)
+  let oldn = ir::blk_get(bi, BK_NPREDS)
+  let nb = ir::gl_get(G_NPRED)
+  if nb < 0 || nb + oldn + 1 > NPRED {
+    fail(4)
+  }
+  var j = 0
+  while j < oldn {
+    ir::pred_set(nb + j, ir::pred_get(oldpb + j))
+    j = j + 1
+  }
+  ir::pred_set(nb + oldn, p)
+  ir::gl_set(G_NPRED, nb + oldn + 1)
+  ir::blk_set(bi, BK_PRED_BEGIN, nb)
+  ir::blk_set(bi, BK_NPREDS, oldn + 1)
+  return 0
+}
+
+fn pred_set_at(k: i64, j: i64, p: i64) -> i64 {
+  let bi = ir::fn_block(st[S_FI], k)
+  ir::pred_set(ir::blk_get(bi, BK_PRED_BEGIN) + j, p)
+  return 0
+}
+
+# ---- matching
+
+fn node_i32_range(oi: i64) -> i64 {
+  if o_const(oi) == 1 {
+    let v = o_int(oi)
+    if v >= 0 - 2147483648 && v <= 2147483647 {
+      return 1
+    }
+    return 0
+  }
+  if op_kind(oi) == K_REF {
+    let ii = values::def(op_val(oi))
+    if ii >= 0 {
+      let op = ir::inst_get(ii, IN_OP)
+      if (op == 59 || op == 60) && ir::inst_get(ii, IN_NOPS) >= 1 {
+        let o0 = oi_of(ii, 0)
+        let di = values::def(op_val(o0))
+        if op_kind(o0) == K_REF && di >= 0 && inst_ty(di) == TY_I32 {
+          return 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+fn tiny_trip(start_oi: i64, bound_oi: i64) -> i64 {
+  if o_const(start_oi) == 0 || o_const(bound_oi) == 0 {
+    return 0
+  }
+  let a = o_int(start_oi)
+  let b = o_int(bound_oi)
+  if b - a < 8 {
+    return 1
+  }
+  return 0
+}
+
+fn same_operand(a: i64, b: i64) -> i64 {
+  if op_kind(a) == K_NUM && op_kind(b) == K_NUM {
+    if o_const(a) == 1 && o_const(b) == 1 && o_int(a) == o_int(b) {
+      return 1
+    }
+  }
+  if op_kind(a) == K_REF && op_kind(b) == K_REF && op_val(a) == op_val(b) {
+    return 1
+  }
+  return 0
+}
+
+fn entered_below(kip: i64, start_oi: i64, bound_oi: i64) -> i64 {
+  if pred_count(kip) != 1 {
+    return 0
+  }
+  var cur = kip
+  var q = pred_at(kip, 0)
+  var n = 0
+  while n < 4 {
+    if q < 0 || pred_count(q) != 1 {
+      return 0
+    }
+    let t = cfg::terminator(st[S_FI], q)
+    if t >= 0 && ir::inst_get(t, IN_OP) == O_CONDBR
+       && ir::inst_get(t, IN_TARGET0) != ir::inst_get(t, IN_TARGET1) {
+      let cn = oi_of(t, 0)
+      if op_is_ref(cn) == 1 {
+        let ci = values::def(op_val(cn))
+        if ci >= 0 {
+          let op = ir::inst_get(ci, IN_OP)
+          if ir::inst_get(ci, IN_NOPS) >= 2 {
+            let n0 = oi_of(ci, 0)
+            let n1 = oi_of(ci, 1)
+            let taken = i64(ir::inst_get(t, IN_TARGET0) == block_id(cur))
+            # entered_below uses is_unsigned=false: Slt/Sgt/Sge/Sle
+            if taken == 1 {
+              if op == O_SLT && same_operand(n0, start_oi) == 1 && same_operand(n1, bound_oi) == 1 {
+                return 1
+              }
+              if op == 35 && same_operand(n0, bound_oi) == 1 && same_operand(n1, start_oi) == 1 {
+                return 1
+              }
+            } else {
+              if op == O_SGE && same_operand(n0, start_oi) == 1 && same_operand(n1, bound_oi) == 1 {
+                return 1
+              }
+              if op == 34 && same_operand(n0, bound_oi) == 1 && same_operand(n1, start_oi) == 1 {
+                return 1
+              }
+            }
+          }
+        }
+      }
+      return 0
+    }
+    if pred_count(q) != 1 {
+      return 0
+    }
+    cur = q
+    q = pred_at(q, 0)
+    n = n + 1
+  }
+  return 0
+}
+
+fn trip_wrap_trivial(g: i64, start_oi: i64, bound_oi: i64) -> i64 {
+  if node_i32_range(bound_oi) == 1 && node_i32_range(start_oi) == 1 {
+    return 1
+  }
+  if o_const(start_oi) == 1 && o_int(start_oi) <= 0 {
+    return 1
+  }
+  if o_const(bound_oi) == 1 && o_int(bound_oi) >= 0 - 1 {
+    return 1
+  }
+  if entered_below(g, start_oi, bound_oi) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# all body instructions used outside the body?
+fn has_live_out(body: i64) -> i64 {
+  let fi = st[S_FI]
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var bi = 0
+  while bi < nb {
+    if bi != body {
+      let b = ir::fn_block(fi, bi)
+      var j = 0
+      while j < ir::blk_get(b, BK_NINSTS) {
+        let u = ir::blk_inst(b, j)
+        let ob = ir::inst_get(u, IN_OP_BEGIN)
+        var m = 0
+        while m < ir::inst_get(u, IN_NOPS) {
+          if op_kind(ob + m) == K_REF {
+            let di = values::def(op_val(ob + m))
+            if di >= 0 && block_of_inst(di) == body {
+              return 1
+            }
+          }
+          m = m + 1
+        }
+        j = j + 1
+      }
+    }
+    bi = bi + 1
+  }
+  return 0
+}
+
+# match a self-loop fill at block k; returns 1 when matched and st filled, 0 when nothing matches,
+# exits 3 for a loop-like shape not handled
+fn match_block(k: i64) -> i64 {
+  let fi = st[S_FI]
+  let b = ir::fn_block(fi, k)
+  if ir::blk_get(b, BK_NPREDS) != 2 {
+    return 0
+  }
+  let t = cfg::terminator(fi, k)
+  if t < 0 || ir::inst_get(t, IN_OP) != O_CONDBR {
+    return 0
+  }
+  let id = ir::blk_get(b, BK_ID)
+  let s0 = ir::inst_get(t, IN_TARGET0)
+  let s1 = ir::inst_get(t, IN_TARGET1)
+  if s0 != id {
+    return 0
+  }
+  if s1 == id {
+    return 0
+  }
+  # self loop; identify pre and back
+  let p0 = pred_at(k, 0)
+  let p1 = pred_at(k, 1)
+  var back = 1
+  var pre_idx = 0
+  if p0 == id {
+    back = 0
+    pre_idx = 1
+  }
+  if pred_at(k, back) != id {
+    return 0
+  }
+  var pre = p0
+  if back == 0 {
+    pre = p1
+  }
+  if pre == id || pre < 0 || pred_at(k, pre_idx) != pre {
+    return 0
+  }
+  if ir::blk_get(ir::fn_block(fi, pre), BK_NPREDS) < 0 {
+    return 0
+  }
+  # pre must have a single successor (Br b)
+  let pt = cfg::terminator(fi, pre)
+  if pt < 0 || ir::inst_get(pt, IN_OP) != O_BR || ir::inst_get(pt, IN_TARGET0) != id {
+    return 0
+  }
+  let exit = s1
+  if exit < 0 || exit == k {
+    return 0
+  }
+  let c0 = oi_of(t, 0)
+  if op_is_ref(c0) == 0 {
+    return 0
+  }
+  let cmp = values::def(op_val(c0))
+  if cmp < 0 || block_of_inst(cmp) != k {
+    return 0
+  }
+  let cop = ir::inst_get(cmp, IN_OP)
+  if cop != O_SLT && cop != O_ULT {
+    return 0
+  }
+  if ir::inst_get(cmp, IN_NOPS) != 2 {
+    return 0
+  }
+  let nnext = oi_of(cmp, 0)
+  let nbnd = oi_of(cmp, 1)
+  if op_is_ref(nnext) == 0 {
+    return 0
+  }
+  let next = values::def(op_val(nnext))
+  if next < 0 || block_of_inst(next) != k {
+    return 0
+  }
+  if ir::inst_get(next, IN_OP) != O_ADD || inst_ty(next) != TY_I64 || ir::inst_get(next, IN_NOPS) != 2 {
+    return 0
+  }
+  let ivn = oi_of(next, 0)
+  let cnt = oi_of(next, 1)
+  if op_is_ref(ivn) == 0 || o_const(cnt) == 0 || o_int(cnt) != 1 {
+    return 0
+  }
+  let iv = values::def(op_val(ivn))
+  if iv < 0 || ir::inst_get(iv, IN_OP) != O_PHI || inst_ty(iv) != TY_I64 || block_of_inst(iv) != k {
+    return 0
+  }
+  if ir::inst_get(iv, IN_NOPS) != 2 {
+    return 0
+  }
+  let iv_ob = ir::inst_get(iv, IN_OP_BEGIN)
+  let iv_n = ir::inst_get(iv, IN_NOPS)
+  var iv_pre = 0 - 1
+  var iv_back = 0 - 1
+  var q = 0
+  while q < iv_n {
+    let pr = ir::op_get(iv_ob + q, OP_PRED)
+    if pr == id {
+      iv_back = iv_ob + q
+    }
+    if pr == pre {
+      iv_pre = iv_ob + q
+    }
+    q = q + 1
+  }
+  if iv_pre < 0 || iv_back < 0 || same_operand(iv_back, nnext) == 0 {
+    return 0
+  }
+  # scan body: exactly iv, next, cmp, term, one Shl, one Add, one Store.i32
+  var shl_i = 0 - 1
+  var add_i = 0 - 1
+  var st_i = 0 - 1
+  var n = ir::blk_get(b, BK_NINSTS)
+  var j = 0
+  while j < n {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 0 {
+      j = j + 1
+    } else {
+      let op = ir::inst_get(i, IN_OP)
+      if i == iv || i == next || i == cmp || i == t {
+        # ok
+      } else if op == O_SHL && inst_ty(i) == TY_I64 {
+        if shl_i >= 0 || ir::inst_get(i, IN_NOPS) != 2 {
+          return 0
+        }
+        let s0o = oi_of(i, 0)
+        let s1o = oi_of(i, 1)
+        if same_operand(s0o, ivn) == 0 || o_const(s1o) == 0 || o_int(s1o) != 2 {
+          return 0
+        }
+        shl_i = i
+      } else if op == O_ADD && inst_ty(i) == TY_I64 {
+        if add_i >= 0 || ir::inst_get(i, IN_NOPS) != 2 {
+          return 0
+        }
+        add_i = i
+      } else if op == 7 && ir::inst_get(i, IN_MEM_TY) == TY_I32 {
+        if st_i >= 0 || ir::inst_get(i, IN_NOPS) != 2 {
+          return 0
+        }
+        st_i = i
+      } else {
+        return 0
+      }
+      j = j + 1
+    }
+  }
+  if shl_i < 0 || add_i < 0 || st_i < 0 {
+    return 0
+  }
+  # add = base + shl
+  let a0 = oi_of(add_i, 0)
+  let a1 = oi_of(add_i, 1)
+  var base_oi = 0
+  var have_shl = 0
+  if op_is_ref(a0) == 1 && values::def(op_val(a0)) == shl_i {
+    have_shl = 1
+    base_oi = a1
+  }
+  if op_is_ref(a1) == 1 && values::def(op_val(a1)) == shl_i {
+    have_shl = 1
+    base_oi = a0
+  }
+  if have_shl == 0 {
+    return 0
+  }
+  if op_is_ref(base_oi) == 1 {
+    let bii = values::def(op_val(base_oi))
+    if bii >= 0 && block_of_inst(bii) == k {
+      return 0
+    }
+  }
+  # store address is add
+  let saddr = oi_of(st_i, 0)
+  if op_is_ref(saddr) == 0 || values::def(op_val(saddr)) != add_i {
+    return 0
+  }
+  let val_oi = oi_of(st_i, 1)
+  if o_const(val_oi) == 1 {
+    if op_kind(val_oi) == K_REF {
+      return 0
+    }
+  } else if op_is_ref(val_oi) == 1 {
+    let vi = values::def(op_val(val_oi))
+    if vi < 0 || block_of_inst(vi) == k || inst_ty(vi) != TY_I32 {
+      return 0
+    }
+  } else {
+    return 0
+  }
+  st[S_BODY] = k
+  st[S_PRE] = pre
+  st[S_EXIT] = exit
+  st[S_CMP] = cmp
+  st[S_IV] = iv
+  st[S_NEXT] = next
+  st[S_TERM] = t
+  st[S_SHIFT] = shl_i
+  st[S_ADDR] = add_i
+  st[S_STORE] = st_i
+  st[S_START] = iv_pre
+  st[S_BOUND] = nbnd
+  st[S_BASE] = base_oi
+  st[S_VALUE] = val_oi
+  st[S_BACK] = back
+  st[S_PREIDX] = pre_idx
+  st[S_LIVEOUT] = has_live_out(k)
+  st[S_UNSIGN] = 0
+  if cop == O_ULT {
+    st[S_UNSIGN] = 1
+  }
+  st[S_STEP] = 1
+  if tiny_trip(iv_pre, nbnd) == 1 {
+    return 0
+  }
+  return 1
+}
+
+# ---- transform
+
+fn make_operand_from(ii: i64, src: i64) -> i64 {
+  return add_clone(ii, src)
+}
+
+fn guard_ok(g: i64, ok: i64, start_oi: i64, bound_oi: i64) -> i64 {
+  if trip_wrap_trivial(g, start_oi, bound_oi) == 1 {
+    return ok
+  }
+  let lt = mk_before_term(g, O_SLT, TY_I32)
+  make_operand_from(lt, start_oi)
+  make_operand_from(lt, bound_oi)
+  let andn = mk_before_term(g, O_AND, TY_I32)
+  add_ref(andn, inst_id(ok))
+  add_ref(andn, inst_id(lt))
+  return andn
+}
+
+fn and_nonnegative(g: i64, ok: i64, start_oi: i64, bound_oi: i64) -> i64 {
+  var both_val = 0
+  var or_i = 0 - 1
+  if o_const(start_oi) == 1 && o_int(start_oi) == 0 {
+    both_val = 0
+  } else {
+    or_i = mk_before_term(g, O_OR, TY_I64)
+    make_operand_from(or_i, start_oi)
+    make_operand_from(or_i, bound_oi)
+  }
+  let sge0 = mk_before_term(g, O_SGE, TY_I32)
+  if or_i >= 0 {
+    add_ref(sge0, inst_id(or_i))
+  } else {
+    make_operand_from(sge0, bound_oi)
+  }
+  add_const(sge0, 0)
+  let andn = mk_before_term(g, O_AND, TY_I32)
+  add_ref(andn, inst_id(ok))
+  add_ref(andn, inst_id(sge0))
+  return andn
+}
+
+fn transform_fill() -> i64 {
+  let fi = st[S_FI]
+  let body = st[S_BODY]
+  let pre = st[S_PRE]
+  let exit = st[S_EXIT]
+  let iv = st[S_IV]
+  let next = st[S_NEXT]
+  let term = st[S_TERM]
+  let start_oi = st[S_START]
+  let bound_oi = st[S_BOUND]
+  let base_oi = st[S_BASE]
+  let val_oi = st[S_VALUE]
+  let pre_idx = st[S_PREIDX]
+  let live_out = st[S_LIVEOUT]
+  let unsigned = st[S_UNSIGN]
+  let lanes = 8
+  let vector_bytes = 32
+  let vt = TY_V256
+  var copies = 1
+  if o_const(start_oi) == 1 && o_const(bound_oi) == 1 {
+    let a = o_int(start_oi)
+    let b = o_int(bound_oi)
+    let span = b - a
+    var rest = 0
+    if span % (2 * lanes) >= lanes {
+      rest = 1
+    }
+    if span >= 8 * lanes && rest == 0 {
+      copies = 2
+    }
+  }
+  let step = lanes * copies
+  let shift = 2
+  # new guard, vector, middle blocks appended
+  let g = edit::new_block(fi)
+  let v = edit::new_block(fi)
+  let m = edit::new_block(fi)
+  st[S_G] = g
+  st[S_V] = v
+  st[S_M] = m
+  st[S_SPLAT] = 0 - 1
+  let gid = block_id(g)
+  let vid = block_id(v)
+  let mid = block_id(m)
+  let bid = block_id(body)
+  # enter_guard: pre's Br target becomes g; g pred = pre
+  let pt = cfg::terminator(fi, pre)
+  ir::inst_set(pt, IN_TARGET0, gid)
+  pred_append(g, pre)
+  # g: trip = Sub bound, start
+  let trip = mk_inst(g, O_SUB, TY_I64)
+  make_operand_from(trip, bound_oi)
+  make_operand_from(trip, start_oi)
+  # ok = Sge(trip, step) / Sgt if live_out
+  var gop = O_SGE
+  if live_out == 1 {
+    gop = 35
+  }
+  let sge = mk_inst(g, gop, TY_I32)
+  add_ref(sge, inst_id(trip))
+  add_const(sge, step)
+  var ok = sge
+  ok = guard_ok(g, ok, start_oi, bound_oi)
+  if unsigned == 1 {
+    ok = and_nonnegative(g, ok, start_oi, bound_oi)
+  }
+  # reserve splat result (created when first store is processed)
+  # b: no changes yet
+  # v: jv Phi (operands set at end)
+  let jv = mk_inst(v, O_PHI, TY_I64)
+  let jv_id = inst_id(jv)
+  pred_append(v, g)
+  pred_append(v, v)
+  # off = Shl jv, 2
+  let off = mk_inst(v, O_SHL, TY_I64)
+  add_ref(off, inst_id(jv))
+  add_const(off, shift)
+  # process stores (one copy for each u)
+  var u = 0
+  while u < copies {
+    var splat_id = st[S_SPLAT]
+    if splat_id < 0 {
+      let sp = mk_before_term(g, O_SPLAT, vt)
+      set_mem(sp, TY_I32)
+      make_operand_from(sp, val_oi)
+      splat_id = inst_id(sp)
+      st[S_SPLAT] = splat_id
+    }
+    let p = mk_inst(v, O_ADD, TY_I64)
+    make_operand_from(p, base_oi)
+    add_ref(p, inst_id(off))
+    var addr = inst_id(p)
+    if u > 0 {
+      let p2 = mk_inst(v, O_ADD, TY_I64)
+      add_ref(p2, addr)
+      add_const(p2, vector_bytes * u)
+      addr = inst_id(p2)
+    }
+    let stv = mk_inst(v, 7, 0 - 1)
+    ir::inst_set(stv, IN_MEM_TY, vt)
+    add_ref(stv, addr)
+    add_ref(stv, splat_id)
+    u = u + 1
+  }
+  # vector_latch
+  let jv2 = mk_inst(v, O_ADD, TY_I64)
+  add_ref(jv2, inst_id(jv))
+  add_const(jv2, step)
+  var room = step - 1
+  if live_out == 1 {
+    room = step
+  }
+  let sub = mk_before_term(g, O_SUB, TY_I64)
+  make_operand_from(sub, bound_oi)
+  add_const(sub, room)
+  let more = mk_before_term(v, O_SLT, TY_I32)
+  add_ref(more, inst_id(jv2))
+  add_ref(more, inst_id(sub))
+  # v terminator
+  let vbr = mk_inst(v, O_CONDBR, 0 - 1)
+  add_ref(vbr, inst_id(more))
+  ir::inst_set(vbr, IN_TARGET0, vid)
+  ir::inst_set(vbr, IN_TARGET1, mid)
+  pred_append(m, v)
+  let jvc = find_inst_in(fi, v, jv_id)
+  clear_ops(jvc)
+  let jv_oi = ir::op_add_ref(jvc, 0)
+  copy_op_record(jv_oi, start_oi)
+  ir::op_set(jv_oi, OP_PRED, gid)
+  let jv2_oi = ir::op_add_ref(jvc, 0)
+  ir::op_set(jv2_oi, OP_KIND, K_REF)
+  ir::op_set(jv2_oi, OP_VAL, inst_id(jv2))
+  ir::op_set(jv2_oi, OP_PRED, vid)
+  # g terminator
+  let gbr = mk_inst(g, O_CONDBR, 0 - 1)
+  add_ref(gbr, inst_id(ok))
+  ir::inst_set(gbr, IN_TARGET0, vid)
+  ir::inst_set(gbr, IN_TARGET1, bid)
+  # continue_scalar
+  if live_out == 1 {
+    let mbr = mk_inst(m, O_BR, 0 - 1)
+    ir::inst_set(mbr, IN_TARGET0, bid)
+  } else {
+    let scmp = mk_inst(m, O_SLT, TY_I32)
+    add_ref(scmp, inst_id(jv2))
+    make_operand_from(scmp, bound_oi)
+    let mbr = mk_inst(m, O_CONDBR, 0 - 1)
+    add_ref(mbr, inst_id(scmp))
+    ir::inst_set(mbr, IN_TARGET0, bid)
+    ir::inst_set(mbr, IN_TARGET1, exit)
+  }
+  # b preds: replace pre with g, append m; iv phi gets jv2 for m
+  let body_preds = pred_count(body)
+  pred_set_at(body, pre_idx, gid)
+  pred_append(body, mid)
+  # update OP_PRED on iv's existing pre operand too
+  let iv_ob = ir::inst_get(iv, IN_OP_BEGIN)
+  let iv_n = ir::inst_get(iv, IN_NOPS)
+  var q = 0
+  while q < iv_n {
+    if ir::op_get(iv_ob + q, OP_PRED) == block_id(pre) {
+      ir::op_set(iv_ob + q, OP_PRED, gid)
+    }
+    q = q + 1
+  }
+  phi_add_ref(iv, mid, inst_id(jv2))
+  if live_out == 0 {
+    # join_exit: append m to exit preds, append body operand to each exit phi
+    let exit_preds = pred_count(exit)
+    var k = 0
+    while k < exit_preds {
+      if pred_at(exit, k) == bid {
+        # body index found
+        let kk = k
+        let exit_bi = ir::fn_block(fi, exit)
+        var j = 0
+        while j < ir::blk_get(exit_bi, BK_NINSTS) {
+          let p = ir::blk_inst(exit_bi, j)
+          if ir::inst_get(p, IN_OP) == O_PHI {
+            let src = oi_of(p, kk)
+            phi_append_clone(p, src, mid)
+          }
+          j = j + 1
+        }
+        k = exit_preds
+      } else {
+        k = k + 1
+      }
+    }
+    pred_append(exit, mid)
+  }
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    st[S_FI] = fi
+    let nb0 = ir::fn_get(fi, ir::FN_NBLOCKS)
+    if nb0 > 0 {
+      values::build_defs(fi)
+      var k = 0
+      while k < nb0 {
+        let r = match_block(k)
+        if r == 1 {
+          transform_fill()
+          values::build_defs(fi)
+        }
+        k = k + 1
+      }
+    }
+    fi = fi + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
