@@ -1,0 +1,286 @@
+# rux/ccfn-split_branch_conjunctions: FTLC's split_branch_conjunctions (src/ir/branches.cpp) on irlib.ir.
+#   split_branch_conjunctions < IR.txt > IR.txt
+#
+# A branch on `c1 & c2` or `c1 | c2`, each used once in that block and c2 a compare, becomes two branches: c1 in the
+# block and c2 in a new block at the end of the function. A load marked boolean is not recognised as boolean here.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SELECT = 73
+const O_PHI = 76
+const O_OVF = 87
+const O_CONDBR = 90
+
+arena old: i64 slot 0 len 4096
+arena run: i64 slot 1 len 32768
+
+fn is_compare(op: i64) -> i64 {
+  return i64((31 <= op && op <= 40) || (53 <= op && op <= 58))
+}
+
+fn def_of(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0 - 1
+  }
+  return values::def(ir::op_get(oi, ir::OP_VAL))
+}
+
+# FTLC's is_boolean for operand oi, at this depth
+fn boolean(oi: i64, depth: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_NUM {
+    if values::is_small(oi) == 0 {
+      return 0
+    }
+    let v = values::int_of(oi)
+    return i64(v == 0 || v == 1)
+  }
+  let d = def_of(oi)
+  if d < 0 {
+    return 0
+  }
+  let op = ir::inst_get(d, ir::IN_OP)
+  if is_compare(op) == 1 || op == O_OVF {
+    return 1
+  }
+  if depth >= 4 {
+    return 0
+  }
+  let ob = ir::inst_get(d, ir::IN_OP_BEGIN)
+  if op == O_AND {
+    let a = boolean(ob, depth + 1)
+    if a == 1 {
+      return 1
+    }
+    return boolean(ob + 1, depth + 1)
+  }
+  if op == O_OR || op == O_XOR {
+    let a = boolean(ob, depth + 1)
+    if a == 0 {
+      return 0
+    }
+    return boolean(ob + 1, depth + 1)
+  }
+  if op == O_TRUNC || op == O_ZEXT {
+    return boolean(ob, depth + 1)
+  }
+  if op == O_SELECT {
+    let a = boolean(ob + 1, depth + 1)
+    if a == 0 {
+      return 0
+    }
+    return boolean(ob + 2, depth + 1)
+  }
+  if op == O_PHI {
+    let n = ir::inst_get(d, ir::IN_NOPS)
+    if n > 8 {
+      return 0
+    }
+    var k = 0
+    while k < n {
+      let self = i64(ir::op_get(ob + k, ir::OP_KIND) == ir::K_REF && ir::op_get(ob + k, ir::OP_VAL) == ir::inst_get(d, ir::IN_ID))
+      if self == 0 {
+        if boolean(ob + k, depth + 2) == 0 {
+          return 0
+        }
+      }
+      k += 1
+    }
+    return 1
+  }
+  return 0
+}
+
+# the instruction index that defines operand oi when it is used once, is i32 and stands in block b, a compare or an
+# and/or; else -1
+fn single(b: i64, oi: i64) -> i64 {
+  let d = def_of(oi)
+  if d < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(d, ir::IN_BLK) != b || values::uses(ir::op_get(oi, ir::OP_VAL)) != 1 {
+    return 0 - 1
+  }
+  let op = ir::inst_get(d, ir::IN_OP)
+  if ir::inst_get(d, ir::IN_TY) != ir::TY_I32 || (is_compare(op) == 0 && op != O_AND && op != O_OR) {
+    return 0 - 1
+  }
+  return d
+}
+
+# add q to the predecessors of block s, each phi taking for it the operand it has for p
+fn add_pred_like(f: i64, s: i64, q: i64, p: i64) -> i64 {
+  let at = edit::pred_index(f, s, p)
+  let bi = ir::fn_block(f, s)
+  let n = ir::blk_get(bi, ir::BK_NPREDS)
+  if n > 4095 || at < 0 {
+    sys_exit(4)
+  }
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < n {
+    old[j & 4095] = ir::pred_get(pb + j)
+    j += 1
+  }
+  edit::preds_begin(f, s)
+  j = 0
+  while j < n {
+    edit::pred_push(f, s, old[j & 4095])
+    j += 1
+  }
+  edit::pred_push(f, s, q)
+  j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let i = ir::blk_inst(bi, j)
+    if ir::inst_get(i, ir::IN_OP) == O_PHI && ir::inst_get(i, ir::IN_DEAD) == 0 {
+      let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+      let no = ir::inst_get(i, ir::IN_NOPS)
+      edit::ops_begin(i)
+      var k = 0
+      while k < no {
+        edit::op_add_copy(i, ob + k)
+        k += 1
+      }
+      let added = edit::op_add_copy(i, ob + at)
+      ir::op_set(added, ir::OP_PRED, q)
+    }
+    j += 1
+  }
+  return 0
+}
+
+# 1 when the branch of block k was split
+fn block(f: i64, k: i64) -> i64 {
+  var b = ir::fn_block(f, k)
+  let n = ir::blk_get(b, ir::BK_NINSTS)
+  if n == 0 {
+    return 0
+  }
+  let br = ir::blk_inst(b, n - 1)
+  if ir::inst_get(br, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  let t0 = ir::inst_get(br, ir::IN_TARGET0)
+  let t1 = ir::inst_get(br, ir::IN_TARGET1)
+  if t0 == t1 {
+    return 0
+  }
+  values::build_defs(f)
+  values::count_uses(f)
+  let c = single(b, ir::inst_get(br, ir::IN_OP_BEGIN))
+  if c < 0 {
+    return 0
+  }
+  let op = ir::inst_get(c, ir::IN_OP)
+  if op != O_AND && op != O_OR {
+    return 0
+  }
+  let o1 = ir::inst_get(c, ir::IN_OP_BEGIN)
+  let o2 = o1 + 1
+  if ir::op_get(o1, ir::OP_KIND) != ir::K_REF || ir::op_get(o2, ir::OP_KIND) != ir::K_REF {
+    return 0
+  }
+  let v1 = ir::op_get(o1, ir::OP_VAL)
+  let v2 = ir::op_get(o2, ir::OP_VAL)
+  let c1 = single(b, o1)
+  let c2 = single(b, o2)
+  if v1 == v2 || c1 < 0 || c2 < 0 {
+    return 0
+  }
+  if is_compare(ir::inst_get(c2, ir::IN_OP)) == 0 {
+    return 0
+  }
+  let is_and = i64(op == O_AND)
+  if is_and == 1 && boolean(o1, 0) == 0 {
+    return 0
+  }
+  let cid = ir::inst_get(c, ir::IN_ID)
+  var shared = t0
+  var moved = t1
+  if is_and == 1 {
+    shared = t1
+    moved = t0
+  }
+  let k2 = edit::new_block(f)
+  b = ir::fn_block(f, k)
+  # the places of c1 and c2 in b, and the others that stay
+  var m = 0
+  var at1 = 0 - 1
+  var at2 = 0 - 1
+  var j = 0
+  while j < n {
+    let i = ir::blk_inst(b, j)
+    let id = ir::inst_get(i, ir::IN_ID)
+    let value = i64(ir::inst_get(i, ir::IN_TY) >= 0)
+    if value == 1 && id == v1 {
+      at1 = i
+    } else if value == 1 && id == v2 {
+      at2 = i
+    } else if j != n - 1 && (value == 0 || id != cid) {
+      if m >= 32767 {
+        sys_exit(4)
+      }
+      run[m & 32767] = i
+      m += 1
+    }
+    j += 1
+  }
+  if at1 < 0 || at2 < 0 {
+    sys_exit(3)
+  }
+  let brx = ir::blk_inst(b, n - 1)
+  edit::run_begin()
+  j = 0
+  while j < m {
+    edit::run_copy(run[j & 32767])
+    j += 1
+  }
+  edit::run_copy(at1)
+  let nbr = edit::run_copy(brx)
+  edit::run_end(f, k)
+  let oc = ir::inst_get(nbr, ir::IN_OP_BEGIN)
+  ir::op_set(oc, ir::OP_VAL, v1)
+  ir::op_set(oc, ir::OP_DEF, 0 - 1)
+  if is_and == 1 {
+    ir::inst_set(nbr, ir::IN_TARGET0, k2)
+  } else {
+    ir::inst_set(nbr, ir::IN_TARGET1, k2)
+  }
+  edit::run_begin()
+  edit::run_copy(at2)
+  let br2 = edit::run_new(f, O_CONDBR, 0 - 1)
+  ir::op_add_ref(br2, v2)
+  ir::inst_set(br2, ir::IN_TARGET0, t0)
+  ir::inst_set(br2, ir::IN_TARGET1, t1)
+  edit::run_end(f, k2)
+  edit::preds_begin(f, k2)
+  edit::pred_push(f, k2, k)
+  edit::replace_pred(f, moved, edit::pair(k, k2))
+  add_pred_like(f, shared, k2, k)
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    var k = 0
+    while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+      if block(f, k) == 0 {
+        k += 1
+      }
+    }
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

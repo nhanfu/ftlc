@@ -525,6 +525,11 @@ ccfn-rebase_latch_counters
 ccfn-split_copy_words
 ccir-extend
 ccfn-fold_three_way_compares
+ccfn-thread_phi_branches
+ccfn-simplify_cfg
+ccfn-split_branch_compares
+ccfn-eliminate_dead_code
+ccfn-split_branch_conjunctions
 ccfn-sink_increments
 ccfn-narrow_floats
 ccfn-form_fp_abs

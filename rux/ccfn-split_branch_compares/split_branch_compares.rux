@@ -1,0 +1,161 @@
+# rux/ccfn-split_branch_compares: FTLC's split_branch_compares (src/ir/branches.cpp) on irlib.ir.
+#   split_branch_compares < IR.txt > IR.txt        (run eliminate_dead_code after it, as FTLC does)
+#
+# The condition of a branch gets its own copy of a compare (or of an and/or of compares) next to the branch, when the
+# original is used elsewhere or stands in another block, so that the emitter can branch on the flags.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+
+const O_AND = 16
+const O_OR = 17
+const O_CONDBR = 90
+
+fn is_compare(op: i64) -> i64 {
+  return i64((31 <= op && op <= 40) || (53 <= op && op <= 58))
+}
+
+fn def_of(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0 - 1
+  }
+  return values::def(ir::op_get(oi, ir::OP_VAL))
+}
+
+# a copy of the instruction with operation op, type ty and the n = shape & 15 operand records from ob (ty = shape >> 4),
+# put at position pos of block b; returns its value id
+fn copy_at(f: i64, b: i64, pos: i64, src: i64) -> i64 {
+  let op = ir::inst_get(src, ir::IN_OP)
+  let ty = ir::inst_get(src, ir::IN_TY)
+  let ob = ir::inst_get(src, ir::IN_OP_BEGIN)
+  let n = ir::inst_get(src, ir::IN_NOPS)
+  let i = ir::insert_inst(f, b, pos, op)
+  ir::inst_set(i, ir::IN_TY, ty)
+  var k = 0
+  while k < n {
+    edit::op_add_copy(i, ob + k)
+    k += 1
+  }
+  return ir::inst_get(i, ir::IN_ID)
+}
+
+fn set_ref(ii: i64, m: i64, v: i64) -> i64 {
+  let oi = ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+  ir::op_set(oi, ir::OP_KIND, ir::K_REF)
+  ir::op_set(oi, ir::OP_VAL, v)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn last(b: i64) -> i64 {
+  return ir::blk_inst(b, ir::blk_get(b, ir::BK_NINSTS) - 1)
+}
+
+# the position of the instruction with value id v in block b, or -1
+fn place(b: i64, v: i64) -> i64 {
+  var j = 0
+  while j < ir::blk_get(b, ir::BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::inst_get(i, ir::IN_ID) == v && ir::inst_get(i, ir::IN_TY) >= 0 && ir::inst_get(i, ir::IN_DEAD) == 0 {
+      return j
+    }
+    j += 1
+  }
+  return 0 - 1
+}
+
+# the refreshed definitions and use counts of function f
+fn facts(f: i64) -> i64 {
+  values::build_defs(f)
+  values::count_uses(f)
+  return 0
+}
+
+# the operands of the and/or with value cv in block b that are compares from elsewhere or used twice get copies
+fn split_operands(f: i64, b: i64, cv: i64) -> i64 {
+  var oi = 0
+  while oi < 2 {
+    facts(f)
+    var at = place(b, cv)
+    let c = ir::blk_inst(b, at)
+    let o = ir::inst_get(c, ir::IN_OP_BEGIN) + oi
+    let d = def_of(o)
+    if d >= 0 && is_compare(ir::inst_get(d, ir::IN_OP)) == 1 {
+      let ov = ir::op_get(o, ir::OP_VAL)
+      if place(b, ov) < 0 || values::uses(ov) >= 2 {
+        let nv = copy_at(f, b, at, d)
+        set_ref(ir::blk_inst(b, at + 1), oi, nv)
+      }
+    }
+    oi += 1
+  }
+  return 0
+}
+
+fn block(f: i64, k: i64) -> i64 {
+  let b = ir::fn_block(f, k)
+  let n = ir::blk_get(b, ir::BK_NINSTS)
+  if n == 0 {
+    return 0
+  }
+  let br = last(b)
+  if ir::inst_get(br, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  facts(f)
+  var co = ir::inst_get(br, ir::IN_OP_BEGIN)
+  var c = def_of(co)
+  if c < 0 {
+    return 0
+  }
+  var cv = ir::op_get(co, ir::OP_VAL)
+  var op = ir::inst_get(c, ir::IN_OP)
+  let is_logic = i64((op == O_AND || op == O_OR) && ir::inst_get(c, ir::IN_TY) == ir::TY_I32)
+  if is_logic == 1 && place(b, cv) >= 0 {
+    var both = 0
+    let x = def_of(ir::inst_get(c, ir::IN_OP_BEGIN))
+    let y = def_of(ir::inst_get(c, ir::IN_OP_BEGIN) + 1)
+    if x >= 0 && y >= 0 {
+      both = i64(is_compare(ir::inst_get(x, ir::IN_OP)) == 1 && is_compare(ir::inst_get(y, ir::IN_OP)) == 1)
+    }
+    if values::uses(cv) > 1 && both == 1 {
+      cv = copy_at(f, b, n - 1, c)
+      set_ref(last(b), 0, cv)
+      facts(f)
+    }
+    if values::uses(cv) == 1 {
+      split_operands(f, b, cv)
+      return 0
+    }
+  }
+  facts(f)
+  c = values::def(cv)
+  if is_compare(ir::inst_get(c, ir::IN_OP)) == 0 {
+    return 0
+  }
+  if place(b, cv) >= 0 && values::uses(cv) < 2 {
+    return 0
+  }
+  let nv = copy_at(f, b, ir::blk_get(b, ir::BK_NINSTS) - 1, c)
+  set_ref(last(b), 0, nv)
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    var k = 0
+    while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+      block(f, k)
+      k += 1
+    }
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
