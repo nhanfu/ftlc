@@ -29,7 +29,11 @@ usage() {
   exit 2
 }
 
-ROOT=$(cd "$(dirname "$0")/../.." && pwd) || exit 2
+case $0 in
+  */*) SCRIPT_DIR=${0%/*} ;;
+  *) SCRIPT_DIR=. ;;
+esac
+ROOT=$(cd "$SCRIPT_DIR/../.." && pwd) || exit 2
 RUL_LANG=${RUL_LANG:-/home/nhanjs/projects/rul-wt/ruxc-fast}
 RUXC="$RUL_LANG/rux/build/ruxc"
 TMPDIR=${TMPDIR:-/tmp}
@@ -37,7 +41,9 @@ BUILD=${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}
 ASLD=${FTLC_RUX_AS_LD:-${FTLC_RUX_USE_AS_LD:-0}}
 if [ -x /usr/bin/mawk ]; then AWK=/usr/bin/mawk; else AWK=awk; fi
 
-mkdir -p "$BUILD" "$TMPDIR" || exit 2
+[ -d "$BUILD" ] || mkdir -p "$BUILD" || exit 2
+[ -d "$TMPDIR" ] || mkdir -p "$TMPDIR" || exit 2
+if [ -x /usr/bin/rm ]; then RM=/usr/bin/rm; else RM=rm; fi
 
 has_newer_rux() {
   local bin dir file sub base
@@ -107,6 +113,7 @@ with_prog() {
     lower) "$action" lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib" ;;
     ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
+    minify) "$action" minify "$ROOT/rux/ccdriver/minify.rux" "$ROOT/rux/ccdriver/minify.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
@@ -147,15 +154,32 @@ if [ "${FTLC_RUX_BUILD_WORKER:-0}" = 1 ]; then
 fi
 
 WORK=$(mktemp -d "$TMPDIR/ftlc-rux.XXXXXX") || exit 2
-trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+cleanup() {
+  "$RM" -rf "$WORK"
+}
+trap cleanup EXIT HUP INT TERM
 : > "$WORK/inputs"
 : > "$WORK/pp.opts"
 : > "$WORK/libs"
 : > "$WORK/libdirs"
 : > "$WORK/objects"
 
-JOBS=${FTLC_RUX_JOBS:-$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)}
-case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+JOBS=
+detect_jobs() {
+  if [ -n "$JOBS" ]; then
+    return 0
+  fi
+  JOBS=${FTLC_RUX_JOBS:-}
+  if [ -z "$JOBS" ]; then
+    if [ -f "$BUILD/.jobs" ]; then
+      read -r JOBS < "$BUILD/.jobs" || JOBS=1
+    else
+      JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+      printf '%s\n' "$JOBS" > "$BUILD/.jobs" 2>/dev/null || :
+    fi
+  fi
+  case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+}
 
 JOB_PIDS=
 JOB_N=0
@@ -177,6 +201,7 @@ wait_jobs() {
 }
 
 queue_job() {
+  [ -n "$JOBS" ] || JOBS=1
   JOB_PIDS="$JOB_PIDS $1"
   JOB_N=$((JOB_N + 1))
   if [ "$JOB_N" -ge "$JOBS" ]; then
@@ -197,6 +222,7 @@ build_parallel() {
   if [ ! -s "$list" ]; then
     return 0
   fi
+  detect_jobs
   FTLC_RUX_BUILD_WORKER=1 FTLC_RUX_BUILD="$BUILD" RUL_LANG="$RUL_LANG" \
     xargs -P "$JOBS" -n 1 sh "$ROOT/rux/ccdriver/ftlc-rux.sh" < "$list"
   rc=$?
@@ -209,6 +235,7 @@ build_parallel() {
 MODE=link
 OUT=
 OPT_LEVEL=0
+NINPUTS=0
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -267,16 +294,23 @@ while [ $# -gt 0 ]; do
     --) shift
         while [ $# -gt 0 ]; do
           printf '%s\n' "$1" >> "$WORK/inputs"
+          NINPUTS=$((NINPUTS + 1))
           shift
         done
         ;;
     -*) usage ;;
-    *) printf '%s\n' "$1" >> "$WORK/inputs"; shift ;;
+    *)
+      printf '%s\n' "$1" >> "$WORK/inputs"
+      NINPUTS=$((NINPUTS + 1))
+      shift
+      ;;
   esac
 done
 
-NINPUTS=$(wc -l < "$WORK/inputs")
 [ "$NINPUTS" -gt 0 ] || usage
+if [ "$NINPUTS" -gt 1 ]; then
+  detect_jobs
+fi
 if [ -n "$OUT" ] && [ "$NINPUTS" -gt 1 ] && [ "$MODE" != "link" ]; then
   echo "ftlc-rux.sh: cannot specify -o with -$MODE and multiple input files" >&2
   exit 2
@@ -345,7 +379,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta va ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify va ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -386,7 +420,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta va ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify va ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   fi
@@ -472,7 +506,7 @@ compile_to_asm() {
     *) echo "ftlc-rux.sh: cannot compile $src" >&2; return 2 ;;
   esac
 
-  sed '/^#/d' "$U/unit.i" > "$U/unit.c" || return 2
+  "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" || return 2
   "$BUILD/meta" < "$U/unit.c" > "$U/unit.meta" || return $?
 
   decls=
