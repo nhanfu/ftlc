@@ -1,0 +1,589 @@
+# rux/ccfn-float_phi_webs/float_phi_webs.rux: FTLC's pass float_phi_webs(Function&) (src/ir/narrow.cpp),
+# run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints.  The program reads the module, runs the
+# pass on every function, and prints the module in the plain format.
+#
+#   float_phi_webs < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-float_phi_webs/float_phi_webs.rux OUT
+#
+# A connected web of i64 phis that only carries bitcasts of computed f64 values and constants, and is only consumed by
+# f64 bitcasts/arithmetic or raw i64 stores, is changed to f64 phis: bitcast operands become the f64 value directly,
+# constant operands become f64 constants, bitcast uses are forwarded to the phi, and other users' memory type becomes
+# f64.
+#
+# Limit: a constant operand of a converted phi other than 0 would need FTLC's %.17g formatting of the raw double bit
+# pattern and makes the port exit with status 3.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a case the port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena imap: i64 slot 0 len 262144
+arena webof: i64 slot 1 len 262144
+arena castof: i64 slot 2 len 262144
+arena phis: i64 slot 3 len 32768
+arena up: i64 slot 4 len 32768
+arena bad: i64 slot 5 len 32768
+arena pays: i64 slot 6 len 32768
+arena cats: i64 slot 7 len 131072
+arena rp_old: i64 slot 8 len 131072
+arena rp_new: i64 slot 9 len 131072
+arena st: i64 slot 10 len 64
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NPRED = 131072
+const NVAL = 262144
+const NPHI = 32768
+
+const K_REF = 0
+const K_NUM = 1
+const OP_KIND = 0
+const OP_VAL = 1
+const OP_OFF = 2
+const OP_LEN = 3
+const OP_PRED = 4
+const OP_CST = 5
+const OP_DEF = 6
+
+const IN_ID = 0
+const IN_TY = 1
+const IN_OP = 2
+const IN_MEM_TY = 3
+const IN_IMM = 6
+const IN_OP_BEGIN = 12
+const IN_NOPS = 13
+const IN_BLK = 21
+const IN_DEAD = 28
+
+const BK_INST_BEGIN = 3
+const BK_NINSTS = 4
+
+const FN_BLOCK_BEGIN = 5
+const FN_NBLOCKS = 6
+
+const CS_LO = 0
+const CS_HI = 1
+const CS_SUCC = 2
+
+const TY_I64 = 4
+const TY_F64 = 5
+const O_CONST = 0
+const O_STORE = 7
+const O_FADD = 41
+const O_FSUB = 42
+const O_FMUL = 43
+const O_FDIV = 44
+const O_FNEG = 45
+const O_FSQRT = 46
+const O_FMIN = 48
+const O_FMAX = 49
+const O_FABS = 51
+const O_BITCAST = 72
+const O_PHI = 76
+
+const S_FI = 0
+const S_FB = 1
+const S_NB = 2
+const S_NPHI = 3
+const S_NCAT = 4
+const S_CHANGED = 5
+const S_NREP = 6
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn op_at(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return ir::inst_get(ii, ir::IN_OP)
+  }
+  fail(4)
+  return 0
+}
+
+fn ty_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn nops_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+fn ob_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn id_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn ov(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 1 {
+      return ir::op_get(oi, ir::OP_VAL)
+    }
+    fail(3)
+  }
+  fail(3)
+  return 0 - 1
+}
+
+fn opnd(ii: i64, k: i64) -> i64 {
+  return ov(ob_at(ii) + k)
+}
+
+fn def_inst(v: i64) -> i64 {
+  if 0 <= v && v < NVAL {
+    let d = imap[(v) & 262143]
+    if 0 <= d && d < NINST {
+      return d
+    }
+  }
+  return 0 - 1
+}
+
+fn is_arith(op: i64) -> i64 {
+  if op == O_FADD || op == O_FSUB || op == O_FMUL || op == O_FDIV || op == O_FNEG || op == O_FSQRT {
+    return 1
+  }
+  if op == O_FMIN || op == O_FMAX || op == O_FABS {
+    return 1
+  }
+  return 0
+}
+
+# bits_of_double(v): v is Bitcast of an f64 value
+fn bits_of_double(v: i64) -> i64 {
+  let d = def_inst(v)
+  if d < 0 {
+    return 0
+  }
+  if op_at(d) != O_BITCAST {
+    return 0
+  }
+  if nops_at(d) < 1 {
+    return 0
+  }
+  let o = opnd(d, 0)
+  let od = def_inst(o)
+  if od < 0 {
+    return 0
+  }
+  if ty_at(od) != TY_F64 {
+    return 0
+  }
+  return 1
+}
+
+fn computed(v: i64) -> i64 {
+  if bits_of_double(v) == 0 {
+    return 0
+  }
+  let d = def_inst(v)
+  let o = opnd(d, 0)
+  let od = def_inst(o)
+  if od < 0 {
+    return 0
+  }
+  return is_arith(op_at(od))
+}
+
+fn root(k0: i64) -> i64 {
+  var k = k0
+  var more = 1
+  while more == 1 {
+    let p = up[(k) & 32767]
+    if p < 0 {
+      more = 0
+    } else {
+      let pp = up[(p) & 32767]
+      if pp < 0 {
+        more = 0
+      } else {
+        up[(k) & 32767] = pp
+        k = pp
+      }
+    }
+  }
+  let p = up[(k) & 32767]
+  if p >= 0 {
+    return p
+  }
+  return k
+}
+
+fn copy_operand_keep_pred(dst: i64, src: i64) -> i64 {
+  let pred = ir::op_get(dst, OP_PRED)
+  ir::op_set(dst, OP_KIND, ir::op_get(src, OP_KIND))
+  ir::op_set(dst, OP_VAL, ir::op_get(src, OP_VAL))
+  ir::op_set(dst, OP_OFF, ir::op_get(src, OP_OFF))
+  ir::op_set(dst, OP_LEN, ir::op_get(src, OP_LEN))
+  ir::op_set(dst, OP_CST, ir::op_get(src, OP_CST))
+  ir::op_set(dst, OP_DEF, 0 - 1)
+  ir::op_set(dst, OP_PRED, pred)
+  return 0
+}
+
+fn set_zero_token(dst: i64) -> i64 {
+  let pred = ir::op_get(dst, OP_PRED)
+  let off = ir::text_begin()
+  ir::text_put(48)
+  ir::op_set(dst, OP_KIND, K_NUM)
+  ir::op_set(dst, OP_VAL, 0)
+  ir::op_set(dst, OP_OFF, off)
+  ir::op_set(dst, OP_LEN, 1)
+  ir::op_set(dst, OP_CST, 0)
+  ir::op_set(dst, OP_DEF, 0 - 1)
+  ir::op_set(dst, OP_PRED, pred)
+  return 0
+}
+
+fn replace_ref_uses(fi: i64, old: i64, nw: i64) -> i64 {
+  let fb = ir::fn_get(fi, FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      let ob = ir::inst_get(ii, IN_OP_BEGIN)
+      let no = ir::inst_get(ii, IN_NOPS)
+      var k = 0
+      while k < no {
+        let oi = ob + k
+        if ir::op_get(oi, OP_KIND) == K_REF && ir::op_get(oi, OP_VAL) == old {
+          ir::op_set(oi, OP_VAL, nw)
+          ir::op_set(oi, OP_DEF, 0 - 1)
+        }
+        k = k + 1
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
+fn pass_fn(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  st[(S_FI) & 63] = fi
+  st[(S_FB) & 63] = fb
+  st[(S_NB) & 63] = nb
+  st[(S_NPHI) & 63] = 0
+  st[(S_NCAT) & 63] = 0
+  st[(S_CHANGED) & 63] = 0
+  st[(S_NREP) & 63] = 0
+  # value id -> instruction, and reset web/cast maps for this function's ids
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      if ty_at(ii) >= 0 {
+        let id = id_at(ii)
+        imap[(id) & 262143] = ii
+        webof[(id) & 262143] = 0 - 1
+        castof[(id) & 262143] = 0 - 1
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  # find i64 leading phis and whether any phi operand is a computed bitcast
+  var any = 0
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    var j = 0
+    var more = 1
+    while j < ni && more == 1 {
+      let ii = ib + j
+      if op_at(ii) == O_PHI {
+        if ty_at(ii) == TY_I64 {
+          let nph = st[(S_NPHI) & 63]
+          if nph < 0 || nph >= NPHI {
+            fail(4)
+          }
+          phis[(nph) & 32767] = ii
+          st[(S_NPHI) & 63] = nph + 1
+          let no = nops_at(ii)
+          var k = 0
+          while k < no {
+            let o = opnd(ii, k)
+            if computed(o) == 1 {
+              any = 1
+            }
+            k = k + 1
+          }
+        }
+        j = j + 1
+      } else {
+        more = 0
+      }
+    }
+    b = b + 1
+  }
+  if any == 0 {
+    return 0
+  }
+  let nph = st[(S_NPHI) & 63]
+  var k = 0
+  while k < nph {
+    let ii = phis[(k) & 32767]
+    webof[(id_at(ii)) & 262143] = k
+    up[(k) & 32767] = 0 - 1
+    bad[(k) & 32767] = 0
+    pays[(k) & 32767] = 0
+    k = k + 1
+  }
+  # union phi webs connected by phi operands
+  k = 0
+  while k < nph {
+    let p = phis[(k) & 32767]
+    let no = nops_at(p)
+    var j = 0
+    while j < no {
+      let o = opnd(p, j)
+      var wo = 0 - 1
+      if 0 <= o && o < NVAL {
+        wo = webof[(o) & 262143]
+      }
+      if wo >= 0 {
+        let a = root(webof[(id_at(p)) & 262143])
+        let c = root(wo)
+        if a != c {
+          up[(a) & 32767] = c
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  # classify operands of the i64 phis
+  k = 0
+  while k < nph {
+    let p = phis[(k) & 32767]
+    let no = nops_at(p)
+    var j = 0
+    while j < no {
+      let o = opnd(p, j)
+      var wo = 0 - 1
+      if 0 <= o && o < NVAL {
+        wo = webof[(o) & 262143]
+      }
+      if wo < 0 {
+        let r = root(webof[(id_at(p)) & 262143])
+        let rr = r & 32767
+        if bits_of_double(o) == 1 {
+          if computed(o) == 1 {
+            pays[(rr) & 32767] = pays[(rr) & 32767] | 1
+          }
+        } else {
+          let od = def_inst(o)
+          var badit = 0
+          if od < 0 {
+            badit = 1
+          } else if op_at(od) != O_CONST {
+            badit = 1
+          }
+          if badit == 1 {
+            bad[(rr) & 32767] = 1
+          }
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  # uses of the web
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var pos = 0
+    while pos < ni {
+      let ii = ib + pos
+      let op = op_at(ii)
+      let no = nops_at(ii)
+      let ob = ob_at(ii)
+      var j = 0
+      while j < no {
+        let o = ov(ob + j)
+        var w = 0 - 1
+        if 0 <= o && o < NVAL {
+          w = webof[(o) & 262143]
+        }
+        if w >= 0 && op != O_PHI {
+          let r = root(w)
+          let rr = r & 32767
+          if op == O_BITCAST && ty_at(ii) == TY_F64 {
+            let id = id_at(ii)
+            castof[(id) & 262143] = r
+            let nc = st[(S_NCAT) & 63]
+            if nc < 0 || nc >= 131072 {
+              fail(4)
+            }
+            cats[(nc) & 131071] = id
+            st[(S_NCAT) & 63] = nc + 1
+          } else if !(op == O_STORE && j == 1 && ir::inst_get(ii, IN_MEM_TY) == TY_I64) {
+            bad[(rr) & 32767] = 1
+          }
+        }
+        j = j + 1
+      }
+      pos = pos + 1
+    }
+    b = b + 1
+  }
+  # arithmetic fed by a cast of a web
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var pos = 0
+    while pos < ni {
+      let ii = ib + pos
+      if is_arith(op_at(ii)) == 1 {
+        let no = nops_at(ii)
+        let ob = ob_at(ii)
+        var j = 0
+        while j < no {
+          let o = ov(ob + j)
+          var r = 0 - 1
+          if 0 <= o && o < NVAL {
+            r = castof[(o) & 262143]
+          }
+          if r >= 0 {
+            pays[(r) & 32767] = pays[(r) & 32767] | 2
+          }
+          j = j + 1
+        }
+      }
+      pos = pos + 1
+    }
+    b = b + 1
+  }
+  # convert the phis whose web is complete
+  k = 0
+  while k < nph {
+    let p = phis[(k) & 32767]
+    let pid = id_at(p)
+    let r = root(webof[(pid) & 262143])
+    let rr = r & 32767
+    if bad[(rr) & 32767] != 0 || pays[(rr) & 32767] != 3 {
+      webof[(pid) & 262143] = 0 - 1
+    } else {
+      ir::inst_set(p, IN_TY, TY_F64)
+      let no = nops_at(p)
+      let ob = ob_at(p)
+      var j = 0
+      while j < no {
+        let o = opnd(p, j)
+        let od = def_inst(o)
+        if od >= 0 {
+          let op = op_at(od)
+          if op == O_BITCAST && nops_at(od) >= 1 {
+            copy_operand_keep_pred(ob + j, ob_at(od))
+          } else if op == O_CONST {
+            let imm = ir::inst_get(od, IN_IMM)
+            if imm != 0 {
+              fail(3)
+            }
+            set_zero_token(ob + j)
+          }
+        }
+        j = j + 1
+      }
+      st[(S_CHANGED) & 63] = 1
+    }
+    k = k + 1
+  }
+  if st[(S_CHANGED) & 63] == 0 {
+    return 0
+  }
+  # forward bitcast uses and change the memory type of other users
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var pos = 0
+    while pos < ni {
+      let ii = ib + pos
+      let op = op_at(ii)
+      let no = nops_at(ii)
+      if op != O_PHI && no > 0 {
+        let v = ov(ob_at(ii) + no - 1)
+        var w = 0 - 1
+        if 0 <= v && v < NVAL {
+          w = webof[(v) & 262143]
+        }
+        if w >= 0 {
+          if op == O_BITCAST {
+            let nr = st[(S_NREP) & 63]
+            if nr < 0 || nr >= 131072 {
+              fail(4)
+            }
+            rp_old[(nr) & 131071] = id_at(ii)
+            rp_new[(nr) & 131071] = v
+            st[(S_NREP) & 63] = nr + 1
+          } else {
+            ir::inst_set(ii, IN_MEM_TY, TY_F64)
+          }
+        }
+      }
+      pos = pos + 1
+    }
+    b = b + 1
+  }
+  var ri = 0
+  while ri < st[(S_NREP) & 63] {
+    replace_ref_uses(fi, rp_old[(ri) & 131071], rp_new[(ri) & 131071])
+    ri = ri + 1
+  }
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var v = 0
+  while v < NVAL {
+    imap[(v) & 262143] = 0 - 1
+    webof[(v) & 262143] = 0 - 1
+    castof[(v) & 262143] = 0 - 1
+    v = v + 1
+  }
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    pass_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

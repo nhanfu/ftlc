@@ -1,0 +1,1056 @@
+# rux/ccfn-return_boolean_calls/return_boolean_calls.rux: FTLC's pass return_boolean_calls(Function&)
+# (src/ir/tailrec.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the
+# module, runs the pass on every function, and prints the module in the plain format.
+#
+#   return_boolean_calls < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-return_boolean_calls/return_boolean_calls.rux OUT
+#
+# A function returning i32 whose every return yields a boolean or a self call has its self calls in return/branch
+# positions replaced by direct returns: `Ret (Ne (Call f) 0)` becomes `Ret (Call f)`, and a branch on a self call
+# whose two arms return 1 and 0 becomes `Ret` of the call.  Unreachable blocks are removed, the remaining blocks are
+# renumbered, and dead instructions are removed (FTLC's remove_unreachable, number_blocks and eliminate_dead_code).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format or a shape the port
+# does not handle (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena pbuf: i64 slot 0 len 131072
+arena pbuf2: i64 slot 1 len 131072
+arena pbeg: i64 slot 2 len 32768
+arena pcnt: i64 slot 3 len 32768
+arena pbeg2: i64 slot 4 len 32768
+arena pcnt2: i64 slot 5 len 32768
+arena imap: i64 slot 6 len 262144
+arena live: i64 slot 7 len 32768
+arena liveorder: i64 slot 8 len 32768
+arena outid: i64 slot 9 len 32768
+arena que: i64 slot 10 len 32768
+arena sites: i64 slot 11 len 32768
+arena vmap: i64 slot 12 len 262144
+arena dlive: i64 slot 13 len 131072
+arena wl: i64 slot 14 len 131072
+arena edg: i64 slot 15 len 64
+arena st: i64 slot 16 len 32
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NCASE = 65536
+const NPRED = 131072
+const NVAL = 262144
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const OP_KIND = 0
+const OP_VAL = 1
+const OP_OFF = 2
+const OP_LEN = 3
+const OP_PRED = 4
+const OP_CST = 5
+const OP_DEF = 6
+
+const IN_ID = 0
+const IN_TY = 1
+const IN_OP = 2
+const IN_MEM_TY = 3
+const IN_OP_BEGIN = 12
+const IN_NOPS = 13
+const IN_TARGET0 = 14
+const IN_TARGET1 = 15
+const IN_SW_DEFAULT = 16
+const IN_SW_BEGIN = 17
+const IN_NCASE = 18
+const IN_CALLEE_OFF = 10
+const IN_CALLEE_LEN = 11
+const IN_IMM = 6
+const IN_BLK = 21
+
+const BK_ID = 0
+const BK_PRED_BEGIN = 1
+const BK_NPREDS = 2
+const BK_INST_BEGIN = 3
+const BK_NINSTS = 4
+const BK_FBASE = 7
+
+const FN_NAME_OFF = 0
+const FN_NAME_LEN = 1
+const FN_RET_TY = 4
+const FN_BLOCK_BEGIN = 5
+const FN_NBLOCKS = 6
+
+const CS_SUCC = 2
+
+const TY_I32 = 3
+const O_CONST = 0
+const O_ARG = 2
+const O_LOAD = 6
+const O_STORE = 7
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_NEG = 29
+const O_NOT = 30
+const O_EQ = 31
+const O_NE = 32
+const O_ULT = 37
+const O_UGE = 40
+const O_FEQ = 53
+const O_FGE = 58
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_FTOI = 68
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_OVF = 87
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+const S_FI = 0
+const S_FB = 1
+const S_NB = 2
+const S_NSITE = 3
+const S_STK = 4
+const S_TOP = 5
+const S_MAP = 6
+const S_EDGE = 7
+const S_X = 8
+const S_FOUND = 9
+const S_ONE = 10
+const S_ZERO = 11
+const S_EVAL = 12
+const S_LIVE_N = 13
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn op_at(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return ir::inst_get(ii, ir::IN_OP)
+  }
+  fail(4)
+  return 0
+}
+
+fn ty_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn nops_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+fn ob_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn id_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn blk_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_BLK)
+}
+
+# a live instruction of block bi at position pos
+fn inst_pos(bi: i64, pos: i64) -> i64 {
+  return ir::blk_get(bi, ir::BK_INST_BEGIN) + pos
+}
+
+fn term_of(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n <= 0 {
+    return 0 - 1
+  }
+  return inst_pos(bi, n - 1)
+}
+
+# value id of operand oi (a value reference or a constant's value@%id operand), or -1 for null
+fn ov(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 1 {
+      return ir::op_get(oi, ir::OP_VAL)
+    }
+    return 0 - 1
+  }
+  if kind == K_NULL {
+    return 0 - 1
+  }
+  fail(3)
+  return 0 - 1
+}
+
+fn opnd(ii: i64, k: i64) -> i64 {
+  return ov(ob_at(ii) + k)
+}
+
+# instruction index that defines value id v, or -1
+fn def_inst(v: i64) -> i64 {
+  if 0 <= v && v < NVAL {
+    let d = imap[(v) & 262143]
+    if 0 <= d && d < NINST {
+      return d
+    }
+  }
+  return 0 - 1
+}
+
+fn const_val(v: i64) -> i64 {
+  let d = def_inst(v)
+  if d < 0 {
+    return 0 - 1
+  }
+  if op_at(d) != O_CONST {
+    return 0 - 1
+  }
+  if ty_at(d) != TY_I32 && ty_at(d) != 4 {
+    return 0 - 1
+  }
+  return ir::inst_get(d, ir::IN_IMM)
+}
+
+fn is_const_val(v: i64, k: i64) -> i64 {
+  let c = const_val(v)
+  if c == k {
+    return 1
+  }
+  return 0
+}
+
+fn is_int_compare(op: i64) -> i64 {
+  if O_EQ <= op && op <= O_UGE {
+    return 1
+  }
+  return 0
+}
+
+fn is_compare(op: i64) -> i64 {
+  if is_int_compare(op) == 1 {
+    return 1
+  }
+  if O_FEQ <= op && op <= O_FGE {
+    return 1
+  }
+  return 0
+}
+
+fn side_effect(op: i64) -> i64 {
+  if op == O_STORE || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM {
+    return 1
+  }
+  if op == O_BR || op == O_CONDBR || op == O_SWITCH || op == O_RET || op == O_UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+# is_boolean(v, depth) (FTLC src/ir/simplify.cpp)
+fn is_bool(v: i64, depth: i64) -> i64 {
+  let d = def_inst(v)
+  if d < 0 {
+    return 0
+  }
+  let op = op_at(d)
+  if is_compare(op) == 1 || op == O_OVF {
+    return 1
+  }
+  if op == O_CONST {
+    let c = ir::inst_get(d, ir::IN_IMM)
+    if c == 0 || c == 1 {
+      return 1
+    }
+    return 0
+  }
+  if depth >= 4 {
+    return 0
+  }
+  if op == O_AND {
+    if is_bool(opnd(d, 0), depth + 1) == 1 || is_bool(opnd(d, 1), depth + 1) == 1 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_OR || op == O_XOR {
+    if is_bool(opnd(d, 0), depth + 1) == 1 && is_bool(opnd(d, 1), depth + 1) == 1 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_TRUNC || op == O_ZEXT {
+    return is_bool(opnd(d, 0), depth + 1)
+  }
+  if op == O_SELECT {
+    if is_bool(opnd(d, 1), depth + 1) == 1 && is_bool(opnd(d, 2), depth + 1) == 1 {
+      return 1
+    }
+    return 0
+  }
+  if op == O_PHI {
+    let n = nops_at(d)
+    if n > 8 {
+      return 0
+    }
+    var k = 0
+    while k < n {
+      let o = opnd(d, k)
+      if o != v {
+        if is_bool(o, depth + 2) == 0 {
+          return 0
+        }
+      }
+      k = k + 1
+    }
+    return 1
+  }
+  return 0
+}
+
+fn same_name(aoff: i64, alen: i64, boff: i64, blen: i64) -> i64 {
+  if alen != blen || alen < 0 {
+    return 0
+  }
+  var k = 0
+  while k < alen {
+    if ir::inb(aoff + k) != ir::inb(boff + k) {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+fn callee_self(ii: i64, fi: i64) -> i64 {
+  if op_at(ii) != O_CALL {
+    return 0
+  }
+  let co = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  let cn = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  if same_name(co, cn, ir::fn_get(fi, FN_NAME_OFF), ir::fn_get(fi, FN_NAME_LEN)) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# yields_bool(v, depth): the value is a boolean or a self call, or a phi of such values
+fn yields_bool(fi: i64, v: i64, depth: i64) -> i64 {
+  let d = def_inst(v)
+  if d < 0 {
+    return 0
+  }
+  let op = op_at(d)
+  if op == O_PHI && depth < 3 && nops_at(d) <= 16 {
+    var k = 0
+    let n = nops_at(d)
+    while k < n {
+      let o = opnd(d, k)
+      if o != v {
+        if yields_bool(fi, o, depth + 1) == 0 {
+          return 0
+        }
+      }
+      k = k + 1
+    }
+    return 1
+  }
+  if op == O_CALL && callee_self(d, fi) == 1 {
+    return 1
+  }
+  return is_bool(v, 0)
+}
+
+# remove predecessor pred from block slot t's pred list and the matching phi operand
+fn remove_pred(t: i64, pred: i64) -> i64 {
+  if t < 0 || t >= st[(S_NB) & 31] {
+    fail(3)
+  }
+  let b0 = pbeg[(t) & 32767]
+  let n0 = pcnt[(t) & 32767]
+  var at = 0 - 1
+  var j = 0
+  while j < n0 {
+    if pbuf[(b0 + j) & 131071] == pred {
+      at = j
+      j = n0
+    } else {
+      j = j + 1
+    }
+  }
+  if at < 0 {
+    return 0
+  }
+  j = at
+  while j + 1 < n0 {
+    pbuf[(b0 + j) & 131071] = pbuf[(b0 + j + 1) & 131071]
+    j = j + 1
+  }
+  pcnt[(t) & 32767] = n0 - 1
+  let bi = st[(S_FB) & 31] + t
+  var pos = 0
+  let ni = ir::blk_get(bi, ir::BK_NINSTS)
+  while pos < ni {
+    let ii = inst_pos(bi, pos)
+    if op_at(ii) != O_PHI {
+      pos = ni
+    } else {
+      let no = nops_at(ii)
+      if at < no {
+        let ob = ob_at(ii)
+        var m = at
+        while m + 1 < no {
+          let dst = ob + m
+          let src = ob + m + 1
+          var f = 0
+          while f < 7 {
+            ir::op_set(dst, f, ir::op_get(src, f))
+            f = f + 1
+          }
+          m = m + 1
+        }
+        ir::inst_set(ii, ir::IN_NOPS, no - 1)
+      }
+      pos = pos + 1
+    }
+  }
+  return 0
+}
+
+# predecessor index of block from in block t's pred list, or -1
+fn pred_index(t: i64, from: i64) -> i64 {
+  let b0 = pbeg[(t) & 32767]
+  let n = pcnt[(t) & 32767]
+  var k = 0
+  while k < n {
+    if pbuf[(b0 + k) & 131071] == from {
+      return k
+    }
+    k = k + 1
+  }
+  return 0 - 1
+}
+
+# is_forwarding(r): only Phi/Const instructions and a Br or Ret terminator
+fn is_forwarding(bi: i64) -> i64 {
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n <= 0 {
+    return 0
+  }
+  var pos = 0
+  while pos + 1 < n {
+    let op = op_at(inst_pos(bi, pos))
+    if op != O_PHI && op != O_CONST {
+      return 0
+    }
+    pos = pos + 1
+  }
+  let top = op_at(term_of(bi))
+  if top == O_BR || top == O_RET {
+    return 1
+  }
+  return 0
+}
+
+# return_along(p, r): follow forwarding blocks from p to a Ret; returns 1 and stores the value id in st[(S_X) & 31]
+fn return_along(p: i64, r: i64) -> i64 {
+  st[(S_EDGE) & 31] = 0
+  var prev = p
+  var cur = r
+  var steps = 0
+  while steps < 8 {
+    let cb = st[(S_FB) & 31] + cur
+    if is_forwarding(cb) == 0 {
+      return 0
+    }
+    let e = st[(S_EDGE) & 31]
+    if e >= 16 {
+      return 0
+    }
+    edg[(e * 2) & 63] = prev
+    edg[(e * 2 + 1) & 63] = cur
+    st[(S_EDGE) & 31] = e + 1
+    let rt = term_of(cb)
+    if op_at(rt) == O_RET {
+      var x = 0 - 1
+      if nops_at(rt) > 0 {
+        x = opnd(rt, 0)
+      }
+      var k = e + 1
+      while k > 0 && x >= 0 {
+        k = k - 1
+        let from = edg[(k * 2) & 63]
+        let blk = edg[(k * 2 + 1) & 63]
+        let d = def_inst(x)
+        if d < 0 {
+          return 0
+        }
+        if op_at(d) == O_PHI && blk_at(d) == st[(S_FB) & 31] + blk {
+          let pi = pred_index(blk, from)
+          if pi < 0 || pi >= nops_at(d) {
+            return 0
+          }
+          x = opnd(d, pi)
+        } else if blk_at(d) == st[(S_FB) & 31] + blk && op_at(d) != O_CONST {
+          return 0
+        }
+      }
+      st[(S_X) & 31] = x
+      return 1
+    }
+    if op_at(rt) != O_BR {
+      return 0
+    }
+    prev = cur
+    cur = ir::inst_get(rt, ir::IN_TARGET0)
+    steps = steps + 1
+  }
+  return 0
+}
+
+# true when the block has any use of the value defined by ii outside its own block
+fn has_side_after(ii: i64) -> i64 {
+  return 0
+}
+
+# the successors of block slot b (run or not), used for reachability and remove_unreachable
+fn visit_succs(b: i64, mode: i64, from: i64) -> i64 {
+  let bi = st[(S_FB) & 31] + b
+  let t = term_of(bi)
+  if t < 0 {
+    return 0
+  }
+  let op = op_at(t)
+  if op == O_BR {
+    let s = ir::inst_get(t, ir::IN_TARGET0)
+    if mode == 0 {
+      if 0 <= s && s < st[(S_NB) & 31] && live[(s) & 32767] == 0 {
+        live[(s) & 32767] = 1
+        let q = que[st[(S_STK) & 31] & 32767]
+        que[st[(S_STK) & 31] & 32767] = s
+        st[(S_STK) & 31] = st[(S_STK) & 31] + 1
+      }
+    } else if 0 <= s && s < st[(S_NB) & 31] && live[(s) & 32767] == 1 {
+      remove_pred(s, from)
+    }
+    return 0
+  }
+  if op == O_CONDBR {
+    let s0 = ir::inst_get(t, ir::IN_TARGET0)
+    let s1 = ir::inst_get(t, ir::IN_TARGET1)
+    visit_one_succ(s0, mode, from)
+    visit_one_succ(s1, mode, from)
+    return 0
+  }
+  if op == O_SWITCH {
+    let d = ir::inst_get(t, ir::IN_SW_DEFAULT)
+    visit_one_succ(d, mode, from)
+    let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+    let nc = ir::inst_get(t, ir::IN_NCASE)
+    var j = 0
+    while j < nc {
+      visit_one_succ(ir::case_get(cb + j, CS_SUCC), mode, from)
+      j = j + 1
+    }
+  }
+  return 0
+}
+
+fn visit_one_succ(s: i64, mode: i64, from: i64) -> i64 {
+  if mode == 0 {
+    if 0 <= s && s < st[(S_NB) & 31] && live[(s) & 32767] == 0 {
+      live[(s) & 32767] = 1
+      que[st[(S_STK) & 31] & 32767] = s
+      st[(S_STK) & 31] = st[(S_STK) & 31] + 1
+    }
+  } else if 0 <= s && s < st[(S_NB) & 31] && live[(s) & 32767] == 1 {
+    remove_pred(s, from)
+  }
+  return 0
+}
+
+# one function; returns 1 when it changed
+fn pass_fn(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, FN_NBLOCKS)
+  if nb <= 0 || ir::fn_get(fi, FN_RET_TY) != TY_I32 {
+    return 0
+  }
+  st[(S_FI) & 31] = fi
+  st[(S_FB) & 31] = fb
+  st[(S_NB) & 31] = nb
+  # load blocks, instructions and predecessors
+  var run = 0
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    if ir::blk_get(bi, BK_ID) != b {
+      fail(3)
+    }
+    pbeg[(b) & 32767] = run
+    let np = ir::blk_get(bi, BK_NPREDS)
+    pcnt[(b) & 32767] = np
+    let pb = ir::blk_get(bi, BK_PRED_BEGIN)
+    var k = 0
+    while k < np {
+      if run >= NPRED {
+        fail(4)
+      }
+      pbuf[(run) & 131071] = ir::pred_get(pb + k)
+      run = run + 1
+      k = k + 1
+    }
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = inst_pos(bi, j)
+      let ty = ty_at(ii)
+      if ty >= 0 {
+        let id = id_at(ii)
+        if id < 0 || id >= NVAL {
+          fail(4)
+        }
+        imap[(id) & 262143] = ii
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  # find sites
+  st[(S_NSITE) & 31] = 0
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let t = term_of(bi)
+    if t >= 0 {
+      let top = op_at(t)
+      var ret = 0
+      if top == O_RET && nops_at(t) > 0 {
+        let rv = opnd(t, 0)
+        let rd = def_inst(rv)
+        if rd >= 0 && op_at(rd) == O_NE {
+          ret = 1
+        }
+      }
+      var ok = ret
+      if ok == 0 {
+        if top != O_CONDBR || nops_at(t) < 1 {
+          ok = 0
+        } else if ir::inst_get(t, ir::IN_TARGET0) == ir::inst_get(t, ir::IN_TARGET1) {
+          ok = 0
+        } else {
+          ok = 1
+        }
+      }
+      if ok == 1 {
+        let tc = opnd(t, 0)
+        var c = tc
+        let cd = def_inst(tc)
+        if cd >= 0 {
+          let cop = op_at(cd)
+          if (cop == O_NE || cop == O_EQ) && nops_at(cd) >= 2 && is_const_val(opnd(cd, 1), 0) == 1 {
+            c = opnd(cd, 0)
+          }
+        }
+        var good = 0
+        let ci = def_inst(c)
+        if ci >= 0 && callee_self(ci, fi) == 1 && blk_at(ci) == bi {
+          good = 1
+        }
+        if good == 1 {
+          # find c's position in the block's instruction list
+          var pos = 0
+          let ni = ir::blk_get(bi, BK_NINSTS)
+          var cpos = 0 - 1
+          while pos < ni {
+            if inst_pos(bi, pos) == ci {
+              cpos = pos
+            }
+            pos = pos + 1
+          }
+          if cpos < 0 {
+            good = 0
+          } else {
+            pos = cpos + 1
+            while pos + 1 < ni {
+              if side_effect(op_at(inst_pos(bi, pos))) == 1 {
+                good = 0
+              }
+              pos = pos + 1
+            }
+          }
+        }
+        if good == 1 {
+          if ret == 1 {
+            sites[st[(S_NSITE) & 31] & 32767] = b
+            st[(S_NSITE) & 31] = st[(S_NSITE) & 31] + 1
+          } else {
+            let cond_i = def_inst(tc)
+            var yes = 0
+            if cond_i >= 0 && op_at(cond_i) == O_EQ {
+              yes = 1
+            }
+            let s_yes = ir::inst_get(t, ir::IN_TARGET0)
+            let s_no = ir::inst_get(t, ir::IN_TARGET1)
+            var s0 = s_yes
+            var s1 = s_no
+            if yes == 1 {
+              s0 = s_no
+              s1 = s_yes
+            }
+            st[(S_ONE) & 31] = 0 - 1
+            st[(S_ZERO) & 31] = 0 - 1
+            var ok1 = 0
+            var ok0 = 0
+            if return_along(b, s0) == 1 {
+              st[(S_ONE) & 31] = st[(S_X) & 31]
+              ok1 = 1
+            }
+            if return_along(b, s1) == 1 {
+              st[(S_ZERO) & 31] = st[(S_X) & 31]
+              ok0 = 1
+            }
+            if ok1 == 1 && ok0 == 1 && st[(S_ONE) & 31] >= 0 && st[(S_ZERO) & 31] >= 0 {
+              if is_const_val(st[(S_ONE) & 31], 1) == 1 && is_const_val(st[(S_ZERO) & 31], 0) == 1 {
+                sites[st[(S_NSITE) & 31] & 32767] = b
+                st[(S_NSITE) & 31] = st[(S_NSITE) & 31] + 1
+              }
+            }
+          }
+        }
+      }
+    }
+    b = b + 1
+  }
+  if st[(S_NSITE) & 31] <= 0 {
+    return 0
+  }
+  # every return must yield a boolean or a self call
+  b = 0
+  while b < nb {
+    let t = term_of(fb + b)
+    if t >= 0 && op_at(t) == O_RET {
+      if nops_at(t) <= 0 || yields_bool(fi, opnd(t, 0), 0) == 0 {
+        return 0
+      }
+    }
+    b = b + 1
+  }
+  # replace the site terminators
+  var si = 0
+  while si < st[(S_NSITE) & 31] {
+    let p = sites[(si) & 32767]
+    let bi = fb + p
+    let t = term_of(bi)
+    let tc = opnd(t, 0)
+    let td = def_inst(tc)
+    var c = tc
+    if td >= 0 && op_at(td) != O_CALL {
+      c = opnd(td, 0)
+    }
+    if op_at(t) == O_CONDBR {
+      let s0 = ir::inst_get(t, ir::IN_TARGET0)
+      let s1 = ir::inst_get(t, ir::IN_TARGET1)
+      if s0 == s1 {
+        remove_pred(s0, p)
+      } else {
+        remove_pred(s0, p)
+        remove_pred(s1, p)
+      }
+    }
+    ir::inst_set(t, ir::IN_OP, O_RET)
+    let oi = ob_at(t)
+    ir::op_set(oi, ir::OP_KIND, K_REF)
+    ir::op_set(oi, ir::OP_VAL, c)
+    ir::op_set(oi, ir::OP_OFF, 0)
+    ir::op_set(oi, ir::OP_LEN, 0)
+    ir::op_set(oi, ir::OP_PRED, 0)
+    ir::op_set(oi, ir::OP_CST, 0)
+    ir::op_set(oi, ir::OP_DEF, 0 - 1)
+    ir::inst_set(t, ir::IN_NOPS, 1)
+    si = si + 1
+  }
+  # reachable blocks from the entry
+  b = 0
+  while b < nb {
+    live[(b) & 32767] = 0
+    b = b + 1
+  }
+  live[(0) & 32767] = 1
+  que[(0) & 32767] = 0
+  st[(S_STK) & 31] = 1
+  st[(S_TOP) & 31] = 0
+  while st[(S_TOP) & 31] < st[(S_STK) & 31] {
+    let x = que[st[(S_TOP) & 31] & 32767]
+    st[(S_TOP) & 31] = st[(S_TOP) & 31] + 1
+    visit_succs(x, 0, 0 - 1)
+  }
+  # remove edges from unreachable blocks into reachable blocks
+  b = 0
+  while b < nb {
+    if live[(b) & 32767] == 0 {
+      visit_succs(b, 1, b)
+    }
+    b = b + 1
+  }
+  # compact blocks in order and build the new predecessor lists
+  var live_n = 0
+  b = 0
+  while b < nb {
+    if live[(b) & 32767] == 1 {
+      liveorder[(live_n) & 32767] = b
+      outid[(b) & 32767] = live_n
+      live_n = live_n + 1
+    } else {
+      outid[(b) & 32767] = 0 - 1
+    }
+    b = b + 1
+  }
+  let pred_start = ir::blk_get(fb, BK_PRED_BEGIN)
+  var prun = 0
+  var p = 0
+  while p < live_n {
+    let old = liveorder[(p) & 32767]
+    pbeg2[(p) & 32767] = prun
+    var cnt = 0
+    let b0 = pbeg[(old) & 32767]
+    let n0 = pcnt[(old) & 32767]
+    var j = 0
+    while j < n0 {
+      let q = pbuf[(b0 + j) & 131071]
+      if 0 <= q && q < nb && live[(q) & 32767] == 1 {
+        if prun >= NPRED {
+          fail(4)
+        }
+        pbuf2[(prun) & 131071] = outid[(q) & 32767]
+        prun = prun + 1
+        cnt = cnt + 1
+      }
+      j = j + 1
+    }
+    pcnt2[(p) & 32767] = cnt
+    p = p + 1
+  }
+  # copy the live block records down and renumber them
+  p = 0
+  while p < live_n {
+    let old = liveorder[(p) & 32767]
+    let src = fb + old
+    let dst = fb + p
+    var f = 0
+    while f < 8 {
+      ir::blk_set(dst, f, ir::blk_get(src, f))
+      f = f + 1
+    }
+    ir::blk_set(dst, BK_ID, p)
+    ir::blk_set(dst, BK_FBASE, fb)
+    let ib = ir::blk_get(dst, BK_INST_BEGIN)
+    let ni = ir::blk_get(dst, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      ir::inst_set(ii, IN_BLK, dst)
+      let op = op_at(ii)
+      if op == O_BR {
+        let nt = outid[(ir::inst_get(ii, IN_TARGET0)) & 32767]
+        if nt < 0 {
+          fail(3)
+        }
+        ir::inst_set(ii, IN_TARGET0, nt)
+      } else if op == O_CONDBR {
+        let nt0 = outid[(ir::inst_get(ii, IN_TARGET0)) & 32767]
+        let nt1 = outid[(ir::inst_get(ii, IN_TARGET1)) & 32767]
+        if nt0 < 0 || nt1 < 0 {
+          fail(3)
+        }
+        ir::inst_set(ii, IN_TARGET0, nt0)
+        ir::inst_set(ii, IN_TARGET1, nt1)
+      } else if op == O_SWITCH {
+        let od = ir::inst_get(ii, IN_SW_DEFAULT)
+        let nd = outid[(od) & 32767]
+        if nd < 0 {
+          fail(3)
+        }
+        ir::inst_set(ii, IN_SW_DEFAULT, nd)
+        let cb = ir::inst_get(ii, IN_SW_BEGIN)
+        let nc = ir::inst_get(ii, IN_NCASE)
+        var remap = 0
+        var ci = 0
+        while ci < nc {
+          let ot = ir::case_get(cb + ci, CS_SUCC)
+          let nt = outid[(ot) & 32767]
+          if nt < 0 {
+            fail(3)
+          }
+          if nt != ot {
+            remap = 1
+          }
+          ci = ci + 1
+        }
+        if remap == 1 {
+          let ns = ir::gl_get(ir::G_NCASE)
+          if ns + nc > NCASE {
+            fail(4)
+          }
+          ci = 0
+          while ci < nc {
+            ir::add_case(ir::case_get(cb + ci, 0), ir::case_get(cb + ci, 1),
+                         outid[(ir::case_get(cb + ci, CS_SUCC)) & 32767])
+            ci = ci + 1
+          }
+          ir::inst_set(ii, IN_SW_BEGIN, ns)
+        }
+      } else if op == O_PHI {
+        let no = nops_at(ii)
+        if no != pcnt2[(p) & 32767] {
+          fail(3)
+        }
+        let ob = ob_at(ii)
+        var k = 0
+        while k < no {
+          ir::op_set(ob + k, ir::OP_PRED, pbuf2[(pbeg2[(p) & 32767] + k) & 131071])
+          k = k + 1
+        }
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  ir::fn_set(fi, FN_NBLOCKS, live_n)
+  # write the predecessor lists back into the module's pred arena
+  p = 0
+  while p < live_n {
+    let bi = fb + p
+    ir::blk_set(bi, BK_PRED_BEGIN, pred_start + pbeg2[(p) & 32767])
+    ir::blk_set(bi, BK_NPREDS, 0)
+    p = p + 1
+  }
+  p = 0
+  while p < live_n {
+    let bi = fb + p
+    var k = 0
+    while k < pcnt2[(p) & 32767] {
+      let q = pbuf2[(pbeg2[(p) & 32767] + k) & 131071]
+      ir::cfg_add(fb + q, p, 1)
+      k = k + 1
+    }
+    p = p + 1
+  }
+  # eliminate dead code (FTLC eliminate_dead_code: side effects and Arg are roots)
+  let base = fb
+  var ii_top = 0
+  p = 0
+  while p < live_n {
+    let ib = ir::blk_get(base + p, BK_INST_BEGIN)
+    let ni = ir::blk_get(base + p, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      dlive[(ii) & 131071] = 0
+      let ty = ty_at(ii)
+      if ty >= 0 {
+        vmap[(id_at(ii)) & 262143] = ii
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  st[(S_STK) & 31] = 0
+  p = 0
+  while p < live_n {
+    let ib = ir::blk_get(base + p, BK_INST_BEGIN)
+    let ni = ir::blk_get(base + p, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      let op = op_at(ii)
+      if side_effect(op) == 1 || op == O_ARG {
+        dlive[(ii) & 131071] = 1
+        if nops_at(ii) > 0 {
+          if st[(S_STK) & 31] >= NINST {
+            fail(4)
+          }
+          wl[st[(S_STK) & 31] & 131071] = ii
+          st[(S_STK) & 31] = st[(S_STK) & 31] + 1
+        }
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  while st[(S_STK) & 31] > 0 {
+    st[(S_STK) & 31] = st[(S_STK) & 31] - 1
+    let ii = wl[st[(S_STK) & 31] & 131071]
+    let ob = ob_at(ii)
+    let no = nops_at(ii)
+    var k = 0
+    while k < no {
+      if ir::op_get(ob + k, ir::OP_KIND) == K_REF {
+        let v = ir::op_get(ob + k, ir::OP_VAL)
+        if 0 <= v && v < NVAL {
+          let d = vmap[(v) & 262143]
+          if 0 <= d && d < NINST && dlive[(d) & 131071] == 0 {
+            dlive[(d) & 131071] = 1
+            if nops_at(d) > 0 {
+              if st[(S_STK) & 31] >= NINST {
+                fail(4)
+              }
+              wl[st[(S_STK) & 31] & 131071] = d
+              st[(S_STK) & 31] = st[(S_STK) & 31] + 1
+            }
+          }
+        }
+      }
+      k = k + 1
+    }
+  }
+  p = 0
+  while p < live_n {
+    let ib = ir::blk_get(base + p, BK_INST_BEGIN)
+    let ni = ir::blk_get(base + p, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      if dlive[(ii) & 131071] == 0 {
+        ir::kill_inst(ii)
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var v = 0
+  while v < NVAL {
+    imap[(v) & 262143] = 0 - 1
+    vmap[(v) & 262143] = 0 - 1
+    v = v + 1
+  }
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    pass_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

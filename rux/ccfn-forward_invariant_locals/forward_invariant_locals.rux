@@ -1,0 +1,820 @@
+# rux/ccfn-forward_invariant_locals/forward_invariant_locals.rux: FTLC's pass forward_invariant_locals(Function&)
+# (src/ir/coroutines.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format.
+#
+#   forward_invariant_locals < IR.txt > IR.txt        (input: the full format, IRREF_FULL=1)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-forward_invariant_locals/forward_invariant_locals.rux OUT
+#
+# Every entry Alloca written once with a pure invariant value (Arg, Alloca, Const/FConst, or a pure tree of them and
+# forwarded reads of other such locals) and only loaded with the matching type is forwarded: each load is replaced by
+# a clone of the stored expression inserted before the load, and the dead local, store and loads are removed.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format; 4 an arena is too
+# small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+
+arena imap: i64 slot 0 len 262144
+arena aidx: i64 slot 1 len 262144
+arena alloca_ii: i64 slot 2 len 32768
+arena alloca_sz: i64 slot 3 len 32768
+arena stored_v: i64 slot 4 len 32768
+arena store_of: i64 slot 5 len 32768
+arena first_load: i64 slot 6 len 32768
+arena stored_mem: i64 slot 7 len 32768
+arena ok: i64 slot 8 len 32768
+arena state: i64 slot 9 len 32768
+arena recipe: i64 slot 10 len 32768
+arena loads: i64 slot 11 len 131072
+arena rep_new: i64 slot 12 len 262144
+arena cl_src: i64 slot 13 len 131072
+arena cl_id: i64 slot 14 len 131072
+arena cl_ob: i64 slot 15 len 131072
+arena cl_no: i64 slot 16 len 131072
+arena cl_at: i64 slot 17 len 131072
+arena cl_of: i64 slot 18 len 262144
+arena cops: i64 slot 19 len 262144
+arena ins_nodes: i64 slot 20 len 131072
+arena blk_ins: i64 slot 21 len 32768
+arena st: i64 slot 22 len 64
+
+const NFUNC = 4096
+const NBLK = 32768
+const NINST = 131072
+const NOPS = 262144
+const NPARAM = 32768
+const NVAL = 262144
+const NLOAD = 131072
+const NCAPC = 131072
+const NCOP = 262144
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const OP_KIND = 0
+const OP_VAL = 1
+const OP_OFF = 2
+const OP_LEN = 3
+const OP_PRED = 4
+const OP_CST = 5
+const OP_DEF = 6
+
+const IN_ID = 0
+const IN_TY = 1
+const IN_OP = 2
+const IN_MEM_TY = 3
+const IN_MEM_SIGNED = 4
+const IN_IMM = 6
+const IN_HAS_IMM = 7
+const IN_OP_BEGIN = 12
+const IN_NOPS = 13
+const IN_POS = 22
+const IN_CVAL_OFF = 26
+const IN_CVAL_LEN = 27
+const IN_DEAD = 28
+const IN_BLK = 21
+
+const BK_INST_BEGIN = 3
+const BK_NINSTS = 4
+
+const FN_BLOCK_BEGIN = 5
+const FN_NBLOCKS = 6
+const FN_NEXT_ID = 7
+
+const CS_LO = 0
+const CS_HI = 1
+const CS_SUCC = 2
+
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const TY_F64 = 5
+const TY_F32 = 7
+
+const O_CONST = 0
+const O_FCONST = 1
+const O_ARG = 2
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+
+const S_FI = 0
+const S_FB = 1
+const S_NB = 2
+const S_CLTOP = 3
+const S_COPS = 4
+const S_INSTOP = 5
+const S_NLOAD = 6
+const S_NREP = 7
+const S_SIZE = 8
+const S_INVFAIL = 9
+const S_CHANGED = 10
+const S_IP = 11
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn op_at(ii: i64) -> i64 {
+  if 0 <= ii && ii < NINST {
+    return ir::inst_get(ii, ir::IN_OP)
+  }
+  fail(4)
+  return 0
+}
+
+fn ty_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn mem_ty(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_MEM_TY)
+}
+
+fn nops_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+fn ob_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN)
+}
+
+fn id_at(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn ov(oi: i64) -> i64 {
+  let kind = ir::op_get(oi, ir::OP_KIND)
+  if kind == K_REF {
+    return ir::op_get(oi, ir::OP_VAL)
+  }
+  if kind == K_NUM {
+    if ir::op_get(oi, ir::OP_CST) == 1 {
+      return ir::op_get(oi, ir::OP_VAL)
+    }
+    fail(3)
+  }
+  if kind == K_NULL {
+    return 0 - 1
+  }
+  fail(3)
+  return 0 - 1
+}
+
+fn opnd(ii: i64, k: i64) -> i64 {
+  return ov(ob_at(ii) + k)
+}
+
+fn def_inst(v: i64) -> i64 {
+  if 0 <= v && v < NVAL {
+    let d = imap[(v) & 262143]
+    if 0 <= d && d < NINST {
+      return d
+    }
+  }
+  return 0 - 1
+}
+
+fn ty_size(t: i64) -> i64 {
+  if t == TY_I8 { return 1 }
+  if t == TY_I16 { return 2 }
+  if t == TY_I32 { return 4 }
+  if t == TY_I64 { return 8 }
+  if t == TY_F64 { return 8 }
+  if t == 6 { return 16 }
+  if t == TY_F32 { return 4 }
+  if t == 8 { return 16 }
+  if t == 9 { return 32 }
+  if t == 10 { return 64 }
+  return 0
+}
+
+fn is_pure_op(op: i64) -> i64 {
+  if op == O_CONST || op == O_FCONST {
+    return 1
+  }
+  if op >= 9 && op <= 11 {
+    return 1
+  }
+  if op >= 16 && op <= 40 {
+    return 1
+  }
+  if op >= 41 && op <= 73 {
+    return 1
+  }
+  if op == 78 || op == 82 || op == 83 || op == 85 || op == 86 || op == 87 {
+    return 1
+  }
+  return 0
+}
+
+fn emit_i64(v0: i64) -> i64 {
+  let off = ir::text_begin()
+  var v = v0
+  if v < 0 {
+    ir::text_put(45)
+    if v == 0 - 9223372036854775807 - 1 {
+      ir::text_put(57)
+      ir::text_put(50)
+      ir::text_put(50)
+      ir::text_put(51)
+      ir::text_put(51)
+      ir::text_put(55)
+      ir::text_put(50)
+      ir::text_put(48)
+      ir::text_put(51)
+      ir::text_put(54)
+      ir::text_put(56)
+      ir::text_put(53)
+      ir::text_put(52)
+      ir::text_put(55)
+      ir::text_put(55)
+      ir::text_put(53)
+      ir::text_put(56)
+      ir::text_put(48)
+      ir::text_put(56)
+    } else {
+      v = 0 - v
+    }
+  }
+  if v != 0 - 9223372036854775807 - 1 {
+    var p = 1000000000000000000
+    var started = 0
+    while p > 0 {
+      let d = (v / p) % 10
+      if d != 0 || started == 1 || p == 1 {
+        ir::text_put(48 + d)
+        started = 1
+      }
+      p = p / 10
+    }
+  }
+  return off
+}
+
+# ---- forwarded(x, depth) and its invariant expression size
+
+fn inv_size(v: i64, depth: i64) -> i64 {
+  let d = def_inst(v)
+  if d < 0 {
+    return 0 - 1
+  }
+  let op = op_at(d)
+  if op == O_ARG || op == O_ALLOCA {
+    return 0
+  }
+  if op == O_LOAD {
+    let a0 = opnd(d, 0)
+    let ad = def_inst(a0)
+    if ad >= 0 && op_at(ad) == O_ALLOCA {
+      let a = aidx[(a0) & 262143]
+      if a >= 0 && a < 32768 {
+        if forwarded(a, depth + 1) == 1 {
+          return recipe[(a) & 32767]
+        }
+      }
+    }
+    return 0 - 1
+  }
+  if op == O_CONST || op == O_FCONST {
+    return 1
+  }
+  if is_pure_op(op) == 0 {
+    return 0 - 1
+  }
+  var total = 1
+  let no = nops_at(d)
+  var k = 0
+  while k < no {
+    let sz = inv_size(opnd(d, k), depth)
+    if sz < 0 {
+      return 0 - 1
+    }
+    total = total + sz
+    if total > 64 {
+      return 0 - 1
+    }
+    k = k + 1
+  }
+  return total
+}
+
+fn forwarded(k: i64, depth: i64) -> i64 {
+  if k < 0 || k >= 32768 {
+    return 0
+  }
+  let kk = k & 32767
+  if state[kk] == 0 {
+    let l = first_load[kk]
+    var same = 0
+    let sv = stored_v[kk]
+    if sv >= 0 {
+      let sd = def_inst(sv)
+      if sd >= 0 {
+        let sty = ty_at(sd)
+        if ty_size(stored_mem[kk]) == ty_size(sty) {
+          if l < 0 {
+            same = 1
+          } else if ty_at(l) == sty && mem_ty(l) == stored_mem[kk] {
+            same = 1
+          }
+        }
+      }
+    }
+    state[kk] = 2
+    if ok[kk] == 1 && same == 1 && depth <= 8 {
+      let sz = inv_size(sv, depth)
+      if sz >= 0 && sz <= 64 {
+        state[kk] = 1
+        recipe[kk] = sz
+      }
+    }
+  }
+  if state[kk] == 1 {
+    return 1
+  }
+  return 0
+}
+
+fn local_of(load_ii: i64) -> i64 {
+  if load_ii < 0 {
+    return 0 - 1
+  }
+  let a0 = opnd(load_ii, 0)
+  let ad = def_inst(a0)
+  if ad < 0 || op_at(ad) != O_ALLOCA {
+    return 0 - 1
+  }
+  let a = aidx[(a0) & 262143]
+  if a < 0 || a >= 32768 {
+    return 0 - 1
+  }
+  if forwarded(a, 0) == 1 {
+    return a
+  }
+  return 0 - 1
+}
+
+# ---- clone planning (IDs allocated parent before children, nodes recorded in postorder)
+
+fn make_clone(v: i64, at: i64) -> i64 {
+  let d = def_inst(v)
+  if d < 0 {
+    fail(3)
+  }
+  let op = op_at(d)
+  if op == O_ARG || op == O_ALLOCA {
+    return v
+  }
+  if op == O_LOAD {
+    let k = local_of(d)
+    if k < 0 {
+      fail(3)
+    }
+    return make_clone(stored_v[(k) & 32767], at)
+  }
+  let fi = st[(S_FI) & 63]
+  let nid = ir::new_id(fi)
+  let ni = st[(S_CLTOP) & 63]
+  if ni < 0 || ni >= NCAPC {
+    fail(4)
+  }
+  st[(S_CLTOP) & 63] = ni + 1
+  let no = nops_at(d)
+  let cb = st[(S_COPS) & 63]
+  if cb < 0 || cb + no > NCOP {
+    fail(4)
+  }
+  st[(S_COPS) & 63] = cb + no
+  cl_src[(ni) & 131071] = d
+  cl_id[(ni) & 131071] = nid
+  cl_at[(ni) & 131071] = at
+  cl_ob[(ni) & 131071] = cb
+  cl_no[(ni) & 131071] = no
+  var k = 0
+  while k < no {
+    let o = opnd(d, k)
+    let h = make_clone(o, at)
+    cops[(cb + k) & 262143] = h
+    k = k + 1
+  }
+  let ins = st[(S_INSTOP) & 63]
+  if ins < 0 || ins >= NCAPC {
+    fail(4)
+  }
+  ins_nodes[(ins) & 131071] = ni
+  st[(S_INSTOP) & 63] = ins + 1
+  cl_of[(nid) & 262143] = ni + 1
+  return nid
+}
+
+# encode a target value into operand oi: constants become numeric tokens, other values %id
+fn set_operand_value(oi: i64, target: i64, pred: i64) -> i64 {
+  var is_const = 0
+  if 0 <= target && target < NVAL {
+    let c = cl_of[(target) & 262143]
+    if c > 0 {
+      let ni = (c - 1) & 131071
+      let src = cl_src[(ni) & 131071]
+      let op = op_at(src)
+      if op == O_CONST {
+        let off = emit_i64(ir::inst_get(src, IN_IMM))
+        let ln = ir::text_len(off)
+        ir::op_set(oi, OP_KIND, K_NUM)
+        ir::op_set(oi, OP_VAL, 0)
+        ir::op_set(oi, OP_OFF, off)
+        ir::op_set(oi, OP_LEN, ln)
+        ir::op_set(oi, OP_PRED, pred)
+        ir::op_set(oi, OP_CST, 0)
+        ir::op_set(oi, OP_DEF, 0 - 1)
+        is_const = 1
+      } else if op == O_FCONST {
+        ir::op_set(oi, OP_KIND, K_NUM)
+        ir::op_set(oi, OP_VAL, 0)
+        ir::op_set(oi, OP_OFF, ir::inst_get(src, IN_CVAL_OFF))
+        ir::op_set(oi, OP_LEN, ir::inst_get(src, IN_CVAL_LEN))
+        ir::op_set(oi, OP_PRED, pred)
+        ir::op_set(oi, OP_CST, 0)
+        ir::op_set(oi, OP_DEF, 0 - 1)
+        is_const = 1
+      }
+    }
+  }
+  if is_const == 0 {
+    ir::op_set(oi, OP_KIND, K_REF)
+    ir::op_set(oi, OP_VAL, target)
+    ir::op_set(oi, OP_OFF, 0)
+    ir::op_set(oi, OP_LEN, 0)
+    ir::op_set(oi, OP_PRED, pred)
+    ir::op_set(oi, OP_CST, 0)
+    ir::op_set(oi, OP_DEF, 0 - 1)
+  }
+  return 0
+}
+
+fn copy_fields(src: i64, dst: i64) -> i64 {
+  var f = 0
+  while f < 32 {
+    ir::inst_set(dst, f, ir::inst_get(src, f))
+    f = f + 1
+  }
+  return 0
+}
+
+fn pass_fn(fi: i64) -> i64 {
+  let fb = ir::fn_get(fi, FN_BLOCK_BEGIN)
+  let nb = ir::fn_get(fi, FN_NBLOCKS)
+  if nb <= 0 {
+    return 0
+  }
+  st[(S_FI) & 63] = fi
+  st[(S_FB) & 63] = fb
+  st[(S_NB) & 63] = nb
+  st[(S_CLTOP) & 63] = 0
+  st[(S_COPS) & 63] = 0
+  st[(S_INSTOP) & 63] = 0
+  st[(S_NLOAD) & 63] = 0
+  st[(S_NREP) & 63] = 0
+  st[(S_CHANGED) & 63] = 0
+  # value id -> instruction index for this function, and allocas of the entry block
+  var b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ib + j
+      if ty_at(ii) >= 0 {
+        imap[(id_at(ii)) & 262143] = ii
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  var an = 0
+  let ebi = fb
+  let eib = ir::blk_get(ebi, BK_INST_BEGIN)
+  let eni = ir::blk_get(ebi, BK_NINSTS)
+  var j = 0
+  while j < eni {
+    let ii = eib + j
+    if op_at(ii) == O_ALLOCA {
+      if an < 0 || an >= 32768 {
+        fail(4)
+      }
+      let k = an & 32767
+      let id = id_at(ii)
+      aidx[(id) & 262143] = an
+      alloca_ii[k] = ii
+      alloca_sz[k] = ir::inst_get(ii, IN_IMM)
+      stored_v[k] = 0 - 1
+      store_of[k] = 0 - 1
+      first_load[k] = 0 - 1
+      stored_mem[k] = 0
+      ok[k] = 1
+      state[k] = 0
+      recipe[k] = 0
+      an = an + 1
+    }
+    j = j + 1
+  }
+  if an == 0 {
+    return 0
+  }
+  # scan operands for the locals
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var pos = 0
+    while pos < ni {
+      let ii = ib + pos
+      let op = op_at(ii)
+      let no = nops_at(ii)
+      let ob = ob_at(ii)
+      var k = 0
+      while k < no {
+        let v = ov(ob + k)
+        var a = 0 - 1
+        if v >= 0 {
+          let d = def_inst(v)
+          if d >= 0 && op_at(d) == O_ALLOCA {
+            a = aidx[(v) & 262143]
+          }
+        }
+        if a >= 0 && a < 32768 {
+          let kk = a & 32767
+          if op == O_LOAD && k == 0 {
+            let fl = first_load[kk]
+            if fl >= 0 {
+              if ty_at(fl) != ty_at(ii) || mem_ty(fl) != mem_ty(ii)
+                || ir::inst_get(fl, IN_MEM_SIGNED) != ir::inst_get(ii, IN_MEM_SIGNED) {
+                ok[kk] = 0
+              }
+            } else {
+              first_load[kk] = ii
+            }
+            let nl = st[(S_NLOAD) & 63]
+            if nl < 0 || nl >= NLOAD {
+              fail(4)
+            }
+            loads[(nl) & 131071] = ii
+            st[(S_NLOAD) & 63] = nl + 1
+          } else if op == O_STORE && k == 0 && stored_v[kk] < 0 {
+            let v1 = opnd(ii, 1)
+            let v0 = ov(ob + 0)
+            if v1 != v0 && ty_size(mem_ty(ii)) == alloca_sz[kk] {
+              stored_v[kk] = v1
+              store_of[kk] = ii
+              stored_mem[kk] = mem_ty(ii)
+            } else {
+              ok[kk] = 0
+            }
+          } else {
+            ok[kk] = 0
+          }
+        }
+        k = k + 1
+      }
+      pos = pos + 1
+    }
+    b = b + 1
+  }
+  # plan all forwarded loads
+  var li = 0
+  while li < st[(S_NLOAD) & 63] {
+    let load_ii = loads[(li) & 131071]
+    let k = local_of(load_ii)
+    if k >= 0 {
+      let root = make_clone(stored_v[(k) & 32767], load_ii)
+      let old = id_at(load_ii)
+      if 0 <= old && old < NVAL {
+        rep_new[(old) & 262143] = root
+      }
+      ir::inst_set(load_ii, IN_DEAD, 1)
+      st[(S_CHANGED) & 63] = 1
+      let nr = st[(S_NREP) & 63]
+      st[(S_NREP) & 63] = nr + 1
+    }
+    li = li + 1
+  }
+  # kill the forwarded locals and their stores
+  var a = 0
+  while a < an {
+    let kk = a & 32767
+    let kill = 0
+    var do_kill = 0
+    if state[kk] == 1 {
+      do_kill = 1
+    } else if ok[kk] == 1 && store_of[kk] >= 0 && first_load[kk] < 0 {
+      do_kill = 1
+    }
+    if do_kill == 1 {
+      ir::inst_set(alloca_ii[kk], IN_DEAD, 1)
+      if store_of[kk] >= 0 {
+        ir::inst_set(store_of[kk], IN_DEAD, 1)
+      }
+      st[(S_CHANGED) & 63] = 1
+    }
+    a = a + 1
+  }
+  if st[(S_CHANGED) & 63] == 0 {
+    # clear aidx entries
+    a = 0
+    while a < an {
+      let kk = a & 32767
+      aidx[(id_at(alloca_ii[kk])) & 262143] = 0 - 1
+      a = a + 1
+    }
+    return 0
+  }
+  # apply replacements to the operands of all original instructions
+  b = 0
+  while b < nb {
+    let bi = fb + b
+    let ib = ir::blk_get(bi, BK_INST_BEGIN)
+    let ni = ir::blk_get(bi, BK_NINSTS)
+    var pos = 0
+    while pos < ni {
+      let ii = ib + pos
+      let ob = ob_at(ii)
+      let no = nops_at(ii)
+      var k = 0
+      while k < no {
+        let oi = ob + k
+        if ir::op_get(oi, OP_KIND) == K_REF {
+          let oldv = ir::op_get(oi, OP_VAL)
+          if 0 <= oldv && oldv < NVAL {
+            let nw = rep_new[(oldv) & 262143]
+            if nw >= 0 {
+              let pred = ir::op_get(oi, OP_PRED)
+              set_operand_value(oi, nw, pred)
+            }
+          }
+        }
+        k = k + 1
+      }
+      pos = pos + 1
+    }
+    b = b + 1
+  }
+  # materialize the cloned instructions at the end of the instruction arena
+  let cl_base = ir::gl_get(ir::G_NINST)
+  let cl_n = st[(S_CLTOP) & 63]
+  if cl_base + cl_n > NINST {
+    fail(4)
+  }
+  var ni = 0
+  while ni < cl_n {
+    let src = cl_src[(ni) & 131071]
+    let dst = cl_base + ni
+    copy_fields(src, dst)
+    ir::inst_set(dst, IN_ID, cl_id[(ni) & 131071])
+    ir::inst_set(dst, IN_DEAD, 0)
+    let ob = st[(S_COPS) & 63]
+    let nops = cl_no[(ni) & 131071]
+    let o0 = ir::gl_get(ir::G_NOPS)
+    if o0 < 0 || o0 + nops > NOPS {
+      fail(4)
+    }
+    ir::inst_set(dst, IN_OP_BEGIN, o0)
+    ir::inst_set(dst, IN_NOPS, nops)
+    var k = 0
+    while k < nops {
+      let h = cops[(cl_ob[(ni) & 131071] + k) & 262143]
+      set_operand_value(o0 + k, h, 0)
+      k = k + 1
+    }
+    ir::gl_set(ir::G_NOPS, o0 + nops)
+    ni = ni + 1
+  }
+  ir::gl_set(ir::G_NINST, cl_base + cl_n)
+  # mark which blocks receive clones
+  b = 0
+  while b < nb {
+    blk_ins[(b) & 32767] = 0
+    b = b + 1
+  }
+  var ii_i = 0
+  while ii_i < st[(S_INSTOP) & 63] {
+    let node = ins_nodes[(ii_i) & 131071]
+    let at = cl_at[(node) & 131071]
+    let at_blk = ir::inst_get(at, IN_BLK)
+    if at_blk >= fb && at_blk < fb + nb {
+      blk_ins[(at_blk - fb) & 32767] = 1
+    }
+    ii_i = ii_i + 1
+  }
+  # rewrite the blocks that receive clones
+  st[(S_IP) & 63] = 0
+  b = 0
+  while b < nb {
+    let slot = b & 32767
+    if blk_ins[slot] == 1 {
+      let bi = fb + b
+      let old_ib = ir::blk_get(bi, BK_INST_BEGIN)
+      let old_ni = ir::blk_get(bi, BK_NINSTS)
+      let base = ir::gl_get(ir::G_NINST)
+      if base + old_ni + 64 > NINST {
+        fail(4)
+      }
+      var dst = base
+      var cnt = 0
+      var pos = 0
+      while pos < old_ni {
+        let ii = old_ib + pos
+        # clones scheduled before this original instruction
+        var more = 1
+        while more == 1 {
+          let ip = st[(S_IP) & 63]
+          if ip < st[(S_INSTOP) & 63] {
+            let node = ins_nodes[(ip) & 131071]
+            if cl_at[(node) & 131071] == ii {
+              let src = cl_base + node
+              if dst >= NINST {
+                fail(4)
+              }
+              copy_fields(src, dst)
+              ir::inst_set(dst, IN_BLK, bi)
+              ir::inst_set(dst, IN_POS, cnt)
+              dst = dst + 1
+              cnt = cnt + 1
+              st[(S_IP) & 63] = ip + 1
+            } else {
+              more = 0
+            }
+          } else {
+            more = 0
+          }
+        }
+        if ir::inst_get(ii, IN_DEAD) == 0 {
+          if dst >= NINST {
+            fail(4)
+          }
+          copy_fields(ii, dst)
+          ir::inst_set(dst, IN_BLK, bi)
+          ir::inst_set(dst, IN_POS, cnt)
+          dst = dst + 1
+          cnt = cnt + 1
+        }
+        pos = pos + 1
+      }
+      ir::blk_set(bi, BK_INST_BEGIN, base)
+      ir::blk_set(bi, BK_NINSTS, cnt)
+      ir::gl_set(ir::G_NINST, dst)
+    }
+    b = b + 1
+  }
+  if st[(S_IP) & 63] != st[(S_INSTOP) & 63] {
+    fail(3)
+  }
+  # clear per-function maps
+  a = 0
+  while a < an {
+    let kk = a & 32767
+    aidx[(id_at(alloca_ii[kk])) & 262143] = 0 - 1
+    a = a + 1
+  }
+  ni = 0
+  while ni < cl_n {
+    cl_of[(cl_id[(ni) & 131071]) & 262143] = 0 - 1
+    ni = ni + 1
+  }
+  var k = 0
+  while k < st[(S_NLOAD) & 63] {
+    let ld = loads[(k) & 131071]
+    let old = id_at(ld)
+    if 0 <= old && old < NVAL {
+      rep_new[(old) & 262143] = 0 - 1
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var v = 0
+  while v < NVAL {
+    imap[(v) & 262143] = 0 - 1
+    aidx[(v) & 262143] = 0 - 1
+    rep_new[(v) & 262143] = 0 - 1
+    cl_of[(v) & 262143] = 0
+    v = v + 1
+  }
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    pass_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
