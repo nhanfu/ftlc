@@ -375,7 +375,8 @@ prepare_passes() {
 
 sources_newer_than_stamp() {
   local f
-  for f in "$ROOT"/rux/pp/*.rux "$ROOT"/rux/pp/parts/*.rux \
+  for f in "$ROOT"/rux/ccdriver/ftlc-rux.sh \
+           "$ROOT"/rux/pp/*.rux "$ROOT"/rux/pp/parts/*.rux \
            "$ROOT"/rux/ccdriver/*.rux "$ROOT"/rux/ccdriver/parts/*.rux \
            "$ROOT"/rux/ccsema/*.rux "$ROOT"/rux/ccsema/lower/*.rux \
            "$ROOT"/rux/ccast/*.rux "$ROOT"/rux/irlib/*.rux \
@@ -395,7 +396,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep irfin va ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -436,7 +437,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep irfin va ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   fi
