@@ -1,0 +1,841 @@
+# rux/ccfn-recognize_bit_loops/recognize_bit_loops.rux: FTLC's pass recognize_bit_loops (src/ir/bitloop.cpp), run on the
+# IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on every
+# function, and prints the module in the plain format. Only this pass is ported.
+#
+#   recognize_bit_loops < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-recognize_bit_loops/recognize_bit_loops.rux OUT
+#
+# The pass turns a loop that shifts x until one bit of it is set (or clear) into a count: a guard in the predecessor G
+# tests the bit of the entry value x0; when the loop would run, Clz/Ctz of x0 gives the iteration count and the
+# shifted value, and control goes straight to the exit. G2 takes G's old branch; Q is the new block of the count.
+#
+# Full format (IRREF_FULL=1) is the one that decides identity: a pointer comparison of two constant operands needs the
+# value@%id ids. In the plain format such a comparison is ambiguous and the program exits 3 (the pass is not decided).
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or a comparison the
+# text does not decide (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+use irlib.edit
+
+# the state of one candidate loop (see the S_ names), and the tested value of bit_test (bt[0] operand record, bt[1]
+# bit, bt[2] true when clear)
+arena st: i64 slot 0 len 64
+arena bt: i64 slot 1 len 8
+# per phi of the exit block: 0 the operand is a copy of an operand record (qv), 1 it is the value id qv
+arena qk: i64 slot 2 len 4096
+arena qv: i64 slot 3 len 4096
+# the predecessor list of the exit block, kept while it is rebuilt
+arena pl: i64 slot 4 len 4096
+
+const TY_I32 = 3
+const TY_I64 = 4
+const O_AND = 16
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_MUL = 11
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_CLZ = 26
+const O_CTZ = 27
+const O_ZEXT = 60
+const O_TRUNC = 61
+
+const S_FI = 0
+const S_B = 1
+const S_SF = 2
+const S_P = 3
+const S_G = 4
+const S_E = 5
+const S_V = 6
+const S_X = 7
+const S_X0 = 8
+const S_BR = 9
+const S_C = 10
+const S_ANDI = 11
+const S_BIT = 12
+const S_LEFT = 13
+const S_VOP = 14
+const S_XTY = 15
+const S_BABS = 16
+const S_GBR = 17
+const S_GS0 = 18
+const S_GS1 = 19
+const S_EG = 20
+const S_EB = 21
+const S_NP = 22
+const S_G2 = 23
+const S_Q = 24
+
+# ---- accessors: instructions, operands, blocks
+
+fn opc(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP)
+}
+
+fn tyof(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_TY)
+}
+
+fn nops(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_NOPS)
+}
+
+# operand s of instruction ii (the records are consecutive from IN_OP_BEGIN)
+fn opr(ii: i64, s: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + s
+}
+
+# the absolute block index of instruction ii
+fn blkof(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_BLK)
+}
+
+# the instruction defining operand oi, or -1 (after values::build_defs)
+fn defi(oi: i64) -> i64 {
+  return values::op_def_inst(oi)
+}
+
+fn nins(fi: i64, k: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fi, k), ir::BK_NINSTS)
+}
+
+fn ins_at(fi: i64, k: i64, j: i64) -> i64 {
+  return ir::blk_inst(ir::fn_block(fi, k), j)
+}
+
+fn npr(fi: i64, k: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fi, k), ir::BK_NPREDS)
+}
+
+fn pr_at(fi: i64, k: i64, j: i64) -> i64 {
+  return ir::pred_get(ir::blk_get(ir::fn_block(fi, k), ir::BK_PRED_BEGIN) + j)
+}
+
+# 1 when operand oi is defined in the block st[S_BABS] (a constant or an unknown value is not)
+fn in_b(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0
+  }
+  let d = defi(oi)
+  if d < 0 {
+    return 0
+  }
+  if blkof(d) == st[S_BABS] {
+    return 1
+  }
+  return 0
+}
+
+# 1 when the text of number operands a and b is the same
+fn num_eq(a: i64, b: i64) -> i64 {
+  let n = ir::op_get(a, ir::OP_LEN)
+  if n != ir::op_get(b, ir::OP_LEN) {
+    return 0
+  }
+  let oa = ir::op_get(a, ir::OP_OFF)
+  let ob = ir::op_get(b, ir::OP_OFF)
+  var i = 0
+  while i < n {
+    if ir::inb(oa + i) != ir::inb(ob + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# FTLC's same_value: the same value (one value id, or two numbers with the same text)
+fn val_same(a: i64, b: i64) -> i64 {
+  let ka = ir::op_get(a, ir::OP_KIND)
+  let kb = ir::op_get(b, ir::OP_KIND)
+  if ka == ir::K_REF && kb == ir::K_REF {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  if ka == ir::K_NUM && kb == ir::K_NUM {
+    return num_eq(a, b)
+  }
+  if ka == ir::K_NULL || kb == ir::K_NULL {
+    ir::fail(3)
+  }
+  return 0
+}
+
+# FTLC's pointer comparison of two operands: the same value object. Two constants are the same object only when the
+# full format names them with the same id; two numbers of different text are different objects; the rest is not
+# decided by the text (exit 3).
+fn ptr_same(a: i64, b: i64) -> i64 {
+  let ka = ir::op_get(a, ir::OP_KIND)
+  let kb = ir::op_get(b, ir::OP_KIND)
+  if ka == ir::K_REF {
+    if kb == ir::K_REF && ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  if ka == ir::K_NUM && kb == ir::K_NUM {
+    if ir::op_get(a, ir::OP_CST) == 1 && ir::op_get(b, ir::OP_CST) == 1 {
+      if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+        return 1
+      }
+      return 0
+    }
+    if num_eq(a, b) == 0 {
+      return 0
+    }
+    ir::fail(3)
+  }
+  if ka == ir::K_NULL || kb == ir::K_NULL {
+    ir::fail(3)
+  }
+  return 0
+}
+
+# ---- FTLC's bit_test: the compare c tests one bit of a value. Sets bt; 1 when c is such a compare.
+
+fn bit_test(c: i64) -> i64 {
+  if c < 0 {
+    return 0
+  }
+  if nops(c) != 2 {
+    return 0
+  }
+  if values::is_int(opr(c, 1)) == 0 {
+    return 0
+  }
+  let k = values::int_of(opr(c, 1))
+  let a = defi(opr(c, 0))
+  if a < 0 {
+    # a constant (or an unknown value) is tested: FTLC's Const has a type the text does not show
+    ir::fail(3)
+  }
+  let ta = tyof(a)
+  if ta != TY_I32 && ta != TY_I64 {
+    return 0
+  }
+  var w = 32
+  if ta == TY_I64 {
+    w = 64
+  }
+  let cop = opc(c)
+  if (cop == O_EQ || cop == O_NE) && k == 0 && opc(a) == O_AND && nops(a) == 2 && values::is_int(opr(a, 1)) == 1 {
+    var m = values::int_of(opr(a, 1))
+    if w == 32 {
+      m = m & 4294967295
+    }
+    if m == 0 {
+      return 0
+    }
+    if (m & wrapping_add(m, 0 - 1)) != 0 {
+      return 0
+    }
+    var b = 0
+    var p = 1
+    while p != m && b < 64 {
+      p = wrapping_add(p, p)
+      b = b + 1
+    }
+    bt[0] = opr(a, 0)
+    bt[1] = b
+    bt[2] = 0
+    if cop == O_EQ {
+      bt[2] = 1
+    }
+    return 1
+  }
+  if cop == O_SGE && k == 0 {
+    bt[0] = opr(c, 0)
+    bt[1] = w - 1
+    bt[2] = 1
+    return 1
+  }
+  if cop == O_SGT && k == 0 - 1 {
+    bt[0] = opr(c, 0)
+    bt[1] = w - 1
+    bt[2] = 1
+    return 1
+  }
+  if cop == O_SLT && k == 0 {
+    bt[0] = opr(c, 0)
+    bt[1] = w - 1
+    bt[2] = 0
+    return 1
+  }
+  if cop == O_SLE && k == 0 - 1 {
+    bt[0] = opr(c, 0)
+    bt[1] = w - 1
+    bt[2] = 0
+    return 1
+  }
+  return 0
+}
+
+# ---- the loop test: the instructions of the loop block other than the ones the pass accepts must be the phis and
+# the counters that step by a constant
+
+fn skippable(ii: i64) -> i64 {
+  if ii == st[S_X] || ii == st[S_V] || ii == st[S_BR] || ii == st[S_C] || ii == st[S_ANDI] {
+    return 1
+  }
+  if opc(ii) == ir::O_CONST {
+    return 1
+  }
+  return 0
+}
+
+# a phi of the loop block whose back-edge value is `phi + constant`, or such an add of a loop phi
+fn counter_ok(ii: i64) -> i64 {
+  let sf = st[S_SF]
+  let bb = st[S_BABS]
+  if opc(ii) == ir::O_PHI {
+    if nops(ii) != 2 {
+      return 0
+    }
+    let u = defi(opr(ii, sf))
+    if u < 0 {
+      return 0
+    }
+    if opc(u) != ir::O_ADD || blkof(u) != bb || nops(u) != 2 {
+      return 0
+    }
+    if defi(opr(u, 0)) != ii {
+      return 0
+    }
+    return values::is_int(opr(u, 1))
+  }
+  if opc(ii) == ir::O_ADD {
+    if nops(ii) != 2 {
+      return 0
+    }
+    let p = defi(opr(ii, 0))
+    if p < 0 {
+      return 0
+    }
+    if opc(p) != ir::O_PHI || blkof(p) != bb || nops(p) != 2 {
+      return 0
+    }
+    if defi(opr(p, sf)) != ii {
+      return 0
+    }
+    return values::is_int(opr(ii, 1))
+  }
+  return 0
+}
+
+fn leading_phis(fi: i64, k: i64) -> i64 {
+  let n = nins(fi, k)
+  var j = 0
+  while j < n && opc(ins_at(fi, k, j)) == ir::O_PHI {
+    j = j + 1
+  }
+  return j
+}
+
+# checked access to the program's arenas (the proof needs each index in range, and fail does not return)
+fn qput(j: i64, kind: i64, v: i64) -> i64 {
+  if 0 <= j && j < 4096 {
+    qk[j] = kind
+    qv[j] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn qkind(j: i64) -> i64 {
+  if 0 <= j && j < 4096 {
+    return qk[j]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn qval(j: i64) -> i64 {
+  if 0 <= j && j < 4096 {
+    return qv[j]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn pput(m: i64, v: i64) -> i64 {
+  if 0 <= m && m < 4096 {
+    pl[m] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn pget(m: i64) -> i64 {
+  if 0 <= m && m < 4096 {
+    return pl[m]
+  }
+  ir::fail(4)
+  return 0
+}
+
+# ---- the rewrite
+
+# FTLC's replace of every `from` in the predecessor list of block s, with the phi operands kept in step
+fn replace_all(fi: i64, s: i64, from: i64, to: i64) -> i64 {
+  while edit::pred_index(fi, s, from) >= 0 {
+    edit::replace_pred(fi, s, edit::pair(from, to))
+  }
+  return 0
+}
+
+fn transform(fi: i64) -> i64 {
+  let g = st[S_G]
+  let b = st[S_B]
+  let e = st[S_E]
+  let x0 = st[S_X0]
+  let g2 = edit::new_block(fi)
+  let q = edit::new_block(fi)
+  st[S_G2] = g2
+  st[S_Q] = q
+  replace_all(fi, st[S_GS0], g, g2)
+  replace_all(fi, st[S_GS1], g, g2)
+
+  # G2: the old branch of G, with the same targets
+  let gbr = st[S_GBR]
+  edit::run_begin()
+  edit::run_copy(gbr)
+  edit::run_end(fi, g2)
+  edit::preds_begin(fi, g2)
+  edit::pred_push(fi, g2, g)
+
+  # G: its instructions, then the test of x0 and the branch to Q (x0 != 0) or G2
+  let ng = nins(fi, g)
+  edit::run_begin()
+  var j = 0
+  while j < ng - 1 {
+    edit::run_copy(ir::blk_inst(ir::fn_block(fi, g), j))
+    j = j + 1
+  }
+  # FTLC numbers every instruction it creates, constants and branches too: the ids below keep the numbering
+  ir::new_id(fi)
+  let nz = edit::run_new(fi, O_NE, TY_I32)
+  edit::op_add_copy(nz, x0)
+  values::op_add_int(nz, 0)
+  ir::new_id(fi)
+  let cb = edit::run_new(fi, ir::O_CONDBR, 0 - 1)
+  ir::op_add_ref(cb, ir::inst_get(nz, ir::IN_ID))
+  ir::inst_set(cb, ir::IN_TARGET0, q)
+  ir::inst_set(cb, ir::IN_TARGET1, g2)
+  edit::run_end(fi, g)
+
+  # Q: the count (Clz or Ctz of x0), the exit value, the phi values, then the branch to E
+  edit::preds_begin(fi, q)
+  edit::pred_push(fi, q, g)
+  let xty = st[S_XTY]
+  let sf = st[S_SF]
+  let eb = st[S_EB]
+  let v = st[S_V]
+  let np = st[S_NP]
+  var lo = O_CTZ
+  if st[S_LEFT] == 1 {
+    lo = O_CLZ
+  }
+  edit::run_begin()
+  let kk = edit::run_new(fi, lo, xty)
+  edit::op_add_copy(kk, x0)
+  let kid = ir::inst_get(kk, ir::IN_ID)
+  let xe = edit::run_new(fi, st[S_VOP], xty)
+  edit::op_add_copy(xe, x0)
+  ir::op_add_ref(xe, kid)
+  let xid = ir::inst_get(xe, ir::IN_ID)
+  var k64 = 0 - 1
+  var k32 = 0 - 1
+  j = 0
+  while j < np {
+    let ph = ins_at(fi, e, j)
+    let vb = opr(ph, eb)
+    if in_b(vb) == 0 {
+      qput(j, 0, vb)
+    } else {
+      if defi(vb) == v {
+        qput(j, 1, xid)
+      } else {
+        let vbi = defi(vb)
+        let t = tyof(vbi)
+        var kv = kid
+        if t != xty {
+          if t == TY_I64 {
+            if k64 < 0 {
+              let z = edit::run_new(fi, O_ZEXT, TY_I64)
+              ir::op_add_ref(z, kid)
+              k64 = ir::inst_get(z, ir::IN_ID)
+            }
+            kv = k64
+          } else {
+            if k32 < 0 {
+              let tr = edit::run_new(fi, O_TRUNC, TY_I32)
+              ir::op_add_ref(tr, kid)
+              k32 = ir::inst_get(tr, ir::IN_ID)
+            }
+            kv = k32
+          }
+        }
+        let s = values::int_of(opr(vbi, 1))
+        if s != 1 {
+          ir::new_id(fi)
+          let mu = edit::run_new(fi, O_MUL, t)
+          ir::op_add_ref(mu, kv)
+          values::op_add_int(mu, s)
+          kv = ir::inst_get(mu, ir::IN_ID)
+        }
+        let pa = defi(opr(vbi, 0))
+        let ad = edit::run_new(fi, ir::O_ADD, t)
+        edit::op_add_copy(ad, opr(pa, 1 - sf))
+        ir::op_add_ref(ad, kv)
+        qput(j, 1, ir::inst_get(ad, ir::IN_ID))
+      }
+    }
+    j = j + 1
+  }
+  ir::new_id(fi)
+  let br = edit::run_new(fi, ir::O_BR, 0 - 1)
+  ir::inst_set(br, ir::IN_TARGET0, e)
+  edit::run_end(fi, q)
+
+  # E: each leading phi gets the operand of Q; then E's predecessors are Q's new list
+  let ne = npr(fi, e)
+  var m = 0
+  while m < ne {
+    pput(m, pr_at(fi, e, m))
+    m = m + 1
+  }
+  let ni = nins(fi, e)
+  edit::run_begin()
+  j = 0
+  while j < ni {
+    let ii = ins_at(fi, e, j)
+    let nn = edit::run_copy(ii)
+    if j < np {
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let cnt = ir::inst_get(ii, ir::IN_NOPS)
+      edit::ops_begin(nn)
+      m = 0
+      while m < cnt {
+        edit::op_add_copy(nn, ob + m)
+        m = m + 1
+      }
+      var at = 0
+      if qkind(j) == 0 {
+        at = edit::op_add_copy(nn, qval(j))
+      } else {
+        at = ir::op_add_ref(nn, qval(j))
+      }
+      ir::op_set(at, ir::OP_PRED, q)
+    }
+    j = j + 1
+  }
+  edit::run_end(fi, e)
+  edit::preds_begin(fi, e)
+  m = 0
+  while m < ne {
+    edit::pred_push(fi, e, pget(m))
+    m = m + 1
+  }
+  edit::pred_push(fi, e, q)
+  return 1
+}
+
+# FTLC's try_loop: the loop block b (two predecessors, a conditional branch back to itself) and its guard. Returns 1
+# when the loop was rewritten.
+fn try_loop(fi: i64, b: i64) -> i64 {
+  if npr(fi, b) != 2 {
+    return 0
+  }
+  if cfg::succs(fi, b) != 2 {
+    return 0
+  }
+  let s0 = cfg::succ_at(0)
+  let s1 = cfg::succ_at(1)
+  var sf = 0 - 1
+  if pr_at(fi, b, 0) == b {
+    sf = 0
+  } else {
+    if pr_at(fi, b, 1) == b {
+      sf = 1
+    }
+  }
+  if sf < 0 {
+    return 0
+  }
+  let p = pr_at(fi, b, 1 - sf)
+  let br = cfg::terminator(fi, b)
+  if br < 0 {
+    return 0
+  }
+  if opc(br) != ir::O_CONDBR {
+    return 0
+  }
+  var cont_t = 0
+  if s0 == b {
+    cont_t = 1
+  }
+  var cont_e = 0
+  if s1 == b {
+    cont_e = 1
+  }
+  if cont_t == cont_e {
+    return 0
+  }
+  var e = s1
+  if cont_t == 0 {
+    e = s0
+  }
+  let c = defi(opr(br, 0))
+  if bit_test(c) == 0 {
+    return 0
+  }
+  let tv = bt[0]
+  let bit = bt[1]
+  let clr = bt[2]
+  if clr != cont_t {
+    return 0
+  }
+  let v = defi(tv)
+  if v < 0 {
+    return 0
+  }
+  let vo = opc(v)
+  if vo != O_SHL && vo != O_SHR && vo != O_SAR {
+    return 0
+  }
+  let bb = ir::fn_block(fi, b)
+  if blkof(v) != bb || nops(v) != 2 {
+    return 0
+  }
+  if values::is_int(opr(v, 1)) == 0 {
+    return 0
+  }
+  if values::int_of(opr(v, 1)) != 1 {
+    return 0
+  }
+  let x = defi(opr(v, 0))
+  if x < 0 {
+    return 0
+  }
+  if opc(x) != ir::O_PHI || blkof(x) != bb || nops(x) != 2 {
+    return 0
+  }
+  if defi(opr(x, sf)) != v {
+    return 0
+  }
+  var w = 32
+  if tyof(x) == TY_I64 {
+    w = 64
+  }
+  var left = 0
+  var want = 0
+  if vo == O_SHL {
+    left = 1
+    want = w - 1
+  }
+  if bit != want {
+    return 0
+  }
+  let x0 = opr(x, 1 - sf)
+
+  # the loop block: every instruction is a phi or counter, or the shift, the test and its operands
+  var andi = defi(opr(c, 0))
+  if andi == v {
+    andi = 0 - 1
+  }
+  st[S_FI] = fi
+  st[S_B] = b
+  st[S_SF] = sf
+  st[S_P] = p
+  st[S_V] = v
+  st[S_X] = x
+  st[S_X0] = x0
+  st[S_BR] = br
+  st[S_C] = c
+  st[S_ANDI] = andi
+  st[S_BABS] = bb
+  st[S_VOP] = vo
+  st[S_XTY] = tyof(x)
+  st[S_LEFT] = left
+  st[S_BIT] = bit
+  var j = 0
+  while j < nins(fi, b) {
+    let ii = ir::blk_inst(bb, j)
+    if skippable(ii) == 0 {
+      if counter_ok(ii) == 0 {
+        return 0
+      }
+    }
+    j = j + 1
+  }
+
+  # the guard G: P itself, or the one block above P when P only branches to B
+  var g = p
+  if cfg::succs(fi, p) == 1 {
+    if nins(fi, p) != 1 || npr(fi, p) != 1 {
+      return 0
+    }
+    g = pr_at(fi, p, 0)
+  }
+  let gbr = cfg::terminator(fi, g)
+  if gbr < 0 {
+    return 0
+  }
+  if opc(gbr) != ir::O_CONDBR {
+    return 0
+  }
+  if cfg::succs(fi, g) != 2 {
+    return 0
+  }
+  let gs0 = cfg::succ_at(0)
+  let gs1 = cfg::succ_at(1)
+  let gc = defi(opr(gbr, 0))
+  if bit_test(gc) == 0 {
+    return 0
+  }
+  let gtv = bt[0]
+  let gbit = bt[1]
+  let gclr = bt[2]
+  if gbit != bit {
+    return 0
+  }
+  if ptr_same(gtv, x0) == 0 {
+    return 0
+  }
+  var gcont = gs1
+  var gexit = gs0
+  if gclr == 1 {
+    gcont = gs0
+    gexit = gs1
+  }
+  var want_cont = p
+  if g == p {
+    want_cont = b
+  }
+  if gcont != want_cont {
+    return 0
+  }
+  if gexit != e {
+    return 0
+  }
+  if e == b || e == g {
+    return 0
+  }
+
+  # the exit block: its phis take the value of B's edge and G's edge
+  let eg = edit::pred_index(fi, e, g)
+  let eb = edit::pred_index(fi, e, b)
+  if eg < 0 || eb < 0 {
+    return 0
+  }
+  let np = leading_phis(fi, e)
+  if np > 4096 {
+    ir::fail(4)
+  }
+  var j2 = 0
+  while j2 < np {
+    let ph = ins_at(fi, e, j2)
+    if nops(ph) != 2 {
+      return 0
+    }
+    let vb = opr(ph, eb)
+    let vg = opr(ph, eg)
+    if in_b(vb) == 0 {
+      if val_same(vb, vg) == 0 {
+        return 0
+      }
+    } else {
+      if defi(vb) == v {
+        if val_same(vg, x0) == 0 {
+          return 0
+        }
+      } else {
+        let vbi = defi(vb)
+        if vbi < 0 || opc(vbi) != ir::O_ADD || nops(vbi) != 2 {
+          return 0
+        }
+        let pa = defi(opr(vbi, 0))
+        if pa < 0 || opc(pa) != ir::O_PHI || blkof(pa) != bb || nops(pa) != 2 {
+          return 0
+        }
+        if val_same(vg, opr(pa, 1 - sf)) == 0 {
+          return 0
+        }
+      }
+    }
+    j2 = j2 + 1
+  }
+
+  # the values of B are used only in B and in the phis of E
+  let nfb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k2 = 0
+  while k2 < nfb {
+    if k2 != b {
+      var j3 = 0
+      while j3 < nins(fi, k2) {
+        let ii2 = ins_at(fi, k2, j3)
+        if k2 != e || opc(ii2) != ir::O_PHI {
+          var mm = 0
+          while mm < nops(ii2) {
+            if in_b(opr(ii2, mm)) == 1 {
+              return 0
+            }
+            mm = mm + 1
+          }
+        }
+        j3 = j3 + 1
+      }
+    }
+    k2 = k2 + 1
+  }
+
+  st[S_G] = g
+  st[S_GBR] = gbr
+  st[S_GS0] = gs0
+  st[S_GS1] = gs1
+  st[S_E] = e
+  st[S_EG] = eg
+  st[S_EB] = eb
+  st[S_NP] = np
+  return transform(fi)
+}
+
+fn recognize_fn(fi: i64) -> i64 {
+  values::build_defs(fi)
+  let n = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < n {
+    if try_loop(fi, k) == 1 {
+      values::build_defs(fi)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    recognize_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
