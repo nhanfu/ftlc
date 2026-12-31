@@ -21,9 +21,11 @@ rewrites the compare. The port's DFS from the entry visits fewer blocks than the
 What I measured:
 - `irpass-ref ... --before` gives a function with 4 blocks (`b0`..`b3`) and the port's own table for it has
   a different block base and count. Under the port's view, `walk` is not a 4-block function.
-- Right after `ir::read_all()`, the function-table entries for function indices 0–4 match the module's
-  function list. Indices 5–8 all read back the same encoded value (63), and that does not match the bases
-  the module has for those functions (18, 19, 21, 29).
+- Right after `ir::read_all()`, the function-table entries (block base, block count) read back as
+  fi0 (0,1), fi1 (2,3), fi2 (8,2), fi3 (10,2), fi4 (13,2), fi5..fi8 all (15,3). The printed module's
+  functions, in print order, have (0,1) main, (1,7) `__ftl_exit`, (8,2), (10,2), (12,6) `__ftl_flush`. So
+  entries 0, 2 and 3 agree with the print order, while entries 1 and 4 and 5..8 do not. Whether the print
+  order is the table's index order is not established.
 - The counted-extension port (`widen_counted_extensions`, same irlib reader) prints the same module with
   the right block counts, so the input is fine and the discrepancy is in this port's view of the table.
 
