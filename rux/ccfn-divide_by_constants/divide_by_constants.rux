@@ -1,0 +1,338 @@
+# ccfn-divide_by_constants: the constant-divisor rules of FTLC's simplify (src/ir/simplify.cpp, lower_div): a division
+# or remainder by a constant becomes shifts for a power of two and a multiplication by a "magic" reciprocal for the
+# other 32-bit divisors. 64-bit divisions by other constants are left (they need the high half of a 128-bit product).
+# It runs late, after the passes that read divisions.
+#
+#   divide_by_constants < in.ir > out.ir
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.edit
+
+const OP_ADD = 9
+const OP_SUB = 10
+const OP_MUL = 11
+const OP_SDIV = 12
+const OP_UDIV = 13
+const OP_SREM = 14
+const OP_UREM = 15
+const OP_AND = 16
+const OP_SAR = 20
+const OP_SHR = 21
+const OP_SEXT = 59
+const OP_ZEXT = 60
+const OP_TRUNC = 61
+
+# 0 the dividend's value id, 1 the divisor, 2 the function, 3 the magic number, 4 its shift
+arena g: i64 slot 0 len 8
+
+# an instruction op of type ty on the value a and the value b; returns its value id
+fn two(op: i64, ty: i64, a: i64, b: i64) -> i64 {
+  let ii = edit::run_new(g[2], op, ty)
+  ir::op_add_ref(ii, a)
+  ir::op_add_ref(ii, b)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+# the same with the number c as the second operand
+fn with_num(op: i64, ty: i64, a: i64, c: i64) -> i64 {
+  let ii = edit::run_new(g[2], op, ty)
+  ir::op_add_ref(ii, a)
+  values::op_add_int(ii, c)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn convert(op: i64, ty: i64, a: i64) -> i64 {
+  let ii = edit::run_new(g[2], op, ty)
+  ir::op_add_ref(ii, a)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+# copy instruction i into the run as op on the value a and the value b
+fn finish(i: i64, op: i64, a: i64, b: i64) -> i64 {
+  let ii = edit::run_copy(i)
+  ir::inst_set(ii, ir::IN_OP, op)
+  edit::ops_begin(ii)
+  ir::op_add_ref(ii, a)
+  ir::op_add_ref(ii, b)
+  return 0
+}
+
+fn finish_num(i: i64, op: i64, a: i64, c: i64) -> i64 {
+  let ii = edit::run_copy(i)
+  ir::inst_set(ii, ir::IN_OP, op)
+  edit::ops_begin(ii)
+  ir::op_add_ref(ii, a)
+  values::op_add_int(ii, c)
+  return 0
+}
+
+# the signed magic number of the 32-bit divisor d >= 3, into g[3] and g[4]
+fn signed_magic(d: i64) -> i64 {
+  let two31 = 2147483648
+  if d < 2 || d >= two31 {
+    return 0
+  }
+  let anc = two31 - 1 - two31 % d
+  if anc <= 0 {
+    return 0
+  }
+  var p = 31
+  var q1 = two31 / anc
+  var r1 = two31 - q1 * anc
+  var q2 = two31 / d
+  var r2 = two31 - q2 * d
+  var more = 1
+  while more == 1 && p < 96 {
+    p += 1
+    q1 = q1 * 2
+    r1 = r1 * 2
+    if r1 >= anc {
+      q1 += 1
+      r1 -= anc
+    }
+    q2 = q2 * 2
+    r2 = r2 * 2
+    if r2 >= d {
+      q2 += 1
+      r2 -= d
+    }
+    let delta = d - r2
+    if q1 > delta || (q1 == delta && r1 != 0) {
+      more = 0
+    }
+  }
+  var m = q2 + 1
+  if m >= two31 {
+    m -= 4294967296
+  }
+  g[3] = m
+  g[4] = p - 32
+  return 0
+}
+
+# the unsigned magic number of the 32-bit divisor d, into g[3] and g[4]: 1 when the multiplier fits in 32 bits, 2
+# when it needs 33 (g[3] is then its low 32 bits and the quotient takes an extra add and shift), 0 for no divisor
+fn unsigned_magic(d: i64) -> i64 {
+  if d < 2 || d >= 2147483648 {
+    return 0
+  }
+  var sh = 32
+  while sh < 62 {
+    let two = 1 << (sh & 63)
+    let m = (two + d - 1) / d
+    if m >= 4294967296 {
+      sh = 62
+    } else if m * d - two <= 1 << ((sh - 32) & 63) {
+      g[3] = m
+      g[4] = sh
+      return 1
+    } else {
+      sh += 1
+    }
+  }
+  var l = 1
+  while l < 31 && 1 << (l & 63) < d {
+    l += 1
+  }
+  g[3] = (4294967296 * ((1 << (l & 63)) - d)) / d + 1
+  g[4] = l - 1
+  return 2
+}
+
+# the exponent of d when it is a power of two above 1, else 0
+fn exponent(d: i64) -> i64 {
+  var k = 1
+  while k < 62 {
+    if 1 << (k & 63) == d {
+      return k
+    }
+    k += 1
+  }
+  return 0
+}
+
+# the divisor of a division or remainder this pass rewrites, or 0
+fn divisor(i: i64) -> i64 {
+  if ir::is_live(i) != 1 {
+    return 0
+  }
+  let op = ir::inst_get(i, ir::IN_OP)
+  let ty = ir::inst_get(i, ir::IN_TY)
+  if op < OP_SDIV || op > OP_UREM || ir::inst_get(i, ir::IN_NOPS) != 2 || (ty != ir::TY_I32 && ty != ir::TY_I64) {
+    return 0
+  }
+  let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+  if ir::op_get(ob, ir::OP_KIND) != ir::K_REF || ir::op_get(ob + 1, ir::OP_KIND) != ir::K_NUM {
+    return 0
+  }
+  if values::is_small(ob + 1) != 1 {
+    return 0
+  }
+  var d = values::int_of(ob + 1)
+  if ty == ir::TY_I32 {
+    d = d & 4294967295
+    if d > 2147483647 {
+      return 0
+    }
+  }
+  if d < 2 || d > 1099511627776 {
+    return 0
+  }
+  if exponent(d) > 0 {
+    return d
+  }
+  if ty == ir::TY_I64 {
+    return 0
+  }
+  if (op == OP_UDIV || op == OP_UREM) && unsigned_magic(d) == 0 {
+    return 0
+  }
+  return d
+}
+
+# a power of two 2^k: an unsigned division is a shift, a signed one first adds d - 1 to a negative dividend
+fn by_power(i: i64, d: i64, k: i64) -> i64 {
+  let op = ir::inst_get(i, ir::IN_OP)
+  let ty = ir::inst_get(i, ir::IN_TY)
+  let x = g[0]
+  if op == OP_UDIV {
+    return finish_num(i, OP_SHR, x, k)
+  }
+  if op == OP_UREM {
+    return finish_num(i, OP_AND, x, d - 1)
+  }
+  var w = 32
+  if ty == ir::TY_I64 {
+    w = 64
+  }
+  var sign = x
+  if k != 1 {
+    sign = with_num(OP_SAR, ty, x, w - 1)
+  }
+  let bias = with_num(OP_SHR, ty, sign, w - k)
+  let adj = two(OP_ADD, ty, x, bias)
+  if op == OP_SDIV {
+    return finish_num(i, OP_SAR, adj, k)
+  }
+  let rounded = with_num(OP_AND, ty, adj, 0 - d)
+  return finish(i, OP_SUB, x, rounded)
+}
+
+# an unsigned division whose multiplier m needs 33 bits: t = high(x * (m - 2^32)), q = (t + (x - t) / 2) >> s
+fn by_long_magic(i: i64, d: i64) -> i64 {
+  let op = ir::inst_get(i, ir::IN_OP)
+  let x = g[0]
+  let n = convert(OP_ZEXT, ir::TY_I64, x)
+  let prod = with_num(OP_MUL, ir::TY_I64, n, g[3])
+  let high = with_num(OP_SHR, ir::TY_I64, prod, 32)
+  let t = convert(OP_TRUNC, ir::TY_I32, high)
+  let rest = two(OP_SUB, ir::TY_I32, x, t)
+  let half = with_num(OP_SHR, ir::TY_I32, rest, 1)
+  let sum = two(OP_ADD, ir::TY_I32, t, half)
+  if op == OP_UDIV {
+    return finish_num(i, OP_SHR, sum, g[4])
+  }
+  let q = with_num(OP_SHR, ir::TY_I32, sum, g[4])
+  let back = with_num(OP_MUL, ir::TY_I32, q, d)
+  return finish(i, OP_SUB, x, back)
+}
+
+# the other 32-bit divisors: the quotient is the high part of the dividend times the magic number
+fn by_magic(i: i64, d: i64) -> i64 {
+  let op = ir::inst_get(i, ir::IN_OP)
+  let x = g[0]
+  if op == OP_UDIV || op == OP_UREM {
+    if unsigned_magic(d) == 2 {
+      return by_long_magic(i, d)
+    }
+    let n = convert(OP_ZEXT, ir::TY_I64, x)
+    let prod = with_num(OP_MUL, ir::TY_I64, n, g[3])
+    let s = with_num(OP_SHR, ir::TY_I64, prod, g[4])
+    if op == OP_UDIV {
+      let ii = edit::run_copy(i)
+      ir::inst_set(ii, ir::IN_OP, OP_TRUNC)
+      edit::ops_begin(ii)
+      ir::op_add_ref(ii, s)
+      return 0
+    }
+    let q = convert(OP_TRUNC, ir::TY_I32, s)
+    let back = with_num(OP_MUL, ir::TY_I32, q, d)
+    return finish(i, OP_SUB, x, back)
+  }
+  signed_magic(d)
+  let m = g[3]
+  let wide = convert(OP_SEXT, ir::TY_I64, x)
+  let prod = with_num(OP_MUL, ir::TY_I64, wide, m)
+  let high = with_num(OP_SAR, ir::TY_I64, prod, 32)
+  var h = convert(OP_TRUNC, ir::TY_I32, high)
+  if m < 0 {
+    h = two(OP_ADD, ir::TY_I32, h, x)
+  }
+  if g[4] > 0 {
+    h = with_num(OP_SAR, ir::TY_I32, h, g[4])
+  }
+  let sign = with_num(OP_SHR, ir::TY_I32, x, 31)
+  if op == OP_SDIV {
+    return finish(i, OP_ADD, h, sign)
+  }
+  let q = two(OP_ADD, ir::TY_I32, h, sign)
+  let back = with_num(OP_MUL, ir::TY_I32, q, d)
+  return finish(i, OP_SUB, x, back)
+}
+
+fn block(f: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(f, k)
+  let first = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var found = 0
+  var j = 0
+  while j < n {
+    if divisor(first + j) > 0 {
+      found = 1
+    }
+    j += 1
+  }
+  if found == 0 {
+    return 0
+  }
+  edit::run_begin()
+  j = 0
+  while j < n {
+    let i = first + j
+    let d = divisor(i)
+    if d > 0 {
+      g[0] = ir::op_get(ir::inst_get(i, ir::IN_OP_BEGIN), ir::OP_VAL)
+      g[2] = f
+      let e = exponent(d)
+      if e > 0 {
+        by_power(i, d, e)
+      } else {
+        by_magic(i, d)
+      }
+    } else if ir::is_live(i) == 1 {
+      edit::run_copy(i)
+    }
+    j += 1
+  }
+  edit::run_end(f, k)
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    var k = 0
+    while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+      block(f, k)
+      k += 1
+    }
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

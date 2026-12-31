@@ -599,6 +599,7 @@ ccfn-rebase_on_increment
 ccfn-count_from_start
 ccfn-disjoint_ors_as_adds
 ccfn-widen_scaled_int_indexes
+ccfn-divide_by_constants
 ccfn-pair_divisions
 EOF_PASSES
 }
