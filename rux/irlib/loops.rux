@@ -1,0 +1,232 @@
+# rux/irlib/loops.rux: helpers for passes on self loops: FTLC's counted_loop (src/ir/cfg.cpp), integer folding and
+# the operand writes they need. Block numbers k are indexes within function fi.
+
+use irlib.ir
+use irlib.values
+
+const O_PHI = 76
+const O_CONDBR = 90
+
+fn is_pure(op: i64) -> i64 {
+  if op == 0 || op == 1 || op == 4 || op == 5 || (9 <= op && op <= 73) {
+    return 1
+  }
+  return i64(op == 78 || op == 82 || op == 83 || op == 85 || op == 86 || op == 87)
+}
+
+# the predecessor index of the back edge when block k is a loop on itself with two predecessors and a CondBr whose
+# first target is k; else -1
+fn self_loop(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if n == 0 || ir::blk_get(bi, ir::BK_NPREDS) != 2 {
+    return 0 - 1
+  }
+  let t = ir::blk_inst(bi, n - 1)
+  if ir::inst_get(t, ir::IN_OP) != O_CONDBR || ir::inst_get(t, ir::IN_TARGET0) != k || ir::inst_get(t, ir::IN_TARGET1) == k {
+    return 0 - 1
+  }
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var back = 1
+  if ir::pred_get(pb) == k {
+    back = 0
+  }
+  if ir::pred_get(pb + back) != k || ir::pred_get(pb + 1 - back) == k {
+    return 0 - 1
+  }
+  return back
+}
+
+# the instruction that defines operand oi in block bi (values::build_defs must have run), else -1
+fn def_in(bi: i64, oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0 - 1
+  }
+  let d = values::def(ir::op_get(oi, ir::OP_VAL))
+  if d < 0 || ir::inst_get(d, ir::IN_BLK) != bi {
+    return 0 - 1
+  }
+  return d
+}
+
+fn set_number(oi: i64, v: i64) -> i64 {
+  let off = values::num_text(v)
+  ir::op_set(oi, ir::OP_KIND, ir::K_NUM)
+  ir::op_set(oi, ir::OP_VAL, 0)
+  ir::op_set(oi, ir::OP_OFF, off)
+  ir::op_set(oi, ir::OP_LEN, ir::text_len(off))
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn wrap32(v: i64) -> i64 {
+  let m = v & 4294967295
+  if m >= 2147483648 {
+    return m - 4294967296
+  }
+  return m
+}
+
+fn const_imm(ty: i64, v: i64) -> i64 {
+  if ty == ir::TY_I32 {
+    return wrap32(v)
+  }
+  return v
+}
+
+fn unsigned_lt(a: i64, b: i64) -> i64 {
+  if i64(a < 0) == i64(b < 0) {
+    return i64(a < b)
+  }
+  return i64(b < 0)
+}
+
+# the unsigned quotient of a by b, b not 0
+fn udiv(a: i64, b: i64) -> i64 {
+  var q = 0
+  var rem = 0
+  var i = 63
+  while i >= 0 {
+    let carry = (rem >> 63) & 1
+    rem = (rem << 1) | ((a >> (i & 63)) & 1)
+    if carry == 1 || unsigned_lt(rem, b) == 0 {
+      rem = wrapping_sub(rem, b)
+      q = q | (1 << (i & 63))
+    }
+    i -= 1
+  }
+  return q
+}
+
+fn sdiv_mag(x: i64, y: i64) -> i64 {
+  var ax = x
+  if x < 0 {
+    ax = wrapping_sub(0, x)
+  }
+  var ay = y
+  if y < 0 {
+    ay = wrapping_sub(0, y)
+  }
+  return udiv(ax, ay)
+}
+
+# 1 when fold2 knows the result of op on x and y (FTLC's fold_int_binary, without the high multiplies)
+fn folds(op: i64, y: i64, wide: i64) -> i64 {
+  if op == 12 || op == 14 {
+    if wide == 0 {
+      let s = wrap32(y)
+      return i64(s != 0 && s != 0 - 1)
+    }
+    return i64(y != 0 && y != 0 - 1)
+  }
+  if op == 13 || op == 15 {
+    if wide == 0 {
+      return i64((y & 4294967295) != 0)
+    }
+    return i64(y != 0)
+  }
+  return i64((9 <= op && op <= 11) || (16 <= op && op <= 21) || op == 24 || (31 <= op && op <= 40))
+}
+
+fn fold2(op: i64, x: i64, y: i64, wide: i64) -> i64 {
+  var ux = x & 4294967295
+  var uy = y & 4294967295
+  var sx = wrap32(x)
+  var sy = wrap32(y)
+  var sh = y & 31
+  var w = 32
+  if wide != 0 {
+    ux = x
+    uy = y
+    sx = x
+    sy = y
+    sh = y & 63
+    w = 64
+  }
+  if op == 9 {
+    return wrapping_add(ux, uy)
+  }
+  if op == 10 {
+    return wrapping_sub(ux, uy)
+  }
+  if op == 11 {
+    return wrapping_mul(ux, uy)
+  }
+  if op == 12 || op == 14 {
+    let q = sdiv_mag(sx, sy)
+    var r = q
+    if i64(sx < 0) != i64(sy < 0) {
+      r = wrapping_sub(0, q)
+    }
+    if op == 12 {
+      return r
+    }
+    return wrapping_sub(sx, wrapping_mul(r, sy))
+  }
+  if op == 13 || op == 15 {
+    if uy == 0 {
+      return 0
+    }
+    let q = udiv(ux, uy)
+    if op == 13 {
+      return q
+    }
+    return wrapping_sub(ux, wrapping_mul(q, uy))
+  }
+  if op == 16 {
+    return x & y
+  }
+  if op == 17 {
+    return x | y
+  }
+  if op == 18 {
+    return x ^ y
+  }
+  if op == 19 {
+    return ux << (sh & 63)
+  }
+  if op == 20 {
+    if sh == 0 || sx >= 0 {
+      return sx >> (sh & 63)
+    }
+    return (sx >> (sh & 63)) | wrapping_sub(0, 1 << ((64 - sh) & 63))
+  }
+  if op == 21 {
+    return ux >> (sh & 63)
+  }
+  if op == 24 {
+    if sh == 0 {
+      return x
+    }
+    return (ux << (sh & 63)) | (ux >> ((w - sh) & 63))
+  }
+  if op == 31 {
+    return i64(ux == uy)
+  }
+  if op == 32 {
+    return i64(ux != uy)
+  }
+  if op == 33 {
+    return i64(sx < sy)
+  }
+  if op == 34 {
+    return i64(sx <= sy)
+  }
+  if op == 35 {
+    return i64(sx > sy)
+  }
+  if op == 36 {
+    return i64(sx >= sy)
+  }
+  if op == 37 {
+    return unsigned_lt(ux, uy)
+  }
+  if op == 38 {
+    return i64(unsigned_lt(uy, ux) == 0)
+  }
+  if op == 39 {
+    return unsigned_lt(uy, ux)
+  }
+  return i64(unsigned_lt(ux, uy) == 0)
+}
