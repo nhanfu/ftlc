@@ -47,6 +47,11 @@ run_case float_plain rux/ccwasm/tests/float_plain.ir 15
 run_case fnptr rux/ccwasm/tests/fnptr.ir 104
 run_case bulk rux/ccwasm/tests/bulk.ir 74
 run_case struct rux/ccwasm/tests/struct.ir 34
+run_case literals rux/ccwasm/tests/literals.ir 6
+run_case fnptr_lower rux/ccwasm/tests/fnptr_lower.ir 9
+run_case volatile rux/ccwasm/tests/volatile.ir 15
+run_case switch_span rux/ccwasm/tests/switch_span.ir 10
+run_case global_zero_meta rux/ccwasm/tests/global_zero_meta.ir 42
 # -o FILE and --wasm32
 "$WORK/ccwasm" --wasm32 -o "$WORK/o.wasm" < rux/ccwasm/tests/arith.ir || {
   echo "FAIL args"; fail=$((fail + 1));
@@ -56,6 +61,11 @@ if timeout 20 node "$ROOT/rux/ccwasm/tests/run.mjs" "$WORK/o.wasm" 45; then
   pass=$((pass + 1))
 else
   echo "FAIL args/wasm32"
+  fail=$((fail + 1))
+fi
+if sh rux/ccwasm/check_c.sh; then
+  pass=$((pass + 1))
+else
   fail=$((fail + 1))
 fi
 echo "ccwasm: $pass passed, $fail failed (runtime: node $(node --version))"

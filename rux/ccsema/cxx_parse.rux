@@ -1,0 +1,977 @@
+# rux/ccsema/cxx_parse.rux: C++ translation unit parser: namespaces, classes, methods, constructors/destructors,
+# globals and functions.  Builds the parser-local AST and model symbols; cxx_emit builds the model nodes.
+
+use ccast.tok
+use ccsema.model
+use ccsema.cxx_ast as ast
+use ccsema.cxx_state as state
+use ccsema.cxx_type as typ
+use ccsema.cxx_expr as expr
+use ccsema.cxx_stmt as stmt
+use ccsema.cxx_ops as ops
+
+data cxxd {
+  W = "printf@puts@putchar@__ftl_osb_take@__ftl_put_i32@__ftl_put_char@__ftl_put_str@__ftl_put_i64"
+}
+
+fn cget(i: i64) -> i64 {
+  return cxp[i & 1023]
+}
+
+fn cset(i: i64, v: i64) -> i64 {
+  cxp[i & 1023] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < "W.len" {
+    return i64(cxxd["W.off" + i])
+  }
+  return 0
+}
+
+fn copy_lit(off: i64, len: i64) -> i64 {
+  let o = model::text_begin()
+  var i = 0
+  while i < len {
+    model::text_put(dch(off + i))
+    i = wrapping_add(i, 1)
+  }
+  return o
+}
+
+# saved parse state around a function body
+arena cxp: i64 len 1024
+const FS_CURFN = 0
+const FS_CURCLS = 1
+const FS_THIS = 2
+const FS_RETTY = 3
+const FS_NSYM = 4
+const FS_LIVE = 5
+const FS_DEPTH = 6
+
+# temporary constructor initializer entries
+const PI_FIELD = 0
+const PI_ARGS = 64
+const PI_N = 128
+
+fn ping(k: i64, f: i64) -> i64 {
+  return cget(16 + (f & 127) + (k & 63))
+}
+
+fn pinset(k: i64, f: i64, v: i64) -> i64 {
+  cset(16 + (f & 127) + (k & 63), v)
+  return 0
+}
+
+fn pin_clear() -> i64 {
+  cset(144, 0)
+  return 0
+}
+
+fn pin_find(fi: i64) -> i64 {
+  var i = 0
+  let n = cget(144)
+  while i < n {
+    if ping(i, PI_FIELD) == fi {
+      return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn pin_add(fi: i64, args: i64) -> i64 {
+  let n = cget(144)
+  if n < 0 || n >= 64 {
+    state::fail()
+  }
+  pinset(n, PI_FIELD, fi)
+  pinset(n, PI_ARGS, args)
+  cset(144, n + 1)
+  return 0
+}
+
+fn pin_args(fi: i64) -> i64 {
+  let i = pin_find(fi)
+  if i < 0 {
+    return -1
+  }
+  return ping(i, PI_ARGS)
+}
+
+fn declare_builtin(off: i64, len: i64, np: i64, vararg: i64) -> i64 {
+  let m = copy_lit(off, len)
+  let fd = state::fn_new(m, len, state::FK_FREE, -1)
+  state::fnset(fd, state::F_NS, 0)
+  var rty = model::TK_INT
+  var pty = model::TK_INT
+  var pty2 = model::TK_INT
+  var has2 = 0
+  if off == 20 || off == 35 || off == 49 || off == 64 {
+    rty = model::TK_VOID
+  }
+  if off == 35 {
+    pty = model::TK_INT
+  } else if off == 49 {
+    pty = model::TK_INT
+  } else if off == 64 {
+    pty = state::ty_ptr(model::TK_CHAR)
+    pty2 = model::TK_LONG
+    has2 = 1
+  } else if off == 78 {
+    rty = model::TK_VOID
+    pty = model::TK_LONG
+  } else if off == 0 || off == 7 {
+    pty = state::ty_ptr(model::TK_CHAR)
+  } else if off == 12 {
+    pty = model::TK_INT
+  }
+  state::fnset(fd, state::F_RTY, rty)
+  state::fnset(fd, state::F_AUX, vararg)
+  if np > 0 {
+    state::fn_param_add(fd, pty, 0, 0)
+  }
+  if has2 == 1 {
+    state::fn_param_add(fd, pty2, 0, 0)
+  }
+  state::fn_make_msyms(fd)
+  return fd
+}
+
+fn declare_builtins() -> i64 {
+  state::s(state::W_FD_PRINTF, declare_builtin(0, 6, 1, 1))
+  declare_builtin(7, 4, 1, 0)
+  declare_builtin(12, 7, 1, 0)
+  state::s(state::W_FD_OSB, declare_builtin(20, 14, 0, 0))
+  state::s(state::W_FD_PUTI32, declare_builtin(35, 13, 1, 0))
+  state::s(state::W_FD_PUTCHAR, declare_builtin(49, 14, 1, 0))
+  state::s(state::W_FD_PUTSTR, declare_builtin(64, 13, 1, 0))
+  state::s(state::W_FD_PUTI64, declare_builtin(78, 13, 1, 0))
+  let m1 = state::msym_new(0, 0, model::SYK_VAR, model::TK_LONG)
+  model::sy_set(m1, model::SY_GLOBAL, 1)
+  model::sy_set(m1, model::SY_GID, 2)
+  state::s(state::W_G2, m1)
+  let m2 = state::msym_new(0, 0, model::SYK_VAR, model::TK_LONG)
+  model::sy_set(m2, model::SY_GLOBAL, 1)
+  model::sy_set(m2, model::SY_GID, 1)
+  state::s(state::W_G1, m2)
+  return 0
+}
+
+fn skip_quals() -> i64 {
+  var more = 1
+  while more == 1 {
+    let p = tok::st_get(tok::S_POS)
+    let k = tok::tk_get(p)
+    if k == tok::K_KW {
+      let w = tok::tv_get(p)
+      if w == 25 || w == 29 {
+        tok::advance()
+      } else {
+        more = 0
+      }
+    } else if k == tok::K_ID {
+      let cw = state::word_at(p)
+      if cw == state::CW_NOEXCEPT || cw == state::CW_OVERRIDE || cw == state::CW_FINAL {
+        tok::advance()
+        if tok::peek_kind() == tok::K_LP {
+          var d = 1
+          tok::advance()
+          while d > 0 && tok::peek_kind() != tok::K_EOF {
+            let q = tok::peek_kind()
+            if q == tok::K_LP {
+              d = wrapping_add(d, 1)
+            } else if q == tok::K_RP {
+              d = wrapping_sub(d, 1)
+            }
+            tok::advance()
+          }
+        }
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  return 0
+}
+
+# saved state helpers
+fn enter_function(fd: i64) -> i64 {
+  cset(FS_CURFN, state::g(state::W_CURFN))
+  cset(FS_CURCLS, state::g(state::W_CURCLS))
+  cset(FS_THIS, state::g(state::W_THISMSYM))
+  cset(FS_RETTY, state::g(state::W_RETTY))
+  cset(FS_NSYM, state::g(state::W_NSYM))
+  cset(FS_LIVE, state::live_count())
+  cset(FS_DEPTH, state::depth())
+  state::s(state::W_CURFN, fd)
+  let kind = state::fng(fd, state::F_KIND)
+  var cls = state::fng(fd, state::F_CLS)
+  state::scope_enter()
+  if kind != state::FK_FREE {
+    state::s(state::W_CURCLS, cls)
+    state::s(state::W_THISMSYM, state::fn_param_msym(fd, 0))
+  } else {
+    state::s(state::W_CURCLS, -1)
+    state::s(state::W_THISMSYM, -1)
+  }
+  state::s(state::W_RETTY, state::fng(fd, state::F_RTY))
+  var hidden = 0
+  if kind != state::FK_FREE {
+    hidden = 1
+  }
+  let np = state::fng(fd, state::F_PN)
+  var k = hidden
+  while k < np {
+    let po = state::parg(state::fng(fd, state::F_PFIRST) + k, state::P_NAME_OFF)
+    let pl = state::parg(state::fng(fd, state::F_PFIRST) + k, state::P_NAME_LEN)
+    if pl > 0 {
+      let pm = state::parg(state::fng(fd, state::F_PFIRST) + k, state::P_MSYM)
+      let pt = state::parg(state::fng(fd, state::F_PFIRST) + k, state::P_TY)
+      let si = state::sym_add(po, pl, pm, pt)
+      state::syset(si, state::S_KIND, state::SK_PARAM)
+      state::syset(si, state::S_SCOPE, state::depth())
+      state::syset(si, state::S_NS, -1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+fn leave_function() -> i64 {
+  state::s(state::W_CURFN, cget(FS_CURFN))
+  state::s(state::W_CURCLS, cget(FS_CURCLS))
+  state::s(state::W_THISMSYM, cget(FS_THIS))
+  state::s(state::W_RETTY, cget(FS_RETTY))
+  state::s(state::W_NSYM, cget(FS_NSYM))
+  state::live_truncate(cget(FS_LIVE))
+  state::s(state::W_DEPTH, cget(FS_DEPTH))
+  return 0
+}
+
+# constructor member initializer list
+fn parse_ctor_inits(cls: i64) -> i64 {
+  pin_clear()
+  if tok::peek_kind() != tok::K_COLON {
+    return 0
+  }
+  tok::advance()
+  var more = 1
+  while more == 1 {
+    if tok::peek_kind() != tok::K_ID {
+      state::fail()
+    }
+    let p = tok::st_get(tok::S_POS)
+    let noff = tok::tv_get(p)
+    let nlen = tok::tl_get(p)
+    tok::advance()
+    let fi = expr::field_find_tok(cls, noff, nlen)
+    if fi < 0 {
+      state::fail()
+    }
+    var args = -1
+    if tok::peek_kind() == tok::K_LP {
+      args = expr::parse_args()
+    } else if tok::peek_kind() == tok::K_LBRACE {
+      state::fail()
+    } else {
+      args = expr::parse_assign()
+      ast::set_next(args, -1)
+    }
+    pin_add(fi, args)
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else {
+      more = 0
+    }
+  }
+  return 0
+}
+
+# attach the constructor member initializer statements before the user body
+fn attach_ctor_inits(cls: i64, user_body: i64) -> i64 {
+  let thisv = expr::var_node(state::g(state::W_THISMSYM), state::ty_ptr(cls))
+  let obj = ast::un(model::NK_DEREF, cls, thisv)
+  var head = -1
+  var last = -1
+  let cnt = model::ty_field_count(cls)
+  var i = 0
+  while i < cnt {
+    let ft = model::ty_field_type(cls, i)
+    let args = pin_args(i)
+    var e = -1
+    if args >= 0 {
+      e = ops::member_ctor_call(cls, obj, i, args)
+    } else if state::is_struct(ft) == 1 && ops::class_needs_ctor(ft) == 1 {
+      let m = expr::member_raw(obj, cls, i)
+      if ops::find_user_ctor(ft) >= 0 {
+        let fd = expr::pick_ctor(ft, -1)
+        if fd < 0 {
+          state::fail()
+        }
+        e = expr::call_fd(fd, -1, expr::addr_of(m))
+      } else {
+        e = ops::default_construct(ft, m)
+      }
+    } else if state::is_ref(ft) == 1 {
+      state::fail()
+    }
+    if e >= 0 {
+      let st = ast::new(model::NK_EXPR, model::TK_VOID)
+      ast::set_a(st, e)
+      ast::set_next(st, -1)
+      if head < 0 {
+        head = st
+      } else {
+        ast::set_next(last, st)
+      }
+      last = st
+    }
+    i = wrapping_add(i, 1)
+  }
+  if head < 0 {
+    return user_body
+  }
+  let wrap = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_next(last, user_body)
+  ast::set_a(wrap, head)
+  return wrap
+}
+
+# find or create a function record matching the temporary params
+fn fn_match_or_new(alias_off: i64, alias_len: i64, cls: i64, kind: i64) -> i64 {
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if state::fng(i, state::F_CLS) == cls && state::fng(i, state::F_KIND) == kind
+        && state::name_model_eq(alias_off, alias_len, state::fng(i, state::F_ALIAS_OFF),
+             state::fng(i, state::F_ALIAS_LEN)) == 1
+        && typ::tparams_match(i, 0) == 1 {
+      return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn fn_make_here(alias_off: i64, alias_len: i64, cls: i64, kind: i64) -> i64 {
+  let rty = state::g(state::W_SH5)
+  var name_off = alias_off
+  var name_len = alias_len
+  if kind == state::FK_FREE {
+    name_off = state::ns_func_name_new(state::g(state::W_CURNS), alias_off, alias_len)
+    name_len = state::text_len_from(name_off)
+  } else if kind == state::FK_DTOR {
+    name_off = state::dtor_name_new(cls)
+    name_len = state::text_len_from(name_off)
+  } else {
+    name_off = state::method_name_new(cls, alias_off, alias_len)
+    name_len = state::text_len_from(name_off)
+  }
+  let fd = state::fn_new(name_off, name_len, kind, cls)
+  state::fnset(fd, state::F_ALIAS_OFF, alias_off)
+  state::fnset(fd, state::F_ALIAS_LEN, alias_len)
+  state::fnset(fd, state::F_RTY, rty)
+  if kind != state::FK_FREE {
+    let c = state::cls_of_ty(cls)
+    state::fnset(fd, state::F_NS, state::clg(c, state::C_NS))
+  }
+  typ::tparams_attach(fd, 0)
+  state::fn_make_msyms(fd)
+  return fd
+}
+
+fn find_dtor_fn(cls: i64) -> i64 {
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if state::fng(i, state::F_CLS) == cls && state::fng(i, state::F_KIND) == state::FK_DTOR {
+      return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+# parse the rest of a function after params: qualifiers, ctor init list, body or ';'
+fn parse_fn_rest(fd: i64, cls: i64, kind: i64) -> i64 {
+  skip_quals()
+  enter_function(fd)
+  var is_def = 0
+  if kind == state::FK_CTOR && tok::peek_kind() == tok::K_COLON {
+    parse_ctor_inits(cls)
+  }
+  if tok::peek_kind() == tok::K_LBRACE {
+    is_def = 1
+    var body = stmt::parse_block()
+    if kind == state::FK_CTOR {
+      body = attach_ctor_inits(cls, body)
+    }
+    state::fnset(fd, state::F_BODY, body)
+    state::fnset(fd, state::F_DEFINED, 1)
+    if kind == state::FK_DTOR {
+      ops::append_member_dtors(fd, cls)
+    }
+  } else if tok::peek_kind() == tok::K_SEMI {
+    tok::advance()
+  } else if tok::peek_kind() == tok::K_ASSIGN {
+    # = default / = delete not covered
+    state::fail()
+  } else {
+    state::fail()
+  }
+  leave_function()
+  return is_def
+}
+
+# parse a class/struct definition
+fn parse_class_def() -> i64 {
+  tok::advance()
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  let p = tok::st_get(tok::S_POS)
+  let noff = tok::tv_get(p)
+  let nlen = tok::tl_get(p)
+  let moff = state::mcopy_tok(noff, nlen)
+  tok::advance()
+  if tok::peek_kind() == tok::K_COLON {
+    # inheritance is not covered
+    state::fail()
+  }
+  if tok::peek_kind() != tok::K_LBRACE {
+    state::fail()
+  }
+  let ty = model::ty_struct_new(0)
+  let cls = state::cls_new(ty, state::g(state::W_CURNS), moff, nlen)
+  tok::advance()
+  let saved_cls = state::g(state::W_CURCLS)
+  state::s(state::W_CURCLS, ty)
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_RBRACE {
+      more = 0
+    } else if k == tok::K_EOF {
+      state::fail()
+    } else if k == tok::K_ID && state::word_at(tok::st_get(tok::S_POS)) >= state::CW_PUBLIC
+        && state::word_at(tok::st_get(tok::S_POS)) <= state::CW_PROTECTED
+        && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_COLON {
+      tok::advance()
+      tok::advance()
+    } else {
+      parse_class_member(ty)
+    }
+  }
+  tok::advance()
+  state::s(state::W_CURCLS, saved_cls)
+  model::ty_struct_finish(ty)
+  ops::finalize_class(ty)
+  if tok::peek_kind() == tok::K_SEMI {
+    tok::advance()
+  }
+  return 0
+}
+
+fn parse_class_member(cls: i64) -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  let k = tok::tk_get(p)
+  if k == tok::K_ID {
+    let cw = state::word_at(p)
+    if cw == state::CW_VIRTUAL || cw == state::CW_TEMPLATE || cw == state::CW_OPERATOR
+        || cw == state::CW_FRIEND || cw == state::CW_TYPENAME {
+      state::fail()
+    }
+  }
+  if tok::peek_kind() == tok::K_TILDE {
+    # destructor
+    tok::advance()
+    if tok::peek_kind() != tok::K_ID {
+      state::fail()
+    }
+    tok::advance()
+    let c = state::cls_of_ty(cls)
+    let coff = state::clg(c, state::C_NAME_OFF)
+    let clen = state::clg(c, state::C_NAME_LEN)
+    typ::params_parse(1, cls)
+    var fd = find_dtor_fn(cls)
+    if fd < 0 {
+      state::s(state::W_SH5, model::TK_VOID)
+      fd = fn_make_here(coff, clen, cls, state::FK_DTOR)
+    }
+    return parse_fn_rest(fd, cls, state::FK_DTOR)
+  }
+  if k == tok::K_ID {
+    let cw = state::word_at(p)
+    if cw < 0 {
+      # constructor: class name followed by (
+      let c = state::cls_of_ty(cls)
+      let coff = state::clg(c, state::C_NAME_OFF)
+      let clen = state::clg(c, state::C_NAME_LEN)
+      if state::name_tok_eq(tok::tv_get(p), tok::tl_get(p), coff, clen) == 1
+          && tok::tk_get(p + 1) == tok::K_LP {
+        tok::advance()
+        typ::params_parse(1, cls)
+        let fd0 = fn_match_or_new(coff, clen, cls, state::FK_CTOR)
+        var fd = fd0
+        if fd < 0 {
+          state::s(state::W_SH5, model::TK_VOID)
+          fd = fn_make_here(coff, clen, cls, state::FK_CTOR)
+        }
+        typ::tparams_rename(fd, 0)
+        return parse_fn_rest(fd, cls, state::FK_CTOR)
+      }
+    }
+  }
+  # method or field
+  let base0 = typ::spec_parse()
+  if at_fn_decl() == 1 && tok::peek_kind() != tok::K_ID || (at_fn_decl() == 1 && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_LP) {
+    let base = consume_ret_prefix(base0)
+    if tok::peek_kind() != tok::K_ID {
+      state::fail()
+    }
+    let p2 = tok::st_get(tok::S_POS)
+    let noff = tok::tv_get(p2)
+    let nlen = tok::tl_get(p2)
+    let mo = state::mcopy_tok(noff, nlen)
+    tok::advance()
+    typ::params_parse(1, cls)
+    let fd0 = fn_match_or_new(mo, nlen, cls, state::FK_METHOD)
+    var fd = fd0
+    if fd < 0 {
+      state::s(state::W_SH5, base)
+      fd = fn_make_here(mo, nlen, cls, state::FK_METHOD)
+    }
+    typ::tparams_rename(fd, 0)
+    return parse_fn_rest(fd, cls, state::FK_METHOD)
+  }
+  # fields, comma separated
+  let base = base0
+  var more = 1
+  while more == 1 {
+    let ty = typ::declarator(base, 0)
+    let noff = state::g(state::W_DNAME_OFF)
+    let nlen = state::g(state::W_DNAME_LEN)
+    let mo = state::mcopy_tok(noff, nlen)
+    model::ty_field_add(cls, mo, nlen, ty)
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else {
+      more = 0
+    }
+  }
+  if tok::peek_kind() != tok::K_SEMI {
+    state::fail()
+  }
+  tok::advance()
+  return 0
+}
+
+# top-level out-of-class constructor/destructor definition
+fn parse_out_ctor_dtor() -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  let noff = tok::tv_get(p)
+  let nlen = tok::tl_get(p)
+  let cidx = state::cls_find_name(state::g(state::W_CURNS), noff, nlen, 0)
+  if cidx < 0 {
+    state::fail()
+  }
+  let cls = state::clg(cidx, state::C_TY)
+  let coff = state::clg(cidx, state::C_NAME_OFF)
+  let clen = state::clg(cidx, state::C_NAME_LEN)
+  tok::advance()
+  if tok::peek_kind() != tok::K_DCOLON {
+    state::fail()
+  }
+  tok::advance()
+  if tok::peek_kind() == tok::K_TILDE {
+    tok::advance()
+    if tok::peek_kind() != tok::K_ID {
+      state::fail()
+    }
+    tok::advance()
+    typ::params_parse(1, cls)
+    var fd = find_dtor_fn(cls)
+    if fd < 0 {
+      state::s(state::W_SH5, model::TK_VOID)
+      fd = fn_make_here(coff, clen, cls, state::FK_DTOR)
+    }
+    return parse_fn_rest(fd, cls, state::FK_DTOR)
+  }
+  # constructor S::S(
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  tok::advance()
+  typ::params_parse(1, cls)
+  var fd = fn_match_or_new(coff, clen, cls, state::FK_CTOR)
+  if fd < 0 {
+    state::s(state::W_SH5, model::TK_VOID)
+          fd = fn_make_here(coff, clen, cls, state::FK_CTOR)
+  }
+  typ::tparams_rename(fd, 0)
+  return parse_fn_rest(fd, cls, state::FK_CTOR)
+}
+
+# top-level out-of-class method with a return type: Ret C::m(...)
+fn parse_method_def(cls: i64, base: i64) -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  let noff = tok::tv_get(p)
+  let nlen = tok::tl_get(p)
+  let mo = state::mcopy_tok(noff, nlen)
+  tok::advance()
+  if tok::peek_kind() != tok::K_DCOLON {
+    state::fail()
+  }
+  tok::advance()
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  let p2 = tok::st_get(tok::S_POS)
+  let moff = tok::tv_get(p2)
+  let mlen = tok::tl_get(p2)
+  let mmo = state::mcopy_tok(moff, mlen)
+  tok::advance()
+  typ::params_parse(1, cls)
+  let fd0 = fn_match_or_new(mmo, mlen, cls, state::FK_METHOD)
+  var fd = fd0
+  if fd < 0 {
+    state::s(state::W_SH5, base)
+    fd = fn_make_here(mmo, mlen, cls, state::FK_METHOD)
+  }
+  typ::tparams_rename(fd, 0)
+  return parse_fn_rest(fd, cls, state::FK_METHOD)
+}
+
+fn parse_free_fn(base: i64) -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  let noff = tok::tv_get(p)
+  let nlen = tok::tl_get(p)
+  let mo = state::mcopy_tok(noff, nlen)
+  tok::advance()
+  typ::params_parse(0, 0)
+  let fd0 = fn_match_or_new(mo, nlen, -1, state::FK_FREE)
+  var fd = fd0
+  if fd < 0 {
+    state::s(state::W_SH5, base)
+    fd = fn_make_here(mo, nlen, -1, state::FK_FREE)
+  }
+  typ::tparams_rename(fd, 0)
+  return parse_fn_rest(fd, -1, state::FK_FREE)
+}
+
+fn parse_global_var(base: i64) -> i64 {
+  var more = 1
+  while more == 1 {
+    let ty = typ::declarator(base, 0)
+    let noff = state::g(state::W_DNAME_OFF)
+    let nlen = state::g(state::W_DNAME_LEN)
+    let mo = state::mcopy_tok(noff, nlen)
+    let ms = state::msym_new(mo, nlen, model::SYK_VAR, ty)
+    model::sy_set(ms, model::SY_GLOBAL, 1)
+    model::sy_set(ms, model::SY_GID, state::glob_next())
+    let si = state::sym_add(mo, nlen, ms, ty)
+    state::syset(si, state::S_SCOPE, 0)
+    var ctorfd = -1
+    var dtorfd = -1
+    var needstat = 0
+    if state::is_struct(ty) == 1 {
+      if ops::class_has_dtor(ty) == 1 {
+        needstat = 1
+        dtorfd = ops::find_user_dtor(ty)
+        if dtorfd < 0 {
+          dtorfd = ops::ensure_dtor(ty)
+        }
+      }
+      if ops::class_needs_ctor(ty) == 1 {
+        ctorfd = ops::find_user_ctor(ty)
+      }
+      if ctorfd >= 0 && state::fn_has_printf(ctorfd) == 1 && state::g(state::W_GIDSHIFTED) == 0 {
+        state::s(state::W_GIDSHIFTED, 1)
+        state::glob_skip(55)
+      }
+      if needstat == 1 {
+        state::stat_add(ms, ty, ctorfd, dtorfd)
+      }
+    }
+    if tok::peek_kind() == tok::K_ASSIGN {
+      tok::advance()
+      let e = expr::parse_assign()
+      # static scalar initializers are data; no code is emitted for them
+    } else if tok::peek_kind() == tok::K_LP {
+      let args = expr::parse_args()
+      # dynamic global construction is handled by the static-init task
+    }
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else {
+      more = 0
+    }
+  }
+  if tok::peek_kind() != tok::K_SEMI {
+    state::fail()
+  }
+  tok::advance()
+  return 0
+}
+
+fn parse_namespace() -> i64 {
+  tok::advance()
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  let p = tok::st_get(tok::S_POS)
+  let noff = tok::tv_get(p)
+  let nlen = tok::tl_get(p)
+  tok::advance()
+  let cur = state::g(state::W_CURNS)
+  var ns = state::ns_find_child(cur, noff, nlen)
+  if ns < 0 {
+    ns = state::ns_add_child(cur, noff, nlen)
+  }
+  if tok::peek_kind() != tok::K_LBRACE {
+    state::fail()
+  }
+  tok::advance()
+  state::s(state::W_CURNS, ns)
+  while tok::peek_kind() != tok::K_RBRACE {
+    if tok::peek_kind() == tok::K_EOF {
+      state::fail()
+    }
+    parse_external()
+  }
+  tok::advance()
+  state::s(state::W_CURNS, cur)
+  return 0
+}
+
+fn parse_qname_ns() -> i64 {
+  # a namespace name or A::B path, starting at current token
+  var p = tok::st_get(tok::S_POS)
+  if tok::peek_kind() != tok::K_ID {
+    state::fail()
+  }
+  var noff = tok::tv_get(p)
+  var nlen = tok::tl_get(p)
+  tok::advance()
+  var cur = state::ns_find_child(0, noff, nlen)
+  if cur < 0 {
+    state::fail()
+  }
+  while tok::peek_kind() == tok::K_DCOLON {
+    if tok::tk_get(tok::st_get(tok::S_POS) + 1) != tok::K_ID {
+      state::fail()
+    }
+    tok::advance()
+    let p2 = tok::st_get(tok::S_POS)
+    let o2 = tok::tv_get(p2)
+    let l2 = tok::tl_get(p2)
+    tok::advance()
+    let nx = state::ns_find_child(cur, o2, l2)
+    if nx < 0 {
+      state::fail()
+    }
+    cur = nx
+  }
+  return cur
+}
+
+fn parse_using() -> i64 {
+  tok::advance()
+  if state::cw(state::CW_NAMESPACE) == 0 {
+    # using aliases are not covered
+    state::fail()
+  }
+  tok::advance()
+  let ns = parse_qname_ns()
+  if tok::peek_kind() != tok::K_SEMI {
+    state::fail()
+  }
+  tok::advance()
+  state::using_add(state::g(state::W_CURNS), ns)
+  return 0
+}
+
+fn parse_extern_c() -> i64 {
+  # extern "C"
+  tok::st_get(tok::S_POS)
+  tok::advance()
+  tok::advance()
+  if tok::peek_kind() == tok::K_LBRACE {
+    tok::advance()
+    while tok::peek_kind() != tok::K_RBRACE {
+      if tok::peek_kind() == tok::K_EOF {
+        state::fail()
+      }
+      parse_external()
+    }
+    tok::advance()
+  } else {
+    parse_external()
+  }
+  return 0
+}
+
+# skip pointer/reference return prefix in lookahead; returns position of the candidate name
+fn fn_name_pos() -> i64 {
+  var p = tok::st_get(tok::S_POS)
+  var more = 1
+  while more == 1 {
+    let k = tok::tk_get(p)
+    if k == tok::K_STAR || k == tok::K_AMP {
+      p = wrapping_add(p, 1)
+    } else if k == tok::K_KW && (tok::tv_get(p) == 25 || tok::tv_get(p) == 29 || tok::tv_get(p) == 37) {
+      p = wrapping_add(p, 1)
+    } else {
+      more = 0
+    }
+  }
+  return p
+}
+
+fn at_fn_decl() -> i64 {
+  let p = fn_name_pos()
+  if tok::tk_get(p) != tok::K_ID {
+    return 0
+  }
+  if tok::tk_get(p + 1) == tok::K_LP {
+    return 1
+  }
+  if tok::tk_get(p + 1) == tok::K_DCOLON {
+    return 1
+  }
+  return 0
+}
+
+fn consume_ret_prefix(base0: i64) -> i64 {
+  var t = base0
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_STAR {
+      tok::advance()
+      t = state::ty_ptr(t)
+      var q = 1
+      while q == 1 && tok::peek_kind() == tok::K_KW {
+        let w = tok::tv_get(tok::st_get(tok::S_POS))
+        if w == 25 || w == 29 || w == 37 {
+          tok::advance()
+        } else {
+          q = 0
+        }
+      }
+    } else if k == tok::K_AMP {
+      tok::advance()
+      if tok::peek_kind() == tok::K_AMP {
+        state::fail()
+      }
+      t = state::ty_ref(t)
+    } else {
+      more = 0
+    }
+  }
+  return t
+}
+
+fn parse_external() -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  let k = tok::tk_get(p)
+  if k == tok::K_EOF {
+    return 0
+  }
+  if k == tok::K_ID {
+    let cw = state::word_at(p)
+    if cw == state::CW_NAMESPACE {
+      return parse_namespace()
+    }
+    if cw == state::CW_USING {
+      return parse_using()
+    }
+    if cw == state::CW_TEMPLATE || cw == state::CW_TRY || cw == state::CW_OPERATOR {
+      state::fail()
+    }
+    if cw == state::CW_VIRTUAL {
+      state::fail()
+    }
+  }
+  if k == tok::K_KW {
+    let w = tok::tv_get(p)
+    if w == 27 && tok::tk_get(p + 1) == tok::K_STR {
+      return parse_extern_c()
+    }
+  }
+  # class/struct definition?
+  var is_class = 0
+  if k == tok::K_KW && tok::tv_get(p) == 24 {
+    is_class = 1
+  }
+  if k == tok::K_ID && state::word_at(p) == state::CW_CLASS {
+    is_class = 1
+  }
+  if is_class == 1 {
+    let p2 = p + 1
+    if tok::tk_get(p2) == tok::K_ID {
+      let p3 = p2 + 1
+      if tok::tk_get(p3) == tok::K_LBRACE {
+        return parse_class_def()
+      }
+      if tok::tk_get(p3) == tok::K_COLON {
+        state::fail()
+      }
+    }
+  }
+  # out-of-class constructor/destructor
+  if k == tok::K_ID {
+    let noff = tok::tv_get(p)
+    let nlen = tok::tl_get(p)
+    let cidx = state::cls_find_name(state::g(state::W_CURNS), noff, nlen, 0)
+    if cidx >= 0 && tok::tk_get(p + 1) == tok::K_DCOLON {
+      let k2 = tok::tk_get(p + 2)
+      if k2 == tok::K_TILDE {
+        return parse_out_ctor_dtor()
+      }
+      if k2 == tok::K_ID {
+        let c = state::cls_of_ty(state::clg(cidx, state::C_TY))
+        let coff = state::clg(c, state::C_NAME_OFF)
+        let clen = state::clg(c, state::C_NAME_LEN)
+        let p2 = p + 2
+        if state::name_tok_eq(tok::tv_get(p2), tok::tl_get(p2), coff, clen) == 1
+            && tok::tk_get(p + 3) == tok::K_LP {
+          return parse_out_ctor_dtor()
+        }
+      }
+    }
+  }
+  let base0 = typ::spec_parse()
+  if tok::peek_kind() == tok::K_SEMI {
+    tok::advance()
+    return 0
+  }
+  if at_fn_decl() == 1 {
+    let base = consume_ret_prefix(base0)
+    let p2 = tok::st_get(tok::S_POS)
+    if tok::tk_get(p2 + 1) == tok::K_DCOLON {
+      let cidx = state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p2), tok::tl_get(p2), 0)
+      if cidx < 0 {
+        state::fail()
+      }
+      return parse_method_def(state::clg(cidx, state::C_TY), base)
+    }
+    return parse_free_fn(base)
+  }
+  return parse_global_var(base0)
+}
+
+fn parse_unit() -> i64 {
+  state::reset()
+  ast::reset()
+  state::s(state::W_STRN, tok::st_get(tok::S_NSTR))
+  declare_builtins()
+  while tok::peek_kind() != tok::K_EOF {
+    parse_external()
+  }
+  return 0
+}
