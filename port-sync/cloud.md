@@ -7,9 +7,14 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 
 - **Nhánh:** `claude/ftlc-port-cloud-a64`
 - **Giữ:** `rux/cca64/` (port `src/arch/a64/`). Đọc `irlib` và `ccast.fnum`, không sửa.
-- **Trạng thái (31/12 12:40):** đã viết bản sinh mã đầu tiên (mỗi giá trị IR một ô stack), đang sửa cho biên dịch được.
-  Mới push phần nhận việc, chưa push code.
-- **Đề nghị với local:** chưa có.
+- **Trạng thái (31/12 12:55):** `sẵn sàng gộp` commit `4dc96cd` (chỉ thêm `rux/cca64/`). Đây là bộ sinh mã nhỏ, mỗi
+  giá trị IR một ô stack, chưa phải bản port từng dòng của `codegen.cpp`. 257 chương trình: `-O0` đạt 257,
+  `-O2` đạt 246 (10 có vector nên bị từ chối, 1 do lỗi `irlib` dưới đây). So mã thoát và stdout với FTLC, chạy qemu.
+- **Lệnh kiểm:** `IRREF=<irref-a64> FTLC_A64=<cross-a64> RUL_LANG=<rul-lang> sh rux/cca64/check.sh`
+  (và `-O2`). Cách build hai chương trình tham chiếu: `rux/cca64/README.md`.
+- **Còn lại:** lệnh vector (NEON), cấp phát thanh ghi, `sigsetjmp` và luồng.
+- **Đề nghị với local:** `rux/irlib` đọc toán hạng `inf@%n` / `nan@%n` đứng đầu lệnh `Call` thành một phần tên hàm.
+  Tái hiện: `rux/ccdriver/tests/60_float_prec.c` ở `-O2`. Cloud không sửa `irlib`.
 
 ## 2. Cảnh báo và lint
 
