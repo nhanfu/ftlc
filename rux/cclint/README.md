@@ -1,0 +1,38 @@
+# rux/cclint: warnings and lint of FTLC's C front end
+
+Port of parts of `src/front/warnings.cpp` and `src/front/lint.cpp`. The reference is FTLC's own diagnostics.
+
+```
+ruxc --lib=$PWD/rux rux/cclint/cclint.rux cclint
+(echo "file a.c"; ./cclint < a.c) | ccdiag          # ccdiag: rux/ccdiag
+RUL_LANG=/path/to/rul-lang FTLC=/path/to/ftlc sh rux/cclint/check.sh
+```
+
+The output is what `ftlc --all-warnings -Wall -Wextra` reports for the checks below, as a ccdiag scenario. Exit status:
+0 done, 3 the input is not covered (nothing printed), 4 a table is full.
+
+## Checks
+
+parentheses (assignment as a condition), self-assign, redundant-expr, duplicated-cond, duplicated-branches,
+unreachable-code, unused-variable, unused-parameter, return-type, implicit-fallthrough, sign-compare, type-limits.
+
+Not ported: the other warnings of `src/front` (unused-function needs the whole-program reachability of the lowering;
+switch, format, uninitialized, shift counts, array bounds, int-division, infinite-recursion and the C++ checks are not
+started), `lifetime.cpp`, `-W` options, pragmas, the fix preview under a help line and the closing count.
+
+## Modules
+
+`toks` (ccast's lexer plus the place of each token), `parse` (a C parser with places and types), `lint` (the checks),
+`ty`, `node`, `store`, `out`. ccast's tree keeps no source places, so cclint walks the tokens itself and reads only
+`ccast.tok`.
+
+## Not covered (status 3)
+
+Preprocessor lines other than `#include`, bit-fields, anonymous struct members, function pointers, variadic builtins,
+compound literals, designated initializers, attributes, C++.
+
+## A ruxc trap met here
+
+`ccast.tok` reads its `names` block with hard-coded offsets, which holds only when that block is the first data block of
+the program. A program with its own data block moves it, and the lexer then stops knowing keywords. So `cclint.rux`
+has no data block and uses `ccast.tok` first.
