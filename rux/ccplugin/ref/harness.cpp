@@ -6,6 +6,7 @@
 #undef main
 
 #include <cstdio>
+#include <cstring>
 #include <string>
 
 using namespace Ftl;
@@ -69,6 +70,19 @@ int main() {
             usize sep = arg.find('\x1f');
             std::string p = arg.substr(0, sep), n = sep == std::string::npos ? "" : arg.substr(sep + 1);
             std::printf("%d\n", int(component_matches(p, n)));
+        } else if (op == "dbl" || op == "flt") {
+            bool ok = false;
+            double d = 0;
+            if (op == "dbl") {
+                ok = Plugin::parse_double(arg, &d);
+            } else {
+                float f = 0;
+                ok = Plugin::parse_float(arg, &f);
+                d = f;
+            }
+            u64 bits = 0;
+            std::memcpy(&bits, &d, sizeof bits);
+            std::printf("%016llx %d\n", static_cast<unsigned long long>(bits), int(ok));
         } else if (op == "bind") {
             usize sep = arg.find('\x1f');
             std::string key = arg.substr(0, sep);

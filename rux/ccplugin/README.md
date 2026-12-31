@@ -25,6 +25,7 @@ built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPD
 | `json_string` | `plugin.cpp`, `diag_render.cpp` (`json_str`) | `jsonstr.rux` | `json.scn` |
 | `scan_number`, `parse_number` (integer side) | `load.h`, `load.cpp` | `numbers.rux` | `number.scn` |
 | `bind_field` | `load.cpp` | `fields.rux` | `bind.scn` |
+| `parse_double`, `parse_float`, `float_in_range` | `load.cpp` (`parse_floating`) | `floats.rux` (uses `rux/ccast/fnum.rux`) | `float.scn` |
 
 `ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
 with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
@@ -36,9 +37,6 @@ program with status 3 after flushing the output of the earlier cases.
 The rest of `src/plugin` depends on FTLC's own C++ front end (tokens, AST, sema) or on data structures that have no
 Rux form yet. In order of what is needed next:
 
-- **Float values** (`load.cpp` `parse_floating`, `Plugin::parse_double`, `parse_float`): the value must round exactly
-  like `strtod`, which needs a big integer. `rux/ccwasm/parts/fnum.rux` has one, but it is outside this folder. The
-  syntax and the sign are already in `numbers.rux`; `parse_number` does not need the value.
 - **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), the
   JSON, CSV and TOML readers that fill a `Doc`, and `Parser::load_variable`, which needs the compiler's types.
 - **Registry** (`plugin.cpp`): `find`, `find_literal`, `find_loader`, `find_provider`, `find_collect`, `add_uses`,
@@ -55,6 +53,9 @@ hooks above.
 
 ## Notes on the Rux side
 
+- `floats.rux` imports `ccast.fnum` (a module of the same `rux` library, read here and not changed). It needs the
+  `DIVERGE` capability, because that module's `ilog2` loop has no bound; `ccplugin.rux` declares `cap STDIO|DIVERGE`.
+  A value's text is limited to 500 bytes (fnum's source buffer); a longer one ends the program with status 2.
 - Module functions are called as `module::name` (`cxxstr::cxx_string`), and a module that calls another names it with
   its own `use` line.
 - A region that a function writes must be passed with `mut`; the compiler warns when a call to a writing function is
