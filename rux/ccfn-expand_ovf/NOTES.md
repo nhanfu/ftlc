@@ -37,6 +37,12 @@ are copied as they are (a constant operand stays a number); constants the pass m
 - `tests/sanitize/*.c` (signed add, sub, mul, i32 and i64, plus a mixed module): `check.sh PORT IRPASS_REF` reads the full
   format and compares with the reference after-text. All seven match.
 
+- `tests/st_*.c` (14 stress programs): checked add, sub, mul in 8, 16, 32, 64 bits, signed and unsigned; an unused result;
+  constant operands; a loop-carried phi operand; equal operands; a mix of kinds; the flag consumed by a branch and by a
+  select. Each changes under FTLC (plain or `-fsanitize=signed-integer-overflow`). All match the reference, with no
+  exit 3. Some match only after renumbering: FTLC allocates an id for an intermediate constant that the port keeps as a
+  `K_IMM` operand, so the new value numbers differ.
+
 A reader bug found on the way and fixed in this copy (not in `rux/ccfull`): a key with an empty value (`hex=`, which FTLC
 prints for a string or global with no bytes) was refused, so any module with an empty string failed with exit 3.
 

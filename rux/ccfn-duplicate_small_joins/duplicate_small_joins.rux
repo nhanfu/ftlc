@@ -3,6 +3,10 @@
 #
 # Build: ruxc --lib=<worktree>/rux rux/ccfn-duplicate_small_joins/duplicate_small_joins.rux OUT
 # Exit status: 0 ok; 3 unsupported input/construct; 4 arena too small; 1 read/write error.
+# Input: the full format (IRREF_FULL=1), where constant operands are value@%id. The plain format has no Const
+# records, so a constant operand reads as a bare number and the pass exits 3 (cmp.sh needs FULL=1). Joins that end in
+# Ret (body <= 2), in a Br that is a loop latch, or in a CondBr that is a latch or has a small latch arm (the new
+# block c) are handled; the c path (a new block per predecessor, grow_blocks) is not exercised by any test input.
 
 cap STDIO|DIVERGE
 
@@ -66,6 +70,7 @@ const SC_PETOP = 9
 const SC_SETOP = 10
 const SC_FBOK = 11
 const SC_FBR = 12
+const SC_NSLOT = 13
 
 const K_REF = 0
 const K_NUM = 1
@@ -364,6 +369,37 @@ fn add_operand_val(ii: i64, val: i64) -> i64 {
   ir::op_set(at, OP_DEF, 0 - 1)
   write_val(at, val)
   let n = nops_at(ii)
+  ir::inst_set(ii, IN_NOPS, n + 1)
+  return at
+}
+
+# add_operand_val appends to a fresh node only: its operands stay contiguous at the end of the operand arena. An
+# existing instruction (a phi of a successor) is moved to the end first, so its operands stay contiguous.
+fn add_operand_existing(ii: i64, val: i64) -> i64 {
+  let n = nops_at(ii)
+  let ob = ob_at(ii)
+  let nbase = ir::gl_get(G_NOPS)
+  if nbase < 0 || nbase + n + 1 > NOPS { fail(4) }
+  var m = 0
+  while m < n {
+    var f = 0
+    while f < 8 {
+      ir::op_set(nbase + m, f, ir::op_get(ob + m, f))
+      f = f + 1
+    }
+    m = m + 1
+  }
+  ir::inst_set(ii, IN_OP_BEGIN, nbase)
+  ir::gl_set(G_NOPS, nbase + n + 1)
+  let at = nbase + n
+  ir::op_set(at, OP_KIND, K_REF)
+  ir::op_set(at, OP_VAL, 0)
+  ir::op_set(at, OP_OFF, 0)
+  ir::op_set(at, OP_LEN, 0)
+  ir::op_set(at, OP_PRED, 0)
+  ir::op_set(at, OP_CST, 0)
+  ir::op_set(at, OP_DEF, 0 - 1)
+  write_val(at, val)
   ir::inst_set(ii, IN_NOPS, n + 1)
   return at
 }
@@ -1101,6 +1137,7 @@ fn load_fn(fi: i64) -> i64 {
   sc[SC_BB & 255] = bb
   sc[SC_NB & 255] = nb
   sc[SC_OLDNB & 255] = nb
+  sc[SC_NSLOT & 255] = nb
   sc[SC_PETOP & 255] = 0
   sc[SC_SETOP & 255] = 0
   let gen = sc[SC_GEN & 255] + 1
@@ -1295,9 +1332,15 @@ fn clone_into(to: i64, from: i64, j: i64, n: i64) -> i64 {
         if (cty == TY_I32 || cty == TY_I64) && id_at(cur) < n {
           let y = mapped_val(opnd(cur, 1), j, n)
           let x0 = mapped_val(opnd(cur, 0), j, n)
-          if v_is_const(y) == 1 && v_imm(y) == 0 && v_ty(x0) == cty {
-            if id_at(cur) >= 0 { copy[id_at(cur) & MV] = x0 }
-            skip_add = 1
+          # `&&` does not short-circuit in rux, so v_imm/v_ty,
+          # which fail(3) on a non-constant or unmapped value, must sit behind their own `if`.
+          if v_is_const(y) == 1 {
+            if v_imm(y) == 0 {
+              if v_ty(x0) == cty {
+                if id_at(cur) >= 0 { copy[id_at(cur) & MV] = x0 }
+                skip_add = 1
+              }
+            }
           }
         }
       }
@@ -1334,6 +1377,140 @@ fn clone_into(to: i64, from: i64, j: i64, n: i64) -> i64 {
     }
     cur = in_nxt[cur & MNI]
   }
+  return 0
+}
+
+# FTLC latch(b): some successor s of b has rpo(s) <= rpo(b) and dominates b (a back edge out of b)
+fn latch_fn(b: i64) -> i64 {
+  var k = 0
+  while k < bget(b, BF_SN) {
+    let s = succ_at(b, k)
+    if s >= 0 && mget(s, MF_RPOS) <= mget(b, MF_RPOS) && dominates_fn(s, b) == 1 { return 1 }
+    k = k + 1
+  }
+  return 0
+}
+
+# FTLC's chain choice for a CondBr join b that is not a latch: the last successor s of b with one predecessor,
+# at most 3 instructions, a CondBr with two distinct targets, a latch and plain (no phis). Returns -1 when none
+# qualifies or when a successor of s is b or s itself.
+fn chain_arm(b: i64) -> i64 {
+  var c = 0 - 1
+  var k = 0
+  while k < bget(b, BF_SN) {
+    let s = succ_at(b, k)
+    if s >= 0 && s != b && bget(s, BF_PN) == 1 && bget(s, BF_SIZE) <= 3 {
+      let st = term_of(s)
+      if st >= 0 {
+        if op_at(st) == O_CONDBR && succ_at(s, 0) != succ_at(s, 1) && latch_fn(s) == 1 && plain_block(s, 0) == 1 {
+          c = s
+        }
+      }
+    }
+    k = k + 1
+  }
+  if c >= 0 {
+    var k2 = 0
+    while k2 < bget(c, BF_SN) {
+      let ss = succ_at(c, k2)
+      if ss == b || ss == c { c = 0 - 1 }
+      k2 = k2 + 1
+    }
+  }
+  return c
+}
+
+# FTLC new_block: a fresh slot (never used by a loaded block) appended to the block order
+fn new_slot() -> i64 {
+  let s = sc[SC_NSLOT & 255]
+  if s < 0 || s >= NBLK { fail(4) }
+  sc[SC_NSLOT & 255] = s + 1
+  mset(s, MF_PRESENT, 1)
+  mset(s, MF_RPOS, 0)
+  mset(s, MF_IDOM, 0 - 1)
+  mset(s, MF_MARK, 0)
+  bset(s, BF_HEAD, 0 - 1)
+  bset(s, BF_TAIL, 0 - 1)
+  bset(s, BF_SIZE, 0)
+  bset(s, BF_PH, 0 - 1)
+  bset(s, BF_PT, 0 - 1)
+  bset(s, BF_PN, 0)
+  bset(s, BF_SH, 0 - 1)
+  bset(s, BF_ST, 0 - 1)
+  bset(s, BF_SN, 0)
+  cand[s & MNB] = 0
+  head[s & MNB] = 0 - 1
+  chain[s & MNB] = 0 - 1
+  touched[s & MNB] = 0
+  let pos = sc[SC_NB & 255]
+  if pos < 0 || pos >= NBLK { fail(4) }
+  order[pos & MNB] = s
+  sc[SC_NB & 255] = pos + 1
+  return s
+}
+
+# FTLC add_edges(from, orig): every successor s of orig except skip gets from as a predecessor, and each phi of s
+# gets the operand that orig supplied, mapped through the copies of block j
+fn add_edges(from: i64, orig: i64, j: i64) -> i64 {
+  let skip = chain[j & MNB]
+  let n = sc[SC_OLDN & 255]
+  var q = 0
+  while q < bget(orig, BF_SN) {
+    let s = succ_at(orig, q)
+    if s != skip {
+      let at = pred_find(s, orig)
+      pred_add(s, from)
+      let np = leading_phis(s)
+      var pi = 0
+      while pi < np {
+        let phi = list_at(s, pi)
+        add_operand_existing(phi, mapped_val(opnd(phi, at), j, n))
+        pi = pi + 1
+      }
+    }
+    q = q + 1
+  }
+  return 0
+}
+
+# FTLC appends the new blocks at the end of the function. Its block records are followed by those of later
+# functions, so shift those up by extra first (the instruction block index and the function base follow).
+fn grow_blocks(fi: i64, extra: i64) -> i64 {
+  let total = ir::gl_get(G_NBLK)
+  let nf = ir::gl_get(G_NFUNC)
+  var nextbb = total
+  if fi + 1 < nf { nextbb = ir::fn_get(fi + 1, FN_BLOCK_BEGIN) }
+  if total + extra > 32768 { fail(4) }
+  var r = total - 1
+  while r >= nextbb {
+    var f = 0
+    while f < 8 {
+      ir::blk_set(r + extra, f, ir::blk_get(r, f))
+      f = f + 1
+    }
+    r = r - 1
+  }
+  var g = fi + 1
+  while g < nf {
+    let nbase = ir::fn_get(g, FN_BLOCK_BEGIN) + extra
+    let gn = ir::fn_get(g, FN_NBLOCKS)
+    ir::fn_set(g, FN_BLOCK_BEGIN, nbase)
+    var k = 0
+    while k < gn {
+      let bi = nbase + k
+      ir::blk_set(bi, BK_FBASE, nbase)
+      let ib = ir::blk_get(bi, BK_INST_BEGIN)
+      let ni = ir::blk_get(bi, BK_NINSTS)
+      var jj = 0
+      while jj < ni {
+        ir::inst_set(ib + jj, IN_BLK, bi)
+        jj = jj + 1
+      }
+      k = k + 1
+    }
+    g = g + 1
+  }
+  ir::gl_set(G_NBLK, total + extra)
   return 0
 }
 
@@ -1374,45 +1551,78 @@ fn pass_fn(fi: i64) -> i64 {
   while oi < nb2 {
     let b = order[oi & MNB]
     var proceed = 1
+    var is_ret = 0
+    var c = 0 - 1
     if b == order[0 & MNB] { proceed = 0 }
     if body_size(b) > 4 { proceed = 0 }
     if bget(b, BF_PN) < 2 { proceed = 0 }
     let t = term_of(b)
     if t < 0 { proceed = 0 }
     if proceed == 1 {
-      let bd = body_size(b)
-      var is_ret = 0
-      if op_at(t) == O_RET && bd <= 2 { is_ret = 1 }
-      if is_ret == 0 { proceed = 0 }
-      if proceed == 1 {
-        if plain_block(b, 1) == 0 { proceed = 0 }
-      }
-      if proceed == 1 {
-        if bget(b, BF_PN) > 8 { proceed = 0 }
-      }
-      if proceed == 1 {
-        var p = 0
-        while p < bget(b, BF_PN) {
-          let qb = pred_at(b, p)
-          if qb == b { proceed = 0 }
-          if qb == chain[b & MNB] { proceed = 0 }
-          if bget(qb, BF_SN) != 1 { proceed = 0 }
-          if dominates_fn(b, qb) == 1 { proceed = 0 }
-          p = p + 1
+      if op_at(t) == O_RET && body_size(b) <= 2 { is_ret = 1 }
+      if is_ret == 0 {
+        # FTLC takes a Br or CondBr join only when it is a loop latch (c stays empty), or when it is a CondBr
+        # join with a small arm c that is itself a latch (c is then cloned into a new block per predecessor).
+        if op_at(t) != O_BR && op_at(t) != O_CONDBR { proceed = 0 }
+        if op_at(t) == O_CONDBR && succ_at(b, 0) == succ_at(b, 1) { proceed = 0 }
+        if proceed == 1 && latch_fn(b) == 0 {
+          if op_at(t) != O_CONDBR { proceed = 0 }
+          if proceed == 1 {
+            c = chain_arm(b)
+            if c < 0 { proceed = 0 }
+          }
         }
       }
-      if proceed == 1 {
-        cand[b & MNB] = 1
-        anycand = 1
-        chain[b & MNB] = 0 - 1
-        head[b & MNB] = b
-        var cur = bget(b, BF_HEAD)
-        while cur >= 0 {
-          if ty_at(cur) >= 0 {
-            let id = id_at(cur)
+    }
+    if proceed == 1 {
+      if plain_block(b, 1) == 0 { proceed = 0 }
+    }
+    if proceed == 1 {
+      var p = 0
+      while p < bget(b, BF_PN) {
+        let qb = pred_at(b, p)
+        if qb == b { proceed = 0 }
+        if qb == c { proceed = 0 }
+        if bget(qb, BF_SN) != 1 { proceed = 0 }
+        if dominates_fn(b, qb) == 1 { proceed = 0 }
+        p = p + 1
+      }
+      var k = 0
+      while k < bget(b, BF_SN) {
+        if succ_at(b, k) == b { proceed = 0 }
+        k = k + 1
+      }
+    }
+    if proceed == 1 {
+      if c >= 0 || is_ret == 1 || leading_phis(b) > 0 {
+        if bget(b, BF_PN) > 8 { proceed = 0 }
+      }
+    }
+    if proceed == 1 {
+      if is_ret == 0 && leading_phis(b) > 4 { proceed = 0 }
+    }
+    if proceed == 1 {
+      cand[b & MNB] = 1
+      anycand = 1
+      chain[b & MNB] = c
+      head[b & MNB] = b
+      var cur = bget(b, BF_HEAD)
+      while cur >= 0 {
+        if ty_at(cur) >= 0 {
+          let id = id_at(cur)
+          if id >= 0 && id < n { def[id & MV] = b }
+        }
+        cur = in_nxt[cur & MNI]
+      }
+      if c >= 0 {
+        head[c & MNB] = b
+        var cc = bget(c, BF_HEAD)
+        while cc >= 0 {
+          if ty_at(cc) >= 0 {
+            let id = id_at(cc)
             if id >= 0 && id < n { def[id & MV] = b }
           }
-          cur = in_nxt[cur & MNI]
+          cc = in_nxt[cc & MNI]
         }
       }
     }
@@ -1464,7 +1674,7 @@ fn pass_fn(fi: i64) -> i64 {
       if cand[j & MNB] == 1 && touched[j & MNB] == 0 {
         let c = chain[j & MNB]
         var clash = 0
-        var pn = bget(j, BF_PN)
+        let pn = bget(j, BF_PN)
         var p = 0
         while p < pn {
           let pp = pred_at(j, p)
@@ -1477,6 +1687,13 @@ fn pass_fn(fi: i64) -> i64 {
           let ss = succ_at(j, s)
           if ss != c && touched[ss & MNB] != 0 { clash = 1 }
           s = s + 1
+        }
+        if c >= 0 {
+          var s2 = 0
+          while s2 < bget(c, BF_SN) {
+            if touched[succ_at(c, s2) & MNB] != 0 { clash = 1 }
+            s2 = s2 + 1
+          }
         }
         if clash == 0 {
           p = 0
@@ -1494,23 +1711,49 @@ fn pass_fn(fi: i64) -> i64 {
             clone_into(pred, j, j, n)
             succ_clear(pred)
             if c >= 0 {
-              # (c path not needed for the corpus)
-              fail(3)
+              # FTLC: a new block cc gets a copy of the arm c, and pred's edge to c goes to cc
+              let cc = new_slot()
+              clone_into(cc, c, j, n)
+              var q = 0
+              while q < bget(j, BF_SN) {
+                let ss = succ_at(j, q)
+                if ss == c { succ_add(pred, cc) } else { succ_add(pred, ss) }
+                q = q + 1
+              }
+              pred_add(cc, pred)
+              var q2 = 0
+              while q2 < bget(c, BF_SN) {
+                succ_add(cc, succ_at(c, q2))
+                q2 = q2 + 1
+              }
+              add_edges(cc, c, j)
+            } else {
+              var q = 0
+              while q < bget(j, BF_SN) {
+                succ_add(pred, succ_at(j, q))
+                q = q + 1
+              }
             }
+            add_edges(pred, j, j)
             touched[pred & MNB] = 1
             p = p + 1
           }
-          s = 0
-          while s < bget(j, BF_SN) {
-            let ss = succ_at(j, s)
-            touched[ss & MNB] = 1
-            s = s + 1
+          var q3 = 0
+          while q3 < bget(j, BF_SN) {
+            touched[succ_at(j, q3) & MNB] = 1
+            q3 = q3 + 1
+          }
+          if c >= 0 {
+            var q4 = 0
+            while q4 < bget(c, BF_SN) {
+              touched[succ_at(c, q4) & MNB] = 1
+              q4 = q4 + 1
+            }
           }
           touched[j & MNB] = 1
           p = 0
           while p < pn {
-            let pred = tmp_order[p & MNB]
-            remove_pred_slot(j, pred)
+            remove_pred_slot(j, tmp_order[p & MNB])
             p = p + 1
           }
           any = 1
@@ -1520,6 +1763,9 @@ fn pass_fn(fi: i64) -> i64 {
     }
     if any == 1 { remove_unreachable_fn() }
   }
+  let newn = sc[SC_NB & 255]
+  let oldn = sc[SC_OLDNB & 255]
+  if newn > oldn { grow_blocks(fi, newn - oldn) }
   write_back_fn(fi)
   return 0
 }
