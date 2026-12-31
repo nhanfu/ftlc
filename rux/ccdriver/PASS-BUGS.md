@@ -1,38 +1,45 @@
-# Pass problems found while wiring `-O1`
+# Pass problems found while wiring `-O1`/`-O2`
 
-## Disabled pass: `ccfn-hoist_loop_invariants` needs full-format facts
+## Wrong pass: `ccfn-hoist_loop_invariants` needs full-format facts
 
 The port reads the full-format memory/alias summary, callee attributes and
 block facts. The driver supplies only `meta.rux` module/global/string lines
 with plain lowering IR, so absent facts default to "readonly call" and
-"nothing written". The pass then hoists calls and loads out of loops, which
-miscompiled `rux/ccdriver/tests/interp` (`parse_args` hoisted `parse_expr` and
-loads out of its loop). The pass is omitted from `opt_passes` in
-`ftlc-rux.sh` until those full-format facts are available to the driver.
+"nothing written". The pass then hoists calls and loads out of loops.
+With it added at its FTLC position (`merge_loop_entries`), the driver tests
+failed at `-O1`/`-O2`: `rux/ccdriver/tests/interp` (wrong exit status; `parse_args`
+hoisted `parse_expr` and loads out of its loop), `lz` (stdout differs), and
+`rux/ccdriver/tests/97_static_locals_deep.c` (exit 74 instead of 4). It was
+removed again and is omitted from `opt_passes` in `ftlc-rux.sh` until those
+full-format facts are available to the driver.
+
+## Wrong pass: `ccfn-fold_unwritten_globals` changes test results
+
+Tested at its FTLC module position (after `ccfn-combine_sincos`). With it
+enabled, 12 builds in `rux/ccdriver/check.sh` failed at `-O1`/`-O2`:
+`64_stdio.c` exited 91 instead of 17, `71_varargs_libc.c` crashed with
+SIGSEGV, `98_fnptr_edges.c` exited 11 instead of 12, `fnptr_lib` crashed with
+SIGSEGV, `interp` exited 1 instead of 0, and `project_multi` exited 38
+instead of 40. It was removed; `ccir-constants` (the plain-format
+`fold_unwritten_globals` restricted to runtime globals) is included at that
+position instead and passes every check.
 
 Inputs here are compiled by `rux/ccdriver/ftlc-rux.sh FILE.c -o OUT -O1`;
 expected exit status is the `-O0`/FTLC result unless noted.
 
-## Trimmed pass list for the plain lowering pipeline
+## Wired pass list
 
-The `-O1` list in `ftlc-rux.sh` now keeps only the 19 pass entries that change
-IR on the real corpus and benchmarks and do not require missing full-format
-facts: `ccir-mem2reg`, `ccfn-simplify_cfg`, `ccfn-fold_constant_branches`,
-`ccir-branches`, `ccfn-fold_known_compares`, `ccfn-eliminate_dead_code`,
-`ccir-tailrec`, `ccfn-widen_counted_extensions`, `ccfn-combine_byte_loads`,
-`ccfn-combine_byte_stores`, `ccfn-widen_sign_extensions`,
-`ccfn-eliminate_dead_stores`, `ccfn-reassociate_by_height`, `ccir-extend` and
-`ccfn-sink_single_uses` (several in the FTLC order appear twice). The others
-were either no-ops on all large test units, failed with exit 3 on the plain
-metadata, or were the disabled passes above. This cut `-O1` project compile
-time from about 320-470 ms to 160-230 ms with the same benchmark code shape.
-
-## Disabled pass: `ccfn-fold_unwritten_globals` changes test results
-
-Added to the `-O1` list and then dropped: with it enabled,
-`64_stdio.c` exited 91 instead of 17, `71_varargs_libc.c` crashed with
-SIGSEGV, `interp` exited 1 instead of 0, and `project_multi` exited 38
-instead of 40 at `-O1`/`-O2`.
+`opt_passes` in `ftlc-rux.sh` now follows the FTLC optimized pipeline order
+with 74 entries (70 distinct pass programs; `eliminate_dead_code`,
+`widen_sign_extensions`, `merge_constant_stores` and
+`drop_stores_of_loaded_values` repeat where FTLC runs them more than once).
+All `rux/ccdriver/check.sh`, `rux/ccemit/check.sh`, `rux/ccelf/check.sh` and
+`rux/cctests/run.sh` programs pass at `-O0`/`-O1`/`-O2` after each added
+group. Passes not in the optimized x86-64 pipeline are omitted:
+`ccfn-lower_bit_builtins`, `ccfn-lower_mem_builtins` and
+`ccfn-test_remainders_by_mask` are level-0-only, `ccfn-expand_ovf` runs only
+when the target has no overflow flags, and `ccfn-forward_invariant_locals`
+runs only after coroutine splitting.
 
 ## Included passes that skip some inputs
 

@@ -74,34 +74,72 @@ are put in `${FTLC_RUX_BUILD:-$TMPDIR/ftlc-rux-build}`. With
 `FTLC_RUX_AS_LD=1`, `start.o` comes from host `as` and is cached as
 `start.as.o`, while the default `start.o` is a `ccasm` text object.
 
-On this 12-CPU machine, building the 26 stage programs from scratch takes
-about 2 s (versus about 14 s with one job). Translation-unit jobs use the same
+On this 12-CPU machine, building the common stage programs from scratch takes
+about 2 s, and the `-O1` pass programs are built in the same parallel batch
+(versus about 14 s with one job). Translation-unit jobs use the same
 count as a rolling window: when the window is full the driver waits only for
 the oldest job, not for the whole batch. The compiler stamp also depends on
 `ftlc-rux.sh` itself, so changing the pass list refreshes `pass.tags`.
 
-## Optimisation passes at `-O1`
+## Optimisation passes at `-O1` and `-O2`
 
-The pass list is in `ftlc-rux.sh` (`opt_passes`), in the order the FTLC
-pipeline runs them. Each pass is a separate Rux program provided by its
-`rux/ccfn-*` or `rux/ccir-*` directory:
+The pass list is in `ftlc-rux.sh` (`opt_passes`) and is run by `-O1`, `-O2`
+and higher (`-O0` runs no passes). It follows the FTLC optimized pipeline
+order in `src/ir/pipeline.cpp` (`optimize` / `optimize_function`), with the
+passes evaluated from the module-level early passes through the per-function
+level-2 block and ending with `lower_switches`. The 74 entries (70 distinct
+programs plus four repeated occurrences) are:
 
 ```
-ccir-mem2reg ccfn-simplify_cfg ccfn-fold_constant_branches ccir-branches
-ccfn-fold_known_compares ccfn-eliminate_dead_code ccir-tailrec
-ccfn-widen_counted_extensions ccfn-combine_byte_loads ccfn-combine_byte_stores
-ccfn-widen_sign_extensions ccfn-eliminate_dead_code ccfn-eliminate_dead_stores
-ccfn-reassociate_by_height ccir-extend ccfn-sink_single_uses
+ccfn-end_noreturn_blocks ccfn-lower_builtin_calls ccfn-simplify_cfg
+ccir-mem2reg ccfn-fold_ranged_checks ccfn-fold_known_compares
+ccfn-fold_constant_branches ccfn-eliminate_dead_code ccir-tailrec
+ccfn-return_boolean_calls ccfn-combine_sincos ccir-constants
+ccfn-propagate_constant_arguments ccfn-register_args
+ccfn-return_in_registers ccfn-expand_small_mem_copies
+ccfn-fold_unwritten_loads ccfn-canonicalize_constants ccfn-merge_narrow_stores
+ccfn-load_through_alloca_phis ccfn-switches_to_branches
+ccfn-thread_constant_branches ccfn-float_phi_webs ccfn-constant_local_tables
+ccfn-widen_sign_extensions ccfn-widen_counted_extensions
+ccfn-eliminate_dead_code ccfn-propagate_loop_constants
+ccfn-propagate_equalities ccfn-combine_byte_loads ccfn-combine_byte_stores
+ccfn-merge_loop_entries ccfn-retire_narrow_counters ccfn-promote_loop_loads
+ccfn-phi_join_reloads ccfn-forward_stores_through_joins
+ccfn-widen_sign_extensions ccfn-fold_loop_bound_compares
+ccfn-merge_equality_chains ccfn-fold_branch_conditions
+ccfn-fold_branch_conditions_one_bit ccfn-thread_decided_branches
+ccir-jumpthread ccfn-if_convert ccfn-fold_dominated_branches ccir-branches
+ccfn-search_sorted_tables ccfn-reassociate_loop_chains
+ccfn-fill_loops_as_memset ccfn-eliminate_dead_stores
+ccfn-drop_stores_of_loaded_values ccfn-reassociate_by_height
+ccfn-split_combined_stores ccfn-split_reloaded_copies
+ccfn-reduce_counter_products ccfn-rebase_latch_counters
+ccfn-split_copy_words ccir-extend ccfn-fold_three_way_compares
+ccfn-sink_increments ccfn-narrow_floats ccfn-duplicate_small_joins
+ccfn-merge_select_diamonds ccfn-prefetch_tree_descents
+ccfn-prefetch_search_probes ccfn-merge_constant_stores
+ccfn-fold_fresh_local_loads ccfn-merge_constant_stores
+ccfn-merge_zero_stores ccfn-merge_duplicate_phis ccfn-sink_into_arms
+ccfn-drop_stores_of_loaded_values ccfn-sink_single_uses ccir-switch
 ```
 
-The list keeps the FTLC pipeline order but drops the passes that either exit
-with status 3 on the plain lowering metadata (many need full-format facts) or
-did not change the IR of the real corpus and benchmarks. This trim cut the
-`-O1` multi-file project compile time roughly in half with essentially the
-same generated code on the benchmarks; the remaining pass count is 16
-entries instead of 60 (the later duplicate occurrences of
-`fold_known_compares`, `combine_byte_loads` and `eliminate_dead_code` were
-removed after their earlier applications had already settled the IR).
+The repeated entries are the passes FTLC invokes at more than one stage
+(`eliminate_dead_code`, `widen_sign_extensions`, `merge_constant_stores` and
+`drop_stores_of_loaded_values`).
+
+Pass programs not in the optimized pipeline are deliberately absent:
+`ccfn-lower_bit_builtins`, `ccfn-lower_mem_builtins` and
+`ccfn-test_remainders_by_mask` are FTLC's `level == 0`-only passes (the
+optimized `ccfn-lower_builtin_calls` contains the bit/memory/pow lowering),
+`ccfn-expand_ovf` only runs when the target lacks overflow flags (x86-64 has
+them), and `ccfn-forward_invariant_locals` only runs after coroutine
+splitting. Two passes are excluded because they miscompile on the driver's
+metadata: `ccfn-hoist_loop_invariants` treats calls and loads as invariant
+when the full-format memory/alias and callee facts are absent, and
+`ccfn-fold_unwritten_globals` (the full-format port) still changes test
+results; `ccir-constants` supplies the safe plain-format
+`fold_unwritten_globals` instead. Details and failing cases are in
+`PASS-BUGS.md`.
 
 Before the pass loop, `irprep.rux` strips the synthetic main and renames the
 printf stubs in one process and prints feature flags for the pass list.
@@ -112,7 +150,9 @@ Passes that cannot apply are skipped without launching their program:
 `ccfn-combine_byte_loads` needs an `Or` and two unsigned byte loads in the
 same block; `ccfn-combine_byte_stores` and `ccfn-eliminate_dead_stores`
 need small stores and full-format `Const` facts (the plain lowering has
-none); and `ccir-tailrec` needs a self call.
+none); and `ccir-tailrec` needs a self call. The other passes are launched
+for every function and any one that exits with status 3 on an unsupported
+input shape is skipped with the previous IR kept.
 
 After the pass chain, `rux/ccdriver/inline.rux` (built with `irlib.ir`)
 inlines calls to small pure single-block functions defined in the module:
@@ -129,12 +169,6 @@ format, so the metadata is re-prepended for each such pass). A pass that exits
 non-zero (its documented unsupported input shape) is skipped and the IR is
 left as it was; if `ccemit` rejects the final optimised IR, the driver retries
 without the passes so compilation still succeeds with the `-O0` IR.
-`ccfn-hoist_loop_invariants` is omitted from the list: it expects the
-full-format memory, alias and callee-attribute facts, and given the plain
-lowering plus `meta.rux` it treats calls and loads as invariant and hoists
-them out of loops (`PASS-BUGS.md`). `ccfn-fold_unwritten_globals` is also
-omitted: at `-O1` it miscompiled `64_stdio`, `71_varargs_libc`, `interp` and
-`project_multi` (wrong exit status or output; see `PASS-BUGS.md`).
 
 ### Backend note
 
@@ -388,6 +422,24 @@ The new kernel tests are also runnable: `76_sha256` runs in 29 ms at `-O1`
 (FTLC 9 ms), `77_inflate` 3 ms, `78_coremark` 5 ms and `79_dhrystone` 6 ms
 (FTLC 3-4 ms for the last three).
 
+### Pass-wiring round: before and after
+
+Back-to-back same-session measurements (`BENCH_ROUNDS=10`) before the pass
+wiring (the previous 16-entry list) and after (the 74-entry FTLC-order list),
+ms per run; the FTLC reference was rebuilt in each run:
+
+| program | Rux -O1 before | Rux -O1 after | FTLC -O2 before | FTLC -O2 after |
+|---|---:|---:|---:|---:|
+| fib     | 55.01 | 69.01 | 8.85 | 9.51 |
+| loops   | 14.71 | 12.57 | 10.15 | 10.54 |
+| matmul  | 9.72 | 10.63 | 4.41 | 4.29 |
+| sieve   | 18.51 | 13.04 | 11.66 | 10.22 |
+| total   | 97.95 | 105.25 | 35.07 | 34.56 |
+
+The passes are ordered like FTLC's optimized pipeline and every check passes,
+but the wall-time difference is within run-to-run noise: the kernel programs
+run at about the same speed as with the previous trimmed list.
+
 ### Compile time
 
 `rux/ccdriver/bench/compile_time.sh` builds each large multi-file test project
@@ -419,6 +471,25 @@ After this round the `-O2` runs in the same session were 111.1 / 197.4 /
 is mostly the price of the verified Rux stage programs and preprocessing the
 system headers per unit, not shell plumbing.
 
+### Pass-wiring round: compile time before and after
+
+Same-session `COMPILE_ROUNDS=5` measurements of the same script with the
+previous 16-entry list (before) and the 74-entry list (after), ms per full
+project build (`-O0` is unchanged because it runs no passes):
+
+| project | -O1 before | -O1 after | -O2 before | -O2 after | FTLC -O1 (after) |
+|---|---:|---:|---:|---:|---:|
+| interp | 115.5 | 351.1 | 114.8 | 337.6 | 16.5 |
+| ray    | 207.7 | 790.7 | 191.2 | 801.7 | 32.7 |
+| lz     | 152.5 | 721.6 | 141.8 | 544.8 | 23.8 |
+| chess  | 147.1 | 625.3 | 153.6 | 686.3 | 24.6 |
+
+The `-O1`/`-O2` cost rises roughly with the number of pass launches: each
+pass reads and rewrites the unit's IR (and the full-format ones also get the
+metadata lines prepended) in a separate process, and most are launched even
+when they make no change or exit 3 on an unsupported shape. The checks and
+behaviour comparisons still all pass.
+
 For the 26 Lua 5.4 translation units this round was profiled on (the 26 that
 compile; seven still exit 3 in the front end), with warm stage binaries and
 FTLC caching disabled:
@@ -447,7 +518,7 @@ startup and temp cleanup are outside the table):
 | `meta` (metadata parse, writes `synth.c`) | 5-7 | 4-6 |
 | `pf` fed into `lower` through a pipe | 7-10 | 7-10 |
 | `irprep` (strip main/rename + feature flags) | 0 | 3-4 |
-| IR passes (16 programs; many skipped) | 0 | 40-75 |
+| IR passes (74 entries; some skipped) | 0 | 200-500 |
 | `inline` | 0 | 2 |
 | `irfin` (variadic rewrite + pointer normalization) | 4-6 | 4-6 |
 | `ccemit` | 3-4 | 3-4 |
