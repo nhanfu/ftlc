@@ -34,6 +34,13 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
   functions and imports, `memcpy`/`memmove`/`memset` bulk-call lowering
   (inline moves up to 64 bytes, then `memory.copy`/`memory.fill`), and the
   handwritten runtime bulk functions.
+- SIMD (`parts/vec.rux`, FTLC's `FuncGen::vector` and the vector load/store
+  path): `V128`/`V2F64` loads and stores, `VConst` 16-byte constants read
+  from the global data, zero splats, `F32`/`F64` lane splats, vector
+  `Copy`/`Bitcast`, `FAdd FSub FMul FDiv FSqrt` on lanes, prefetch `VMem`
+  (no code). A vector value in any other operation is refused. The text has
+  no `Splat` lane type: the lane type is the operand's type (FTLC requires
+  it to match `mem`), and a `V128` arithmetic result is f32 lanes.
 - Structs and arrays: fixed frames, aggregate `Alloca`/`MemCopy`, small
   struct return through the hidden sret pointer, and rep/aggregate moves.
 - Function pointers: the `fnptr_table` dispatcher metadata, `call_indirect`
@@ -73,6 +80,18 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
   `dispatch_loop` fallback is used. A switch whose cases are unsorted,
   overlap, or wrap (negative i32 cases printed as their unsigned bit
   patterns) uses a compare/branch chain instead of a huge `br_table`.
+- setjmp/longjmp (`parts/setjmp.rux`, `parts/struct.rux`): FTLC's
+  `structure_setjmp` dispatch loop with a state after each setjmp call, the
+  `longjmp_catcher` (a `try_table` catching the `jmp_tag` exception, which
+  checks the frame and function of the environment, restores the stack
+  pointer and state, copies the value into the setjmp result and re-enters
+  the dispatch), `record_setjmp`, the `__ftl_wasm_longjmp` intrinsic, the
+  tag section, and the entry's catch that traps on an escaped longjmp. The
+  C front end spells the call `_setjmp` and sends no setjmp facts, so a call
+  to an undefined `setjmp`, `sigsetjmp` or `_setjmp` is recognised by name
+  (it returns 0, as FTLC's runtime does) and an undefined `longjmp` call
+  lowers to the same store-and-throw, with `max(value, 1)`. A user-defined
+  function named `setjmp` (no runtime flag) is refused.
 - `src/os/wasi/wasm.cpp` `write_module` and entry generation: type/import/
   function/table/memory/global/export/element/code/data/custom-name
   sections, the entry `_start` (or `_initialize` for `reactor=1`) calling
@@ -82,11 +101,13 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
 
 ## What is not ported (exit 3)
 
-- SIMD/vector operations (`V128`, `V2F64`, `Splat`, `VOp`, `VMem`,
-  `VConst`, ...), 256- and 512-bit types.
+- Vector operations outside FTLC's simd128 forms: `VOp`, `VLane`, `VPack`,
+  `VSad`, `VToInt`, `GOp`, non-prefetch `VMem`, vector arithmetic other than
+  the ones listed above, vector calls, selects and compares, and 256- and
+  512-bit types. Each is refused with exit 3 (FTLC's wasm back end has no
+  form for them either).
 - A real system-call `Syscall` asm op, and asm operations FTLC's wasm
   backend itself rejects.
-- setjmp/longjmp exception handling.
 - Custom host export metadata and custom `host_imports` module/name
   metadata (the full IR text does not carry them); the WASI imports are
   matched by their `__wasi_` name prefix as FTLC's `host_import` does.
@@ -138,7 +159,7 @@ RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh
 RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh --wasm32
 ```
 
-All 105 pass for both wasm64 and wasm32.
+All 109 pass for both wasm64 and wasm32 (the corpus now includes the setjmp programs).
 
 ## Test and comparison
 
@@ -172,7 +193,8 @@ the native FTLC build's stdout and exit status under node for both
 architectures. A wider sweep of 501 C inputs from `rux/ccsema/corpus`,
 `rux/ccsema/lower/tests` and `rux/cctests/progs` matches the native build
 on 491; the rest are 5 the native build also rejects, 2 setjmp/longjmp
-programs, and 3 undefined-behaviour programs (two read uninitialised
+programs (ported since: see the setjmp entry above; this sweep was not
+re-run), and 3 undefined-behaviour programs (two read uninitialised
 locals and one traps on signed integer division overflow).
 
 The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
@@ -195,4 +217,9 @@ The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 - `parts/fnum.rux`: exact fixed-limb floating literal parser.
 - `parts/module.rux`: metadata scan, entry, imports/types, function tables,
   data layout, sections, argument handling and output.
-- `tests/`: IR inputs, `run.mjs` and the check scripts.
+- `parts/vec.rux`: the simd128 subset (vector operations).
+- `tests/`: IR inputs, `run.mjs` and the check scripts. `tests/vector.ir`
+  covers every accepted vector form; `tests/vector_refuse/*.ir` and
+  `tests/setjmp_refuse/*.ir` are refused with exit 3 (`control_ok.ir` is the
+  accepted vector shape); `tests/setjmp.ir` covers setjmp, longjmp through a
+  frame that rethrows, and the resume value.
