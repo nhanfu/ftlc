@@ -11,12 +11,16 @@
 # an address that is loop-invariant (promote_loop_loads, the body of the header loop in FTLC), with its phi-simplification
 # and the final cleanup.  reuse_only (reuse_carried_loads) is not ported.
 #
-# Not ported, so the input exits 3 (no output is written) when a loop that is examined has one of these: a Call,
-# Syscall, MemCopy, VMem or Switch in its body, or a Switch as its preheader (FTLC decides these with callee attributes
-# that the printed IR does not carry); a latch with two successors that needs a load on a split edge; an
-# address of a promoted load that is not an Add; a function whose blocks are not in reverse postorder or are not all
-# reachable (FTLC's compute_rpo would reorder them); a plain-format number operand (no Const instruction: the full
-# format, IRREF_FULL=1, is the input the comparison uses).
+# Handled as FTLC handles them: a Call, Syscall, MemCopy, VMem or Switch in a loop body (a write to memory the pass does
+# not name keeps the loop, or its forwarding, as FTLC does: the callee's Cold attribute and the cold block decide a rare
+# clobber; a callee that grows (the vector-grow runtime; not printed) counts as hot, so such a loop is skipped, see
+# BUGS.md), a Switch as the preheader (the loop is skipped), and a
+# latch with two successors that needs a load (the load moves onto the edge, as FTLC's split_edge).
+#
+# Not ported, so the input exits 3 (no output is written) when a loop that is examined has an address of a promoted load
+# that is not an Add, a function whose blocks are not in reverse postorder or are not all reachable (FTLC's compute_rpo
+# would reorder them), an offset that is too large for the pass's arithmetic, or a plain-format number operand (no Const
+# instruction: the full format, IRREF_FULL=1, is the input the comparison uses).
 #
 # Exit status: 0 the input was parsed and printed; 3 the input is not supported (see above) or not IR in the supported
 # format; 4 an arena is too small; 1 a read or write error.
@@ -24,6 +28,8 @@
 cap STDIO|DIVERGE
 
 use irlib.ir
+use irlib.values
+use irlib.edit
 
 # the value id -> instruction map (index + 1, 0 none), the killed flag and the replacement of a value id
 arena vmap: i64 slot 0 len 262144
@@ -50,6 +56,10 @@ arena ldA: i64 slot 15 len 262144
 arena phA: i64 slot 16 len 131072
 arena newph: i64 slot 17 len 131072
 arena flA: i64 slot 18 len 131072
+# the latch loads that sit on an edge to a header with two successors (6 fields: latch, header, load, type, tbaa, addr),
+# and the blocks split for them (pairs: latch, new block)
+arena edA: i64 slot 24 len 8192
+arena midA: i64 slot 25 len 4096
 # the scalar state (sv), the DFS of the order check and the postorder
 arena sv: i64 slot 19 len 64
 arena dfs: i64 slot 20 len 32768
@@ -116,6 +126,9 @@ const SV_DIST = 24
 const SV_TXO = 25
 const SV_TXL = 26
 const SV_MLTB = 27
+const SV_CLOB = 28
+const SV_NEDGE = 29
+const SV_NMID = 30
 
 # ---- scalar state
 
@@ -126,6 +139,30 @@ fn sg(k: i64) -> i64 {
 fn ss(k: i64, v: i64) -> i64 {
   sv[k & 63] = v
   return 0
+}
+
+# FTLC's rare test for a write to unknown memory: the block is cold, or a call in it has the Cold callee attribute (0x2).
+# (FTLC also counts a callee that grows; that fact is not printed, so it is not tested here.)
+fn block_cold(x: i64) -> i64 {
+  let bi = bbi(x)
+  let kb = ir::blk_get(bi, ir::BK_KEY_BEGIN)
+  let nk = ir::blk_get(bi, ir::BK_NKEYS)
+  var k = 0
+  while k < nk {
+    let ki = kb + k
+    let off = ir::key_get(ki, ir::KY_KOFF)
+    if ir::key_get(ki, ir::KY_KLEN) == 4 && ir::inb(off) == 99 && ir::inb(off + 1) == 111 && ir::inb(off + 2) == 108
+      && ir::inb(off + 3) == 100 && ir::key_get(ki, ir::KY_VLEN) == 1 && ir::inb(ir::key_get(ki, ir::KY_VOFF)) == 49 {
+      return 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn cold_call(ii: i64) -> i64 {
+  let ca = ir::inst_get(ii, ir::IN_CALLEE_ATTRS)
+  return i64(ir::inst_get(ii, ir::IN_OP) == O_CALL && ca >= 0 && (ca & 2) != 0)
 }
 
 fn big(v: i64, lim: i64) -> i64 {
@@ -1311,7 +1348,7 @@ fn main_promote(h: i64, pre: i64) -> i64 {
     x_i = x_i + 1
   }
   ss(SV_NLD, nld)
-  if nc == 0 || anys == 0 {
+  if nc == 0 || (anys == 0 && sg(SV_CLOB) == 0) {
     return 0
   }
   # the stores: a store to the same cell must have the type; a store of another cell must not alias
@@ -1440,6 +1477,8 @@ fn main_promote(h: i64, pre: i64) -> i64 {
                 if sg(SV_BO_B) == cb && sg(SV_BO_O) == co {
                   cur = va(ii, 1)
                 }
+              } else if values::writes_unknown_memory(ii) == 1 {
+                cur = 0 - 1
               }
             }
           }
@@ -1452,11 +1491,23 @@ fn main_promote(h: i64, pre: i64) -> i64 {
       while q < sg(SV_NLAT) {
         let l = latA[q & M_B]
         if getout(l) == 0 - 1 {
-          if bnsu(l) > 1 {
-            ir::fail(3)
-          }
           ss(SV_MLTB, ctb)
-          setout(l, make_load(l, pos_term(l), cty, addr))
+          let ld = make_load(l, pos_term(l), cty, addr)
+          setout(l, ld)
+          if bnsu(l) > 1 {
+            # FTLC's edge_loads: the load moves onto the edge to the header (split_edges)
+            let e = sg(SV_NEDGE)
+            if e >= 1024 {
+              ir::fail(4)
+            }
+            edA[(6 * e) & 8191] = l
+            edA[(6 * e + 1) & 8191] = h
+            edA[(6 * e + 2) & 8191] = ld
+            edA[(6 * e + 3) & 8191] = cty
+            edA[(6 * e + 4) & 8191] = ctb
+            edA[(6 * e + 5) & 8191] = addr
+            ss(SV_NEDGE, e + 1)
+          }
         }
         q = q + 1
       }
@@ -1504,9 +1555,6 @@ fn do_header(h: i64) -> i64 {
   }
   if nlat == 0 || outside != 1 {
     return 0
-  }
-  if bterm_op(pre) == O_SWITCH {
-    ir::fail(3)
   }
   if bnsu(pre) != 1 {
     return 0
@@ -1558,25 +1606,54 @@ fn do_header(h: i64) -> i64 {
     bodyA[j & M_B] = v
     i = i + 1
   }
-  # the body must not call or touch memory unknown to the pass
+  # FTLC's any_clobber / hot_clobber / inner_loop: a write to memory the pass does not name (a call, a syscall, a
+  # memcopy, a vmem) in the body. A block whose clobber is hot (not cold, no cold call) keeps the loop as it is; the
+  # forward path never runs with a clobber in the body.
+  var clob = 0
+  var hot = 0
+  var inner = 0
   i = 0
   while i < nbd {
     let x = bodyA[i & M_B]
+    var rare = block_cold(x)
     var j = 0
     while j < bni(x) {
-      let op = ir::inst_get(iiof(x, j), ir::IN_OP)
-      if ir::inst_get(iiof(x, j), ir::IN_DEAD) == 0 && (op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM || op == O_SWITCH) {
-        ir::fail(3)
+      if cold_call(iiof(x, j)) == 1 {
+        rare = 1
       }
       j = j + 1
     }
+    j = 0
+    while j < bni(x) {
+      let ii = iiof(x, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && values::writes_unknown_memory(ii) == 1 {
+        clob = 1
+        if rare == 0 {
+          hot = 1
+        }
+      }
+      j = j + 1
+    }
+    if x != h {
+      var q = 0
+      while q < bnp(x) {
+        if isback(x, bpr(x, q)) == 1 {
+          inner = 1
+        }
+        q = q + 1
+      }
+    }
     i = i + 1
   }
+  ss(SV_CLOB, clob)
   body_lists(h)
-  if fwd_store(h, pre) == 1 {
+  if clob == 0 && fwd_store(h, pre) == 1 {
     ss(SV_CHG, 1)
   }
   if size > LIMIT {
+    return 0
+  }
+  if hot == 1 || (clob == 1 && inner == 1) {
     return 0
   }
   if main_promote(h, pre) == 1 {
@@ -1676,6 +1753,55 @@ fn finalize(nb: i64) -> i64 {
   return 0
 }
 
+# FTLC's edge_loads, after every header: the edge from a latch to its header gets a new block (FTLC's split_edge); the
+# latch load of that edge is replaced by a load at the top of the new block (the latch load is killed).
+fn split_edges(fi: i64) -> i64 {
+  ss(SV_NMID, 0)
+  var q = 0
+  while q < sg(SV_NEDGE) {
+    let b = edA[(6 * q) & 8191]
+    let h = edA[(6 * q + 1) & 8191]
+    var k = 0 - 1
+    var s = 0
+    while s < bnsu(b) {
+      if k < 0 && bsu(b, s) == h {
+        k = s
+      }
+      s = s + 1
+    }
+    var mid = 0 - 1
+    if k >= 0 {
+      mid = edit::split_edge(fi, b, k)
+      midA[(2 * sg(SV_NMID)) & 4095] = b
+      midA[(2 * sg(SV_NMID) + 1) & 4095] = mid
+      ss(SV_NMID, sg(SV_NMID) + 1)
+      ss(SV_BB0, ir::fn_get(fi, ir::FN_BLOCK_BEGIN))
+    } else {
+      var m = 0
+      while m < sg(SV_NMID) {
+        if midA[(2 * m) & 4095] == b && bsu(midA[(2 * m + 1) & 4095], 0) == h {
+          mid = midA[(2 * m + 1) & 4095]
+        }
+        m = m + 1
+      }
+    }
+    if mid < 0 {
+      ir::fail(4)
+    }
+    # the load keeps its value id (FTLC moves the instruction): the new one takes it, the latch one is removed
+    let old = edA[(6 * q + 2) & 8191]
+    let old_ii = vix(old)
+    ss(SV_MLTB, edA[(6 * q + 4) & 8191])
+    let nl = make_load(mid, 0, edA[(6 * q + 3) & 8191], edA[(6 * q + 5) & 8191])
+    let ni = vix(nl)
+    ir::inst_set(ni, ir::IN_ID, old)
+    vmap[old & M_ID] = ni + 1
+    ir::kill_inst(old_ii)
+    q = q + 1
+  }
+  return 0
+}
+
 fn promote_fn(fi: i64) -> i64 {
   let nbk = ir::fn_get(fi, ir::FN_NBLOCKS)
   if nbk <= 0 {
@@ -1686,6 +1812,7 @@ fn promote_fn(fi: i64) -> i64 {
   ss(SV_CHG, 0)
   ss(SV_NLD, 0)
   ss(SV_NNEW, 0)
+  ss(SV_NEDGE, 0)
   let mx = index_fn(nbk)
   validate(nbk, mx)
   check_order(nbk)
@@ -1696,7 +1823,8 @@ fn promote_fn(fi: i64) -> i64 {
     h = h + 1
   }
   if sg(SV_CHG) == 1 {
-    finalize(nbk)
+    split_edges(fi)
+    finalize(ir::fn_get(fi, ir::FN_NBLOCKS))
   }
   return 0
 }
