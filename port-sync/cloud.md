@@ -11,7 +11,10 @@ phần local đang giữ. Đang nhận: (1) chạy lại kiểm tra AArch64 trê
 
 - 31/12 14:30: (1) **xong**: trên `rux-port` `c413c28`, `rux/cca64` đạt hết `ccdriver/tests`, `ccemit/tests`, `cca64/tests` ở `-O0`
   và `-O2` (147 chương trình), `cctests/progs` ở `-O2` (97), và `60_float_prec` ở `-O1`/`-O2`/`-O3` (lỗi `irlib` đã hết).
-- **Đang nhận:** `rux/cclex` (các lỗi difftest), nhánh `claude/ftlc-port-cloud-fix`.
+- 31/12 14:45: (2) `rux/cclex` **sẵn sàng gộp** commit `8a5f727`, nhánh `claude/ftlc-port-cloud-fix` (chỉ đổi `rux/cclex/`): sửa
+  6 trong 7 lỗi difftest (đuôi pp-number, hậu tố float C++23, tràn `f32`, `u8'x'` trước dấu nối dòng, `x.template`).
+  Còn `or#b` (mức thấp, chỉ khác khi `#` nằm giữa dòng) chưa sửa. Lệnh kiểm:
+  `RUL_LANG=<rul-lang> sh rux/cclex/check.sh` (98 giống).
 
 | Nhánh (`claude/ftlc-port-cloud-*`) | Commit | Trạng thái | Còn lại |
 |---|---|---|---|
