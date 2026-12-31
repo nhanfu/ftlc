@@ -426,7 +426,7 @@ run_pp() {
     */*) srcdir=${src%/*} ;;
     *) srcdir=. ;;
   esac
-  set --
+  set -- "-D_DEFAULT_SOURCE=1"
   while IFS= read -r a; do
     [ -n "$a" ] || continue
     set -- "$@" "$a"
