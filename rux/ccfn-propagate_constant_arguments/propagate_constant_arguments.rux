@@ -9,7 +9,8 @@
 #
 # For every non-runtime, non-main function with parameters, every call site must pass the same integer constant of
 # the parameter's type (or pass its own Arg unchanged on a self call).  The uses of that Arg in the callee become
-# the constant.  The pointer copy propagation of propagate_constant_copies is not ported.
+# the constant.  It also ports propagate_constant_copies: a pointer parameter passed the same alloca at every call
+# site with a constant image before the call has its loads replaced by those constants.
 #
 # Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format; 4 an arena is too
 # small; 1 a read or write error.
@@ -21,6 +22,28 @@ use irlib.ir
 arena f_rt: i64 slot 0 len 4096
 arena pstate: i64 slot 1 len 32768
 arena pval: i64 slot 2 len 32768
+arena candp: i64 slot 3 len 128
+arena site_head: i64 slot 4 len 4096
+arena site_call: i64 slot 5 len 131072
+arena site_caller: i64 slot 6 len 131072
+arena site_at: i64 slot 7 len 131072
+arena site_next: i64 slot 8 len 131072
+arena ad_root: i64 slot 9 len 524288
+arena ad_off: i64 slot 10 len 524288
+arena ad_head: i64 slot 11 len 524288
+arena ad_meta: i64 slot 12 len 64
+arena ue_use: i64 slot 13 len 1048576
+arena ue_off: i64 slot 14 len 1048576
+arena ue_next: i64 slot 15 len 1048576
+arena ue_cnt: i64 slot 16 len 8
+arena img_v: i64 slot 17 len 256
+arena img_k: i64 slot 18 len 256
+arena repl_val: i64 slot 19 len 131072
+arena repl_map: i64 slot 20 len 131072
+arena cy_head: i64 slot 21 len 131072
+arena cy_d: i64 slot 22 len 131072
+arena cy_next: i64 slot 23 len 131072
+arena sv: i64 slot 24 len 256
 
 const NFUNC = 4096
 const NBLK = 32768
@@ -43,10 +66,13 @@ const OP_DEF = 6
 const IN_ID = 0
 const IN_TY = 1
 const IN_OP = 2
+const IN_MEM_TY = 3
+const IN_MEM_SIGNED = 4
 const IN_IMM = 6
 const IN_OP_BEGIN = 12
 const IN_NOPS = 13
 const IN_BLK = 21
+const IN_POS = 22
 const IN_DEAD = 28
 
 const BK_INST_BEGIN = 3
@@ -58,17 +84,36 @@ const FN_PARAM_BEGIN = 2
 const FN_NPARAMS = 3
 const FN_BLOCK_BEGIN = 5
 const FN_NBLOCKS = 6
+const FN_INST_BEGIN = 11
+const FN_NINSTS = 12
 
+const TY_I8 = 1
+const TY_I16 = 2
 const TY_I32 = 3
 const TY_I64 = 4
 const O_CONST = 0
 const O_ARG = 2
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
 const O_CALL = 74
+const O_MEMCOPY = 77
+
+const MINI64 = 0 - 9223372036854775807 - 1
+const MAXI64 = 9223372036854775807
+const SV_DEPTH = 0
+const SV_CONS = 1
+const SV_SITECNT = 2
+const SV_LOCALS = 3
+const SV_CYCNT = 4
+const SV_REPCNT = 5
 
 data d0 {
   L_FUNC = "func "
   L_RT = "is_runtime=1"
   L_MAIN = "main"
+  KLT = "lifetime"
 }
 
 fn dch(i: i64) -> i64 {
@@ -245,6 +290,737 @@ fn emit_i64(v0: i64) -> i64 {
   return off
 }
 
+fn add_ovf(a: i64, b: i64) -> i64 {
+  if b > 0 && a > MAXI64 - b { return 1 }
+  if b < 0 && a < MINI64 - b { return 1 }
+  return 0
+}
+
+fn access_bytes(t: i64) -> i64 {
+  if t == TY_I8 { return 1 }
+  if t == TY_I16 { return 2 }
+  if t == TY_I32 { return 4 }
+  if t == TY_I64 { return 8 }
+  return 0
+}
+
+fn within_small(off: i64, w: i64, n: i64) -> i64 {
+  if off < 0 || w < 0 || w > n { return 0 }
+  if off > n - w { return 0 }
+  return 1
+}
+
+fn wrap32(v: i64) -> i64 {
+  let m = v & 4294967295
+  if m >= 2147483648 { return m - 4294967296 }
+  return m
+}
+
+fn sv_get(i: i64) -> i64 {
+  return sv[(i) & 255]
+}
+
+fn sv_set(i: i64, v: i64) -> i64 {
+  sv[(i) & 255] = v
+  return 0
+}
+
+fn ameta_get(s: i64, f: i64) -> i64 {
+  return ad_meta[((s * 4 + f) & 63)]
+}
+
+fn ameta_set(s: i64, f: i64, v: i64) -> i64 {
+  ad_meta[((s * 4 + f) & 63)] = v
+  return 0
+}
+
+fn root_get(s: i64, l: i64) -> i64 {
+  return ad_root[((s * 131072 + l) & 524287)]
+}
+
+fn root_set(s: i64, l: i64, v: i64) -> i64 {
+  ad_root[((s * 131072 + l) & 524287)] = v
+  return 0
+}
+
+fn aoff_get(s: i64, l: i64) -> i64 {
+  return ad_off[((s * 131072 + l) & 524287)]
+}
+
+fn aoff_set(s: i64, l: i64, v: i64) -> i64 {
+  ad_off[((s * 131072 + l) & 524287)] = v
+  return 0
+}
+
+fn ahead_get(s: i64, l: i64) -> i64 {
+  return ad_head[((s * 131072 + l) & 524287)]
+}
+
+fn ahead_set(s: i64, l: i64, v: i64) -> i64 {
+  ad_head[((s * 131072 + l) & 524287)] = v
+  return 0
+}
+
+fn ue_use_get(s: i64, e: i64) -> i64 {
+  return ue_use[((s * 262144 + e) & 1048575)]
+}
+
+fn ue_use_set(s: i64, e: i64, v: i64) -> i64 {
+  ue_use[((s * 262144 + e) & 1048575)] = v
+  return 0
+}
+
+fn ue_off_get(s: i64, e: i64) -> i64 {
+  return ue_off[((s * 262144 + e) & 1048575)]
+}
+
+fn ue_off_set(s: i64, e: i64, v: i64) -> i64 {
+  ue_off[((s * 262144 + e) & 1048575)] = v
+  return 0
+}
+
+fn ue_next_get(s: i64, e: i64) -> i64 {
+  return ue_next[((s * 262144 + e) & 1048575)]
+}
+
+fn ue_next_set(s: i64, e: i64, v: i64) -> i64 {
+  ue_next[((s * 262144 + e) & 1048575)] = v
+  return 0
+}
+
+fn img_v_get(s: i64, q: i64) -> i64 {
+  return img_v[((s * 64 + q) & 255)]
+}
+
+fn img_v_set(s: i64, q: i64, v: i64) -> i64 {
+  img_v[((s * 64 + q) & 255)] = v
+  return 0
+}
+
+fn img_k_get(s: i64, q: i64) -> i64 {
+  return img_k[((s * 64 + q) & 255)]
+}
+
+fn img_k_set(s: i64, q: i64, v: i64) -> i64 {
+  img_k[((s * 64 + q) & 255)] = v
+  return 0
+}
+
+fn build_addressed(slot: i64, fi: i64, kind: i64) -> i64 {
+  let i0 = ir::fn_get(fi, FN_INST_BEGIN)
+  let n = ir::fn_get(fi, FN_NINSTS)
+  if n <= 0 || n > NINST { return 0 }
+  ameta_set(slot, 0, fi)
+  ameta_set(slot, 1, i0)
+  ameta_set(slot, 2, n)
+  ameta_set(slot, 3, 0)
+  ue_cnt[(slot) & 7] = 0
+  var l = 0
+  while l < n {
+    root_set(slot, l, 0 - 1)
+    aoff_set(slot, l, 0)
+    ahead_set(slot, l, 0 - 1)
+    l = l + 1
+  }
+  var any = 0
+  l = 0
+  while l < n {
+    let ii = i0 + l
+    let op = ir::inst_get(ii, IN_OP)
+    var isr = 0
+    if kind == 1 {
+      if op == O_ALLOCA { isr = 1 }
+    } else {
+      if op == O_ARG {
+        let im = ir::inst_get(ii, IN_IMM)
+        if im >= 0 && im < 64 && candp[(im) & 127] == 1 { isr = 1 }
+      }
+    }
+    if isr == 1 {
+      root_set(slot, l, l)
+      any = 1
+    }
+    l = l + 1
+  }
+  if any == 0 { return 0 }
+  var grew = 1
+  while grew == 1 {
+    grew = 0
+    l = 0
+    while l < n {
+      let ii = i0 + l
+      if ir::inst_get(ii, IN_OP) == O_ADD && root_get(slot, l) < 0 {
+        let ob = ir::inst_get(ii, IN_OP_BEGIN)
+        let no = ir::inst_get(ii, IN_NOPS)
+        if no >= 2 {
+          let d1 = operand_def(ob + 1)
+          if d1 >= i0 && d1 < i0 + n && ir::inst_get(d1, IN_OP) == O_CONST {
+            let d0 = operand_def(ob + 0)
+            if d0 >= i0 && d0 < i0 + n {
+              let l0 = d0 - i0
+              let r = root_get(slot, l0)
+              if r >= 0 {
+                let off0 = aoff_get(slot, l0)
+                let imm = ir::inst_get(d1, IN_IMM)
+                if add_ovf(off0, imm) == 0 {
+                  let o = wrapping_add(off0, imm)
+                  if o >= 0 {
+                    root_set(slot, l, r)
+                    aoff_set(slot, l, o)
+                    grew = 1
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      l = l + 1
+    }
+  }
+  ameta_set(slot, 3, 1)
+  l = n - 1
+  while l >= 0 {
+    let ii = i0 + l
+    let op = ir::inst_get(ii, IN_OP)
+    let ob = ir::inst_get(ii, IN_OP_BEGIN)
+    let no = ir::inst_get(ii, IN_NOPS)
+    var j = no - 1
+    while j >= 0 {
+      let d = operand_def(ob + j)
+      if d >= i0 && d < i0 + n {
+        let lo = d - i0
+        let r = root_get(slot, lo)
+        if r >= 0 {
+          var skip = 0
+          if op == O_ADD && j == 0 && root_get(slot, l) >= 0 { skip = 1 }
+          if skip == 0 {
+            let e = ue_cnt[(slot) & 7]
+            if e >= 262144 { fail(4) }
+            ue_use_set(slot, e, l)
+            ue_off_set(slot, e, aoff_get(slot, lo))
+            ue_next_set(slot, e, ahead_get(slot, r))
+            ahead_set(slot, r, e)
+            ue_cnt[(slot) & 7] = e + 1
+          }
+        }
+      }
+      j = j - 1
+    }
+    l = l - 1
+  }
+  return 1
+}
+
+# operand oi of the addressed function in slot: root local index, or -1
+fn of_op(slot: i64, oi: i64) -> i64 {
+  let d = operand_def(oi)
+  if d < 0 { return 0 - 1 }
+  let i0 = ameta_get(slot, 1)
+  let n = ameta_get(slot, 2)
+  if d < i0 || d >= i0 + n { return 0 - 1 }
+  return root_get(slot, d - i0)
+}
+
+fn off_of_op(slot: i64, oi: i64) -> i64 {
+  let d = operand_def(oi)
+  let i0 = ameta_get(slot, 1)
+  let n = ameta_get(slot, 2)
+  if d < i0 || d >= i0 + n { return 0 }
+  return aoff_get(slot, d - i0)
+}
+
+# image_before(ad, x, at, consumer, img, depth); sv[SV_CONS] holds consumer, sv[SV_DEPTH] the depth.
+fn image_before(slot: i64, x: i64, at: i64, imgslot: i64) -> i64 {
+  let i0 = ameta_get(slot, 1)
+  let n = ameta_get(slot, 2)
+  let xa = i0 + x
+  if x < 0 || x >= n { return 0 }
+  if ir::inst_get(xa, IN_OP) != O_ALLOCA { return 0 }
+  let xsize = ir::inst_get(xa, IN_IMM)
+  if xsize <= 0 || xsize > 64 { return 0 }
+  var q = 0
+  while q < 64 {
+    img_v_set(imgslot, q, 0)
+    img_k_set(imgslot, q, 1)
+    q = q + 1
+  }
+  let depth = sv_get(SV_DEPTH)
+  let cons = sv_get(SV_CONS)
+  var e = ahead_get(slot, x)
+  if e < 0 { return 1 }
+  let at_abs = i0 + at
+  let b_block = ir::inst_get(at_abs, IN_BLK)
+  let pos_at = ir::inst_get(at_abs, IN_POS)
+  while e >= 0 {
+    let u_l = ue_use_get(slot, e)
+    let off = ue_off_get(slot, e)
+    let u_abs = i0 + u_l
+    var skip = 0
+    if u_l == cons { skip = 1 }
+    if skip == 0 {
+      let u_op = ir::inst_get(u_abs, IN_OP)
+      if u_op == O_LOAD {
+        let uob = ir::inst_get(u_abs, IN_OP_BEGIN)
+        if of_op(slot, uob) >= 0 { skip = 1 }
+      }
+    }
+    if skip == 0 {
+      let u_op = ir::inst_get(u_abs, IN_OP)
+      let u_blk = ir::inst_get(u_abs, IN_BLK)
+      let u_pos = ir::inst_get(u_abs, IN_POS)
+      if u_blk != b_block || u_pos >= pos_at { return 0 }
+      let u_ob = ir::inst_get(u_abs, IN_OP_BEGIN)
+      let u_no = ir::inst_get(u_abs, IN_NOPS)
+      var handled = 0
+      if u_op == O_STORE && u_no >= 2 {
+        if of_op(slot, u_ob) == x {
+          if of_op(slot, u_ob + 1) < 0 {
+            handled = 1
+            let w = access_bytes(ir::inst_get(u_abs, IN_MEM_TY))
+            if w <= 0 || within_small(off, w, xsize) == 0 { return 0 }
+            let vd = operand_def(u_ob + 1)
+            var done = 0
+            if vd >= i0 && vd < i0 + n {
+              let v_l = vd - i0
+              let v_op = ir::inst_get(vd, IN_OP)
+              var life = 0
+              if ir::inst_key(u_abs, "KLT.off", "KLT.len") >= 0 { life = 1 }
+              if v_op == O_CONST && life == 0 {
+                let imm = ir::inst_get(vd, IN_IMM)
+                var k = 0
+                while k < w {
+                  let b = (imm >> (8 * k)) & 255
+                  img_v_set(imgslot, off + k, b)
+                  img_k_set(imgslot, off + k, 1)
+                  k = k + 1
+                }
+                done = 1
+              } else {
+                var src = 0 - 1
+                if v_op == O_LOAD && ir::inst_get(vd, IN_MEM_TY) == ir::inst_get(u_abs, IN_MEM_TY) {
+                  let vob = ir::inst_get(vd, IN_OP_BEGIN)
+                  src = of_op(slot, vob)
+                }
+                var copied = 0
+                if src >= 0 && src != x && depth < 2 {
+                  let v_blk = ir::inst_get(vd, IN_BLK)
+                  let v_pos = ir::inst_get(vd, IN_POS)
+                  if v_blk == b_block && v_pos < u_pos {
+                    let v0d = operand_def(ir::inst_get(vd, IN_OP_BEGIN))
+                    if v0d >= i0 && v0d < i0 + n {
+                      let so = aoff_get(slot, v0d - i0)
+                      if within_small(so, w, 64) == 1 {
+                        let od = sv_get(SV_DEPTH)
+                        let oc = sv_get(SV_CONS)
+                        sv_set(SV_DEPTH, depth + 1)
+                        sv_set(SV_CONS, v_l)
+                        let rec = image_before(slot, src, v_l, imgslot + 1)
+                        sv_set(SV_DEPTH, od)
+                        sv_set(SV_CONS, oc)
+                        if rec == 1 {
+                          var k = 0
+                          while k < w {
+                            img_v_set(imgslot, off + k, img_v_get(imgslot + 1, so + k) & 255)
+                            img_k_set(imgslot, off + k, img_k_get(imgslot + 1, so + k))
+                            k = k + 1
+                          }
+                          copied = 1
+                        }
+                      }
+                    }
+                  }
+                }
+                if copied == 0 {
+                  var k = 0
+                  while k < w {
+                    img_k_set(imgslot, off + k, 0)
+                    k = k + 1
+                  }
+                }
+              }
+              if done == 1 { }
+            }
+            if done == 0 {
+              var k = 0
+              while k < w {
+                img_k_set(imgslot, off + k, 0)
+                k = k + 1
+              }
+            }
+          } else {
+            return 0
+          }
+        } else {
+          return 0
+        }
+      }
+      if handled == 0 {
+        if u_op == O_MEMCOPY && u_no >= 2 {
+          let d0 = operand_def(u_ob + 0)
+          let d1 = operand_def(u_ob + 1)
+          if d0 == xa && d1 != xa && depth < 2 && ir::inst_get(u_abs, IN_IMM) == xsize {
+            if d1 >= i0 && d1 < i0 + n {
+              let od = sv_get(SV_DEPTH)
+              let oc = sv_get(SV_CONS)
+              sv_set(SV_DEPTH, depth + 1)
+              sv_set(SV_CONS, u_l)
+              let rec = image_before(slot, d1 - i0, u_l, imgslot)
+              sv_set(SV_DEPTH, od)
+              sv_set(SV_CONS, oc)
+              if rec == 0 { return 0 }
+              handled = 1
+            } else {
+              return 0
+            }
+          } else {
+            return 0
+          }
+        }
+      }
+      if handled == 0 { return 0 }
+    }
+    e = ue_next_get(slot, e)
+  }
+  return 1
+}
+
+fn read_only_copy(u_l: i64, off: i64) -> i64 {
+  let fi = ameta_get(0, 0)
+  let i0 = ameta_get(0, 1)
+  let n = ameta_get(0, 2)
+  let u_abs = i0 + u_l
+  if ir::inst_get(u_abs, IN_OP) != O_MEMCOPY || off != 0 { return 0 }
+  let u_ob = ir::inst_get(u_abs, IN_OP_BEGIN)
+  let u_no = ir::inst_get(u_abs, IN_NOPS)
+  if u_no < 2 { return 0 }
+  let d1 = operand_def(u_ob + 1)
+  if d1 < i0 || d1 >= i0 + n { return 0 }
+  let l1 = d1 - i0
+  if root_get(0, l1) < 0 || aoff_get(0, l1) != 0 { return 0 }
+  let dd = operand_def(u_ob + 0)
+  if dd < i0 || dd >= i0 + n { return 0 }
+  let dl = dd - i0
+  if root_get(0, dl) >= 0 { return 0 }
+  if ir::inst_get(dd, IN_OP) != O_ALLOCA { return 0 }
+  let dsz = ir::inst_get(dd, IN_IMM)
+  let ulen = ir::inst_get(u_abs, IN_IMM)
+  if dsz != ulen || dsz <= 0 || dsz > 64 { return 0 }
+  if sv_get(SV_LOCALS) == 0 {
+    build_addressed(1, fi, 1)
+    sv_set(SV_LOCALS, 1)
+  }
+  if root_get(1, dl) != dl { return 0 }
+  var e = ahead_get(1, dl)
+  if e < 0 { return 0 }
+  while e >= 0 {
+    let v_l = ue_use_get(1, e)
+    let voff = ue_off_get(1, e)
+    if v_l != u_l {
+      let v_abs = i0 + v_l
+      var okv = 0
+      if ir::inst_get(v_abs, IN_OP) == O_LOAD {
+        let ty = ir::inst_get(v_abs, IN_TY)
+        if ty == TY_I32 || ty == TY_I64 {
+          let w = access_bytes(ir::inst_get(v_abs, IN_MEM_TY))
+          if w > 0 && voff >= 0 && voff <= dsz && w <= dsz - voff { okv = 1 }
+        }
+      }
+      if okv == 0 { return 0 }
+    }
+    e = ue_next_get(1, e)
+  }
+  return 1
+}
+
+fn try_replace_load(ld_abs: i64, off: i64) -> i64 {
+  let i0 = ameta_get(0, 1)
+  let n = ameta_get(0, 2)
+  let w = access_bytes(ir::inst_get(ld_abs, IN_MEM_TY))
+  if w <= 0 || off < 0 || off + w > 64 { return 0 }
+  var lo32 = 0
+  var hi32 = 0
+  var known = 1
+  var q = 0
+  while q < w {
+    let idx = off + q
+    if img_k_get(3, idx) == 0 { known = 0 }
+    let b = img_v_get(3, idx) & 255
+    if q < 4 {
+      lo32 = lo32 | (b << (8 * q))
+    } else {
+      hi32 = hi32 | (b << (8 * (q - 4)))
+    }
+    q = q + 1
+  }
+  if known == 0 { return 0 }
+  if hi32 >= 2147483648 { hi32 = hi32 - 4294967296 }
+  var v = hi32 * 4294967296 + lo32
+  if ir::inst_get(ld_abs, IN_MEM_SIGNED) == 1 && w < 8 {
+    let bits = 8 * w
+    if bits < 64 {
+      var b2 = 1
+      var k = 0
+      while k < bits { b2 = b2 * 2; k = k + 1 }
+      v = v & (b2 - 1)
+      let sign = b2 / 2
+      if (v & sign) != 0 { v = v - b2 }
+    }
+  }
+  if ir::inst_get(ld_abs, IN_TY) == TY_I32 { v = wrap32(v) }
+  let ld_l = ld_abs - i0
+  if ld_l < 0 || ld_l >= n { return 0 }
+  let idx = sv_get(SV_REPCNT)
+  if idx >= 131072 { fail(4) }
+  repl_val[(idx) & 131071] = v
+  repl_map[(ld_l) & 131071] = idx + 1
+  sv_set(SV_REPCNT, idx + 1)
+  return 1
+}
+
+fn pc_fn(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, FN_NBLOCKS)
+  if nb <= 0 { return 0 }
+  if f_rt[(fi) & 4095] != 0 { return 0 }
+  var sh = site_head[(fi) & 4095]
+  if sh < 0 { return 0 }
+  let pb = ir::fn_get(fi, FN_PARAM_BEGIN)
+  let np = ir::fn_get(fi, FN_NPARAMS)
+  var z = 0
+  while z < 128 { candp[(z) & 127] = 0; z = z + 1 }
+  var k = 0
+  var anyc = 0
+  while k < np && k < 64 {
+    if ir::param_get(pb + k) == TY_I64 {
+      var ok = 1
+      var e = sh
+      while e >= 0 {
+        let call_ii = site_call[(e) & 131071]
+        let ob = ir::inst_get(call_ii, IN_OP_BEGIN)
+        let no = ir::inst_get(call_ii, IN_NOPS)
+        if k >= no { ok = 0 } else {
+          let d = operand_def(ob + k)
+          if d < 0 || ir::inst_get(d, IN_OP) != O_ALLOCA { ok = 0 } else {
+            let sz = ir::inst_get(d, IN_IMM)
+            if sz <= 0 || sz > 64 { ok = 0 } else {
+              var cnt = 0
+              var j = 0
+              while j < no {
+                if operand_def(ob + j) == d { cnt = cnt + 1 }
+                j = j + 1
+              }
+              if cnt != 1 { ok = 0 } else {
+                let call_blk = ir::inst_get(call_ii, IN_BLK)
+                let call_pos = ir::inst_get(call_ii, IN_POS)
+                let bi0 = ir::blk_get(call_blk, BK_INST_BEGIN)
+                var found = 0
+                var q = call_pos - 1
+                var steps = 0
+                while q >= 0 && steps < 16 && found == 0 {
+                  let wii = bi0 + q
+                  let wop = ir::inst_get(wii, IN_OP)
+                  if wop == O_STORE || wop == O_MEMCOPY {
+                    let wob = ir::inst_get(wii, IN_OP_BEGIN)
+                    let d0 = operand_def(wob)
+                    if d0 == d { found = 1 } else {
+                      if d0 >= 0 && ir::inst_get(d0, IN_OP) == O_ADD {
+                        let a0 = operand_def(ir::inst_get(d0, IN_OP_BEGIN))
+                        if a0 == d { found = 1 }
+                      }
+                    }
+                  }
+                  q = q - 1
+                  steps = steps + 1
+                }
+                if found == 0 { ok = 0 }
+              }
+            }
+          }
+        }
+        e = site_next[(e) & 131071]
+      }
+      if ok == 1 { candp[(k) & 127] = 1; anyc = 1 }
+    }
+    k = k + 1
+  }
+  if anyc == 0 { return 0 }
+  if build_addressed(0, fi, 0) == 0 { return 0 }
+  let i0 = ir::fn_get(fi, FN_INST_BEGIN)
+  let n = ir::fn_get(fi, FN_NINSTS)
+  sv_set(SV_LOCALS, 0)
+  sv_set(SV_CYCNT, 0)
+  sv_set(SV_REPCNT, 0)
+  var l = 0
+  while l < n {
+    cy_head[(l) & 131071] = 0 - 1
+    repl_map[(l) & 131071] = 0
+    l = l + 1
+  }
+  # scan uses of the candidate argument roots: bad flags and read-only copies
+  l = 0
+  while l < n {
+    if root_get(0, l) == l {
+      let kk = ir::inst_get(i0 + l, IN_IMM)
+      var e = ahead_get(0, l)
+      while e >= 0 {
+        let u_l = ue_use_get(0, e)
+        let off = ue_off_get(0, e)
+        let u_abs = i0 + u_l
+        if read_only_copy(u_l, off) == 1 {
+          let dd = operand_def(ir::inst_get(u_abs, IN_OP_BEGIN))
+          let dl = dd - i0
+          let c = sv_get(SV_CYCNT)
+          if c >= 131072 { fail(4) }
+          cy_d[(c) & 131071] = dl
+          cy_next[(c) & 131071] = cy_head[(l) & 131071]
+          cy_head[(l) & 131071] = c
+          sv_set(SV_CYCNT, c + 1)
+        } else {
+          var okload = 0
+          if ir::inst_get(u_abs, IN_OP) == O_LOAD {
+            let ty = ir::inst_get(u_abs, IN_TY)
+            if ty == TY_I32 || ty == TY_I64 {
+              let w = access_bytes(ir::inst_get(u_abs, IN_MEM_TY))
+              if w > 0 && within_small(off, w, 64) == 1 { okload = 1 }
+            }
+          }
+          if okload == 0 && kk >= 0 && kk < 64 {
+            candp[(64 + kk) & 127] = 1
+          }
+        }
+        e = ue_next_get(0, e)
+      }
+    }
+    l = l + 1
+  }
+  # process each root with uses
+  l = 0
+  while l < n {
+    if root_get(0, l) == l && ahead_get(0, l) >= 0 {
+      let kk = ir::inst_get(i0 + l, IN_IMM)
+      if kk >= 0 && kk < 64 && candp[(64 + kk) & 127] == 0 {
+        # initialize all image in slot 3
+        var q = 0
+        while q < 64 { img_v_set(3, q, 0); img_k_set(3, q, 1); q = q + 1 }
+        var ok = 1
+        var first = 1
+        var e = sh
+        while e >= 0 && ok == 1 {
+          let call_ii = site_call[(e) & 131071]
+          let ck = site_caller[(e) & 131071]
+          build_addressed(2, ck, 1)
+          let ci0 = ameta_get(2, 1)
+          let cn = ameta_get(2, 2)
+          let call_l = call_ii - ci0
+          let ob = ir::inst_get(call_ii, IN_OP_BEGIN)
+          let no = ir::inst_get(call_ii, IN_NOPS)
+          if kk >= no || call_l < 0 || call_l >= cn {
+            ok = 0
+          } else {
+            let d = operand_def(ob + kk)
+            if d < ci0 || d >= ci0 + cn {
+              ok = 0
+            } else {
+              let x_l = d - ci0
+              sv_set(SV_DEPTH, 0)
+              sv_set(SV_CONS, call_l)
+              if image_before(2, x_l, call_l, 0) == 0 {
+                ok = 0
+              } else {
+                var j = 0
+                while j < 64 {
+                  let ak = img_k_get(3, j)
+                  let av = img_v_get(3, j)
+                  let ik = img_k_get(0, j)
+                  let iv = img_v_get(0, j)
+                  var nk = 0
+                  if ak == 1 && ik == 1 && (first == 1 || av == iv) { nk = 1 }
+                  img_k_set(3, j, nk)
+                  img_v_set(3, j, iv)
+                  j = j + 1
+                }
+                first = 0
+              }
+            }
+          }
+          e = site_next[(e) & 131071]
+        }
+        if ok == 1 {
+          # direct uses of this argument root
+          var ue = ahead_get(0, l)
+          while ue >= 0 {
+            let u_l = ue_use_get(0, ue)
+            let off = ue_off_get(0, ue)
+            if ir::inst_get(i0 + u_l, IN_OP) == O_LOAD {
+              try_replace_load(i0 + u_l, off)
+            }
+            ue = ue_next_get(0, ue)
+          }
+          # loads through read-only local copies of it
+          var ce = cy_head[(l) & 131071]
+          while ce >= 0 {
+            let dl = cy_d[(ce) & 131071]
+            var ve = ahead_get(1, dl)
+            while ve >= 0 {
+              let v_l = ue_use_get(1, ve)
+              let voff = ue_off_get(1, ve)
+              if ir::inst_get(i0 + v_l, IN_OP) == O_LOAD {
+                try_replace_load(i0 + v_l, voff)
+              }
+              ve = ue_next_get(1, ve)
+            }
+            ce = cy_next[(ce) & 131071]
+          }
+        }
+      }
+    }
+    l = l + 1
+  }
+  # apply the replacements to every operand of this function
+  if sv_get(SV_REPCNT) > 0 {
+    l = 0
+    while l < n {
+      let ii = i0 + l
+      let ob = ir::inst_get(ii, IN_OP_BEGIN)
+      let no = ir::inst_get(ii, IN_NOPS)
+      var j = 0
+      while j < no {
+        let oi = ob + j
+        let d = operand_def(oi)
+        if d >= i0 && d < i0 + n {
+          let li = d - i0
+          let idx = repl_map[(li) & 131071]
+          if idx > 0 {
+            let val = repl_val[(idx - 1) & 131071]
+            let off2 = emit_i64(val)
+            let ln = ir::text_len(off2)
+            let pred = ir::op_get(oi, OP_PRED)
+            ir::op_set(oi, OP_KIND, K_NUM)
+            ir::op_set(oi, OP_VAL, 0)
+            ir::op_set(oi, OP_OFF, off2)
+            ir::op_set(oi, OP_LEN, ln)
+            ir::op_set(oi, OP_CST, 0)
+            ir::op_set(oi, OP_DEF, 0 - 1)
+            ir::op_set(oi, OP_PRED, pred)
+          }
+        }
+        j = j + 1
+      }
+      l = l + 1
+    }
+  }
+  return 1
+}
+
+fn propagate_constant_copies() -> i64 {
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    pc_fn(fi)
+    fi = fi + 1
+  }
+  return 0
+}
+
 # scan all calls and accumulate the constant argument state of every parameter
 fn scan_calls() -> i64 {
   var k = 0
@@ -268,6 +1044,14 @@ fn scan_calls() -> i64 {
             if f_rt[(g) & 4095] == 0 && fn_is_main(g) == 0 {
               let np = ir::fn_get(g, FN_NPARAMS)
               if np > 0 {
+                let scnt = sv_get(SV_SITECNT)
+                if scnt >= 131072 { fail(4) }
+                site_call[(scnt) & 131071] = ii
+                site_caller[(scnt) & 131071] = caller
+                site_at[(scnt) & 131071] = ir::inst_get(ii, IN_POS)
+                site_next[(scnt) & 131071] = site_head[(g) & 4095]
+                site_head[(g) & 4095] = scnt
+                sv_set(SV_SITECNT, scnt + 1)
                 let pb = ir::fn_get(g, FN_PARAM_BEGIN)
                 let no = ir::inst_get(ii, IN_NOPS)
                 let ob = ir::inst_get(ii, IN_OP_BEGIN)
@@ -401,7 +1185,14 @@ entry fn main() -> i64 {
     pval[(i) & 32767] = 0
     i = i + 1
   }
+  i = 0
+  while i < NFUNC {
+    site_head[(i) & 4095] = 0 - 1
+    i = i + 1
+  }
+  sv_set(SV_SITECNT, 0)
   scan_calls()
+  propagate_constant_copies()
   var f = 0
   while f < ir::gl_get(ir::G_NFUNC) {
     apply_to_fn(f)
