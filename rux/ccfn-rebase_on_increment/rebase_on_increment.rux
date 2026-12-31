@@ -1,0 +1,197 @@
+# rux/ccfn-rebase_on_increment/rebase_on_increment.rux: FTLC's pass rebase_on_increment(Function&)
+# (src/ir/prepare_codegen.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format. Only this pass is ported.
+#
+#   rebase_on_increment < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-rebase_on_increment/rebase_on_increment.rux OUT
+#
+# The pass: in a loop, an i64 Add of a loop phi and a constant that is used again (`i + c2` after the increment
+# `next = i + c1` of the phi's back edge) is rebased on next: `u = next + (c2 - c1)`. The uses are the ones after next in
+# the same block, and the ones in the blocks next's block dominates. The new constant is a number operand (plain format)
+# or a number operand that names a Const (full format); FTLC's new Const instruction is not printed in the plain format.
+#
+# Flags: FTLC's drop_ub_flags clears the no-wrap and in-bounds flags of u. The plain format prints none of them, so
+# this port does not clear them; the full format is read but printed in the plain format.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is written);
+# 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_ADD = 9
+const O_PHI = 76
+const T_I64 = 4
+
+# ---- rebase_on_increment (FTLC src/ir/prepare_codegen.cpp)
+
+# 1 when operand oi is a constant (FTLC is_const: a Const instruction; a plain number is one)
+fn rb_isconst(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_NUM {
+    return 1
+  }
+  if k == K_REF {
+    let di = values::op_def_inst(oi)
+    if di >= 0 && ir::inst_get(di, ir::IN_OP) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the immediate of a constant operand (rb_isconst is 1)
+fn rb_val(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+    if values::is_small(oi) == 0 {
+      ir::fail(3)
+    }
+    return values::int_of(oi)
+  }
+  let di = values::op_def_inst(oi)
+  if di < 0 {
+    ir::fail(3)
+  }
+  return ir::inst_get(di, ir::IN_IMM)
+}
+
+# 1 when the phi's operands include the value of instruction ii
+fn rb_phi_has(phi: i64, ii: i64) -> i64 {
+  let ob = ir::inst_get(phi, ir::IN_OP_BEGIN)
+  let n = ir::inst_get(phi, ir::IN_NOPS)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  var m = 0
+  while m < n {
+    let oi = ob + m
+    if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) == id {
+      return 1
+    }
+    m = wrapping_add(m, 1)
+  }
+  return 0
+}
+
+# 1 when instruction u is an i64 Add of value phi i and a constant (the uses that the pass may rebase)
+fn rb_is_use(u: i64, i: i64) -> i64 {
+  if ir::inst_get(u, ir::IN_DEAD) == 1 {
+    return 0
+  }
+  if ir::inst_get(u, ir::IN_OP) != O_ADD || ir::inst_get(u, ir::IN_TY) != T_I64 {
+    return 0
+  }
+  let ub = ir::inst_get(u, ir::IN_OP_BEGIN)
+  if ir::op_get(ub, ir::OP_KIND) != K_REF || ir::op_get(ub, ir::OP_VAL) != ir::inst_get(i, ir::IN_ID) {
+    return 0
+  }
+  if rb_isconst(ub + 1) == 0 {
+    return 0
+  }
+  return 1
+}
+
+# rebase u on next: u = next + (c_u - c_next), with the new constant as a number operand
+fn rb_rebase(u: i64, next: i64) -> i64 {
+  let ub = ir::inst_get(u, ir::IN_OP_BEGIN)
+  let nb = ir::inst_get(next, ir::IN_OP_BEGIN)
+  let c = wrapping_sub(rb_val(ub + 1), rb_val(nb + 1))
+  ir::op_set(ub, ir::OP_KIND, K_REF)
+  ir::op_set(ub, ir::OP_VAL, ir::inst_get(next, ir::IN_ID))
+  ir::op_set(ub, ir::OP_OFF, 0)
+  ir::op_set(ub, ir::OP_LEN, 0)
+  ir::op_set(ub, ir::OP_CST, 0)
+  ir::op_set(ub, ir::OP_DEF, next)
+  let off = values::num_text(c)
+  let len = ir::text_len(off)
+  ir::op_set(ub + 1, ir::OP_KIND, K_NUM)
+  ir::op_set(ub + 1, ir::OP_VAL, 0)
+  ir::op_set(ub + 1, ir::OP_OFF, off)
+  ir::op_set(ub + 1, ir::OP_LEN, len)
+  ir::op_set(ub + 1, ir::OP_CST, 0)
+  ir::op_set(ub + 1, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# 1 when the block of instruction ii is in a loop
+fn rb_in_loop(ii: i64) -> i64 {
+  let bi = ir::inst_get(ii, ir::IN_BLK)
+  if cfg::loop_depth(ir::blk_get(bi, ir::BK_ID)) > 0 {
+    return 1
+  }
+  return 0
+}
+
+fn rb_fn(fi: i64) -> i64 {
+  values::build_defs(fi)
+  cfg::loop_depths(fi)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var r = 0
+    while r < ir::blk_get(bi, ir::BK_NINSTS) {
+      let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+      let n = ir::blk_get(bi, ir::BK_NINSTS)
+      let next = b0 + r
+      if ir::inst_get(next, ir::IN_DEAD) == 0 && ir::inst_get(next, ir::IN_OP) == O_ADD && ir::inst_get(next, ir::IN_TY) == T_I64 {
+        let nb0 = ir::inst_get(next, ir::IN_OP_BEGIN)
+        if rb_isconst(nb0 + 1) == 1 {
+          let i = values::op_def_inst(nb0)
+          if i >= 0 && ir::inst_get(i, ir::IN_OP) == O_PHI && rb_in_loop(i) == 1 && rb_phi_has(i, next) == 1 {
+            # the uses after next in its block
+            var x = r + 1
+            while x < n {
+              let u = b0 + x
+              if rb_is_use(u, i) == 1 {
+                rb_rebase(u, next)
+              }
+              x = wrapping_add(x, 1)
+            }
+            # the uses in the blocks that bi dominates (other than bi), in block order
+            var p = 0
+            while p < nb {
+              let pbi = ir::fn_block(fi, p)
+              if p != k && cfg::dominates(k, p) == 1 {
+                let pb0 = ir::blk_get(pbi, ir::BK_INST_BEGIN)
+                let pn = ir::blk_get(pbi, ir::BK_NINSTS)
+                var y = 0
+                while y < pn {
+                  let u = pb0 + y
+                  if rb_is_use(u, i) == 1 {
+                    rb_rebase(u, next)
+                  }
+                  y = wrapping_add(y, 1)
+                }
+              }
+              p = wrapping_add(p, 1)
+            }
+          }
+        }
+      }
+      r = wrapping_add(r, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    rb_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

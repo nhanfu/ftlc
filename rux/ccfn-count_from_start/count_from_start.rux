@@ -1,0 +1,316 @@
+# rux/ccfn-count_from_start/count_from_start.rux: FTLC's pass count_from_start(Function&) (src/ir/prepare_codegen.cpp), run
+# on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program reads the module, runs the pass on
+# every function, and prints the module in the plain format. Only this pass is ported.
+#
+#   count_from_start < IR.txt > IR.txt
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-count_from_start/count_from_start.rux OUT
+#
+# The pass: a loop phi p whose operands are a start value (defined in a block that dominates the loop) and next = p + c
+# is paired with a new counter phi q = (0 from the other predecessors, next's counter qn on the back edge), where
+# qn = q + c. A subtraction `p - start` (or `next - start`) in the loop becomes q (or qn). The old subtractions are
+# removed (they are marked dead; the printer skips them).
+#
+# Ids: FTLC makes one zero constant for the function (an id, not printed in the plain format), then the new phi q, then
+# the new add qn; this port takes the same ids with new_id in the same order. The plain format does not print next_id, so
+# a plain input starts the counter at the highest printed id + 1, which can be below FTLC's; the new ids then differ by a
+# constant and cmp.sh accepts those files as same_after_renumbering. The full format (IRREF_FULL=1) gives the exact text.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format (no output is written);
+# 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.cfg
+use irlib.edit
+
+# the pass's own arrays: the Sub ids, the phis of the block being scanned, and the replacement pairs
+arena csub: i64 slot 0 len 131072
+arena cphi: i64 slot 1 len 131072
+arena crf: i64 slot 2 len 131072
+arena crt: i64 slot 3 len 131072
+# counters: 0 the number of Subs, 1 the number of phis, 2 the number of replacement pairs, 3 the zero id (-1 none)
+arena cgl: i64 slot 4 len 8
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_PHI = 76
+const O_ADD = 9
+const O_SUB = 10
+const T_I64 = 4
+const NINST = 131072
+
+# ---- count_from_start (FTLC src/ir/prepare_codegen.cpp)
+
+# 1 when operand oi is a constant (FTLC is_const: a Const instruction; a plain number is one)
+fn cf_isconst(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_NUM {
+    return 1
+  }
+  if k == K_REF {
+    let di = values::op_def_inst(oi)
+    if di >= 0 && ir::inst_get(di, ir::IN_OP) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  ir::fail(3)
+  return 0
+}
+
+# the Sub candidates: a live i64 Sub in a loop with a non-constant second operand whose first operand is a Phi or an Add
+fn cf_collect(fi: i64) -> i64 {
+  var nsub = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    if cfg::loop_depth(k) > 0 {
+      let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+      let n = ir::blk_get(bi, ir::BK_NINSTS)
+      var j = 0
+      while j < n {
+        let i = b0 + j
+        if ir::inst_get(i, ir::IN_DEAD) == 0 && ir::inst_get(i, ir::IN_OP) == O_SUB && ir::inst_get(i, ir::IN_TY) == T_I64 {
+          let ib = ir::inst_get(i, ir::IN_OP_BEGIN)
+          if cf_isconst(ib + 1) == 0 {
+            let d0 = values::op_def_inst(ib)
+            if d0 >= 0 {
+              let dop = ir::inst_get(d0, ir::IN_OP)
+              if dop == O_PHI || dop == O_ADD {
+                if nsub >= NINST {
+                  ir::fail(4)
+                }
+                csub[nsub & 131071] = ir::inst_get(i, ir::IN_ID)
+                nsub = nsub + 1
+              }
+            }
+          }
+        }
+        j = wrapping_add(j, 1)
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  cgl[0] = nsub
+  return nsub
+}
+
+# the record of value id, after values::build_defs
+fn cf_rec(id: i64) -> i64 {
+  let r = values::def(id)
+  if r < 0 {
+    ir::fail(4)
+  }
+  return r
+}
+
+# 1 when operand oi is a value reference to id
+fn cf_is_ref(oi: i64, id: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_REF && ir::op_get(oi, ir::OP_VAL) == id {
+    return 1
+  }
+  return 0
+}
+
+# the new phi q and the new add qn for the phi with id pid (in block bi), the Add next (id nid). Returns the new q's id;
+# qn's id is in cgl[4]. Build the operands as FTLC does: q's operands follow p's, with qn for next and the zero otherwise.
+fn cf_make(fi: i64, bi: i64, pid: i64, nid: i64) -> i64 {
+  if cgl[3] < 0 {
+    cgl[3] = ir::new_id(fi)
+  }
+  let q0 = insert_at_front(fi, bi)
+  let qid = ir::inst_get(q0, ir::IN_ID)
+  values::build_defs(fi)
+  let nrec = cf_rec(nid)
+  let nbk = ir::inst_get(nrec, ir::IN_BLK)
+  let npos = ir::inst_get(nrec, ir::IN_POS)
+  let nop1 = ir::inst_get(nrec, ir::IN_OP_BEGIN) + 1
+  let qn = ir::insert_inst(fi, nbk, npos + 1, O_ADD)
+  let qnid = ir::inst_get(qn, ir::IN_ID)
+  cgl[4] = qnid
+  ir::inst_set(qn, ir::IN_TY, T_I64)
+  edit::ops_begin(qn)
+  ir::op_add_ref(qn, qid)
+  edit::op_add_copy(qn, nop1)
+  values::build_defs(fi)
+  let prec = cf_rec(pid)
+  let pob = ir::inst_get(prec, ir::IN_OP_BEGIN)
+  let pnn = ir::inst_get(prec, ir::IN_NOPS)
+  let qrec = cf_rec(qid)
+  edit::ops_begin(qrec)
+  var m = 0
+  while m < pnn {
+    let po = pob + m
+    if cf_is_ref(po, nid) == 1 {
+      ir::op_add_ref(qrec, qnid)
+    } else {
+      values::op_add_int(qrec, 0)
+    }
+    ir::op_set(ir::inst_get(qrec, ir::IN_OP_BEGIN) + m, ir::OP_PRED, ir::op_get(po, ir::OP_PRED))
+    m = wrapping_add(m, 1)
+  }
+  return qid
+}
+
+# insert a new Phi with type i64 at position 0 of block bi (its id is fresh); returns its record
+fn insert_at_front(fi: i64, bi: i64) -> i64 {
+  let q = ir::insert_inst(fi, bi, 0, O_PHI)
+  ir::inst_set(q, ir::IN_TY, T_I64)
+  return q
+}
+
+# the pass on function fi
+fn cf_fn(fi: i64) -> i64 {
+  values::build_defs(fi)
+  cfg::loop_depths(fi)
+  cgl[0] = 0
+  cgl[2] = 0
+  cgl[3] = 0 - 1
+  if cf_collect(fi) == 0 {
+    return 0
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    if cfg::loop_depth(k) > 0 {
+      # the leading phis of the block, in order (FTLC scans them while insts[k] is a Phi)
+      var np = 0
+      let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+      let n = ir::blk_get(bi, ir::BK_NINSTS)
+      var r = 0
+      while r < n && ir::inst_get(b0 + r, ir::IN_OP) == O_PHI {
+        if ir::inst_get(b0 + r, ir::IN_DEAD) == 0 {
+          if np >= NINST {
+            ir::fail(4)
+          }
+          cphi[np & 131071] = ir::inst_get(b0 + r, ir::IN_ID)
+          np = np + 1
+        }
+        r = wrapping_add(r, 1)
+      }
+      var j = 0
+      while j < np {
+        cf_phi(fi, k, bi, cphi[j & 131071])
+        j = wrapping_add(j, 1)
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  if cgl[2] == 0 {
+    return 0
+  }
+  values::build_defs(fi)
+  var x = 0
+  while x < cgl[2] {
+    ir::replace_uses(fi, crf[x & 131071], crt[x & 131071])
+    x = wrapping_add(x, 1)
+  }
+  x = 0
+  while x < cgl[2] {
+    ir::kill_inst(cf_rec(crf[x & 131071]))
+    x = wrapping_add(x, 1)
+  }
+  return 0
+}
+
+# one leading phi p (id pid) of block position k: the match of FTLC's loop body
+fn cf_phi(fi: i64, k: i64, bi: i64, pid: i64) -> i64 {
+  let prec = cf_rec(pid)
+  if ir::inst_get(prec, ir::IN_TY) != T_I64 {
+    return 0
+  }
+  if ir::inst_get(prec, ir::IN_NOPS) != ir::blk_get(bi, ir::BK_NPREDS) {
+    return 0
+  }
+  let pob = ir::inst_get(prec, ir::IN_OP_BEGIN)
+  let pnn = ir::inst_get(prec, ir::IN_NOPS)
+  var start = 0 - 1
+  var next = 0 - 1
+  var ok = 1
+  var m = 0
+  while m < pnn {
+    let o = pob + m
+    var done = 0
+    if ir::op_get(o, ir::OP_KIND) == K_REF {
+      let od = values::op_def_inst(o)
+      if od >= 0 && ir::inst_get(od, ir::IN_OP) == O_ADD {
+        let ob = ir::inst_get(od, ir::IN_OP_BEGIN)
+        if cf_is_ref(ob, pid) == 1 && cf_isconst(ob + 1) == 1 {
+          let oid = ir::inst_get(od, ir::IN_ID)
+          if next < 0 || next == oid {
+            next = oid
+            done = 1
+          }
+        }
+      }
+      if done == 0 && cf_isconst(o) == 0 {
+        let oid = ir::op_get(o, ir::OP_VAL)
+        if start < 0 || start == oid {
+          start = oid
+          done = 1
+        }
+      }
+    }
+    if done == 0 {
+      ok = 0
+    }
+    m = wrapping_add(m, 1)
+  }
+  if ok == 0 || start < 0 || next < 0 {
+    return 0
+  }
+  let srec = cf_rec(start)
+  let sb = ir::blk_get(ir::inst_get(srec, ir::IN_BLK), ir::BK_ID)
+  if sb == k {
+    return 0
+  }
+  if cfg::dominates(sb, k) == 0 {
+    return 0
+  }
+  var qid = 0 - 1
+  var s = 0
+  while s < cgl[0] {
+    let uid = csub[s & 131071]
+    let urec = cf_rec(uid)
+    let ub = ir::inst_get(urec, ir::IN_OP_BEGIN)
+    if cf_is_ref(ub + 1, start) == 1 {
+      if cf_is_ref(ub, pid) == 1 || cf_is_ref(ub, next) == 1 {
+        if qid < 0 {
+          qid = cf_make(fi, bi, pid, next)
+        }
+        let to = if_then_else(cf_is_ref(ub, pid), qid, cgl[4])
+        crf[cgl[2] & 131071] = uid
+        crt[cgl[2] & 131071] = to
+        cgl[2] = cgl[2] + 1
+      }
+    }
+    s = wrapping_add(s, 1)
+  }
+  return 0
+}
+
+# a when c is 1, else b (both are ids)
+fn if_then_else(c: i64, a: i64, b: i64) -> i64 {
+  if c == 1 {
+    return a
+  }
+  return b
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    cf_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

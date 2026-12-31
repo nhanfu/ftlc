@@ -1,0 +1,328 @@
+# rux/ccfn-widen_scaled_int_indexes/widen_scaled_int_indexes.rux: FTLC's pass widen_scaled_int_indexes(Function&)
+# (src/ir/prepare_codegen.cpp), run on the IR that the module irlib.ir (rux/irlib/ir.rux) reads and prints. The program
+# reads the module, runs the pass on every function, and prints the module in the plain format. Only this pass is ported.
+#
+#   widen_scaled_int_indexes < IR.txt > IR.txt        (the full format, IRREF_FULL=1, when the nsw flag matters)
+#
+# Build: ruxc --lib=<worktree>/rux rux/ccfn-widen_scaled_int_indexes/widen_scaled_int_indexes.rux OUT
+#
+# The pass, per block in order, per instruction (FTLC's index k):
+#   1. SExt(Shl(x, c)) with an i32 Shl by a constant 1..3 that has the nsw flag becomes Shl(SExt(x), c): a new SExt is
+#      inserted before the SExt, the Shl is erased when it had one use.
+#   2. Shl(SExt(x) << a, c) or Mul(SExt(x) << a, 2^t) with a single-use inner Shl, a + t <= 3, becomes Shl(SExt(x), a + t).
+# Constants are the entry_const of FTLC: a Const instruction in the entry block (not printed) and a number operand.
+#
+# Index bookkeeping follows FTLC's vector edits: an erase in the current block before the scan position moves the scan
+# back by one, and a new Const in the entry block shifts the entry block's positions (FTLC does not adjust the scan for
+# that). The nsw flag is only in the full format: a plain input (a number operand without a constant id) with the shape
+# of step 1 exits 3.
+#
+# Exit status: 0 the input was parsed and printed; 3 the input is not IR in the supported format, or it needs the nsw
+# flag of a plain input (no output is written); 4 an arena is too small; 1 a read or write error.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.edit
+
+data d0 {
+  KN_NSW = "nsw"
+}
+
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_CONST = 0
+const O_SEXT = 59
+const O_SHL = 19
+const O_MUL = 11
+const T_I32 = 3
+const T_I64 = 4
+
+# ---- widen_scaled_int_indexes (FTLC src/ir/prepare_codegen.cpp)
+
+# 1 when operand oi is a constant (FTLC is_const: a Const instruction; a plain number is one)
+fn wd_isconst(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  if k == K_NUM {
+    return 1
+  }
+  if k == K_REF {
+    let di = values::op_def_inst(oi)
+    if di >= 0 && ir::inst_get(di, ir::IN_OP) == O_CONST {
+      return 1
+    }
+    return 0
+  }
+  ir::fail(3)
+  return 0
+}
+
+# 1 when operand oi is a plain-format number (no constant id): then the input has no nsw flags
+fn wd_plain(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM && ir::op_get(oi, ir::OP_CST) == 0 {
+    return 1
+  }
+  return 0
+}
+
+# the value of a constant operand (wd_isconst is 1)
+fn wd_val(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == K_NUM {
+    if values::is_small(oi) == 0 {
+      ir::fail(3)
+    }
+    return values::int_of(oi)
+  }
+  let di = values::op_def_inst(oi)
+  if di < 0 {
+    ir::fail(3)
+  }
+  return ir::inst_get(di, ir::IN_IMM)
+}
+
+# 1 when instruction ii has the nsw flag (the key `nsw=1`; absent otherwise)
+fn wd_nsw(ii: i64) -> i64 {
+  let k = ir::inst_key(ii, "KN_NSW.off", "KN_NSW.len")
+  if k >= 0 {
+    if ir::kv_int(k, 0) == 1 {
+      return 1
+    }
+  }
+  return 0
+}
+
+# the id of the entry block's new Const of value v (FTLC's entry_const: a Const at position 0 of block 0, its own id).
+# Returns the text offset of the number v (the operand's text). The entry block's positions move by one.
+fn wd_entry_const(fi: i64, v: i64) -> i64 {
+  let e0 = ir::fn_block(fi, 0)
+  let c = ir::insert_inst(fi, e0, 0, O_CONST)
+  ir::inst_set(c, ir::IN_TY, T_I64)
+  ir::inst_set(c, ir::IN_IMM, v)
+  values::build_defs(fi)
+  return values::num_text(v)
+}
+
+# set operand oi to the number text at off (a plain number operand)
+fn wd_set_num(oi: i64, off: i64) -> i64 {
+  ir::op_set(oi, ir::OP_KIND, K_NUM)
+  ir::op_set(oi, ir::OP_VAL, 0)
+  ir::op_set(oi, ir::OP_OFF, off)
+  ir::op_set(oi, ir::OP_LEN, ir::text_len(off))
+  ir::op_set(oi, ir::OP_PRED, 0)
+  ir::op_set(oi, ir::OP_CST, 0)
+  ir::op_set(oi, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+# FTLC's erase(d, b, k): remove record d from its block (rebuilt as a run), and return the scan position k of block bi
+# after it: one less when d is in bi before position k
+fn wd_erase(fi: i64, d: i64, bi: i64, k: i64) -> i64 {
+  let dbi = ir::inst_get(d, ir::IN_BLK)
+  let kb = ir::blk_get(dbi, ir::BK_ID)
+  let b0 = ir::blk_get(dbi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(dbi, ir::BK_NINSTS)
+  var at = 0 - 1
+  var j = 0
+  while j < n {
+    if b0 + j == d {
+      at = j
+    }
+    j = wrapping_add(j, 1)
+  }
+  if at < 0 {
+    ir::fail(4)
+  }
+  edit::run_begin()
+  j = 0
+  while j < n {
+    if j != at {
+      edit::run_copy(b0 + j)
+    }
+    j = wrapping_add(j, 1)
+  }
+  edit::run_end(fi, kb)
+  values::build_defs(fi)
+  if dbi == bi && at < k {
+    return k - 1
+  }
+  return k
+}
+
+# branch 1 shape of the SExt i: its operand is an i32 Shl s by a constant 1..3 with the nsw flag. Returns the shift
+# (1..3), or -1. The plain format has no nsw flag, so a plain input with the shape exits 3.
+fn wd_b1_shape(i: i64) -> i64 {
+  if ir::inst_get(i, ir::IN_OP) != O_SEXT || ir::inst_get(i, ir::IN_NOPS) == 0 {
+    return 0 - 1
+  }
+  let s = values::op_def_inst(ir::inst_get(i, ir::IN_OP_BEGIN))
+  if s < 0 {
+    return 0 - 1
+  }
+  if ir::inst_get(s, ir::IN_OP) != O_SHL || ir::inst_get(s, ir::IN_TY) != T_I32 {
+    return 0 - 1
+  }
+  let sb = ir::inst_get(s, ir::IN_OP_BEGIN)
+  if wd_isconst(sb + 1) == 0 {
+    return 0 - 1
+  }
+  let c = wd_val(sb + 1) & 31
+  if c <= 0 || c > 3 {
+    return 0 - 1
+  }
+  if wd_plain(sb + 1) == 1 {
+    ir::fail(3)
+  }
+  if wd_nsw(s) == 0 {
+    return 0 - 1
+  }
+  return c
+}
+
+# the number of trailing zero bits of c (c is not 0)
+fn wd_ctz(c: i64) -> i64 {
+  var t = c
+  var n = 0
+  while (t & 1) == 0 {
+    t = t >> 1
+    n = n + 1
+  }
+  return n
+}
+
+# branch 2 shape of the Shl or Mul i: a constant 2^t (or the shift t), over a single-use Shl e of an SExt by a constant
+# a with t + a <= 3. Returns t + a, or -1.
+fn wd_b2_value(i: i64) -> i64 {
+  let iop = ir::inst_get(i, ir::IN_OP)
+  if (iop != O_SHL && iop != O_MUL) || ir::inst_get(i, ir::IN_NOPS) == 0 {
+    return 0 - 1
+  }
+  let ib = ir::inst_get(i, ir::IN_OP_BEGIN)
+  if wd_isconst(ib + 1) == 0 {
+    return 0 - 1
+  }
+  let c = wd_val(ib + 1)
+  var t = 0 - 1
+  if iop == O_SHL {
+    t = c
+  } else if c > 0 && (c & (c - 1)) == 0 {
+    t = wd_ctz(c)
+  }
+  if t < 0 {
+    return 0 - 1
+  }
+  let e = values::op_def_inst(ib)
+  if e < 0 || ir::inst_get(e, ir::IN_OP) != O_SHL || ir::inst_get(e, ir::IN_TY) != T_I64 {
+    return 0 - 1
+  }
+  let eb = ir::inst_get(e, ir::IN_OP_BEGIN)
+  let ex = values::op_def_inst(eb)
+  if ex < 0 || ir::inst_get(ex, ir::IN_OP) != O_SEXT {
+    return 0 - 1
+  }
+  if wd_isconst(eb + 1) == 0 {
+    return 0 - 1
+  }
+  let ev = wd_val(eb + 1)
+  if ev < 0 || t + ev > 3 {
+    return 0 - 1
+  }
+  if values::uses(ir::inst_get(e, ir::IN_ID)) != 1 {
+    return 0 - 1
+  }
+  return t + ev
+}
+
+# branch 1 rewrite of the SExt i at position k of block bi: w = SExt(x) before i, i = Shl(w, c); the nsw Shl s is erased
+# when it had one use. Returns the scan position of i after the edits.
+fn wd_branch1(fi: i64, bi: i64, k: i64, ii_id: i64) -> i64 {
+  let i0 = values::def(ii_id)
+  let s_id = ir::inst_get(values::op_def_inst(ir::inst_get(i0, ir::IN_OP_BEGIN)), ir::IN_ID)
+  let c = wd_val(ir::inst_get(values::def(s_id), ir::IN_OP_BEGIN) + 1) & 31
+  let shift_dead = values::uses(s_id) == 1
+  let w = ir::insert_inst(fi, bi, k, O_SEXT)
+  ir::inst_set(w, ir::IN_TY, T_I64)
+  let w_id = ir::inst_get(w, ir::IN_ID)
+  values::build_defs(fi)
+  let s_rec = values::def(s_id)
+  edit::ops_begin(w)
+  edit::op_add_copy(w, ir::inst_get(s_rec, ir::IN_OP_BEGIN))
+  values::build_defs(fi)
+  var kk = k + 1
+  let off = wd_entry_const(fi, c)
+  let i_rec = values::def(ii_id)
+  let w_rec = values::def(w_id)
+  ir::inst_set(i_rec, ir::IN_OP, O_SHL)
+  # the SExt has one operand; the Shl needs two, so its operand list is a new one at the top of the arena
+  edit::ops_begin(i_rec)
+  ir::op_add_ref(i_rec, w_id)
+  ir::op_add_num(i_rec, off, ir::text_len(off))
+  if shift_dead {
+    kk = wd_erase(fi, values::def(s_id), bi, kk)
+  }
+  return kk
+}
+
+# branch 2 rewrite of the Shl or Mul i (the shape of wd_b2_value, value nv): i = Shl(SExt(x), nv); e is erased. Returns
+# the scan position of i after the edits.
+fn wd_branch2(fi: i64, k: i64, ii_id: i64, nv: i64) -> i64 {
+  let bi = ir::inst_get(values::def(ii_id), ir::IN_BLK)
+  let e_id = ir::inst_get(values::op_def_inst(ir::inst_get(values::def(ii_id), ir::IN_OP_BEGIN)), ir::IN_ID)
+  let off = wd_entry_const(fi, nv)
+  let i_rec = values::def(ii_id)
+  ir::inst_set(i_rec, ir::IN_OP, O_SHL)
+  let e_rec = values::def(e_id)
+  let eb = ir::inst_get(e_rec, ir::IN_OP_BEGIN)
+  let iob = ir::inst_get(i_rec, ir::IN_OP_BEGIN)
+  values::op_assign(iob, eb)
+  wd_set_num(iob + 1, off)
+  return wd_erase(fi, values::def(e_id), bi, k)
+}
+
+# the pass on function fi
+fn wd_fn(fi: i64) -> i64 {
+  values::build_defs(fi)
+  values::count_uses(fi)
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var bk = 0
+  while bk < nb {
+    let bi = ir::fn_block(fi, bk)
+    var k = 0
+    while k < ir::blk_get(bi, ir::BK_NINSTS) {
+      let i = ir::blk_inst(bi, k)
+      let ii_id = ir::inst_get(i, ir::IN_ID)
+      var done = 0
+      if ir::inst_get(i, ir::IN_TY) == T_I64 {
+        if wd_b1_shape(i) > 0 {
+          k = wd_branch1(fi, bi, k, ii_id) + 1
+          done = 1
+        }
+        if done == 0 {
+          let nv = wd_b2_value(i)
+          if nv >= 0 {
+            k = wd_branch2(fi, k, ii_id, nv) + 1
+            done = 1
+          }
+        }
+      }
+      if done == 0 {
+        k = k + 1
+      }
+    }
+    bk = wrapping_add(bk, 1)
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    wd_fn(f)
+    f = f + 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
