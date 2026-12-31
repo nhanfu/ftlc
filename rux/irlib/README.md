@@ -107,6 +107,10 @@ Limits and what is not kept up to date
 - The arenas of the module are its own. A pass that needs more arrays declares them in its program with explicit slots
   (the module's slots are given by the compiler, from the top down).
 
+- `print_all_consts()`: `print_all` plus the `Const`/`FConst` lines and `value@%id` operands (full-format input). It is
+  the reference's full format without module lines and key groups, so a pass that only moves or merges constants
+  (`canonicalize_constants`) can be compared:
+  `IRREF_FULL=1 irpass-ref PASS F.c --after | sed -e '/^;/d' -e 's/  ; [a-z_]*=.*$//'`.
 - `key_get(ki, f)`: field `f` (`KY_*`) of key record `ki` (the full format's `key=value` pairs).
 - `pred_set(k, v)`, `case_set(ci, f, v)`: write a predecessor entry, a switch case.
 
@@ -184,7 +188,7 @@ More builder calls (added for the ccsema lowering):
 
 - `ir.rux`: the module (reader, data layout, printer, accessors, editing functions).
 - `values.rux`, `cfg.rux`, `edit.rux`, `calls.rux`: the modules above.
-- `irprint.rux`: read then print; the module's own test program. `cfgdump.rux`, `editcheck.rux`: tests of the others.
+- `irprint.rux`: read then print; the module's own test program. `cfgdump.rux`, `editcheck.rux`, `constprint.rux`: tests of the others.
 - `check.sh`: compares `irprint` with `irpass-ref` on the corpus (`rux/ccir/tests`, `rux/ccir-ref/tests`,
   `rux/ccfull/tests`), in the full and the plain format.
 - Converted passes that use the module: `rux/ccfn-eliminate_dead_code/eliminate_dead_code.rux`,
