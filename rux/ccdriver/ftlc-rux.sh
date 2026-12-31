@@ -601,6 +601,7 @@ ccfn-disjoint_ors_as_adds
 ccfn-widen_scaled_int_indexes
 ccfn-divide_by_constants
 ccfn-pair_divisions
+ccfn-scalarize_vectors
 EOF_PASSES
 }
 
@@ -703,6 +704,10 @@ compile_to_asm() {
       else
         "$BUILD/p_$p" < "$IR" > "$IRN" || rc=$?
       fi
+      # a table that needs a new constant (GlobalAddr #-1) cannot be emitted here: keep the input
+      if [ "$rc" -eq 0 ] && [ "$p" = ccfn-constant_local_tables ] && grep -q 'GlobalAddr #-' "$IRN"; then
+        rc=1
+      fi
       if [ "$rc" -eq 0 ]; then
         tmp=$IR
         IR=$IRN
@@ -727,6 +732,11 @@ compile_to_asm() {
   : > "$U/unit.ftypes" || return 2
   "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$IR" > "$U/unit.fin.ir" || return $?
   if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" 2>/dev/null; then
+    # the fallback hides a broken pass: FTLC_RUX_STRICT=1 makes it an error
+    if [ -n "${FTLC_RUX_STRICT:-}" ]; then
+      echo "ftlc-rux: ccemit refused the optimized IR" >&2
+      return 1
+    fi
     if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
       : > "$U/unit.ftypes" || return 2
       "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$U/unit.orig.ir" > "$U/unit.fin.ir" || return $?

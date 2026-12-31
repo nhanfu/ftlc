@@ -210,13 +210,13 @@ that same source. Last run: 86 passed, 0 failed.
 ## What does not work (exits 3)
 
 - Vector types or operations (`v128`, `v256`, `v512`, `Splat`, `VConst`,
-  `VOp`, `VMem`, ...), and the remaining float operations (`FFma`, `FMin`,
-  `FMax`, `FRound`, `FAbs`, `FCopySign`).
+  `VOp`, `VMem` other than a prefetch, ...; the driver's
+  `ccfn-scalarize_vectors` rewrites the plain vector moves), and the remaining
+  float operations (`FFma`, `FRound`).
 - Globals with `tls` or `lazy_guard`, and `GlobalAddr`/`StrAddr` when the input
   does not declare the referenced global/string (plain IR without metadata is
   refused, never guessed).
-- `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `MulHS`, `MulHU`, `Rotl`,
-  `Bswap`, `Clz`, `Ctz`, `Popcnt`, non-volatile `Syscall`s, and all other
+- `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `Clz`, `Ctz`, `Popcnt`, non-volatile `Syscall`s, and all other
   unlisted ops.
 - `Alloca` with a non-positive size.
 - `Null` operands.
