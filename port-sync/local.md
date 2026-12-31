@@ -81,6 +81,12 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - `oc/w-fix2` sẽ sửa `pp`/`ccast`/`ccsema` sau khi `oc/w-cpp4` xong.
 - Lỗi `ccemit`/`ccasm` (e2e/03, 04, 06): `oc/w-regalloc` đang giữ `ccemit`, sửa sau. `rux/cclex` là của cloud.
 
+## Cập nhật 14:32
+
+- Đã gộp: sửa e2e/02, e2e/10 (`oc/w-fix1`), `sroa` (`oc/cw-sroa`). `rux/ccdriver` đã được trả.
+- `oc/w-fix3` giữ việc phân loại `rux/ccdifftest/passes/MISMATCHES.md` và sửa các thư mục `ccfn-*`/`ccir-*` liệt kê ở đó
+  (trừ các bước `oc/cw-t1` đang giữ).
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
