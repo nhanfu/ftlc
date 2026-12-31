@@ -21,3 +21,7 @@ void __cxxrt_statics_register(long *seq, void (*fn)(void)) {
 }
 int __cxxrt_run_atexit_after(long k) { (void)k; return 0; }
 int __cxxrt_is_constant_evaluated(void) { return 0; }
+
+/* exceptions: the thrown object, and the end of a program that did not catch one */
+void __cxxrt_terminate(void) { fflush(stdout); abort(); }
+void *__cxxrt_exc_alloc(long n) { void *p = calloc(1, n > 0 ? (size_t)n : 1); if (!p) abort(); return p; }
