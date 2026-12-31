@@ -50,7 +50,7 @@ case $SRC in */*) srcdir=${SRC%/*} ;; *) srcdir=. ;; esac
 : > "$WORK/inst"
 round=0
 while :; do
-  cat "$WORK/inst" "$WORK/unit.ii" | "$BUILD/ccxx" > "$WORK/unit.raw"
+  cat "$ROOT/rux/ccxx/rt/predef.hpp" "$WORK/inst" "$WORK/unit.ii" | "$BUILD/ccxx" > "$WORK/unit.raw"
   rc=$?
   [ "$rc" -eq 10 ] || break
   round=$((round + 1))
