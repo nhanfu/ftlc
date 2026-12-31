@@ -26,7 +26,8 @@ blob con                        __const of __DATA_CONST after the GOT slots (the
 blob data                       __data of __DATA: the data, the TLS image and the TCB, as placed
 bss_size                        __bss, after __data
 n_ptr, then n_ptr values        the addresses of the rebase pointers, ascending
-n_lib, then n_lib blobs         the libraries (paths); library 1 is the first, the default one
+n_lib, then n_lib blobs         the libraries: a path (with a slash), or a framework name X (without one, written
+                                as /System/Library/Frameworks/X.framework/X); library 1 is the first, the default one
 n_imp, then n_imp records       the imports: library (1-based), blob symbol name (with the leading _)
 n_loc, then n_loc records       the local symbols (FTLC_SYMS=1 or -g): section number, address, blob name
 n_exp, then n_exp records       the exports: position in __text (from its start), blob name (without the leading _)
@@ -46,7 +47,7 @@ Given the image, `ccmacho` writes the same bytes as `write_executable`:
   (`parts/exports.rux`, sorted by name, with the dyld info words of the exports), the symbol and string tables
   (local symbols, then the imports);
 - the load commands (`parts/lc.rux`): dyld info, symtab, dysymtab, dyld, UUID, build version (macOS 11, SDK 14), entry
-  point, the dylibs, and the code signature;
+  point, the dylibs (frameworks by their framework path), and the code signature;
 - the ad-hoc code signature (`parts/sign.rux`): the SHA-256 of each 4 KiB page, the UUID of those hashes (RFC 4122
   version and variant bits), and the SuperBlob with its CodeDirectory. SHA-256 is in `parts/sha.rux`.
 
@@ -59,7 +60,6 @@ are the image, so `ccmacho` does not do them:
 - placement: the string pool, the read-only and constant globals, the order of the globals in `__data` and `__bss`,
   the TLS image and TCB, and the pointers (`pointer()`), which become the rebase list;
 - `-g` debug information: the `__DWARF` segment and its sections (`dwarf_sections`);
-- frameworks: a library name without a slash is refused (FTLC writes `/System/Library/Frameworks/X.framework/X`);
 - the checks of the TLS alignment (more than 4096 bytes) and of the 4 GiB range of the stubs (the stub adrp is limited
   to +-4 GiB and an error is set outside it).
 

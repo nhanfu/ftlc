@@ -6,6 +6,7 @@
 # It parses the load commands of REF.macho (an arm64 macOS executable written by FTLC's write_executable) and writes
 # the placed image of ccmacho (format in ../README.md). Only test tooling: the port itself does not read Mach-O files.
 # The result is what FTLC's writer was given, so ccmacho must write REF.macho back byte for byte.
+import re
 import struct
 import sys
 
@@ -26,6 +27,15 @@ def uleb(d, p):
         s += 7
         if not b & 0x80:
             return v, p
+
+
+FRAMEWORK = re.compile(r"/System/Library/Frameworks/([^/]+)\.framework/\1")
+
+
+def framework_name(path):
+    """The library name the image carries: FTLC writes a framework name X as its framework path, so the path is X."""
+    m = FRAMEWORK.fullmatch(path)
+    return m.group(1) if m else path
 
 
 def trie_exports(d, base):
@@ -87,7 +97,7 @@ def main():
             symtab = struct.unpack_from("<4I", d, off + 8)
         elif cmd == 0xC:
             nameoff = struct.unpack_from("<I", d, off + 8)[0]
-            dylibs.append(cstr(d[off + nameoff:off + size]).decode())
+            dylibs.append(framework_name(cstr(d[off + nameoff:off + size]).decode()))
         off += size
     if dyld is None or symtab is None:
         sys.exit("extract: no dyld info or symbol table")
