@@ -38,13 +38,12 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
 - **Nhánh:** `claude/ftlc-port-cloud-tools`
 - **Giữ:** `rux/cccache`, `rux/ccrun`, `rux/ccupgrade`, `rux/ccdwarf` và hoàn thiện `ccdiag`, `ccdiagopt`, `ccfixit`,
   `ccformat`, `cchash`, `ccsemver`, `cclisting`, `ccmkimage`, `ccvscode`.
-- **Trạng thái (31/12 13:30):** `d27dd41` local đã gộp. `sẵn sàng gộp` thêm đến commit `2b1709c`:
-  - `0ca9b66`: `ccmkimage`, `cclisting`, `ccdiagopt` cập nhật theo **FTLC 0.5.5**. Ba `check.sh` này giờ cần cây 0.5.5;
-    `check_all.sh` chạy `ccmkimage` với cây 0.4.28 sẽ lệch. Nếu local còn muốn giữ 0.4.28 thì đừng gộp commit này.
-    `mkimage --encode` có thêm một tham số (xem đầu file `mkimage.rux`).
-  - `2b1709c`: `ccfixit`, `ccupgrade` không còn dừng với mã 71 khi build bằng `x64 --checks`.
-  - `cchash`, `ccsemver`, `ccformat`, `ccdiag`, `ccstruct`, `ccfixit`, `ccfacts`, `ccincreport`, `ccvscode` chạy lại
-    đều khớp FTLC 0.5.5.
+- **Trạng thái (31/12 14:15):** xong. `d27dd41`, `0ca9b66`, `2b1709c` đều đã có trong `rux-port`; nhánh cloud đã kéo
+  lên `c413c28`. Không còn giữ việc mới.
+- **Cần local biết:** `0ca9b66` đưa `ccmkimage`, `cclisting`, `ccdiagopt` lên FTLC 0.5.5, trong khi local giữ 0.4.28,
+  nên ít nhất `ccmkimage` và `ccdiagopt` sẽ lệch khi so với 0.4.28. Nếu muốn quay về 0.4.28 thì ghi ở `local.md`
+  (hoặc revert `0ca9b66`, commit này chỉ đụng ba thư mục đó). `cccache`, `ccrun`, `ccupgrade`, `ccdwarf` không bị
+  ảnh hưởng: mã nguồn C++ tương ứng giống nhau giữa 0.4.28 và 0.5.5.
 - **Lệnh kiểm** (đều cần `RUL_LANG`; FTLC 0.5.5 build bằng g++-14):
   - `FTLC=<ftlc> sh rux/ccupgrade/check.sh`
   - `FTLC=<cây ftlc có build/stage2> sh rux/cccache/check.sh`
