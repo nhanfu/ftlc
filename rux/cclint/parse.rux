@@ -1,0 +1,2136 @@
+# rux/cclint/parse.rux: the module cclint.parse, a C parser for the checks. ccast's tree keeps no source places, so
+# cclint walks ccast.tok's tokens itself: it builds small expression and statement nodes with their types, keeps the
+# scopes, and calls each check of cclint.lint where FTLC's parser calls it. What it does not cover ends the run with
+# status 3 (no output).
+
+use ccast.tok
+use cclint.store
+use cclint.node
+use cclint.toks
+use cclint.out
+use cclint.ty
+use cclint.lint
+use cclint.fmt
+
+data n {
+  NORET = "_Noreturn"
+  EXITS = "exit@abort@terminate@throw@unreachable@assert@fail@longjmp@trap@panic@Exit"
+  STDT = "int8_t@int16_t@int32_t@int64_t@uint8_t@uint16_t@uint32_t@uint64_t@size_t@ssize_t@ptrdiff_t@intptr_t@uintptr_t"
+  STDC = "579;68:<<;;;<"
+  LIBF = "strlen@strspn@strcspn@fread@fwrite@strnlen@wcslen@atol@strtol@labs@ftell@atoll@strtoll@llabs@strtoul@strtoull@atof@strtod@sqrt@pow@sin@cos@tan@exp@log@floor@ceil@fabs@fmod@round@trunc@log2@log10@atan2@atan@asin@acos@cbrt@fmax@fmin@hypot@expm1@log1p@sinh@cosh@tanh@ldexp@frexp@modf@rint@nearbyint@copysign@remainder@lround@lrint@strcpy@strncpy@strcat@strncat@strstr@strchr@strrchr@strdup@strndup@getenv@strerror@strtok@fgets@strpbrk@gets@ctime@asctime@malloc@calloc@realloc@memcpy@memmove@memset@memchr@fopen@atoi@abs@strcmp@strncmp@memcmp@printf@fprintf@sprintf@snprintf@scanf@sscanf@fscanf@puts@putchar@getchar@fclose@fputs@fputc@fgetc@getc@putc@fflush@fseek@rand@isalpha@isdigit@isspace@toupper@tolower@isupper@islower@isalnum@vprintf@vfprintf@vsnprintf@vsprintf@remove@rename@system@dprintf@asprintf@vscanf@vfscanf@vsscanf@vdprintf@vasprintf@isnan@isinf@isfinite@exit@abort@assert@free@perror@srand@qsort"
+  LIBC = "UUUUUUULLLLQQQMMDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDLLPPPPPPPPPPPPPPPPPVVVVVVVFIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIIvvvvvvv"
+  L_NULL = "NULL"
+  L_EOF = "EOF"
+  L_INTMAX = "INT_MAX"
+  L_INTMIN = "INT_MIN"
+  L_UINTMAX = "UINT_MAX"
+  L_STDIN = "stdin"
+  L_STDOUT = "stdout"
+  L_STDERR = "stderr"
+  L_FILE = "FILE"
+  L_ABS = "abs@labs@llabs"
+}
+
+fn die() -> i64 {
+  tok::st_set(tok::S_POS, store::g(node::G_POS))
+  tok::fail(3)
+  return 0
+}
+
+fn pos() -> i64 {
+  return store::g(node::G_POS)
+}
+
+fn set_pos(p: i64) -> i64 {
+  return store::set_g(node::G_POS, p)
+}
+
+fn cur() -> i64 {
+  return toks::kind(pos())
+}
+
+fn peek(k: i64) -> i64 {
+  return toks::kind(pos() + k)
+}
+
+fn advance() -> i64 {
+  return set_pos(pos() + 1)
+}
+
+fn accept(k: i64) -> i64 {
+  if cur() == k {
+    advance()
+    return 1
+  }
+  return 0
+}
+
+fn expect(k: i64) -> i64 {
+  if cur() != k {
+    die()
+  }
+  return advance()
+}
+
+fn at_kw(w: i64) -> i64 {
+  return toks::is_kw(pos(), w)
+}
+
+fn g(i: i64) -> i64 {
+  return store::g(i)
+}
+
+fn set_g(i: i64, v: i64) -> i64 {
+  return store::set_g(i, v)
+}
+
+# --- names and scopes
+fn lookup(s: i64) -> i64 {
+  return store::ibind(s)
+}
+
+fn bind(name: i64, kind: i64, t: i64, flags: i64) -> i64 {
+  let v = g(node::G_NVAR)
+  if v >= 60000 {
+    sys_exit(4)
+  }
+  set_g(node::G_NVAR, v + 1)
+  let s = toks::sym(name)
+  store::set_vsym(v, s)
+  store::set_vtok(v, name)
+  store::set_vkind(v, kind)
+  store::set_vty(v, t)
+  store::set_vfl(v, flags)
+  store::set_vval(v, 0)
+  store::set_vprev(v, store::ibind(s))
+  store::set_ibind(s, v)
+  let d = g(node::G_DEPTH)
+  store::set_scope(d, v)
+  set_g(node::G_DEPTH, d + 1)
+  return v
+}
+
+fn scope_mark() -> i64 {
+  return g(node::G_DEPTH)
+}
+
+fn scope_pop(mark: i64) -> i64 {
+  var d = g(node::G_DEPTH)
+  while d > mark {
+    d = d - 1
+    let v = store::scope(d)
+    store::set_ibind(store::vsym(v), store::vprev(v))
+  }
+  return set_g(node::G_DEPTH, mark)
+}
+
+fn is_typedef_name(t: i64) -> i64 {
+  if toks::kind(t) != tok::K_ID {
+    return 0
+  }
+  let v = lookup(toks::sym(t))
+  if v >= 0 {
+    return i64(store::vkind(v) == node::VK_TYPEDEF)
+  }
+  if named(toks::sym(t), "L_FILE.off", "L_FILE.len") == 1 {
+    return 1
+  }
+  return i64(stdint_type(toks::sym(t)) >= 0)
+}
+
+# the basic type of a <stdint.h> or <stddef.h> name, -1 for another name
+fn stdint_type(s: i64) -> i64 {
+  var start = 0
+  var i = 0
+  var k = 0
+  while i <= "STDT.len" {
+    var c = 64
+    if i < "STDT.len" {
+      c = i64(n["STDT.off" + i])
+    }
+    if c == 64 {
+      if named(s, "STDT.off" + start, i - start) == 1 {
+        return i64(n["STDC.off" + k]) - 50
+      }
+      start = i + 1
+      k = k + 1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn named(id: i64, off: i64, len: i64) -> i64 {
+  if id < 0 || toks::name_len(id) != len {
+    return 0
+  }
+  var i = 0
+  while i < len {
+    if toks::name_byte(id, i) != i64(n[off + i & 65535]) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+fn noreturn_name(id: i64) -> i64 {
+  var start = 0
+  var i = 0
+  while i <= "EXITS.len" {
+    var c = 64
+    if i < "EXITS.len" {
+      c = i64(n["EXITS.off" + i])
+    }
+    if c == 64 {
+      let len = i - start
+      var s = 0
+      while s + len <= toks::name_len(id) {
+        var j = 0
+        var same = 1
+        while j < len {
+          if toks::name_byte(id, s + j) != i64(n["EXITS.off" + start + j & 65535]) {
+            same = 0
+          }
+          j = j + 1
+        }
+        if same == 1 {
+          return 1
+        }
+        s = s + 1
+      }
+      start = i + 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn is_noreturn_word(t: i64) -> i64 {
+  if toks::kind(t) != tok::K_ID {
+    return 0
+  }
+  return named(toks::sym(t), "NORET.off", "NORET.len")
+}
+
+# --- nodes
+fn new_node(k: i64, a: i64, b: i64, t: i64) -> i64 {
+  let e = g(node::G_NEXPR)
+  if e >= 65000 {
+    sys_exit(4)
+  }
+  set_g(node::G_NEXPR, e + 1)
+  store::set_ek(e, k)
+  store::set_ea(e, a)
+  store::set_eb(e, b)
+  store::set_ec(e, -1)
+  store::set_enx(e, -1)
+  store::set_et(e, t)
+  store::set_ev(e, 0)
+  store::set_efl(e, 0)
+  if a >= 0 {
+    store::set_etok(e, store::etok(a))
+  } else {
+    store::set_etok(e, -1)
+  }
+  return e
+}
+
+fn int_node(v: i64, t: i64) -> i64 {
+  let e = new_node(node::E_INT, -1, -1, t)
+  store::set_ev(e, wrap(v, t))
+  return e
+}
+
+fn lvalue(e: i64) -> i64 {
+  store::set_efl(e, store::efl(e) | node::FL_LVALUE)
+  return e
+}
+
+fn new_stmt(k: i64) -> i64 {
+  let s = g(node::G_NSTMT)
+  if s >= 65000 {
+    sys_exit(4)
+  }
+  set_g(node::G_NSTMT, s + 1)
+  store::set_sk(s, k)
+  store::set_se(s, -1)
+  store::set_si(s, -1)
+  store::set_sb(s, -1)
+  store::set_sx(s, -1)
+  store::set_sl(s, -1)
+  store::set_sn(s, -1)
+  return s
+}
+
+# append s to the list of the block b
+fn append(b: i64, s: i64) -> i64 {
+  if store::sl(b) < 0 {
+    store::set_sl(b, s)
+    return 0
+  }
+  var x = store::sl(b)
+  while store::sn(x) >= 0 {
+    x = store::sn(x)
+  }
+  return store::set_sn(x, s)
+}
+
+# the value v as a value of the integer type t
+fn wrap(v: i64, t: i64) -> i64 {
+  if ty::kind(t) == ty::Y_BOOL {
+    return i64(v != 0)
+  }
+  if ty::kind(t) != ty::Y_INT || ty::size(t) >= 8 {
+    return v
+  }
+  var m = 256
+  if ty::size(t) == 2 {
+    m = 65536
+  }
+  if ty::size(t) == 4 {
+    m = 4294967296
+  }
+  var r = v & (m - 1)
+  if ty::has(t, ty::F_UNSIGNED) == 0 && r >= m / 2 {
+    r = r - m
+  }
+  return r
+}
+
+# --- declaration specifiers
+fn is_decl_start() -> i64 {
+  let p = pos()
+  if toks::kind(p) == tok::K_KW {
+    let w = toks::val(p)
+    return i64((w >= 1 && w <= 11) || (w >= 24 && w <= 30) || (w >= 33 && w <= 37))
+  }
+  if is_noreturn_word(p) == 1 {
+    return 1
+  }
+  if is_typedef_name(p) == 1 && toks::kind(p + 1) != tok::K_COLON {
+    return 1
+  }
+  return 0
+}
+
+fn starts_type(p: i64) -> i64 {
+  if toks::kind(p) == tok::K_KW {
+    let w = toks::val(p)
+    return i64((w >= 1 && w <= 11) || w == 24 || w == 25 || w == 29 || w == 35 || w == 36)
+  }
+  return is_typedef_name(p)
+}
+
+# the tag type of a struct or union named by identifier s, or -1
+fn find_tag(s: i64) -> i64 {
+  var t = g(ty::G_NTYPE) - 1
+  while t > 14 {
+    if ty::kind(t) == ty::Y_STRUCT && ty::base(t) == s && ty::has(t, ty::F_CONST) == 0 {
+      return t
+    }
+    t = t - 1
+  }
+  return -1
+}
+
+fn struct_spec() -> i64 {
+  var uflag = 0
+  if toks::is_kw(pos() - 1, 36) == 1 {
+    uflag = ty::F_UNION
+  }
+  var tag = -1
+  if cur() == tok::K_ID {
+    tag = toks::sym(pos())
+    advance()
+  }
+  if cur() != tok::K_LBRACE {
+    if tag < 0 {
+      die()
+    }
+    let t = find_tag(tag)
+    if t >= 0 {
+      return t
+    }
+    return ty::make(ty::Y_STRUCT, 0, uflag, tag)
+  }
+  advance()
+  var t = -1
+  if tag >= 0 {
+    t = find_tag(tag)
+  }
+  if t < 0 || store::yfirst(t) >= 0 {
+    t = ty::make(ty::Y_STRUCT, 0, uflag, tag)
+  }
+  var total = 0
+  var last = -1
+  while accept(tok::K_RBRACE) != 1 {
+    let base = specs()
+    var more = 1
+    while more == 1 {
+      let mt = declarator(base, 1)
+      if g(node::G_ISFUNC) == 1 || cur() == tok::K_COLON {
+        die()
+      }
+      let m = g(node::G_NMEMBER)
+      if m >= 60000 {
+        sys_exit(4)
+      }
+      set_g(node::G_NMEMBER, m + 1)
+      store::set_msym(m, toks::sym(g(node::G_DNAME)))
+      store::set_mty(m, mt)
+      store::set_mnext(m, -1)
+      if last < 0 {
+        store::set_yfirst(t, m)
+      } else {
+        store::set_mnext(last, m)
+      }
+      last = m
+      total = total + ty::size(mt)
+      more = accept(tok::K_COMMA)
+    }
+    expect(tok::K_SEMI)
+  }
+  store::set_ysize(t, total)
+  return t
+}
+
+fn find_enum(s: i64) -> i64 {
+  var t = g(ty::G_NTYPE) - 1
+  while t > 14 {
+    if ty::kind(t) == ty::Y_INT && ty::has(t, ty::F_ENUM) == 1 && ty::base(t) == s && store::yfirst(t) >= 0
+      && ty::has(t, ty::F_CONST) == 0 {
+      return t
+    }
+    t = t - 1
+  }
+  return -1
+}
+
+fn enum_spec() -> i64 {
+  var tag = -1
+  if cur() == tok::K_ID {
+    tag = toks::sym(pos())
+    advance()
+  }
+  if cur() != tok::K_LBRACE && tag >= 0 {
+    let known = find_enum(tag)
+    if known >= 0 {
+      return known
+    }
+  }
+  let t = ty::make(ty::Y_INT, 4, ty::F_ENUM, tag)
+  var last = -1
+  if accept(tok::K_LBRACE) == 1 {
+    var v = 0
+    while accept(tok::K_RBRACE) != 1 {
+      if cur() != tok::K_ID {
+        die()
+      }
+      let name = pos()
+      advance()
+      if accept(tok::K_ASSIGN) == 1 {
+        let e = conditional()
+        if store::ek(e) != node::E_INT {
+          die()
+        }
+        v = store::ev(e)
+      }
+      let var_ = bind(name, node::VK_CONST, ty::INT, 0)
+      store::set_vval(var_, v)
+      let m = g(node::G_NMEMBER)
+      if m >= 60000 {
+        sys_exit(4)
+      }
+      set_g(node::G_NMEMBER, m + 1)
+      store::set_msym(m, toks::sym(name))
+      store::set_mty(m, v)
+      store::set_mnext(m, -1)
+      if last < 0 {
+        store::set_yfirst(t, m)
+      } else {
+        store::set_mnext(last, m)
+      }
+      last = m
+      v = v + 1
+      accept(tok::K_COMMA)
+    }
+  }
+  return t
+}
+
+# the specifiers of a declaration; the storage words are kept in G_STATIC, G_CONST, G_TYPEDEF, G_NORET ...
+fn specs() -> i64 {
+  var t = -1
+  var nl = 0
+  var ns = 0
+  var nu = 0
+  var nsg = 0
+  var nc = 0
+  var ni = 0
+  var isconst = 0
+  var isvol = 0
+  var isstatic = 0
+  var istypedef = 0
+  var isextern = 0
+  var noret = 0
+  var more = 1
+  while more == 1 {
+    let p = pos()
+    if toks::kind(p) == tok::K_KW {
+      let w = toks::val(p)
+      if w == 1 {
+        ni = ni + 1
+      } else if w == 2 {
+        nl = nl + 1
+      } else if w == 3 {
+        nc = 1
+      } else if w == 4 {
+        ns = 1
+      } else if w == 5 {
+        nu = 1
+      } else if w == 6 {
+        nsg = 1
+      } else if w == 7 {
+        t = ty::VOID
+      } else if w == 8 {
+        t = ty::DOUBLE
+      } else if w == 9 {
+        t = ty::FLOAT
+      } else if w == 10 || w == 11 {
+        t = ty::BOOL
+      } else if w == 25 {
+        isconst = 1
+      } else if w == 26 {
+        isstatic = 1
+      } else if w == 27 {
+        isextern = 1
+      } else if w == 29 {
+        isvol = 1
+      } else if w == 34 {
+        istypedef = 1
+      } else if !(w == 28 || w == 30 || w == 33 || w == 37) && !(w == 24 || w == 35 || w == 36) {
+        more = 0
+      }
+      if more == 1 {
+        advance()
+        if w == 24 || w == 36 {
+          t = struct_spec()
+        }
+        if w == 35 {
+          t = enum_spec()
+        }
+      }
+    } else if is_noreturn_word(p) == 1 {
+      noret = 1
+      advance()
+    } else if t < 0 && nl + ns + nu + nsg + nc + ni == 0 && is_typedef_name(p) == 1 {
+      let v = lookup(toks::sym(p))
+      if v >= 0 {
+        t = store::vty(v)
+      } else if named(toks::sym(p), "L_FILE.off", "L_FILE.len") == 1 {
+        t = ty::make(ty::Y_STRUCT, 0, 0, -1)
+      } else {
+        t = stdint_type(toks::sym(p))
+      }
+      advance()
+    } else {
+      more = 0
+    }
+  }
+  if nc == 1 {
+    t = ty::CHAR
+    if nsg == 1 {
+      t = ty::SCHAR
+    }
+    if nu == 1 {
+      t = ty::UCHAR
+    }
+  } else if ns == 1 {
+    t = ty::SHORT + nu
+  } else if nl == 1 {
+    if t == ty::DOUBLE {
+      die()
+    }
+    t = ty::LONG + nu
+  } else if nl >= 2 {
+    t = ty::LLONG + nu
+  } else if t < 0 && ni + nu + nsg > 0 {
+    t = ty::INT + nu
+  } else if t < 0 {
+    die()
+  }
+  if isvol == 1 {
+    t = ty::volatile_of(t)
+  }
+  if isconst == 1 {
+    t = ty::const_of(t)
+  }
+  set_g(node::G_CONST, isconst)
+  set_g(node::G_VOLATILE, isvol)
+  set_g(node::G_STATIC, isstatic)
+  set_g(node::G_TYPEDEF, istypedef)
+  set_g(node::G_EXTERN, isextern)
+  set_g(node::G_NORET, noret)
+  return t
+}
+
+fn quals(t0: i64) -> i64 {
+  var t = t0
+  var more = 1
+  while more == 1 {
+    if at_kw(29) == 1 {
+      t = ty::volatile_of(t)
+      advance()
+    } else if at_kw(25) == 1 || at_kw(37) == 1 {
+      advance()
+    } else {
+      more = 0
+    }
+  }
+  return t
+}
+
+# [n][m]... after a declarator
+fn array_suffix(t: i64) -> i64 {
+  if accept(tok::K_LBRACKET) != 1 {
+    return t
+  }
+  var count = 0
+  if cur() != tok::K_RBRACKET {
+    let e = conditional()
+    if store::ek(e) != node::E_INT {
+      die()
+    }
+    count = store::ev(e)
+  }
+  expect(tok::K_RBRACKET)
+  let inner = array_suffix(t)
+  return ty::array(inner, count)
+}
+
+fn parameters() -> i64 {
+  var n_ = 0
+  if cur() == tok::K_RP {
+    advance()
+    set_g(node::G_NPAR, 0)
+    return 0
+  }
+  if at_kw(7) == 1 && peek(1) == tok::K_RP {
+    advance()
+    advance()
+    set_g(node::G_NPAR, 0)
+    return 0
+  }
+  var more = 1
+  while more == 1 {
+    if accept(tok::K_ELLIPSIS) == 1 {
+      more = 0
+    } else {
+      let base = specs()
+      var t = quals(base)
+      while accept(tok::K_STAR) == 1 {
+        t = quals(ty::ptr(t))
+      }
+      var name = -1
+      if cur() == tok::K_ID {
+        name = pos()
+        advance()
+      }
+      if cur() == tok::K_LP {
+        die()
+      }
+      t = array_suffix(t)
+      if ty::kind(t) == ty::Y_ARRAY {
+        t = ty::ptr(ty::base(t))
+      }
+      if n_ >= 500 {
+        die()
+      }
+      store::set_items(61000 + n_, name)
+      store::set_items(62000 + n_, t)
+      n_ = n_ + 1
+      more = accept(tok::K_COMMA)
+    }
+  }
+  expect(tok::K_RP)
+  set_g(node::G_NPAR, n_)
+  return 0
+}
+
+# one declarator over the base type: the name token goes to G_DNAME, G_ISFUNC says a function (its parameters are kept)
+fn declarator(base: i64, named_: i64) -> i64 {
+  set_g(node::G_DSTART, pos())
+  var t = quals(base)
+  while accept(tok::K_STAR) == 1 {
+    t = quals(ty::ptr(t))
+  }
+  var name = -1
+  if cur() == tok::K_ID {
+    name = pos()
+    advance()
+  }
+  if name < 0 && named_ == 1 {
+    die()
+  }
+  var func = 0
+  if cur() == tok::K_LP {
+    advance()
+    func = 1
+    let stat = g(node::G_STATIC)
+    let noret = g(node::G_NORET)
+    let cst = g(node::G_CONST)
+    parameters()
+    set_g(node::G_STATIC, stat)
+    set_g(node::G_NORET, noret)
+    set_g(node::G_CONST, cst)
+    set_g(node::G_TYPEDEF, 0)
+    set_g(node::G_EXTERN, 0)
+  } else {
+    t = array_suffix(t)
+  }
+  set_g(node::G_DNAME, name)
+  set_g(node::G_ISFUNC, func)
+  return t
+}
+
+# a type in a cast or sizeof
+fn type_name() -> i64 {
+  let stat = g(node::G_STATIC)
+  let cst = g(node::G_CONST)
+  var t = quals(specs())
+  while accept(tok::K_STAR) == 1 {
+    t = quals(ty::ptr(t))
+  }
+  if cur() == tok::K_LP {
+    die()
+  }
+  t = array_suffix(t)
+  set_g(node::G_STATIC, stat)
+  set_g(node::G_CONST, cst)
+  return t
+}
+
+# --- expressions
+fn literal_type(p: i64) -> i64 {
+  if toks::is_char_lit(p) == 1 {
+    return ty::INT
+  }
+  let v = toks::val(p)
+  let s = toks::suffix(p)
+  let u = s % 2
+  let l = i64((s & 2) != 0)
+  let ll = i64((s & 8) != 0)
+  let nondec = i64((s & 4) != 0)
+  if ll == 1 {
+    return ty::LLONG + u
+  }
+  if l == 1 {
+    return ty::LONG + u
+  }
+  if u == 1 {
+    if v <= 4294967295 {
+      return ty::UINT
+    }
+    return ty::ULONG
+  }
+  if v <= 2147483647 {
+    return ty::INT
+  }
+  if nondec == 1 && v <= 4294967295 {
+    return ty::UINT
+  }
+  return ty::LONG
+}
+
+fn member_type(t0: i64, arrow: i64, s: i64) -> i64 {
+  var t = t0
+  if arrow == 1 {
+    if ty::kind(t) != ty::Y_PTR && ty::kind(t) != ty::Y_ARRAY {
+      die()
+    }
+    t = ty::base(t)
+  }
+  if ty::kind(t) != ty::Y_STRUCT {
+    die()
+  }
+  var m = store::yfirst(t)
+  if m < 0 && ty::base(t) >= 0 {
+    # a pointer to a struct declared later: use the defined type of the same tag
+    var u = g(ty::G_NTYPE) - 1
+    while u > 14 {
+      if ty::kind(u) == ty::Y_STRUCT && ty::base(u) == ty::base(t) && store::yfirst(u) >= 0 {
+        m = store::yfirst(u)
+      }
+      u = u - 1
+    }
+  }
+  while m >= 0 {
+    if store::msym(m) == s {
+      return store::mty(m)
+    }
+    m = store::mnext(m)
+  }
+  die()
+  return 0
+}
+
+fn call(f: i64) -> i64 {
+  let paren = pos() - 1
+  if store::ek(f) != node::E_FUNC {
+    die()
+  }
+  var first = -1
+  var last = -1
+  if accept(tok::K_RP) != 1 {
+    var more = 1
+    while more == 1 {
+      let a = assignment()
+      if first < 0 {
+        first = a
+      } else {
+        store::set_enx(last, a)
+      }
+      last = a
+      more = accept(tok::K_COMMA)
+    }
+    expect(tok::K_RP)
+  }
+  let e = new_node(node::E_CALL, f, first, store::et(f))
+  store::set_efl(e, store::efl(f) & (node::FL_NORETURN + node::FL_LIBRARY))
+  store::set_ev(e, paren)
+  store::set_etok(e, paren)
+  if (store::efl(f) & node::FL_LIBRARY) != 0 {
+    let s = store::ev(f)
+    if in_words(s, "L_ABS.off", "L_ABS.len") >= 0 {
+      store::set_etok(e, store::etok(f))
+    }
+    var count = 0
+    var a = first
+    while a >= 0 {
+      count = count + 1
+      a = store::enx(a)
+    }
+    if in_words(s, "LIBF.off", "LIBF.len") >= 0 {
+      fmt::check(s, first, count)
+    }
+  }
+  if (store::efl(f) & node::FL_UNTYPED) != 0 {
+    store::set_efl(e, store::efl(e) | node::FL_UNTYPED)
+  }
+  return e
+}
+
+# the position of identifier s among the '@' separated words of a data string, -1 when it is none
+fn in_words(s: i64, off: i64, len: i64) -> i64 {
+  var start = 0
+  var i = 0
+  var k = 0
+  while i <= len {
+    var c = 64
+    if i < len {
+      c = i64(n[off + i & 65535])
+    }
+    if c == 64 {
+      if named(s, off + start, i - start) == 1 {
+        return k
+      }
+      start = i + 1
+      k = k + 1
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+# the result type of a library function by its code letter
+fn lib_type(c: i64) -> i64 {
+  if c == 85 {
+    return ty::ULONG
+  }
+  if c == 76 {
+    return ty::LONG
+  }
+  if c == 81 {
+    return ty::LLONG
+  }
+  if c == 77 {
+    return ty::ULONG
+  }
+  if c == 68 {
+    return ty::DOUBLE
+  }
+  if c == 80 {
+    return ty::ptr(ty::CHAR)
+  }
+  if c == 86 {
+    return ty::ptr(ty::VOID)
+  }
+  if c == 70 {
+    return ty::ptr(ty::make(ty::Y_STRUCT, 0, 0, -1))
+  }
+  if c == 118 {
+    return ty::VOID
+  }
+  return ty::INT
+}
+
+# a macro or object of a header that needs no call: NULL, EOF, the int limits and the standard streams
+fn header_value(s: i64, p: i64) -> i64 {
+  var e = -1
+  if named(s, "L_NULL.off", "L_NULL.len") == 1 {
+    e = int_node(0, ty::INT)
+    store::set_et(e, ty::ptr(ty::VOID))
+  } else if named(s, "L_EOF.off", "L_EOF.len") == 1 {
+    e = int_node(-1, ty::INT)
+  } else if named(s, "L_INTMAX.off", "L_INTMAX.len") == 1 {
+    e = int_node(2147483647, ty::INT)
+  } else if named(s, "L_INTMIN.off", "L_INTMIN.len") == 1 {
+    e = int_node(-2147483648, ty::INT)
+  } else if named(s, "L_UINTMAX.off", "L_UINTMAX.len") == 1 {
+    e = int_node(4294967295, ty::UINT)
+  } else if named(s, "L_STDIN.off", "L_STDIN.len") == 1 || named(s, "L_STDOUT.off", "L_STDOUT.len") == 1
+    || named(s, "L_STDERR.off", "L_STDERR.len") == 1 {
+    let v = g(node::G_NVAR)
+    set_g(node::G_NVAR, v + 1)
+    store::set_vsym(v, s)
+    store::set_vtok(v, p)
+    store::set_vkind(v, node::VK_VAR)
+    store::set_vty(v, lib_type(70))
+    store::set_vfl(v, node::VF_GLOBAL)
+    store::set_vval(v, 0)
+    e = new_node(node::E_VAR, -1, -1, store::vty(v))
+    store::set_ev(e, v)
+    lvalue(e)
+  }
+  if e >= 0 {
+    store::set_etok(e, p)
+  }
+  return e
+}
+
+fn name_expr(p: i64) -> i64 {
+  let s = toks::sym(p)
+  let v = lookup(s)
+  if v < 0 {
+    # a name of a header
+    if cur() != tok::K_LP {
+      let h = header_value(s, p)
+      if h < 0 {
+        die()
+      }
+      return h
+    }
+    let k = in_words(s, "LIBF.off", "LIBF.len")
+    var t = ty::INT
+    var flags = node::FL_LIBRARY
+    if k >= 0 {
+      t = lib_type(i64(n["LIBC.off" + k & 65535]))
+    } else {
+      flags = flags | node::FL_UNTYPED
+    }
+    if noreturn_name(s) == 1 {
+      flags = flags | node::FL_NORETURN
+    }
+    let e = new_node(node::E_FUNC, -1, -1, t)
+    store::set_ev(e, s)
+    store::set_etok(e, p)
+    store::set_efl(e, flags)
+    return e
+  }
+  let k = store::vkind(v)
+  if k == node::VK_CONST {
+    let value = store::vval(v)
+    var t = ty::INT
+    if value > 2147483647 || value < -2147483648 {
+      t = ty::LONG
+    }
+    let e = int_node(value, t)
+    store::set_etok(e, p)
+    return e
+  }
+  if k == node::VK_FUNC {
+    let e = new_node(node::E_FUNC, -1, -1, store::vty(v))
+    store::set_ev(e, s)
+    store::set_etok(e, p)
+    if (store::vfl(v) & node::VF_NORETURN) != 0 {
+      store::set_efl(e, node::FL_NORETURN)
+    }
+    return e
+  }
+  if k != node::VK_VAR {
+    die()
+  }
+  if (store::vfl(v) & node::VF_CONSTVAL) != 0 {
+    let e = int_node(store::vval(v), store::vty(v))
+    store::set_etok(e, p)
+    return e
+  }
+  let e = new_node(node::E_VAR, -1, -1, store::vty(v))
+  store::set_ev(e, v)
+  store::set_etok(e, p)
+  return lvalue(e)
+}
+
+fn primary() -> i64 {
+  let p = pos()
+  let k = cur()
+  if k == tok::K_NUM {
+    advance()
+    let e = int_node(toks::val(p), literal_type(p))
+    store::set_etok(e, p)
+    return e
+  }
+  if k == tok::K_FNUM {
+    advance()
+    var t = ty::DOUBLE
+    let c = out::orig_at(toks::end(p) - 1)
+    if c == 102 || c == 70 {
+      t = ty::FLOAT
+    }
+    let e = new_node(node::E_FLOAT, -1, -1, t)
+    store::set_etok(e, p)
+    return e
+  }
+  if k == tok::K_STR {
+    advance()
+    let e = new_node(node::E_STR, -1, -1, ty::array(ty::CHAR, toks::len(p) + 1))
+    store::set_etok(e, p)
+    store::set_ev(e, p)
+    return lvalue(e)
+  }
+  if k == tok::K_ID {
+    advance()
+    return name_expr(p)
+  }
+  if toks::is_kw(p, 31) == 1 || toks::is_kw(p, 32) == 1 {
+    advance()
+    let e = int_node(toks::is_kw(p, 31), ty::BOOL)
+    store::set_etok(e, p)
+    return e
+  }
+  if k == tok::K_LP {
+    advance()
+    let e = expression()
+    expect(tok::K_RP)
+    return e
+  }
+  die()
+  return 0
+}
+
+fn postfix(e0: i64) -> i64 {
+  var e = e0
+  var more = 1
+  while more == 1 {
+    let k = cur()
+    if k == tok::K_LBRACKET {
+      advance()
+      let i = expression()
+      expect(tok::K_RBRACKET)
+      var t = store::et(e)
+      if ty::kind(t) != ty::Y_PTR && ty::kind(t) != ty::Y_ARRAY {
+        die()
+      }
+      e = lvalue(new_node(node::E_INDEX, e, i, ty::base(t)))
+    } else if k == tok::K_DOT || k == tok::K_ARROW {
+      advance()
+      if cur() != tok::K_ID {
+        die()
+      }
+      let s = toks::sym(pos())
+      advance()
+      let mt = member_type(store::et(e), i64(k == tok::K_ARROW), s)
+      e = lvalue(new_node(node::E_MEMBER, e, -1, mt))
+      store::set_ev(e, s)
+      if k == tok::K_ARROW {
+        store::set_efl(e, store::efl(e) | node::FL_ARROW)
+      }
+    } else if k == tok::K_LP {
+      advance()
+      e = call(e)
+    } else if k == tok::K_INC || k == tok::K_DEC {
+      advance()
+      e = new_node(node::E_POSTINC, e, -1, store::et(e))
+    } else {
+      more = 0
+    }
+  }
+  return e
+}
+
+# e stands where `from` stands
+fn placed(e: i64, from: i64) -> i64 {
+  store::set_etok(e, store::etok(from))
+  return e
+}
+
+fn size_node(t: i64) -> i64 {
+  return int_node(ty::size(t), ty::ULONG)
+}
+
+fn unary() -> i64 {
+  let k = cur()
+  if k == tok::K_MINUS || k == tok::K_PLUS || k == tok::K_TILDE {
+    advance()
+    let a = unary()
+    let t = ty::promote(store::et(a))
+    if store::ek(a) == node::E_INT {
+      var v = store::ev(a)
+      if k == tok::K_MINUS {
+        v = 0 - v
+      }
+      if k == tok::K_TILDE {
+        v = 0 - v - 1
+      }
+      return placed(int_node(v, t), a)
+    }
+    if k == tok::K_PLUS {
+      return new_node(node::E_CAST, a, -1, t)
+    }
+    if k == tok::K_MINUS {
+      return new_node(node::E_NEG, a, -1, t)
+    }
+    return new_node(node::E_BNOT, a, -1, t)
+  }
+  if k == tok::K_NOT {
+    advance()
+    let a = unary()
+    if store::ek(a) == node::E_INT {
+      return placed(int_node(i64(store::ev(a) == 0), ty::INT), a)
+    }
+    return new_node(node::E_LNOT, a, -1, ty::INT)
+  }
+  if k == tok::K_STAR {
+    advance()
+    let a = unary()
+    let t = store::et(a)
+    if ty::kind(t) != ty::Y_PTR && ty::kind(t) != ty::Y_ARRAY {
+      die()
+    }
+    return lvalue(new_node(node::E_DEREF, a, -1, ty::base(t)))
+  }
+  if k == tok::K_AMP {
+    advance()
+    let a = unary()
+    return new_node(node::E_ADDR, a, -1, ty::ptr(store::et(a)))
+  }
+  if k == tok::K_INC || k == tok::K_DEC {
+    advance()
+    let a = unary()
+    return new_node(node::E_PREINC, a, -1, store::et(a))
+  }
+  if at_kw(0) == 1 {
+    let size_at = pos()
+    advance()
+    if cur() == tok::K_LP && starts_type(pos() + 1) == 1 {
+      advance()
+      let t = type_name()
+      expect(tok::K_RP)
+      let e = size_node(t)
+      store::set_etok(e, size_at)
+      return e
+    }
+    let a = unary()
+    if store::ek(a) == node::E_VAR {
+      if ty::kind(store::et(a)) == ty::Y_PTR {
+        lint::sizeof_pointer(store::ev(a), size_at)
+      }
+    }
+    let e = size_node(store::et(a))
+    store::set_etok(e, size_at)
+    return e
+  }
+  if k == tok::K_LP && starts_type(pos() + 1) == 1 {
+    advance()
+    let t = type_name()
+    expect(tok::K_RP)
+    if cur() == tok::K_LBRACE {
+      die()
+    }
+    let a = unary()
+    if store::ek(a) == node::E_INT && ty::is_integer(t) == 1 && ty::has(t, ty::F_ENUM) == 0 {
+      return placed(int_node(store::ev(a), t), a)
+    }
+    return new_node(node::E_CAST, a, -1, t)
+  }
+  return postfix(primary())
+}
+
+# the precedence of a binary operator token, 0 for another token
+fn prec(k: i64) -> i64 {
+  if k == tok::K_STAR || k == tok::K_SLASH || k == tok::K_PERCENT {
+    return 10
+  }
+  if k == tok::K_PLUS || k == tok::K_MINUS {
+    return 9
+  }
+  if k == tok::K_SHL || k == tok::K_SHR {
+    return 8
+  }
+  if k == tok::K_LT || k == tok::K_GT || k == tok::K_LE || k == tok::K_GE {
+    return 7
+  }
+  if k == tok::K_EQ || k == tok::K_NE {
+    return 6
+  }
+  if k == tok::K_AMP {
+    return 5
+  }
+  if k == tok::K_CARET {
+    return 4
+  }
+  if k == tok::K_PIPE {
+    return 3
+  }
+  if k == tok::K_ANDAND {
+    return 2
+  }
+  if k == tok::K_OROR {
+    return 1
+  }
+  return 0
+}
+
+fn op_of(k: i64) -> i64 {
+  if k == tok::K_STAR {
+    return node::E_MUL
+  }
+  if k == tok::K_SLASH {
+    return node::E_DIV
+  }
+  if k == tok::K_PERCENT {
+    return node::E_REM
+  }
+  if k == tok::K_PLUS {
+    return node::E_ADD
+  }
+  if k == tok::K_MINUS {
+    return node::E_SUB
+  }
+  if k == tok::K_SHL {
+    return node::E_SHL
+  }
+  if k == tok::K_SHR {
+    return node::E_SHR
+  }
+  if k == tok::K_LT {
+    return node::E_LT
+  }
+  if k == tok::K_GT {
+    return node::E_GT
+  }
+  if k == tok::K_LE {
+    return node::E_LE
+  }
+  if k == tok::K_GE {
+    return node::E_GE
+  }
+  if k == tok::K_EQ {
+    return node::E_EQ
+  }
+  if k == tok::K_NE {
+    return node::E_NE
+  }
+  if k == tok::K_AMP {
+    return node::E_BAND
+  }
+  if k == tok::K_CARET {
+    return node::E_BXOR
+  }
+  if k == tok::K_PIPE {
+    return node::E_BOR
+  }
+  if k == tok::K_ANDAND {
+    return node::E_LAND
+  }
+  return node::E_LOR
+}
+
+fn result_type(op: i64, a: i64, b: i64) -> i64 {
+  if (op >= node::E_LT && op <= node::E_NE) || op == node::E_LAND || op == node::E_LOR {
+    return ty::INT
+  }
+  let ta = ty::decay(a)
+  let tb = ty::decay(b)
+  if op == node::E_SHL || op == node::E_SHR {
+    return ty::promote(ta)
+  }
+  if ty::kind(ta) == ty::Y_PTR && ty::kind(tb) == ty::Y_PTR {
+    return ty::LONG
+  }
+  if ty::kind(ta) == ty::Y_PTR {
+    return ta
+  }
+  if ty::kind(tb) == ty::Y_PTR {
+    return tb
+  }
+  return ty::common(ta, tb)
+}
+
+# the value of a constant operation, in the type t of the converted operands
+fn fold(op: i64, x: i64, y: i64, t: i64) -> i64 {
+  if op == node::E_ADD {
+    return wrapping_add(x, y)
+  }
+  if op == node::E_SUB {
+    return x - y
+  }
+  if op == node::E_MUL {
+    return x * y
+  }
+  if op == node::E_DIV || op == node::E_REM {
+    if y <= 0 || (ty::has(t, ty::F_UNSIGNED) == 1 && x < 0) {
+      die()
+    }
+    if y > 0 {
+      if op == node::E_DIV {
+        return x / y
+      }
+      return x % y
+    }
+    return 0
+  }
+  if op == node::E_SHL || op == node::E_SHR {
+    if y < 0 || y > 62 || x < 0 {
+      die()
+    }
+    if op == node::E_SHL {
+      return x << (y & 63)
+    }
+    return x >> (y & 63)
+  }
+  if op == node::E_LT {
+    return i64(x < y)
+  }
+  if op == node::E_LE {
+    return i64(x <= y)
+  }
+  if op == node::E_GT {
+    return i64(x > y)
+  }
+  if op == node::E_GE {
+    return i64(x >= y)
+  }
+  if op == node::E_EQ {
+    return i64(x == y)
+  }
+  if op == node::E_NE {
+    return i64(x != y)
+  }
+  if op == node::E_BAND {
+    return x & y
+  }
+  if op == node::E_BXOR {
+    return x ^ y
+  }
+  if op == node::E_BOR {
+    return x | y
+  }
+  if op == node::E_LAND {
+    return i64(x != 0 && y != 0)
+  }
+  return i64(x != 0 || y != 0)
+}
+
+# a constant shift count against the width of the promoted left operand
+fn shift_check(left: i64, lt: i64, r: i64) -> i64 {
+  if store::ek(r) != node::E_INT || ty::is_integer(store::et(r)) != 1 || ty::is_integer(lt) != 1 {
+    return 0
+  }
+  let v = store::ev(r)
+  if v < 0 {
+    if ty::has(store::et(r), ty::F_UNSIGNED) == 0 {
+      return lint::shift_count(left, 1)
+    }
+    return lint::shift_count(left, 0)
+  }
+  if v >= ty::size(ty::promote(lt)) * 8 {
+    return lint::shift_count(left, 0)
+  }
+  return 0
+}
+
+# the operator op between l (from token l0) and r; G_OPAT is its token
+fn finish_binary(op: i64, l: i64, r: i64, l0: i64) -> i64 {
+  if op >= node::E_EQ - 4 && op <= node::E_NE {
+    lint::sign_compare(l, r, l0)
+    if store::ek(l) == node::E_INT || store::ek(r) == node::E_INT {
+      lint::type_limits(op, l, r, l0)
+    }
+  }
+  if op == node::E_LAND || op == node::E_LOR || op == node::E_EQ || op == node::E_NE || op == node::E_SUB
+    || op == node::E_BXOR || op == node::E_BAND {
+    lint::redundant(op, l, r, l0)
+  }
+  if op >= node::E_LT && op <= node::E_NE {
+    if ty::kind(store::et(l)) == ty::Y_ARRAY && ty::kind(store::et(r)) == ty::Y_ARRAY {
+      lint::array_compare()
+    }
+  }
+  if op == node::E_SHL || op == node::E_SHR {
+    shift_check(i64(op == node::E_SHL), store::et(l), r)
+  }
+  let t = result_type(op, store::et(l), store::et(r))
+  if store::ek(l) == node::E_INT && store::ek(r) == node::E_INT {
+    var ct = t
+    if op >= node::E_LT && op <= node::E_NE {
+      ct = ty::common(store::et(l), store::et(r))
+    }
+    var x = store::ev(l)
+    var y = store::ev(r)
+    if op != node::E_LAND && op != node::E_LOR && op != node::E_SHL && op != node::E_SHR {
+      x = wrap(x, ct)
+      y = wrap(y, ct)
+    }
+    return placed(int_node(fold(op, x, y, ct), t), l)
+  }
+  return new_node(op, l, r, t)
+}
+
+fn binary(minp: i64) -> i64 {
+  let l0 = pos()
+  var l = unary()
+  var more = 1
+  while more == 1 {
+    let k = cur()
+    let p = prec(k)
+    if p == 0 || p < minp {
+      more = 0
+    } else {
+      let op_at = pos()
+      advance()
+      let r = binary(p + 1)
+      set_g(node::G_OPAT, op_at)
+      l = finish_binary(op_of(k), l, r, l0)
+    }
+  }
+  return l
+}
+
+fn conditional() -> i64 {
+  let c = binary(1)
+  if cur() != tok::K_QUEST {
+    return c
+  }
+  let q0 = pos()
+  advance()
+  let a = expression()
+  let a1 = pos()
+  expect(tok::K_COLON)
+  let b = conditional()
+  if a1 > q0 + 1 && store::ek(c) != node::E_INT {
+    set_g(node::G_CONDOP, 1)
+    lint::dup_branches(q0 + 1, a1, a1 + 1, pos())
+  }
+  var t = store::et(a)
+  if ty::is_arith(t) == 1 && ty::is_arith(store::et(b)) == 1 {
+    t = ty::common(t, store::et(b))
+  }
+  if store::ek(c) == node::E_INT && store::ek(a) == node::E_INT && store::ek(b) == node::E_INT {
+    var v = store::ev(b)
+    if store::ev(c) != 0 {
+      v = store::ev(a)
+    }
+    return placed(int_node(v, t), c)
+  }
+  let e = new_node(node::E_COND, c, a, ty::decay(t))
+  store::set_ec(e, b)
+  return e
+}
+
+fn is_compound_assign(k: i64) -> i64 {
+  return i64(k >= tok::K_PLUSEQ && k <= tok::K_SHREQ)
+}
+
+fn assignment() -> i64 {
+  let l0 = pos()
+  let l = conditional()
+  let k = cur()
+  if k == tok::K_ASSIGN {
+    let op_at = pos()
+    advance()
+    let r = assignment()
+    set_g(node::G_OPAT, op_at)
+    lint::self_assign(l, r, l0)
+    return new_node(node::E_ASSIGN, l, r, store::et(l))
+  }
+  if is_compound_assign(k) == 1 {
+    let op_at = pos()
+    advance()
+    let r = assignment()
+    if k == tok::K_SHLEQ || k == tok::K_SHREQ {
+      set_g(node::G_OPAT, op_at)
+      shift_check(i64(k == tok::K_SHLEQ), store::et(l), r)
+    }
+    return new_node(node::E_COMPOUND, l, r, store::et(l))
+  }
+  return l
+}
+
+fn expression() -> i64 {
+  var e = assignment()
+  while cur() == tok::K_COMMA {
+    advance()
+    let r = assignment()
+    e = new_node(node::E_COMMA, e, r, store::et(r))
+  }
+  return e
+}
+
+# { ... }: every element parsed; the node's chain holds them
+fn initializer() -> i64 {
+  if accept(tok::K_LBRACE) != 1 {
+    return assignment()
+  }
+  var first = -1
+  var last = -1
+  var count = 0
+  while accept(tok::K_RBRACE) != 1 {
+    if cur() == tok::K_DOT || cur() == tok::K_LBRACKET {
+      die()
+    }
+    let e = initializer()
+    if first < 0 {
+      first = e
+    } else {
+      store::set_enx(last, e)
+    }
+    last = e
+    count = count + 1
+    accept(tok::K_COMMA)
+  }
+  let e = new_node(node::E_INIT, first, -1, ty::INT)
+  store::set_ev(e, count)
+  return e
+}
+
+# --- declarations inside a function and at file scope: one declarator; returns the initializer or -1
+fn declare(t0: i64, global: i64) -> i64 {
+  let name = g(node::G_DNAME)
+  if g(node::G_TYPEDEF) == 1 {
+    bind(name, node::VK_TYPEDEF, t0, 0)
+    return -1
+  }
+  var t = t0
+  let cst = g(node::G_CONST)
+  let ext = g(node::G_EXTERN)
+  let stat = g(node::G_STATIC)
+  let loc = g(node::G_DSTART)
+  var flags = 0
+  if global == 1 {
+    flags = node::VF_GLOBAL
+  }
+  if g(node::G_VOLATILE) == 1 {
+    flags = flags | node::VF_VOLATILE
+  }
+  if stat == 1 {
+    flags = flags | node::VF_STATIC
+  }
+  let v = bind(name, node::VK_VAR, t, flags)
+  store::set_vloc(v, loc)
+  var init = -1
+  if accept(tok::K_ASSIGN) == 1 {
+    init = initializer()
+    if store::ek(init) == node::E_INIT && ty::kind(t) == ty::Y_ARRAY && ty::size(t) == 0 {
+      t = ty::array(ty::base(t), store::ev(init))
+      store::set_vty(v, t)
+    } else if store::ek(init) == node::E_STR && ty::kind(t) == ty::Y_ARRAY && ty::size(t) == 0 {
+      t = store::et(init)
+      store::set_vty(v, t)
+    }
+    if cst == 1 && ty::is_integer(t) == 1 && store::ek(init) == node::E_INT {
+      store::set_vval(v, wrap(store::ev(init), t))
+      store::set_vfl(v, flags | node::VF_CONSTVAL)
+    }
+  }
+  if global == 0 && ext == 0 && stat == 0 && ty::is_scalar(t) == 1 {
+    lint::note_unused(v, loc)
+    if init < 0 {
+      let n = g(node::G_UNN)
+      store::set_unvar(n, v)
+      store::set_unpos(n, pos())
+      set_g(node::G_UNN, n + 1)
+    }
+  }
+  set_g(node::G_DVAR, v)
+  return init
+}
+
+# one statement per declared variable (in a block when there are several), so that each can be found again
+fn local_declaration() -> i64 {
+  let base = specs()
+  if accept(tok::K_SEMI) == 1 {
+    return new_stmt(node::S_DECL)
+  }
+  var first = -1
+  var last = -1
+  var count = 0
+  var more = 1
+  while more == 1 {
+    let t = declarator(base, 1)
+    var one = -1
+    if g(node::G_ISFUNC) == 1 {
+      bind(g(node::G_DNAME), node::VK_FUNC, t, 0)
+    } else {
+      set_g(node::G_DVAR, -1)
+      let init = declare(t, 0)
+      one = new_stmt(node::S_DECL)
+      store::set_se(one, init)
+      store::set_si(one, g(node::G_DVAR))
+    }
+    if one >= 0 {
+      if first < 0 {
+        first = one
+      } else {
+        store::set_sn(last, one)
+      }
+      last = one
+      count = count + 1
+    }
+    more = accept(tok::K_COMMA)
+  }
+  expect(tok::K_SEMI)
+  if count == 1 {
+    return first
+  }
+  let b = new_stmt(node::S_BLOCK)
+  store::set_sl(b, first)
+  return b
+}
+
+# --- statements
+fn has_label(s: i64) -> i64 {
+  if s < 0 {
+    return 0
+  }
+  let k = store::sk(s)
+  if k == node::S_LABEL || k == node::S_CASE {
+    return 1
+  }
+  if has_label(store::sb(s)) == 1 {
+    return 1
+  }
+  # && evaluates both sides in Rux, so a field that is a statement only for one kind is read under its own if
+  if k == node::S_IF {
+    if has_label(store::sx(s)) == 1 {
+      return 1
+    }
+  }
+  if k == node::S_FOR {
+    if has_label(store::si(s)) == 1 {
+      return 1
+    }
+  }
+  var x = store::sl(s)
+  while x >= 0 {
+    if has_label(x) == 1 {
+      return 1
+    }
+    x = store::sn(x)
+  }
+  return 0
+}
+
+fn const_true(e: i64) -> i64 {
+  return i64(store::ek(e) == node::E_INT && store::ev(e) != 0)
+}
+
+fn const_false(e: i64) -> i64 {
+  if store::ek(e) == node::E_LAND {
+    if const_false(store::ea(e)) == 1 {
+      return 1
+    }
+    return i64(const_false(store::eb(e)) == 1 && const_true(store::ea(e)) == 1)
+  }
+  return i64(store::ek(e) == node::E_INT && store::ev(e) == 0)
+}
+
+# at the '(' of an if, while or do-while condition: an '=' whose left side is a plain variable path
+fn check_assign_in_condition() -> i64 {
+  if cur() != tok::K_LP {
+    return 0
+  }
+  var seg = pos() + 1
+  let end = toks::match_of(pos())
+  var i = pos() + 1
+  while i < toks::count() {
+    let k = toks::kind(i)
+    if k == tok::K_RP || k == tok::K_EOF {
+      return 0
+    }
+    if lint::opens(k) == 1 {
+      i = toks::match_of(i)
+      if toks::kind(i) == tok::K_EOF {
+        return 0
+      }
+    } else if k == tok::K_SEMI || k == tok::K_COMMA {
+      seg = i + 1
+    } else if k == tok::K_ASSIGN {
+      var init = 0
+      var q = i + 1
+      while q < end && init == 0 {
+        let kq = toks::kind(q)
+        if lint::opens(kq) == 1 {
+          q = toks::match_of(q)
+        } else if kq == tok::K_SEMI || kq == tok::K_COMMA {
+          init = 1
+        }
+        q = q + 1
+      }
+      if init == 0 {
+        var j = seg
+        if toks::kind(j) != tok::K_ID {
+          return 0
+        }
+        let v = lookup(toks::sym(j))
+        if v < 0 {
+          return 0
+        }
+        if store::vkind(v) != node::VK_VAR {
+          return 0
+        }
+        j = j + 1
+        while j < i {
+          let t = toks::kind(j)
+          if (t == tok::K_DOT || t == tok::K_ARROW) && toks::kind(j + 1) == tok::K_ID {
+            j = j + 2
+          } else if t == tok::K_LBRACKET {
+            var c = toks::match_of(j)
+            if c > i {
+              c = i
+            }
+            j = c + 1
+          } else {
+            return 0
+          }
+        }
+        if j != i {
+          return 0
+        }
+        return lint::assign_condition(i)
+      }
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn condition() -> i64 {
+  expect(tok::K_LP)
+  let c = expression()
+  expect(tok::K_RP)
+  return c
+}
+
+fn scoped_statement() -> i64 {
+  let mark = scope_mark()
+  var s = statement()
+  if store::sk(s) == node::S_LABEL && cur() != tok::K_RBRACE {
+    let b = new_stmt(node::S_BLOCK)
+    append(b, s)
+    var more = 1
+    while more == 1 {
+      let x = statement()
+      append(b, x)
+      more = i64(store::sk(x) == node::S_LABEL && cur() != tok::K_RBRACE)
+    }
+    s = b
+  }
+  scope_pop(mark)
+  return s
+}
+
+fn block() -> i64 {
+  let b = new_stmt(node::S_BLOCK)
+  expect(tok::K_LBRACE)
+  let mark = scope_mark()
+  var last = -1
+  while accept(tok::K_RBRACE) != 1 {
+    if cur() == tok::K_EOF {
+      die()
+    }
+    let at = pos()
+    let s = statement()
+    if last < 0 {
+      store::set_sl(b, s)
+    } else {
+      store::set_sn(last, s)
+    }
+    last = s
+    lint::unreachable(at)
+  }
+  scope_pop(mark)
+  return b
+}
+
+fn if_statement() -> i64 {
+  let s = new_stmt(node::S_IF)
+  let elif = g(node::G_ELIF)
+  set_g(node::G_ELIF, 0)
+  check_assign_in_condition()
+  expect(tok::K_LP)
+  let saved = g(node::G_DUPBASE)
+  if elif == 0 {
+    set_g(node::G_DUPBASE, g(node::G_DUPN))
+  }
+  let c0 = pos()
+  let c = expression()
+  store::set_se(s, c)
+  lint::dup_add(c, c0, pos())
+  expect(tok::K_RP)
+  let b0 = pos()
+  let body = scoped_statement()
+  store::set_sb(s, body)
+  let b1 = pos()
+  if at_kw(tok::KW_ELSE) == 1 {
+    advance()
+    let e0 = pos()
+    set_g(node::G_ELIF, at_kw(tok::KW_IF))
+    let els = scoped_statement()
+    store::set_sx(s, els)
+    set_g(node::G_ELIF, 0)
+    if toks::is_kw(e0, tok::KW_IF) != 1 {
+      set_g(node::G_CONDOP, 0)
+      lint::dup_branches(b0, b1, e0, pos())
+    }
+  }
+  if elif == 0 {
+    set_g(node::G_DUPN, g(node::G_DUPBASE))
+    set_g(node::G_DUPBASE, saved)
+  }
+  if const_false(c) == 1 && has_label(body) != 1 {
+    if store::sx(s) >= 0 {
+      return store::sx(s)
+    }
+    return new_stmt(node::S_EMPTY)
+  }
+  return s
+}
+
+fn for_statement() -> i64 {
+  let s = new_stmt(node::S_FOR)
+  expect(tok::K_LP)
+  let mark = scope_mark()
+  if accept(tok::K_SEMI) != 1 {
+    if is_decl_start() == 1 {
+      let init = local_declaration()
+      store::set_si(s, init)
+    } else {
+      let init = new_stmt(node::S_EXPR)
+      let e = expression()
+      store::set_se(init, e)
+      store::set_si(s, init)
+      expect(tok::K_SEMI)
+    }
+  }
+  if cur() != tok::K_SEMI {
+    let c = expression()
+    store::set_se(s, c)
+  }
+  expect(tok::K_SEMI)
+  if cur() != tok::K_RP {
+    let x = expression()
+    store::set_sx(s, x)
+  }
+  expect(tok::K_RP)
+  let body = scoped_statement()
+  store::set_sb(s, body)
+  scope_pop(mark)
+  return s
+}
+
+fn switch_statement() -> i64 {
+  let s = new_stmt(node::S_SWITCH)
+  expect(tok::K_LP)
+  let cfrom = pos()
+  let c = expression()
+  let cto = pos()
+  expect(tok::K_RP)
+  store::set_se(s, c)
+  let from = g(node::G_FALLN)
+  let body = scoped_statement()
+  store::set_sb(s, body)
+  lint::fallthrough(body, from)
+  let t = store::et(c)
+  if ty::has(t, ty::F_ENUM) == 1 && store::yfirst(t) >= 0 {
+    if ty::base(t) < 0 {
+      die()
+    }
+    set_g(node::G_OPAT, cto)
+    lint::enum_switch(t, cfrom, from)
+  }
+  set_g(node::G_FALLN, from)
+  return s
+}
+
+fn one_label() -> i64 {
+  let s = new_stmt(node::S_CASE)
+  let label_at = pos()
+  let is_case = at_kw(tok::KW_CASE)
+  advance()
+  if is_case == 1 {
+    let e = conditional()
+    if store::ek(e) != node::E_INT || cur() == tok::K_ELLIPSIS {
+      die()
+    }
+    store::set_se(s, e)
+  }
+  expect(tok::K_COLON)
+  let f = g(node::G_FALLN)
+  if f >= 60000 {
+    sys_exit(4)
+  }
+  store::set_fls(f, s)
+  store::set_flat(f, label_at)
+  store::set_flcolon(f, pos() - 1)
+  set_g(node::G_FALLN, f + 1)
+  return s
+}
+
+# case labels and the statement after them: a block, or the one label when '}' follows
+fn case_statement() -> i64 {
+  let b = new_stmt(node::S_BLOCK)
+  var count = 0
+  var more = 1
+  while more == 1 {
+    let s = one_label()
+    append(b, s)
+    count = count + 1
+    more = i64(at_kw(tok::KW_CASE) == 1 || at_kw(tok::KW_DEFAULT) == 1)
+  }
+  if cur() == tok::K_RBRACE {
+    if count == 1 {
+      return store::sl(b)
+    }
+    return b
+  }
+  let x = statement()
+  append(b, x)
+  return b
+}
+
+# the local variable that e names, through '.' members; -1 for anything else
+fn local_object(e0: i64) -> i64 {
+  var e = e0
+  while store::ek(e) == node::E_MEMBER && (store::efl(e) & node::FL_ARROW) == 0 {
+    e = store::ea(e)
+  }
+  if store::ek(e) != node::E_VAR {
+    return -1
+  }
+  let v = store::ev(e)
+  if (store::vfl(v) & (node::VF_GLOBAL + node::VF_STATIC)) != 0 {
+    return -1
+  }
+  if toks::name_byte(store::vsym(v), 0) == 95 && toks::name_byte(store::vsym(v), 1) == 95 {
+    return -1
+  }
+  return v
+}
+
+fn check_return(e: i64, from: i64) -> i64 {
+  if ty::kind(g(node::G_FUNC)) != ty::Y_PTR {
+    return 0
+  }
+  var v = -1
+  if store::ek(e) == node::E_ADDR {
+    v = local_object(store::ea(e))
+  } else if ty::kind(store::et(e)) == ty::Y_ARRAY {
+    v = local_object(e)
+  }
+  if v >= 0 {
+    lint::return_local(v, from)
+  }
+  return 0
+}
+
+fn statement() -> i64 {
+  let k = cur()
+  if k == tok::K_LBRACE {
+    return block()
+  }
+  if k == tok::K_SEMI {
+    advance()
+    return new_stmt(node::S_EMPTY)
+  }
+  if k == tok::K_KW {
+    let w = toks::val(pos())
+    if w == tok::KW_IF {
+      advance()
+      return if_statement()
+    }
+    if w == tok::KW_WHILE {
+      advance()
+      let s = new_stmt(node::S_WHILE)
+      check_assign_in_condition()
+      let c = condition()
+      store::set_se(s, c)
+      let body = scoped_statement()
+      store::set_sb(s, body)
+      return s
+    }
+    if w == tok::KW_DO {
+      advance()
+      let s = new_stmt(node::S_DOWHILE)
+      let body = scoped_statement()
+      store::set_sb(s, body)
+      if at_kw(tok::KW_WHILE) != 1 {
+        die()
+      }
+      advance()
+      check_assign_in_condition()
+      let c = condition()
+      store::set_se(s, c)
+      expect(tok::K_SEMI)
+      return s
+    }
+    if w == tok::KW_FOR {
+      advance()
+      return for_statement()
+    }
+    if w == tok::KW_SWITCH {
+      advance()
+      return switch_statement()
+    }
+    if w == tok::KW_CASE || w == tok::KW_DEFAULT {
+      return case_statement()
+    }
+    if w == tok::KW_BREAK || w == tok::KW_CONTINUE {
+      advance()
+      expect(tok::K_SEMI)
+      if w == tok::KW_BREAK {
+        return new_stmt(node::S_BREAK)
+      }
+      return new_stmt(node::S_CONTINUE)
+    }
+    if w == tok::KW_RETURN {
+      advance()
+      let s = new_stmt(node::S_RETURN)
+      if cur() != tok::K_SEMI {
+        let from = pos()
+        let e = expression()
+        store::set_se(s, e)
+        check_return(e, from)
+      }
+      expect(tok::K_SEMI)
+      return s
+    }
+    if w == tok::KW_GOTO {
+      advance()
+      expect(tok::K_ID)
+      expect(tok::K_SEMI)
+      return new_stmt(node::S_GOTO)
+    }
+  }
+  if k == tok::K_ID && peek(1) == tok::K_COLON {
+    advance()
+    advance()
+    return new_stmt(node::S_LABEL)
+  }
+  if is_decl_start() == 1 {
+    return local_declaration()
+  }
+  let s = new_stmt(node::S_EXPR)
+  let e = expression()
+  store::set_se(s, e)
+  expect(tok::K_SEMI)
+  return s
+}
+
+# --- file scope
+fn function_body(name: i64, rt: i64) -> i64 {
+  let mark = scope_mark()
+  let np = g(node::G_NPAR)
+  var i = 0
+  while i < np {
+    let p = store::items(61000 + i)
+    if p < 0 {
+      die()
+    }
+    let pv = bind(p, node::VK_VAR, store::items(62000 + i), node::VF_PARAM)
+    store::set_vloc(pv, p)
+    i = i + 1
+  }
+  set_g(node::G_UCN, 0)
+  set_g(node::G_DUPN, 0)
+  set_g(node::G_DUPBASE, 0)
+  set_g(node::G_FALLN, 0)
+  set_g(node::G_UNN, 0)
+  set_g(node::G_FUNC, rt)
+  set_g(node::G_FUNC_SYM, toks::sym(name))
+  let body = block()
+  lint::infinite_recursion(name, body)
+  lint::uninitialized(body)
+  lint::unused_variables()
+  i = 0
+  while i < np {
+    # the parameter list was kept: each name once
+    let p = store::items(61000 + i)
+    var seen = 0
+    var j = 0
+    while j < i {
+      if toks::sym(store::items(61000 + j)) == toks::sym(p) {
+        seen = 1
+      }
+      j = j + 1
+    }
+    if seen == 0 {
+      lint::unused_parameter(p)
+    }
+    i = i + 1
+  }
+  if ty::kind(rt) != ty::Y_VOID {
+    lint::return_type(name, body)
+  }
+  scope_pop(mark)
+  return 0
+}
+
+fn external() -> i64 {
+  let base = specs()
+  if accept(tok::K_SEMI) == 1 {
+    return 0
+  }
+  var more = 1
+  while more == 1 {
+    let t = declarator(base, 1)
+    let name = g(node::G_DNAME)
+    if g(node::G_ISFUNC) == 1 {
+      var flags = node::VF_GLOBAL
+      if g(node::G_NORET) == 1 {
+        flags = flags | node::VF_NORETURN
+      }
+      let old = lookup(toks::sym(name))
+      if old >= 0 {
+        flags = flags | (store::vfl(old) & node::VF_NORETURN)
+      }
+      bind(name, node::VK_FUNC, t, flags)
+      if cur() == tok::K_LBRACE {
+        function_body(name, t)
+        return 0
+      }
+    } else {
+      declare(t, 1)
+    }
+    more = accept(tok::K_COMMA)
+  }
+  expect(tok::K_SEMI)
+  return 0
+}
+
+fn unit() -> i64 {
+  set_pos(0)
+  var i = 3
+  while i < 40 {
+    set_g(i, 0)
+    i = i + 1
+  }
+  ty::reset()
+  while cur() != tok::K_EOF {
+    if accept(tok::K_SEMI) != 1 {
+      external()
+    }
+  }
+  return 0
+}
