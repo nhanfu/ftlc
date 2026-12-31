@@ -17,12 +17,21 @@
 #   3. the address classes of FTLC's AliasInfo for Alloca, GlobalAddr and StrAddr and their constant offsets; a
 #      constant operand (value@%id) is a number.
 #
-# Facts used from the full format: the constant operands (value@%id, OP_CST/OP_DEF), the lifetime key.
+# Facts used from the full format: the constant operands (value@%id, OP_CST/OP_DEF), the lifetime key, the callee
+# name (callee of a Call) and the no_capture list of the callee's function group.
 #
-# Not ported: exits with 3 (no output is written) for: a call to memset; a Phi, Select, Arg, Call or other value used
-# as a load or store address that FTLC may classify; an alloca address that escapes (any use other than a load/store
-# address, a memcpy operand, or an offset); a vector access; a dynamic offset; a load compared with a pending store
-# whose class is unknown or whose offset is not constant; a shared index form.  Exit 4: an arena is too small.
+# An alloca address passed to a call escapes unless the callee's no_capture list (function group, [0,1,...]) has a 1
+# for that argument (FTLC's escapes_ rule for Call); the escaped locals are read by every call, system or vector
+# memory operation, and by a load or memcpy source of unknown class (FTLC's ReadEscaped and its epochs).
+#
+# A store through a parameter (or an Add of a parameter and a constant) is accepted: FTLC gives it no class, so it
+# kills and reads nothing; a load through one is refused.
+#
+# Not ported: exits with 3 (no output is written) for: a call to memset (FTLC's lowered zero fill and trim_zero_fills);
+# a Phi, Select, or other value used as a load or store address that FTLC may classify; an alloca address used other
+# than as a load/store address, an offset, or a call argument (a stored address, a memcpy operand, a compare); a
+# vector access; a dynamic offset; a load compared with a pending store whose class is unknown or whose offset is not
+# constant; a shared index form.  Exit 4: an arena is too small.
 # Exit 1: an I/O error.
 #
 # Exit status: 0 the module was processed and printed; 3 unsupported (no output); 4 an arena is too small; 1 an I/O error.
@@ -267,6 +276,7 @@ data d0 {
   KN_ATTRS = "attrs"
   KN_CALLEE_ATTRS = "callee_attrs"
   KN_CALLEE_RET = "callee_ret"
+  KN_NO_CAPTURE = "no_capture"
   KN_TABLE = "table"
   KN_NAME = "name"
   KN_SIZE = "size"
@@ -348,6 +358,20 @@ fn expect_lit(off: i64, n: i64) -> i64 {
 }
 
 # 1 when the n input bytes at off are the n bytes of the literal at lo (length ll)
+fn same_span(off: i64, n: i64, off2: i64, n2: i64) -> i64 {
+  if n != n2 {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if inb(off + i) != inb(off2 + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
 fn same_in(off: i64, n: i64, lo: i64, ll: i64) -> i64 {
   if n != ll {
     return 0
@@ -2347,6 +2371,9 @@ arena cdrest: i64 slot 43 len 131072      # candidate bytes not written later in
 arena wkb: i64 slot 44 len 262144         # successor search stack: block
 arena wkr: i64 slot 45 len 262144         # successor search stack: bytes
 arena iamb: i64 slot 46 len 131072        # 1 when the class of an Add with a non-constant operand may be missing in FTLC
+arena cesc: i64 slot 47 len 131072        # 1 when the alloca class escapes (its address is passed to a callee without no_capture for it)
+arena lesc: i64 slot 48 len 131072        # escape flag of each local
+arena lescat: i64 slot 49 len 131072      # backward scan: the epoch of the last escape check of each local
 
 const G_PCNT = 40
 const G_PLIVE = 41
@@ -2521,6 +2548,80 @@ fn op_cls(g: i64, k: i64) -> i64 {
   return cls_at(val_inst(op_v(g, k)))
 }
 
+fn find_fn_span(off: i64, n: i64) -> i64 {
+  if n <= 0 {
+    return 0 - 1
+  }
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    if same_span(fns[(fi & 4095) * 16 + FN_NAME_OFF], fns[(fi & 4095) * 16 + FN_NAME_LEN], off, n) == 1 {
+      return fi
+    }
+    fi = fi + 1
+  }
+  return 0 - 1
+}
+
+# the number of elements of a list value [a,b,c]
+fn list_count(off: i64, n: i64) -> i64 {
+  if n <= 0 {
+    return 0
+  }
+  var c = 1
+  var i = 0
+  while i < n {
+    if inb(off + i) == 44 {
+      c = c + 1
+    }
+    i = i + 1
+  }
+  return c
+}
+
+# element k of a list value [a,b,c] (0 when absent)
+fn list_at(off: i64, n: i64, k: i64) -> i64 {
+  var j = 0
+  var at = 0
+  var i = 1
+  var have = 0
+  var v = 0
+  while i < n - 1 {
+    let c = inb(off + i)
+    if 48 <= c && c <= 57 {
+      v = v * 10 + (c - 48)
+      have = 1
+    } else {
+      if have == 1 && j == k {
+        at = v
+      }
+      if c == 44 {
+        j = j + 1
+      }
+      v = 0
+      have = 0
+    }
+    i = i + 1
+  }
+  if have == 1 && j == k {
+    at = v
+  }
+  return at
+}
+
+# the no_capture flag of argument k of the callee of call g: 1 only when the callee's function group prints a list
+# with a 1 at k; a null callee, or one without the list, takes no argument without capturing it
+fn callee_nocap(g: i64, k: i64) -> i64 {
+  let fi = find_fn_span(insts[(g & 131071) * 32 + IN_CALLEE_OFF], insts[(g & 131071) * 32 + IN_CALLEE_LEN])
+  if fi < 0 {
+    return 0
+  }
+  let ki = fn_key(fi, "KN_NO_CAPTURE.off", "KN_NO_CAPTURE.len")
+  if ki < 0 {
+    return 0
+  }
+  return list_at(kv_off(ki), kv_len(ki), k)
+}
+
 fn is_memset(g: i64) -> i64 {
   let n = insts[((g) & 131071) * 32 + IN_CALLEE_LEN]
   let o = insts[((g) & 131071) * 32 + IN_CALLEE_OFF]
@@ -2687,6 +2788,7 @@ fn dse_classify() -> i64 {
     ioff[gi] = 0
     iamb[gi] = 0
     iloc[gi] = 0 - 1
+    cesc[gi] = 0
     if insts[(gi) * 32 + IN_TY] >= 0 {
       let id = insts[(gi) * 32 + IN_ID]
       if id < 0 || id > 262143 {
@@ -2740,6 +2842,14 @@ fn dse_check() -> i64 {
             if op == O_ADD && icls[gi] == c {
               ok = 1
             }
+            # a call takes the address: the class escapes unless the callee's no_capture list says the argument
+            # is not captured (FTLC's escapes_ rule for Call)
+            if op == O_CALL {
+              ok = 1
+              if callee_nocap(g, k) == 0 {
+                cesc[c & 131071] = 1
+              }
+            }
             if ok == 0 {
               fail(3)
             }
@@ -2758,8 +2868,12 @@ fn dse_check() -> i64 {
       if h < 0 {
         fail(3)
       }
+      # a store through a parameter: FTLC gives it no class (or an escaping one, for a restrict parameter) and so it
+      # kills nothing and reads nothing here; a load through one is refused, as its class may be a local's
       if icls[h & 131071] < 0 && addr_is_loaded(h) == 0 {
-        fail(3)
+        if !(op == O_STORE && arg_addr(h) == 1) {
+          fail(3)
+        }
       }
       if op == O_STORE && nops != 2 {
         fail(3)
@@ -2784,6 +2898,32 @@ fn dse_check() -> i64 {
       fail(3)
     }
     g = g + 1
+  }
+  return 0
+}
+
+# a parameter, or an Add of a parameter and a constant (FTLC gives neither a class unless the parameter is restrict)
+fn arg_addr(h: i64) -> i64 {
+  let hi = h & 131071
+  if insts[(hi) * 32 + IN_OP] == O_ARG {
+    return 1
+  }
+  if insts[(hi) * 32 + IN_OP] != O_ADD || insts[(hi) * 32 + IN_NOPS] != 2 {
+    return 0
+  }
+  var a = 0
+  var k = 0
+  while k < 2 {
+    if op_k(h, k) == K_REF_ {
+      let q = val_inst(op_v(h, k))
+      if q >= 0 && insts[(q & 131071) * 32 + IN_OP] == O_ARG {
+        a = 1
+      }
+    }
+    k = k + 1
+  }
+  if a == 1 && (op_isnum(h, 0) == 1 || op_isnum(h, 1) == 1) {
+    return 1
   }
   return 0
 }
@@ -2846,7 +2986,7 @@ fn clear_pend() -> i64 {
 fn p12_store(g: i64) -> i64 {
   let c = cls_at(addr_inst(g))
   # a global class always escapes in FTLC (escapes_ is 1 or 2), so only a local class is removed here
-  if c >= 0 && c < CLS_G && read_cls(c) == 0 {
+  if c >= 0 && c < CLS_G && cesc[c & 131071] == 0 && read_cls(c) == 0 {
     kill(g)
     return 0
   }
@@ -2957,7 +3097,7 @@ fn dse_phase12() -> i64 {
           p12_store(g)
         } else if op == O_MEMCOPY {
           let c = cls_at(addr_inst(g))
-          if c >= 0 && c < CLS_G && read_cls(c) == 0 {
+          if c >= 0 && c < CLS_G && cesc[c & 131071] == 0 && read_cls(c) == 0 {
             kill(g)
           } else {
             clear_pend()
@@ -2977,6 +3117,19 @@ fn dse_phase12() -> i64 {
     b = b + 1
   }
   return 0
+}
+
+# an access that may read the escaped locals (FTLC's unknown(): a call, a system or vector memory operation, a load
+# or a memcpy source through an address of unknown class); returns the new access count
+fn push_escaped(g: i64, na: i64) -> i64 {
+  if na >= 131072 {
+    fail(3)
+  }
+  ak[na & 131071] = 2
+  al[na & 131071] = 0
+  ab[na & 131071] = 0 - 1
+  acst[na & 131071] = g
+  return na + 1
 }
 
 # phase 3: the stores to allocas that no later load in the function reads are removed
@@ -2999,6 +3152,7 @@ fn dse_phase3() -> i64 {
       }
       iloc[g] = nl
       lsz[nl & 131071] = insts[(g) * 32 + IN_IMM]
+      lesc[nl & 131071] = cesc[g & 131071]
       nl = nl + 1
     }
     j = j + 1
@@ -3007,6 +3161,9 @@ fn dse_phase3() -> i64 {
     return 0
   }
   gl[G_NLOC] = nl
+  # FTLC's some_escape (any escaped local) and escaped_bits (the local & 63 bits of the escaped locals)
+  var some_esc = 0
+  var escbits = 0
   var l0 = 0
   while l0 < nl {
     lw1[l0 & 131071] = 0
@@ -3014,6 +3171,11 @@ fn dse_phase3() -> i64 {
     lseen[l0 & 131071] = 0
     llive[l0 & 131071] = 0
     lstamp[l0 & 131071] = 0 - 1
+    lescat[l0 & 131071] = 0
+    if lesc[l0 & 131071] == 1 {
+      some_esc = 1
+      escbits = escbits | (1 << (l0 & 63))
+    }
     l0 = l0 + 1
   }
   # the accesses of the locals, in block order
@@ -3039,7 +3201,33 @@ fn dse_phase3() -> i64 {
           ab[na & 131071] = 0 - 1
           acst[na & 131071] = g
           na = na + 1
+        } else if sc < 0 && some_esc == 1 {
+          na = push_escaped(g, na)
         }
+      }
+      if idead[g] == 0 && op == O_CALL {
+        # FTLC: a call reads each non-escaped local whose address it takes, then reads the escaped locals
+        var q = 0
+        while q < insts[(g) * 32 + IN_NOPS] {
+          let c = op_cls(g, q)
+          if 0 <= c && c < CLS_G && iloc[c & 131071] >= 0 && cesc[c & 131071] == 0 {
+            if na >= 131072 {
+              fail(3)
+            }
+            ak[na & 131071] = 0
+            al[na & 131071] = iloc[c & 131071]
+            ab[na & 131071] = 0 - 1
+            acst[na & 131071] = g
+            na = na + 1
+          }
+          q = q + 1
+        }
+        if some_esc == 1 {
+          na = push_escaped(g, na)
+        }
+      }
+      if idead[g] == 0 && (op == O_SYSCALL || op == O_VMEM || op == O_VOP) && some_esc == 1 {
+        na = push_escaped(g, na)
       }
       if idead[g] == 0 && (op == O_LOAD || op == O_STORE) && is_lifetime(g) == 0 {
         let a = addr_inst(g)
@@ -3069,6 +3257,9 @@ fn dse_phase3() -> i64 {
             lw2[l & 131071] = lw2[l & 131071] | (lw1[l & 131071] & mk)
             lw1[l & 131071] = lw1[l & 131071] | mk
           }
+        } else if op == O_LOAD && cc < 0 && some_esc == 1 {
+          # a load through an address of unknown class may read any escaped local
+          na = push_escaped(g, na)
         }
       }
       k = k + 1
@@ -3077,17 +3268,21 @@ fn dse_phase3() -> i64 {
   }
   acstart[nb & 32767] = na
   var any = 0
+  var any_esc = 0
   var l1 = 0
   while l1 < nl {
     if lw2[l1 & 131071] != 0 {
       any = 1
+      if lesc[l1 & 131071] == 1 {
+        any_esc = 1
+      }
     }
     l1 = l1 + 1
   }
   if any == 0 {
     return 0
   }
-  # keep only the accesses of locals written twice
+  # keep only the accesses of locals written twice (and the escaped reads when an escaped local is)
   var m = 0
   b = 0
   while b < nb {
@@ -3097,7 +3292,13 @@ fn dse_phase3() -> i64 {
     var k = fromk
     while k < endk {
       let l = al[k & 131071]
-      if lw2[l & 131071] != 0 {
+      var keep = 0
+      if ak[k & 131071] == 2 {
+        keep = any_esc
+      } else if lw2[l & 131071] != 0 {
+        keep = 1
+      }
+      if keep == 1 {
         ak[m & 131071] = ak[k & 131071]
         al[m & 131071] = l
         ab[m & 131071] = ab[k & 131071]
@@ -3118,40 +3319,57 @@ fn dse_phase3() -> i64 {
     bi2 = bi2 + 1
   }
   var ncand = 0
+  # FTLC's epochs: each block starts a new one; an escaped read starts a new one, and an escaped local whose
+  # epoch is older than the current one is read everywhere after it (state() in FTLC's eliminate_dead_local_stores)
+  var epoch = 0
+  var block_epoch = 0
   bi2 = 0
   while bi2 < nb {
+    epoch = epoch + 1
+    block_epoch = epoch
     var k = acstart[(bi2 + 1) & 32767] - 1
     while k >= acstart[bi2 & 32767] {
-      let x = al[k & 131071] & 131071
-      if lstamp[x] != bi2 {
-        lstamp[x] = bi2
-        lseen[x] = 0
-        llive[x] = 0
-      }
-      touch[bi2 & 32767] = touch[bi2 & 32767] | (1 << (x & 63))
-      let bytes = ab[k & 131071]
-      if ak[k & 131071] == 0 {
-        lseen[x] = lseen[x] | bytes
-        llive[x] = llive[x] | bytes
+      if ak[k & 131071] == 2 {
+        epoch = epoch + 1
+        touch[bi2 & 32767] = touch[bi2 & 32767] | escbits
       } else {
-        var handled = 0
-        if bytes != 0 && (bytes & llive[x]) == 0 {
-          if (bytes & nt(lseen[x])) == 0 {
-            kill(acst[k & 131071])
-            handled = 1
-          } else if (bytes & nt(lseen[x]) & nt(lw2[x])) == 0 {
-            if ncand >= 131072 {
-              fail(3)
-            }
-            cdat[ncand & 131071] = k
-            cdblk[ncand & 131071] = bi2
-            cdrest[ncand & 131071] = bytes & nt(lseen[x])
-            ncand = ncand + 1
-          }
+        let x = al[k & 131071] & 131071
+        if lstamp[x] != bi2 {
+          lstamp[x] = bi2
+          lseen[x] = 0
+          llive[x] = 0
+          lescat[x] = block_epoch
         }
-        if handled == 0 {
+        if lesc[x] == 1 && lescat[x] != epoch {
+          lseen[x] = 0 - 1
+          llive[x] = 0 - 1
+          lescat[x] = epoch
+        }
+        touch[bi2 & 32767] = touch[bi2 & 32767] | (1 << (x & 63))
+        let bytes = ab[k & 131071]
+        if ak[k & 131071] == 0 {
           lseen[x] = lseen[x] | bytes
-          llive[x] = llive[x] & nt(bytes)
+          llive[x] = llive[x] | bytes
+        } else {
+          var handled = 0
+          if bytes != 0 && (bytes & llive[x]) == 0 {
+            if (bytes & nt(lseen[x])) == 0 {
+              kill(acst[k & 131071])
+              handled = 1
+            } else if (bytes & nt(lseen[x]) & nt(lw2[x])) == 0 {
+              if ncand >= 131072 {
+                fail(3)
+              }
+              cdat[ncand & 131071] = k
+              cdblk[ncand & 131071] = bi2
+              cdrest[ncand & 131071] = bytes & nt(lseen[x])
+              ncand = ncand + 1
+            }
+          }
+          if handled == 0 {
+            lseen[x] = lseen[x] | bytes
+            llive[x] = llive[x] & nt(bytes)
+          }
         }
       }
       k = k - 1
@@ -3211,7 +3429,11 @@ fn dse_phase3() -> i64 {
             kk = lo_k
           }
           while kk < hi_k && rest != 0 && read == 0 {
-            if al[kk & 131071] == l && (ab[kk & 131071] & rest) != 0 {
+            if ak[kk & 131071] == 2 {
+              if lesc[l & 131071] == 1 {
+                read = 1
+              }
+            } else if al[kk & 131071] == l && (ab[kk & 131071] & rest) != 0 {
               if ak[kk & 131071] == 1 {
                 rest = rest & nt(ab[kk & 131071])
               } else {
