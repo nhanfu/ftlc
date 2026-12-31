@@ -1,0 +1,57 @@
+#!/bin/sh
+# Build ccwasm and verify the generated wasm modules by running them.
+# node is the wasm runtime used here. The available FTLC stage2 binary is
+# x64-only and cannot emit wasm, so no byte-for-byte reference is available.
+set -u
+ROOT=$(cd "$(dirname "$0")/../.." && pwd) || exit 1
+cd "$ROOT" || exit 1
+RUL_LANG=${RUL_LANG:-/home/nhanjs/projects/rul-wt/ruxc-fast}
+TMPDIR=${TMPDIR:-/tmp}
+export RUL_LANG TMPDIR
+WORK=$(mktemp -d "$TMPDIR/ccwasm-check.XXXXXX") || exit 1
+trap 'rm -rf "$WORK"' EXIT HUP INT TERM
+
+timeout 900 "$RUL_LANG/rux/build/ruxc" --lib="$ROOT/rux" rux/ccwasm/ccwasm.rux "$WORK/ccwasm" || {
+  echo "FAIL build"; exit 1;
+}
+if ! command -v node >/dev/null 2>&1; then
+  echo "ccwasm: no wasm runtime (node) found; cannot execute modules"
+  exit 2
+fi
+pass=0
+fail=0
+run_case() {
+  name=$1
+  ir=$2
+  want=$3
+  extra=${4-}
+  extra2=${5-}
+  if ! timeout 60 "$WORK/ccwasm" < "$ir" > "$WORK/$name.wasm"; then
+    echo "FAIL $name (ccwasm failed)"
+    fail=$((fail + 1))
+    return
+  fi
+  if timeout 20 node "$ROOT/rux/ccwasm/tests/run.mjs" "$WORK/$name.wasm" "$want" "$extra" "$extra2"; then
+    echo "ok   $name"
+    pass=$((pass + 1))
+  else
+    echo "FAIL $name"
+    fail=$((fail + 1))
+  fi
+}
+run_case arith rux/ccwasm/tests/arith.ir 45
+run_case control rux/ccwasm/tests/control.ir 95
+run_case memory rux/ccwasm/tests/memory.ir 146 8454160 2a000000
+# -o FILE and --wasm32
+"$WORK/ccwasm" --wasm32 -o "$WORK/o.wasm" < rux/ccwasm/tests/arith.ir || {
+  echo "FAIL args"; fail=$((fail + 1));
+}
+if timeout 20 node "$ROOT/rux/ccwasm/tests/run.mjs" "$WORK/o.wasm" 45; then
+  echo "ok   args/wasm32"
+  pass=$((pass + 1))
+else
+  echo "FAIL args/wasm32"
+  fail=$((fail + 1))
+fi
+echo "ccwasm: $pass passed, $fail failed (runtime: node $(node --version))"
+[ "$fail" -eq 0 ]
