@@ -62,20 +62,21 @@ anonymous `__ftl_clitN` global.  The parser change belongs in `rux/ccdriver/part
 
 ## C++ inputs (`.cpp`)
 
-The C++ front end is the program `rux/ccsema/cpp/cpp.rux`.  It reads preprocessed C++ on stdin and
-writes plain C on stdout; anything outside the supported subset exits 3 before writing anything.
-The rest of the pipeline (`pf`, `meta`, `lower`, `ccemit`, `ccasm`, `ccelf`) is unchanged and sees
-only ordinary C.
+The C++ front end is the program `rux/ccsema/lower/lower_cxx.rux`.  It reads preprocessed C++ on stdin (line
+markers are filtered and system-header regions are skipped by `rux/ccast/tok.rux`), builds the typed model with the
+C++ front end `rux/ccsema/cxx_*.rux`, lowers it with the same lowering modules as the C path, and prints FTLC IR.
+Anything outside the supported C++ subset exits 3 before writing output.  The rest of the pipeline (`pf`, `meta`,
+`lower` for C, `ccemit`, `ccasm`, `ccelf`) is unchanged.
 
 `rux/ccdriver/ftlc-rux.sh` needs three small additions:
 
-1. Build `cpp` beside the other stage programs:
+1. Build `lower_cxx` beside the other stage programs:
    ```sh
-   with_prog() { ... cpp) "$action" cpp "$ROOT/rux/ccsema/cpp/cpp.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" ;; ... }
+   with_prog() { ... lower_cxx) "$action" lower_cxx "$ROOT/rux/ccsema/lower/lower_cxx.rux" "$ROOT/rux/ccsema" "$ROOT/rux/ccast" "$ROOT/rux/irlib" ;; ... }
    ```
-   and add `cpp` to the `build_parallel` list in `ensure_compiler`.
-2. Dispatch `.cpp` (and `.cc`/`.cxx` if wanted) like `.c` in `asm`, `compile` and link modes, and
-   in `run_pp` select the C++ predefined macros and the C++ preprocessor mode:
+   and add `lower_cxx` to the `build_parallel` list in `ensure_compiler`.
+2. Dispatch `.cpp` (and `.cc`/`.cxx` if wanted) like `.c` in `asm`, `compile` and link modes, and in `run_pp`
+   select the C++ predefined macros and the C++ preprocessor mode:
    ```sh
    case $src in
      *.cpp|*.cc|*.cxx)
@@ -86,25 +87,22 @@ only ordinary C.
          "$src" > "$out" ;;
    esac
    ```
-   (`rux/pp` already chooses C++ from the `.cpp` file name and adds the C++ standard macros; the
-   file `rux/ccast/inc/predef-cpp.txt` is the same set as `predef-c.txt` for C++.)
+   (`rux/pp` already chooses C++ from the `.cpp` file name and adds the C++ standard macros; the file
+   `rux/ccast/inc/predef-cpp.txt` is the same set as `predef-c.txt` for C++.)
    For `-E` on a C++ input the same `run_pp` path applies.
-3. In `compile_to_asm`, after `$U/unit.i` is produced, translate it before the existing C steps:
+3. In `compile_to_asm`, for a C++ source feed `$U/unit.i` directly to `lower_cxx` (do not strip `#` lines:
+   `lower_cxx` filters markers and system-header regions itself), and use the existing `pf`/`meta` metadata path
+   on the preprocessed text (or generate metadata from the same source):
    ```sh
    case $src in
      *.cpp|*.cc|*.cxx)
-       "$BUILD/cpp" < "$U/unit.i" > "$U/unit.c" || return $?
+       "$BUILD/lower_cxx" < "$U/unit.i" > "$U/raw.ir" || return $?
        ;;
      *)
-       sed '/^#/d' "$U/unit.i" > "$U/unit.c" || return 2
+       ... existing pf/meta/lower path ...
        ;;
    esac
    ```
-   The translator filters line markers and system-header regions itself, so it must receive the
-   preprocessor output before the `#` lines are stripped.  `pf` and `meta` then run on the
-   generated C as usual.
 
-The C++ corpus check, `rux/ccsema/cpp/check.sh`, builds `cpp` itself, runs `pp` in C++ mode with
-`predef-cpp.txt`, translates, and compiles the generated C through `ftlc-rux.sh` (via a temporary
-`.c` file, which works with the current driver).  Making the driver accept `.cpp` directly is only
-the dispatch/selection change above; C programs keep the existing path byte for byte.
+`rux/ccsema/cxx_corpus/` holds the C++ programs and their unsupported cases; `rux/ccsema/cxx_check.sh` runs them
+through `rux/pp` in C++ mode and compares the IR with `lower-ref` (normalizing runtime string ordinals).
