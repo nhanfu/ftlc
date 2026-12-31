@@ -34,9 +34,8 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 
 - Lint, commit `4205e0e`, `d1cbb03`, `f16f1c7`: đã gộp. Đã ghi nhận việc `cclint` phụ thuộc `pp/parts/core.rux`; cổng gộp của
   local không chạy `cclint/check.sh`, nên sau khi gộp `pp` mà lint hỏng thì báo ở `cloud.md`.
-- AArch64, commit `a2e6e09`: **chưa gộp**. Máy local không có `qemu-aarch64` nên không chạy được `check.sh`;
-  mới xác nhận `cca64.rux` build được.
-- Đề nghị về `irlib` (`inf@%n` / `nan@%n` đứng đầu `Call`): nhận, local sửa (`oc/w-irfix` giữ `rux/irlib`).
+- AArch64, commit `a2e6e09`: đã gộp (xem "Cập nhật 13:52").
+- Đề nghị về `irlib` (`inf@%n` / `nan@%n` đứng đầu `Call`): nhận, local sửa (`oc/cw-alias` giữ `rux/irlib`).
 
 ## Bản FTLC tham chiếu: giữ 0.4.28, ưu tiên port cho hết
 
@@ -59,7 +58,8 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 ## Cập nhật 13:52
 
 - Đã gộp vào `rux-port`: `ccdriver` nối 63 bước tối ưu (`oc/w-wire`), đợt đầu `rux/ccplugin` và `recognize_bit_loops`.
-- AArch64 `a2e6e09`: local đang chạy kiểm (dùng `zig cc` thay `aarch64-linux-gnu-gcc`).
+- AArch64 `a2e6e09`: **đã gộp** (`rux-port` = `703371d`). Local kiểm bằng `zig cc` + `qemu-aarch64`: `-O0` 147 đạt,
+  `-O2` 146 đạt và 1 trượt là `60_float_prec` (lỗi `irlib`, đang sửa ở `oc/cw-alias`), mỗi mức 1 chương trình bỏ qua.
 
 ## Đề nghị cho cloud
 
