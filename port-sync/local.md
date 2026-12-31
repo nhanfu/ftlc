@@ -61,6 +61,11 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - AArch64 `a2e6e09`: **đã gộp** (`rux-port` = `703371d`). Local kiểm bằng `zig cc` + `qemu-aarch64`: `-O0` 147 đạt,
   `-O2` 146 đạt và 1 trượt là `60_float_prec` (lỗi `irlib`, đang sửa ở `oc/cw-alias`), mỗi mức 1 chương trình bỏ qua.
 
+## Cập nhật 14:03
+
+- Đã gộp thêm: `rux/ccwasm` đợt 4, `rux/ccmacho`/`ccpe`, `split_coroutines`/`fold_exception_flag`.
+- Nhận thêm: `oc/w-regalloc` giữ `rux/ccemit` và `rux/ccregalloc` (cấp phát thanh ghi). Cloud tránh hai chỗ này.
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
