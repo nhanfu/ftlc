@@ -177,6 +177,8 @@ detect_jobs() {
       read -r JOBS < "$BUILD/.jobs" || JOBS=1
     else
       JOBS=$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1)
+      case $JOBS in ''|*[!0-9]*|0) JOBS=1 ;; esac
+      JOBS=$((JOBS * 2))
       printf '%s\n' "$JOBS" > "$BUILD/.jobs" 2>/dev/null || :
     fi
   fi
@@ -185,19 +187,31 @@ detect_jobs() {
 
 JOB_PIDS=
 JOB_N=0
+JOB_RC=0
+wait_one() {
+  local pid status
+  [ "$JOB_N" -gt 0 ] || return 0
+  set -- $JOB_PIDS
+  pid=$1
+  shift
+  JOB_PIDS=$*
+  JOB_N=$((JOB_N - 1))
+  wait "$pid"
+  status=$?
+  if [ "$status" -ne 0 ] && [ "$JOB_RC" -eq 0 ]; then
+    JOB_RC=$status
+  fi
+  return 0
+}
+
 wait_jobs() {
-  local pid rc status
-  rc=0
-  for pid in $JOB_PIDS; do
-    wait "$pid"
-    status=$?
-    if [ "$status" -ne 0 ] && [ "$rc" -eq 0 ]; then
-      rc=$status
-    fi
+  while [ "$JOB_N" -gt 0 ]; do
+    wait_one
   done
-  JOB_PIDS=
-  JOB_N=0
-  if [ "$rc" -ne 0 ]; then
+  if [ "$JOB_RC" -ne 0 ]; then
+    local rc
+    rc=$JOB_RC
+    JOB_RC=0
     exit "$rc"
   fi
 }
@@ -207,7 +221,7 @@ queue_job() {
   JOB_PIDS="$JOB_PIDS $1"
   JOB_N=$((JOB_N + 1))
   if [ "$JOB_N" -ge "$JOBS" ]; then
-    wait_jobs
+    wait_one
   fi
 }
 
