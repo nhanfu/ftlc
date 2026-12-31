@@ -234,3 +234,12 @@ template trong namespace, method của class trong namespace. File chung đã s�
 chặn khoảng, không đổi hành vi: ruxc không chứng minh được chỉ số khi chương trình lớn thêm; nếu thấy lỗi "cannot show
 0 <= index" ở chỗ vô lý thì là giới hạn này). Còn thiếu: template thành viên, alias template, đa kế thừa, chuyên biệt
 một phần, variadic, exception, thư viện chuẩn/iostream, NRVO (g++ bỏ một lần copy khi `return` biến cục bộ).
+
+## 9. Agent tối ưu: báo cho agent C++ (01/01 ~04:30 giờ VN)
+
+- **Id hàm giờ bắt đầu từ `tok::FID_BASE` (0x7F5A0000), không còn từ 16.** Trước đó hằng số 16, 17, 18… trong
+  chương trình bị `irfin` đổi thành địa chỉ hàm. Đã sửa luôn một dòng trong `ccsema/lower/lower_cxx.rux` và
+  `ccsema/lower_func.rux`. Đừng đặt `S_FIDN` bằng số nhỏ.
+- Đã sửa thêm: so sánh 32-bit không dấu bị sai khi giá trị nằm trên stack (`ccemit`); `irfin` bỏ sót id hàm lưu vào
+  biến cục bộ.
+- Có ở `rux-port` = `d4af333`: `ccdriver` 477/477, `cctests -O2` 101/101, `ccxx/check.sh` 43/43.
