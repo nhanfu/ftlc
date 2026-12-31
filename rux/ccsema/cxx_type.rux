@@ -9,6 +9,10 @@ const TP_TY = 0
 const TP_OFF = 64
 const TP_LEN = 128
 const TP_N = 192
+# the token of a default argument, plus 1 (0: none)
+const TP_DEF = 200
+const TP_RR = 272
+const TP_CONST = 344
 
 fn tpg(k: i64, f: i64) -> i64 {
   return tpr[(f + k) & 1023]
@@ -48,6 +52,9 @@ fn tparams_add(ty: i64, noff: i64, nlen: i64) -> i64 {
   tpset(n, TP_TY, ty)
   tpset(n, TP_OFF, noff)
   tpset(n, TP_LEN, nlen)
+  tpset(n, TP_DEF, 0)
+  tpset(n, TP_RR, 0)
+  tpset(n, TP_CONST, 0)
   tpr[TP_N] = n + 1
   return 0
 }
@@ -85,7 +92,21 @@ fn skip_default() -> i64 {
 }
 
 # parse one parameter list "(...)" into the temporary parameter table; has_this adds the hidden this first
+fn params_clear() -> i64 {
+  state::s(state::W_VARARG, 0)
+  return tparams_clear()
+}
+
+# the parameter list of an implicit member function: only `this`
+fn implicit_params(cls: i64) -> i64 {
+  state::s(state::W_VARARG, 0)
+  tparams_clear()
+  tparams_add(state::ty_ptr(cls), 0, 0)
+  return 0
+}
+
 fn params_parse(has_this: i64, this_cls: i64) -> i64 {
+  state::s(state::W_VARARG, 0)
   tparams_clear()
   if has_this == 1 {
     tparams_add(state::ty_ptr(this_cls), 0, 0)
@@ -98,7 +119,7 @@ fn params_parse(has_this: i64, this_cls: i64) -> i64 {
     tok::advance()
     return 0
   }
-  if at_kw(tok::KW_VOID) == 1 {
+  if at_kw(tok::KW_VOID) == 1 && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_RP {
     tok::advance()
     if tok::peek_kind() != tok::K_RP {
       state::fail()
@@ -109,14 +130,22 @@ fn params_parse(has_this: i64, this_cls: i64) -> i64 {
   var more = 1
   while more == 1 {
     if tok::peek_kind() == tok::K_ELLIPSIS {
-      state::fail()
+      tok::advance()
+      if tok::peek_kind() != tok::K_RP {
+        state::fail()
+      }
+      tok::advance()
+      state::s(state::W_VARARG, 1)
+      return 0
     }
     let base = spec_parse()
+    let isconst = state::g(state::W_SPEC_CONST)
     let ty0 = declarator(base, 1)
     var ty = ty0
     if state::is_array(ty) == 1 {
       ty = state::ty_ptr(model::ty_base(ty))
     }
+    let rref = state::g(state::W_DECL_RREF)
     let noff = state::g(state::W_DNAME_OFF)
     let nlen = state::g(state::W_DNAME_LEN)
     var mo = 0
@@ -126,8 +155,11 @@ fn params_parse(has_this: i64, this_cls: i64) -> i64 {
       ml = nlen
     }
     tparams_add(ty, mo, ml)
+    tpset(tparams_n() - 1, TP_RR, rref)
+    tpset(tparams_n() - 1, TP_CONST, i64(isconst == 1 && state::const_matters(ty) == 1))
     if tok::peek_kind() == tok::K_ASSIGN {
       tok::advance()
+      tpset(tparams_n() - 1, TP_DEF, tok::st_get(tok::S_POS) + 1)
       skip_default()
     }
     if tok::peek_kind() == tok::K_COMMA {
@@ -149,6 +181,10 @@ fn tparams_attach(fd: i64, k0: i64) -> i64 {
   let n = tparams_n()
   while k < n {
     state::fn_param_add(fd, tparams_ty(k), tparams_off(k), tparams_len(k))
+    state::parset(state::fng(fd, state::F_PFIRST) + state::fng(fd, state::F_PN) - 1, state::P_AUX, tpg(k, TP_DEF))
+    if tpg(k, TP_RR) == 1 {
+      state::param_set_rref(state::fng(fd, state::F_PFIRST) + state::fng(fd, state::F_PN) - 1)
+    }
     k = wrapping_add(k, 1)
   }
   return 0
@@ -165,9 +201,24 @@ fn tparams_match(fd: i64, k0: i64) -> i64 {
     if state::same_type(tparams_ty(k0 + k), state::fn_param_ty(fd, k)) == 0 {
       return 0
     }
+    if tpg(k0 + k, TP_RR) != state::param_is_rref(state::fng(fd, state::F_PFIRST) + k) {
+      return 0
+    }
     k = wrapping_add(k, 1)
   }
   return 1
+}
+
+# the parameter symbols of fd that refer to const objects
+fn tparams_mark_const(fd: i64) -> i64 {
+  var k = 0
+  while k < tparams_n() && k < state::fng(fd, state::F_PN) {
+    if tpg(k, TP_CONST) == 1 {
+      state::const_obj_mark(state::fn_param_msym(fd, k))
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
 }
 
 # update fd's parameter names from the temporary params (definition names)
@@ -199,6 +250,7 @@ fn spec_parse() -> i64 {
   state::s(state::W_SPEC_STATIC, 0)
   state::s(state::W_SPEC_EXTERN, 0)
   state::s(state::W_SPEC_CONST, 0)
+  state::s(state::W_SPEC_AUTO, 0)
   var more = 1
   while more == 1 {
     let k = tok::peek_kind()
@@ -261,7 +313,12 @@ fn spec_parse() -> i64 {
         base = state::clg(c, state::C_TY)
         tok::advance()
       } else if w == 33 {
-        state::fail()
+        if state::g(state::W_AUTO_OK) == 0 {
+          state::fail()
+        }
+        tok::advance()
+        state::s(state::W_SPEC_AUTO, 1)
+        base = model::TK_VOID
       } else if w == 35 {
         # `enum E x`: an enum is its underlying int
         tok::advance()
@@ -296,8 +353,13 @@ fn spec_parse() -> i64 {
       } else {
         let seen = saw_int + saw_char + saw_short + saw_long + saw_unsigned + saw_signed + saw_float
             + saw_double + saw_void + saw_bool
-        if seen > 0 || base >= 0 || tok::tk_get(p + 1) == tok::K_DCOLON {
+        if seen > 0 || base >= 0 {
           more = 0
+        } else if tok::tk_get(p + 1) == tok::K_DCOLON {
+          base = qual_type(p, 1)
+          if base < 0 {
+            more = 0
+          }
         } else {
           let c = state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(p), tok::tl_get(p), 0)
           let a = state::find_named(tok::tv_get(p), tok::tl_get(p), state::SK_TYPE)
@@ -377,6 +439,74 @@ fn spec_parse() -> i64 {
   return model::TK_INT
 }
 
+# the namespace (or class namespace) of that name seen from the current one; -1 when none
+fn scope_named(off: i64, len: i64) -> i64 {
+  var cur = state::g(state::W_CURNS)
+  var d = 0
+  while cur >= 0 && d < 32 {
+    let n = state::ns_find_child(cur, off, len)
+    if n >= 0 {
+      return n
+    }
+    cur = state::nsg(cur, state::N_PARENT)
+    d = wrapping_add(d, 1)
+  }
+  return -1
+}
+
+# the type `A::B::T` that begins at token p; -1 when the tokens are not a qualified type name.
+# take 1 moves the cursor past it
+fn qual_type(p0: i64, take: i64) -> i64 {
+  if tok::tk_get(p0) != tok::K_ID || tok::tk_get(p0 + 1) != tok::K_DCOLON {
+    return -1
+  }
+  var cur = scope_named(tok::tv_get(p0), tok::tl_get(p0))
+  if cur < 0 {
+    return -1
+  }
+  var p = p0 + 2
+  var more = 1
+  while more == 1 {
+    more = 0
+    if tok::tk_get(p) == tok::K_ID && tok::tk_get(p + 1) == tok::K_DCOLON {
+      let n = state::ns_find_child(cur, tok::tv_get(p), tok::tl_get(p))
+      if n >= 0 {
+        cur = n
+        p = wrapping_add(p, 2)
+        more = 1
+      }
+    }
+  }
+  if tok::tk_get(p) != tok::K_ID || tok::tk_get(p + 1) == tok::K_DCOLON {
+    return -1
+  }
+  var ty = -1
+  let n = state::g(state::W_NCLS)
+  var i = 0
+  while i < n {
+    if state::clg(i, state::C_NS) == cur && state::name_tok_eq(tok::tv_get(p), tok::tl_get(p),
+        state::clg(i, state::C_NAME_OFF), state::clg(i, state::C_NAME_LEN)) == 1 {
+      ty = state::clg(i, state::C_TY)
+    }
+    i = wrapping_add(i, 1)
+  }
+  if ty < 0 {
+    var j = state::g(state::W_NSYM) - 1
+    while j >= 0 && ty < 0 {
+      if state::syg(j, state::S_KIND) == state::SK_TYPE && state::syg(j, state::S_NS) == cur
+          && state::name_tok_eq(tok::tv_get(p), tok::tl_get(p), state::syg(j, state::S_NAME_OFF),
+              state::syg(j, state::S_NAME_LEN)) == 1 {
+        ty = state::syg(j, state::S_TY)
+      }
+      j = wrapping_sub(j, 1)
+    }
+  }
+  if ty >= 0 && take == 1 {
+    tok::st_set(tok::S_POS, p + 1)
+  }
+  return ty
+}
+
 # 1 when a type begins at token p
 fn is_type_at(p: i64) -> i64 {
   let k = tok::tk_get(p)
@@ -390,6 +520,9 @@ fn is_type_at(p: i64) -> i64 {
   if k == tok::K_ID {
     if state::word_at(p) == state::CW_CLASS {
       return 1
+    }
+    if tok::tk_get(p + 1) == tok::K_DCOLON {
+      return i64(qual_type(p, 0) >= 0)
     }
     if state::find_local(tok::tv_get(p), tok::tl_get(p)) >= 0 && state::find_named(tok::tv_get(p), tok::tl_get(p), state::SK_TYPE) < 0 {
       return 0
@@ -418,6 +551,37 @@ fn bound_primary() -> i64 {
     tok::advance()
     return v
   }
+  if k == tok::K_KW && tok::tv_get(p) == tok::KW_SIZEOF && tok::peek_kind() == tok::K_LP {
+    tok::advance()
+    if is_type_at(tok::st_get(tok::S_POS)) != 1 {
+      state::fail()
+    }
+    let ty = declarator(spec_parse(), 1)
+    if tok::peek_kind() != tok::K_RP {
+      state::fail()
+    }
+    tok::advance()
+    return model::ty_size(ty)
+  }
+  if k == tok::K_ID && tok::peek_kind() == tok::K_DCOLON {
+    # a member of a class or namespace: looked up from inside it
+    let cur = state::g(state::W_CURNS)
+    var ns = -1
+    let c = state::cls_find_name(cur, tok::tv_get(p), tok::tl_get(p), 0)
+    if c >= 0 {
+      ns = state::class_ns(state::clg(c, state::C_TY))
+    } else {
+      ns = state::ns_find_child(0, tok::tv_get(p), tok::tl_get(p))
+    }
+    if ns < 0 {
+      state::fail()
+    }
+    tok::advance()
+    state::s(state::W_CURNS, ns)
+    let v = bound_primary()
+    state::s(state::W_CURNS, cur)
+    return v
+  }
   if k == tok::K_ID {
     let c = state::find_named(tok::tv_get(p), tok::tl_get(p), state::SK_CONST)
     if c >= 0 {
@@ -437,9 +601,30 @@ fn bound_primary() -> i64 {
 
 fn bound_term() -> i64 {
   var v = bound_primary()
-  while tok::peek_kind() == tok::K_STAR {
-    tok::advance()
-    v = wrapping_mul(v, bound_primary())
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_STAR {
+      tok::advance()
+      v = wrapping_mul(v, bound_primary())
+    } else if k == tok::K_SLASH || k == tok::K_PERCENT {
+      tok::advance()
+      let d = bound_primary()
+      if d > 0 {
+        if k == tok::K_SLASH {
+          v = v / d
+        } else {
+          v = v % d
+        }
+      } else {
+        state::fail()
+      }
+    } else if k == tok::K_SHL {
+      tok::advance()
+      v = v << (bound_primary() & 63)
+    } else {
+      more = 0
+    }
   }
   return v
 }
@@ -480,7 +665,105 @@ fn array_suffix(t: i64) -> i64 {
 }
 
 # declarator: pointers/references, optional name and array suffixes; sets S_DNAME_OFF/LEN
+# `(*name)(params)` and `(*name[n])(params)` after the return type
+fn fnptr_declarator(ret: i64, allow_abstract: i64) -> i64 {
+  tok::advance()
+  var stars = 0
+  while tok::peek_kind() == tok::K_STAR {
+    tok::advance()
+    stars = wrapping_add(stars, 1)
+  }
+  while tok::peek_kind() == tok::K_KW && tok::tv_get(tok::st_get(tok::S_POS)) == tok::KW_CONST {
+    tok::advance()
+  }
+  var noff = 0
+  var nlen = 0
+  if tok::peek_kind() == tok::K_ID {
+    let p = tok::st_get(tok::S_POS)
+    noff = tok::tv_get(p)
+    nlen = tok::tl_get(p)
+    tok::advance()
+  }
+  if nlen == 0 && allow_abstract == 0 {
+    state::fail()
+  }
+  let dims = tok::st_get(tok::S_POS)
+  while tok::peek_kind() == tok::K_LBRACKET {
+    while tok::peek_kind() != tok::K_RBRACKET {
+      if tok::peek_kind() == tok::K_EOF {
+        state::fail()
+      }
+      tok::advance()
+    }
+    tok::advance()
+  }
+  if tok::peek_kind() != tok::K_RP {
+    state::fail()
+  }
+  tok::advance()
+  if tok::peek_kind() != tok::K_LP {
+    state::fail()
+  }
+  tok::advance()
+  let depth = state::g(state::W_FPDEPTH)
+  if depth > 6 {
+    state::fail()
+  }
+  state::s(state::W_FPDEPTH, depth + 1)
+  let sst = state::g(state::W_SPEC_STATIC)
+  let sex = state::g(state::W_SPEC_EXTERN)
+  let sco = state::g(state::W_SPEC_CONST)
+  var n = 0
+  while tok::peek_kind() != tok::K_RP {
+    if at_kw(tok::KW_VOID) == 1 && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_RP {
+      tok::advance()
+    } else {
+      let base = spec_parse()
+      var pt = declarator(base, 1)
+      if state::is_array(pt) == 1 {
+        pt = state::ty_ptr(model::ty_base(pt))
+      }
+      if state::is_struct(pt) == 1 || n >= 12 {
+        state::fail()
+      }
+      state::fpt_set(depth, n, pt)
+      n = wrapping_add(n, 1)
+      if tok::peek_kind() == tok::K_COMMA {
+        tok::advance()
+      }
+    }
+  }
+  tok::advance()
+  state::s(state::W_FPDEPTH, depth)
+  state::s(state::W_SPEC_STATIC, sst)
+  state::s(state::W_SPEC_EXTERN, sex)
+  state::s(state::W_SPEC_CONST, sco)
+  if state::is_struct(ret) == 1 || state::is_ref(ret) == 1 {
+    state::fail()
+  }
+  let f = model::ty_func_new(ret)
+  var i = 0
+  while i < n {
+    model::ty_func_param(f, state::fpt_get(depth, i))
+    i = wrapping_add(i, 1)
+  }
+  var t = state::ty_ptr(f)
+  while stars > 1 {
+    t = state::ty_ptr(t)
+    stars = wrapping_sub(stars, 1)
+  }
+  let after = tok::st_get(tok::S_POS)
+  tok::st_set(tok::S_POS, dims)
+  t = array_suffix(t)
+  tok::st_set(tok::S_POS, after)
+  state::s(state::W_DECL_RREF, 0)
+  state::s(state::W_DNAME_OFF, noff)
+  state::s(state::W_DNAME_LEN, nlen)
+  return t
+}
+
 fn declarator(base0: i64, allow_abstract: i64) -> i64 {
+  state::s(state::W_DECL_RREF, 0)
   var t = base0
   var more = 1
   while more == 1 {
@@ -500,14 +783,18 @@ fn declarator(base0: i64, allow_abstract: i64) -> i64 {
       }
     } else if k == tok::K_AMP {
       tok::advance()
-      if tok::peek_kind() == tok::K_AMP {
-        state::fail()
-      }
+      t = state::ty_ref(t)
+    } else if k == tok::K_ANDAND {
+      tok::advance()
+      state::s(state::W_DECL_RREF, 1)
       t = state::ty_ref(t)
     } else {
       more = 0
     }
 
+  }
+  if tok::peek_kind() == tok::K_LP && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_STAR {
+    return fnptr_declarator(t, allow_abstract)
   }
   var noff = 0
   var nlen = 0

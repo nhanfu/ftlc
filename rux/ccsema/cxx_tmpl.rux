@@ -12,6 +12,7 @@ use ccast.tok
 use ccsema.model
 use ccsema.dump
 use ccsema.cxx_state as state
+use ccsema.cxx_libc as libc
 
 # the rewritten token stream: kind, value, length and source word, in four regions
 arena oa: i64 len 1048576
@@ -43,6 +44,10 @@ const W_CLOSE = 12297
 const W_DEPTH = 12298
 const W_ON = 12299
 const W_ARGS = 12300
+# the open namespaces (the token of `namespace`, plus 1; 0: none) and a `}` to close one with
+const W_NS1 = 12310
+const W_NS2 = 12311
+const W_RB = 12312
 const FR_BASE = 13000
 
 # a template record (32 words)
@@ -56,6 +61,8 @@ const T_OWNER = 6
 const T_PNAME = 8
 const T_PDEF = 14
 const T_PNONTYPE = 20
+const T_NS1 = 28
+const T_NS2 = 29
 const TK_CLASS = 0
 const TK_FUNC = 1
 const TK_MEMBER = 2
@@ -97,6 +104,8 @@ const DA_POS = 32
 arena rt: i64 len 512
 const W_PERS = 12301
 const W_WORD = 12302
+const W_IFS = 12303
+const W_IFE = 12304
 
 data tw {
   T_VOID = "void"
@@ -114,6 +123,12 @@ data tw {
   NAMESPACE = "namespace"
   REQUEST = "__ftl_inst"
   DIGITS = "0123456789"
+  CONSTEXPR = "constexpr"
+  STD = "std"
+  PRINTF = "printf"
+  PUTS = "puts"
+  PUTCHAR = "putchar"
+  USING = "using"
 }
 
 fn fail() -> i64 {
@@ -490,6 +505,8 @@ fn add_template(i: i64) -> i64 {
   tp(t, T_START, s)
   tp(t, T_END, e)
   tp(t, T_OWNER, -1)
+  tp(t, T_NS1, get(W_NS1))
+  tp(t, T_NS2, get(W_NS2))
   put(W_NT, t + 1)
   var is_class = 0
   if (kind(s) == tok::K_KW && tok::tv_get(s) == 24) || is_word(s, "CLASS.off", "CLASS.len") == 1 {
@@ -727,12 +744,81 @@ fn ev_primary() -> i64 {
     return wrapping_sub(0, ev_primary())
   }
   if k == tok::K_LP {
-    let v = ev_sum()
+    let v = ev_or()
     ev[0] = ev[0] + 1
     return v
   }
+  if k == tok::K_NOT {
+    return i64(ev_primary() == 0)
+  }
   fail()
   return 0
+}
+
+fn ev_rel() -> i64 {
+  var v = ev_sum()
+  var more = 1
+  while more == 1 {
+    let i = ev[0]
+    var k = -1
+    if i < ev[1] {
+      k = bk(i)
+    }
+    if k == tok::K_LT {
+      ev[0] = i + 1
+      v = i64(v < ev_sum())
+    } else if k == tok::K_GT {
+      ev[0] = i + 1
+      v = i64(v > ev_sum())
+    } else if k == tok::K_LE {
+      ev[0] = i + 1
+      v = i64(v <= ev_sum())
+    } else if k == tok::K_GE {
+      ev[0] = i + 1
+      v = i64(v >= ev_sum())
+    } else {
+      more = 0
+    }
+  }
+  return v
+}
+
+fn ev_equal() -> i64 {
+  var v = ev_rel()
+  var more = 1
+  while more == 1 {
+    let i = ev[0]
+    if i < ev[1] && bk(i) == tok::K_EQ {
+      ev[0] = i + 1
+      v = i64(v == ev_rel())
+    } else if i < ev[1] && bk(i) == tok::K_NE {
+      ev[0] = i + 1
+      v = i64(v != ev_rel())
+    } else {
+      more = 0
+    }
+  }
+  return v
+}
+
+fn ev_and() -> i64 {
+  var v = ev_equal()
+  while ev[0] < ev[1] && bk(ev[0]) == tok::K_ANDAND {
+    ev[0] = ev[0] + 1
+    let r = ev_equal()
+    v = i64(v != 0 && r != 0)
+  }
+  return v
+}
+
+fn ev_or() -> i64 {
+  var v = ev_and()
+  while ev[0] < ev[1] && bk(ev[0]) == tok::K_OROR {
+    ev[0] = ev[0] + 1
+    let r = ev_and()
+    v = i64(v != 0 || r != 0)
+  }
+  return v
 }
 
 fn ev_term() -> i64 {
@@ -1034,6 +1120,9 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
     fail()
   }
   put(W_DEPTH, depth + 1)
+  let c1 = get(W_NS1)
+  let c2 = get(W_NS2)
+  ns_switch(tg(t, T_NS1), tg(t, T_NS2))
   let saved_frame = get(W_FRAME)
   let saved_args = get(W_ARGS)
   var spec = -1
@@ -1047,9 +1136,27 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
     }
     s = wrapping_add(s, 1)
   }
+  if inst < 0 {
+    s = 0
+    while s < nt {
+      if tg(s, T_KIND) == TK_SPEC && tg(s, T_OWNER) == t && spec < 0 {
+        if spec_fits(s, fr) == 1 {
+          spec = s
+        }
+      }
+      s = wrapping_add(s, 1)
+    }
+  }
   if spec >= 0 {
     put(W_FRAME, -1)
-    rewrite(tg(spec, T_START), tg(spec, T_END), t, inst)
+    if inst >= 0 {
+      rewrite(tg(spec, T_START), tg(spec, T_END), t, inst)
+    } else {
+      # a deduced call: the specialization goes out under the template's own name
+      rewrite(tg(spec, T_START), tg(spec, T_PNAME) - 1, t, inst)
+      emit_token(tg(spec, T_PNAME) - 1)
+      rewrite(angle_end(tg(spec, T_PNAME)), tg(spec, T_END), t, inst)
+    }
   } else {
     put(W_FRAME, fr)
     rewrite(tg(t, T_START), tg(t, T_END), t, inst)
@@ -1079,7 +1186,26 @@ fn instantiate(t: i64, fr: i64, inst: i64) -> i64 {
   put(W_FRAME, saved_frame)
   put(W_ARGS, saved_args)
   put(W_DEPTH, depth)
+  ns_switch(c1, c2)
   return 0
+}
+
+# 1 when the specialization s is written for the arguments of frame fr0
+fn spec_fits(s: i64, fr0: i64) -> i64 {
+  let a = mangle(tg(s, T_OWNER), fr0)
+  let an = tok::name_len(a)
+  let fr = new_frame()
+  let mark = get(W_NB)
+  let saved = get(W_FRAME)
+  put(W_FRAME, -1)
+  read_args(tg(s, T_OWNER), tg(s, T_PNAME), fr)
+  put(W_CLOSE, 0)
+  let b = mangle(tg(s, T_OWNER), fr)
+  let r = same_text(a, an, b, tok::name_len(b))
+  put(W_FRAME, saved)
+  put(W_NFRAME, fr)
+  put(W_NB, mark)
+  return r
 }
 
 # 1 when the specialization s is written for the arguments of instance inst
@@ -1098,12 +1224,119 @@ fn spec_matches(s: i64, inst: i64) -> i64 {
   return r
 }
 
+# ---- `if constexpr`: a branch that is not taken must not instantiate anything
+
+# 1 when `if constexpr (` starts at token i
+fn is_if_constexpr(i: i64) -> i64 {
+  return i64(kind(i) == tok::K_KW && tok::tv_get(i) == tok::KW_IF && is_word(i + 1, "CONSTEXPR.off", "CONSTEXPR.len") == 1
+      && kind(i + 2) == tok::K_LP)
+}
+
+# the token after the statement that starts at token i
+fn stmt_end(i: i64) -> i64 {
+  let k = kind(i)
+  if k == tok::K_LBRACE {
+    return matching(i, tok::K_LBRACE, tok::K_RBRACE)
+  }
+  if k == tok::K_KW {
+    let w = tok::tv_get(i)
+    if w == tok::KW_IF {
+      var j = i + 1
+      if kind(j) != tok::K_LP {
+        j = wrapping_add(j, 1)
+      }
+      var e = stmt_end(matching(j, tok::K_LP, tok::K_RP))
+      if kind(e) == tok::K_KW && tok::tv_get(e) == tok::KW_ELSE {
+        e = stmt_end(e + 1)
+      }
+      return e
+    }
+    if w == tok::KW_FOR || w == tok::KW_WHILE || w == tok::KW_SWITCH {
+      return stmt_end(matching(i + 1, tok::K_LP, tok::K_RP))
+    }
+  }
+  var j = i
+  var more = 1
+  while more == 1 {
+    let c = kind(j)
+    if c == tok::K_EOF {
+      fail()
+    }
+    if c == tok::K_LP {
+      j = matching(j, tok::K_LP, tok::K_RP)
+    } else if c == tok::K_LBRACE {
+      j = matching(j, tok::K_LBRACE, tok::K_RBRACE)
+    } else {
+      if c == tok::K_SEMI {
+        more = 0
+      }
+      j = wrapping_add(j, 1)
+    }
+  }
+  return j
+}
+
+# the value of the condition in the parentheses at token lp: 1, 0, or -1 when it is not a constant of numbers
+fn condition_value(lp: i64) -> i64 {
+  let rp = matching(lp, tok::K_LP, tok::K_RP) - 1
+  let first = get(W_NB)
+  var j = lp + 1
+  while j < rp {
+    j = push_argument_token(j)
+  }
+  let n = get(W_NB)
+  var numbers = i64(n > first)
+  var k = first
+  while k < n {
+    if bk(k) == tok::K_ID || bk(k) == tok::K_KW {
+      numbers = 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  var r = -1
+  if numbers == 1 {
+    ev[0] = first
+    ev[1] = n
+    r = i64(ev_or() != 0)
+  }
+  put(W_NB, first)
+  return r
+}
+
+# for the `if constexpr` at token i whose condition has the value v: leaves the taken branch in W_IFS..W_IFE
+# (empty when there is none) and returns the token after the whole statement
+fn choose_branch(i: i64, v: i64) -> i64 {
+  let ts = matching(i + 2, tok::K_LP, tok::K_RP)
+  let te = stmt_end(ts)
+  var es = te
+  var ee = te
+  if kind(te) == tok::K_KW && tok::tv_get(te) == tok::KW_ELSE {
+    es = te + 1
+    ee = stmt_end(es)
+  }
+  if v == 1 {
+    put(W_IFS, ts)
+    put(W_IFE, te)
+  } else {
+    put(W_IFS, es)
+    put(W_IFE, ee)
+  }
+  return ee
+}
+
 # instantiate what the tokens s..e need (a first walk that emits only instances)
 fn discover(s: i64, e: i64) -> i64 {
   var i = s
   while i < e {
     let t = template_at(i)
-    if t >= 0 && kind(i + 1) == tok::K_LT && param_of(i) < 0 {
+    var v = -1
+    if is_if_constexpr(i) == 1 {
+      v = condition_value(i + 2)
+    }
+    if v >= 0 {
+      i = choose_branch(i, v)
+      discover(get(W_IFS), get(W_IFE))
+    } else if t >= 0 && kind(i + 1) == tok::K_LT && param_of(i) < 0 {
       i = use_template(t, i + 1)
       put(W_CLOSE, 0)
     } else {
@@ -1150,7 +1383,20 @@ fn rewrite(s: i64, e: i64, t: i64, inst: i64) -> i64 {
   while i < e {
     let p = param_of(i)
     let u = template_at(i)
-    if p >= 0 {
+    var v = -1
+    if is_if_constexpr(i) == 1 {
+      v = condition_value(i + 2)
+    }
+    if v >= 0 {
+      i = choose_branch(i, v)
+      let cs = get(W_IFS)
+      let ce = get(W_IFE)
+      if cs == ce {
+        emit(tok::K_SEMI, 0, 1, 0)
+      } else {
+        rewrite(cs, ce, t, inst)
+      }
+    } else if p >= 0 {
       let fr = get(W_FRAME)
       let a = fg(fr, F_AFIRST + p)
       let n = fg(fr, F_ACOUNT + p)
@@ -1564,18 +1810,152 @@ fn add_request(i: i64) -> i64 {
 
 # ---- the pass
 
+# 1 when `namespace A {` starts at token i and there is room to keep track of it
+fn ns_opens(i: i64) -> i64 {
+  if get(W_NS2) != 0 || is_word(i, "NAMESPACE.off", "NAMESPACE.len") != 1 {
+    return 0
+  }
+  return i64(kind(i + 1) == tok::K_ID && kind(i + 2) == tok::K_LBRACE)
+}
+
+fn ns_push(i: i64) -> i64 {
+  if get(W_RB) == 0 {
+    put(W_RB, matching(i + 2, tok::K_LBRACE, tok::K_RBRACE))
+  }
+  if get(W_NS1) == 0 {
+    put(W_NS1, i + 1)
+  } else {
+    put(W_NS2, i + 1)
+  }
+  return 0
+}
+
+fn ns_pop() -> i64 {
+  if get(W_NS2) != 0 {
+    put(W_NS2, 0)
+  } else {
+    put(W_NS1, 0)
+  }
+  return 0
+}
+
+fn ns_emit_open(at: i64) -> i64 {
+  if at != 0 {
+    emit_token(at - 1)
+    emit_token(at)
+    emit_token(at + 1)
+  }
+  return 0
+}
+
+# close the open namespaces of the output and open a and b instead
+fn ns_switch(a: i64, b: i64) -> i64 {
+  if a == get(W_NS1) && b == get(W_NS2) {
+    return 0
+  }
+  while get(W_NS1) != 0 {
+    emit_token(get(W_RB) - 1)
+    ns_pop()
+  }
+  ns_emit_open(a)
+  ns_emit_open(b)
+  put(W_NS1, a)
+  put(W_NS2, b)
+  return 0
+}
+
 # the end of the template declaration at token i (`template`): a class template ends after its ';'
 fn template_end(i: i64) -> i64 {
   return decl_end(angle_end(i + 1))
 }
 
+# 1 when `std::` at token i stands before a name of the C library, which this front end has without the namespace
+fn std_c_name(i: i64) -> i64 {
+  if is_word(i, "STD.off", "STD.len") != 1 || tok::tk_get(i + 1) != tok::K_DCOLON || tok::tk_get(i + 2) != tok::K_ID {
+    return 0
+  }
+  if is_word(i + 2, "PRINTF.off", "PRINTF.len") == 1 || is_word(i + 2, "PUTS.off", "PUTS.len") == 1
+      || is_word(i + 2, "PUTCHAR.off", "PUTCHAR.len") == 1 {
+    return 1
+  }
+  let o = tok::tv_get(i + 2)
+  let n = tok::tl_get(i + 2)
+  # size_t and the other `_t` types
+  if n > 2 && tok::src_get(o + n - 2) == 95 && tok::src_get(o + n - 1) == 116 {
+    return 1
+  }
+  return libc::in_table(o, n)
+}
+
+# the token after `using namespace std;` or `using std::name;` at token i; i when neither starts there
+fn after_using_std(i: i64) -> i64 {
+  if is_word(i, "USING.off", "USING.len") != 1 {
+    return i
+  }
+  if is_word(i + 1, "NAMESPACE.off", "NAMESPACE.len") == 1 && is_word(i + 2, "STD.off", "STD.len") == 1
+      && tok::tk_get(i + 3) == tok::K_SEMI {
+    return i + 4
+  }
+  if is_word(i + 1, "STD.off", "STD.len") == 1 && tok::tk_get(i + 2) == tok::K_DCOLON && tok::tk_get(i + 4) == tok::K_SEMI {
+    return i + 5
+  }
+  return i
+}
+
+# take the attributes `[[...]]` out of the stream: none of them changes what a program does here
+fn drop_attributes() -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  var i = 0
+  var m = 0
+  while i < n {
+    let u = after_using_std(i)
+    if u != i {
+      i = u
+    } else if std_c_name(i) == 1 {
+      i = wrapping_add(i, 2)
+    } else if tok::tk_get(i) == tok::K_LBRACKET && tok::tk_get(i + 1) == tok::K_LBRACKET {
+      var d = 0
+      var more = 1
+      while more == 1 && i < n {
+        if tok::tk_get(i) == tok::K_LBRACKET {
+          d = wrapping_add(d, 1)
+        } else if tok::tk_get(i) == tok::K_RBRACKET {
+          d = wrapping_sub(d, 1)
+          if d == 0 {
+            more = 0
+          }
+        }
+        i = wrapping_add(i, 1)
+      }
+    } else {
+      if m != i {
+        tok::tk_set(m, tok::tk_get(i))
+        tok::tv_set(m, tok::tv_get(i))
+        tok::tl_set(m, tok::tl_get(i))
+        tok::tsf_set(m, tok::tsf_get(i))
+      }
+      m = wrapping_add(m, 1)
+      i = wrapping_add(i, 1)
+    }
+  }
+  tok::st_set(tok::S_TN, m)
+  return 0
+}
+
 fn run() -> i64 {
+  drop_attributes()
   let n = tok::st_get(tok::S_TN)
   put(W_FRAME, -1)
   # the templates first, so that uses before a definition's end resolve
   var i = 0
   while i < n && kind(i) != tok::K_EOF {
-    if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
+    if ns_opens(i) == 1 {
+      ns_push(i)
+      i = i + 3
+    } else if kind(i) == tok::K_RBRACE && get(W_NS1) != 0 {
+      ns_pop()
+      i = wrapping_add(i, 1)
+    } else if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
       i = add_template(i)
     } else {
       i = decl_end(i)
@@ -1587,7 +1967,13 @@ fn run() -> i64 {
   put(W_ON, 1)
   i = 0
   while i < n && kind(i) != tok::K_EOF {
-    if is_word(i, "REQUEST.off", "REQUEST.len") == 1 {
+    if ns_opens(i) == 1 {
+      ns_push(i)
+      i = i + 3
+    } else if kind(i) == tok::K_RBRACE && get(W_NS1) != 0 {
+      ns_pop()
+      i = wrapping_add(i, 1)
+    } else if is_word(i, "REQUEST.off", "REQUEST.len") == 1 {
       i = add_request(i)
     } else if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
       i = template_end(i)
@@ -1599,7 +1985,15 @@ fn run() -> i64 {
   i = 0
   while i < n && kind(i) != tok::K_EOF {
     var e = 0
-    if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
+    if ns_opens(i) == 1 {
+      ns_emit_open(i + 1)
+      ns_push(i)
+      e = i + 3
+    } else if kind(i) == tok::K_RBRACE && get(W_NS1) != 0 {
+      emit_token(i)
+      ns_pop()
+      e = i + 1
+    } else if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
       e = template_end(i)
     } else {
       e = decl_end(i)

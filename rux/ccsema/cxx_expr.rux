@@ -12,6 +12,11 @@ use ccsema.cxx_over as over
 use ccsema.cxx_virt as virt
 use ccsema.cxx_new as cnew
 
+# the model symbol fields of an address-taken function (as in the lowering)
+const SY_FID = 12
+const SY_FKEY = 13
+const SY_FKLEN = 14
+
 arena pfa: i64 len 256
 
 fn pfa_get(i: i64) -> i64 {
@@ -209,8 +214,65 @@ fn bind_ref(e: i64, rty: i64) -> i64 {
     }
     return ast::un(model::NK_ADDROF, state::ty_ptr(ast::ty(e)), e)
   }
+  if state::is_prvalue(e) == 1 {
+    # a temporary bound to a reference: its own object, destroyed with the statement (when it
+    # has a destructor, the value's bytes move in)
+    var ms = -1
+    if state::is_struct(base) == 1 && state::cls_has_dtor(base) == 1 {
+      ms = pending_temp_obj(base)
+    } else {
+      ms = pending_temp_decl(base)
+    }
+    var v = e
+    if state::is_struct(base) == 0 {
+      v = cast_to(decay(e), base)
+    } else if state::same_type(ast::ty(e), base) == 0 {
+      state::fail()
+    }
+    pending_stmt(mk_assign(base, var_node(ms, base), v))
+    return ast::un(model::NK_ADDROF, state::ty_ptr(base), var_node(ms, base))
+  }
   state::fail()
   return -1
+}
+
+# the object passed for a `T` parameter; the callee destroys it
+fn param_value(p: i64, pt: i64) -> i64 {
+  if is_ctor_expr(p) == 1 {
+    let ms = pending_temp_decl(pt)
+    pending_stmt(call_fd(ast::fn_id(p), ast::a(p), addr_of(var_node(ms, pt))))
+    return var_node(ms, pt)
+  }
+  if state::same_type(ast::ty(p), pt) == 0 {
+    return cast_to(decay(p), pt)
+  }
+  if ast::kind(p) == model::NK_CALL && state::is_xvalue(p) == 0 {
+    return p
+  }
+  # a temporary built for this argument: the callee takes it over
+  if ast::kind(p) == model::NK_VAR && ast::aux(p) == 2 {
+    state::live_drop(ast::sym(p))
+    return p
+  }
+  var fd = state::find_copy_ctor(pt)
+  let mfd = state::find_move_ctor(pt)
+  if mfd >= 0 {
+    if state::is_rvalue(p) == 1 {
+      fd = mfd
+    } else if fd < 0 {
+      state::fail()
+    }
+  }
+  if fd >= 0 {
+    let ms = pending_temp_decl(pt)
+    ast::set_next(p, -1)
+    pending_stmt(call_fd(fd, p, addr_of(var_node(ms, pt))))
+    return var_node(ms, pt)
+  }
+  if state::has_deep_member(pt) == 1 {
+    state::fail()
+  }
+  return p
 }
 
 fn is_lvalue(e: i64) -> i64 {
@@ -295,9 +357,8 @@ fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
   var zero = 1
   if state::is_struct(t) == 1 {
     if state::cls_needs_ctor(t) == 1 {
+      # without arguments the memory is zeroed: value-initialization needs it, default-initialization may
       if args >= 0 {
-        zero = 0
-      } else if paren == 1 {
         zero = 0
       }
     }
@@ -333,6 +394,42 @@ fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
     seq = comma2(seq, init)
   }
   return comma2(seq, var_node(pms, pty))
+}
+
+# `void cls::__defthunk(cls *p)`: calls the constructor that takes its arguments from defaults
+fn default_thunk(cls: i64) -> i64 {
+  let fd = pick_ctor(cls, -1)
+  if fd < 0 {
+    state::fail()
+  }
+  let o = model::text_begin()
+  state::class_name_write(cls)
+  state::mput_byte(58)
+  state::mput_byte(58)
+  state::mput_byte(95)
+  state::mput_byte(95)
+  state::mput_byte(100)
+  state::mput_byte(116)
+  let tfd = state::fn_new(o, state::text_len_from(o), state::FK_FREE, -1)
+  state::fnset(tfd, state::F_NS, 0)
+  state::fnset(tfd, state::F_RTY, model::TK_VOID)
+  state::fn_param_add(tfd, state::ty_ptr(cls), 0, 0)
+  state::fn_make_msyms(tfd)
+  let mark = pending_mark()
+  let self_ptr = var_node(state::fn_param_msym(tfd, 0), state::ty_ptr(cls))
+  let call = call_fd(fd, -1, self_ptr)
+  if pending_mark() != mark {
+    state::fail()
+  }
+  let st = ast::new(model::NK_EXPR, model::TK_VOID)
+  ast::set_a(st, call)
+  ast::set_next(st, -1)
+  let body = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(body, st)
+  state::fnset(tfd, state::F_BODY, body)
+  state::fnset(tfd, state::F_DEFINED, 1)
+  state::ah_set(cls, 2, tfd)
+  return tfd
 }
 
 fn build_new_array(elem: i64, count: i64) -> i64 {
@@ -380,6 +477,9 @@ fn build_new_array(elem: i64, count: i64) -> i64 {
     seq = comma2(seq, mk_assign(model::TK_LONG, clhs, var_node(cnts, model::TK_LONG)))
   }
   if needsctor == 1 {
+    if cnew::find_default_ctor(elem) < 0 {
+      default_thunk(elem)
+    }
     let hfd = cnew::ctor_helper(elem)
     let p0 = ast::bin(model::NK_ADD, pty, var_node(pms, pty), mk_int(0, model::TK_LONG))
     let c0 = ast::bin(model::NK_SUB, model::TK_LONG, var_node(cnts, model::TK_LONG), mk_int(0, model::TK_LONG))
@@ -421,8 +521,11 @@ fn parse_new_expr() -> i64 {
       state::fail()
     }
     tok::advance()
-    if tok::peek_kind() == tok::K_LBRACKET || tok::peek_kind() == tok::K_LP || tok::peek_kind() == tok::K_LBRACE {
+    if tok::peek_kind() == tok::K_LBRACKET || tok::peek_kind() == tok::K_LP {
       state::fail()
+    }
+    if tok::peek_kind() == tok::K_LBRACE {
+      return new_array_list(t, cnt)
     }
     return build_new_array(t, cnt)
   }
@@ -432,7 +535,7 @@ fn parse_new_expr() -> i64 {
     paren = 1
     args = parse_args()
   } else if tok::peek_kind() == tok::K_LBRACE {
-    state::fail()
+    return new_brace(t)
   }
   return build_new_scalar(t, args, paren)
 }
@@ -526,6 +629,58 @@ fn parse_delete_expr() -> i64 {
   return comma2(seq, c)
 }
 
+# Temporaries are built by pending statements that run ahead of the whole statement. An operand
+# that runs only sometimes, or again and again, takes its own calls along: they move into it.
+fn pending_mark() -> i64 {
+  if state::g(state::W_PHEAD) < 0 {
+    return -1
+  }
+  return state::g(state::W_PTAIL)
+}
+
+fn pending_wrap(mark: i64, live: i64, e: i64) -> i64 {
+  var prev = mark
+  var p = state::g(state::W_PHEAD)
+  if mark >= 0 {
+    p = ast::next(mark)
+  }
+  var acc = -1
+  while p >= 0 {
+    let nx = ast::next(p)
+    if ast::kind(p) == model::NK_EXPR {
+      if prev < 0 {
+        state::s(state::W_PHEAD, nx)
+      } else {
+        ast::set_next(prev, nx)
+      }
+      if nx < 0 {
+        state::s(state::W_PTAIL, prev)
+      }
+      let x = ast::a(p)
+      if acc < 0 {
+        acc = x
+      } else {
+        acc = ast::bin(model::NK_COMMA, ast::ty(x), acc, x)
+      }
+    } else {
+      prev = p
+    }
+    p = nx
+  }
+  if acc < 0 {
+    return e
+  }
+  # an object with a destructor built here would have to be destroyed here too
+  if state::live_count() > live {
+    state::fail()
+  }
+  let v = mat(e)
+  if state::is_struct(ast::ty(v)) == 1 {
+    state::fail()
+  }
+  return ast::bin(model::NK_COMMA, ast::ty(v), acc, v)
+}
+
 fn pending_stmt(e: i64) -> i64 {
   let s = ast::new(model::NK_EXPR, model::TK_VOID)
   ast::set_a(s, e)
@@ -558,6 +713,125 @@ fn mat(n: i64) -> i64 {
     return materialize_ctor(n)
   }
   return n
+}
+
+# `{...}` as a value of class cls, the cursor on the brace: a constructor call, or the fields of an aggregate
+fn brace_value(cls: i64) -> i64 {
+  if state::has_ctor(cls) == 1 {
+    let args = parse_brace_args()
+    let fd = pick_ctor(cls, args)
+    if fd < 0 {
+      state::fail()
+    }
+    let n = ast::new(model::NK_CALL, cls)
+    ast::set_fn(n, fd)
+    ast::set_a(n, args)
+    ast::set_aux(n, 2)
+    return n
+  }
+  if state::base_of(cls) >= 0 || state::cls_is_poly(cls) == 1 {
+    state::fail()
+  }
+  let ms = pending_temp_decl(cls)
+  if tok::peek_kind() != tok::K_LBRACE {
+    state::fail()
+  }
+  tok::advance()
+  aggregate_fill(var_node(ms, cls), cls, 1)
+  return var_node(ms, cls)
+}
+
+# store the listed values (braced 1) or zeros (braced 0) in the fields of obj
+fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
+  if model::ty_is_union(cls) == 1 {
+    state::fail()
+  }
+  let n = model::ty_field_count(cls)
+  var i = 0
+  var more = braced
+  while i < n {
+    let ft = model::ty_field_type(cls, i)
+    if more == 1 && tok::peek_kind() == tok::K_RBRACE {
+      more = 0
+    }
+    if state::is_array(ft) == 1 {
+      state::fail()
+    }
+    if state::is_struct(ft) == 1 {
+      if state::has_ctor(ft) == 1 || state::cls_is_poly(ft) == 1 {
+        state::fail()
+      }
+      if more == 1 {
+        if tok::peek_kind() != tok::K_LBRACE {
+          state::fail()
+        }
+        tok::advance()
+        aggregate_fill(member_raw(obj, cls, i), ft, 1)
+      } else {
+        aggregate_fill(member_raw(obj, cls, i), ft, 0)
+      }
+    } else {
+      var v = -1
+      if more == 1 {
+        v = mat(parse_assign())
+      } else {
+        v = mk_int(0, model::TK_INT)
+      }
+      pending_stmt(mk_assign(ft, member_raw(obj, cls, i), cast_to(decay(v), ft)))
+    }
+    if more == 1 && tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    }
+    i = wrapping_add(i, 1)
+  }
+  if braced == 1 {
+    if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+    tok::advance()
+  }
+  return 0
+}
+
+# the arguments of `{a, b}` as a linked list, like parse_args
+fn parse_brace_args() -> i64 {
+  if tok::peek_kind() != tok::K_LBRACE {
+    state::fail()
+  }
+  tok::advance()
+  var head = -1
+  var last = -1
+  while tok::peek_kind() != tok::K_RBRACE {
+    let a = parse_assign()
+    ast::set_next(a, -1)
+    if head < 0 {
+      head = a
+    } else {
+      ast::set_next(last, a)
+    }
+    last = a
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    } else if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+  }
+  tok::advance()
+  return head
+}
+
+# a condition: an object of a class with `operator bool` is converted by it
+fn to_cond(e: i64) -> i64 {
+  if state::is_struct(ast::ty(e)) == 0 {
+    return e
+  }
+  let v = mat(e)
+  let aoff = over::bool_alias()
+  let fd = over::pick_member_model(ast::ty(v), aoff, state::text_len_from(aoff), -1)
+  if fd < 0 {
+    return e
+  }
+  return call_method_fd(fd, -1, addr_of(v))
 }
 
 # try a member or free binary operator; returns the call expression or -1
@@ -820,7 +1094,9 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
   let np = state::fng(fd, state::F_PN) - hidden
   let variadic = state::fng(fd, state::F_AUX) % 2
   if variadic == 0 && argc != np {
-    return -1
+    if argc > np || state::parg(state::fng(fd, state::F_PFIRST) + hidden + argc, state::P_AUX) == 0 {
+      return -1
+    }
   }
   if variadic == 1 && argc < np {
     return -1
@@ -829,11 +1105,28 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
   var k = 0
   p = args
   while p >= 0 {
-    if k < np {
+    if k < np && ast::kind(p) == model::NK_INITLIST {
+      var cls = state::fn_param_ty(fd, hidden + k)
+      if state::is_ref(cls) == 1 {
+        cls = model::ty_base(cls)
+      }
+      if state::is_struct(cls) != 1 {
+        return -1
+      }
+      score = score + 2
+    } else if k < np {
       let pt = state::fn_param_ty(fd, hidden + k)
-      let r = rank_arg(ast::ty(p), pt)
+      var r = rank_arg(ast::ty(p), pt)
       if r < 0 {
         return -1
+      }
+      # `T&&` takes only rvalues and takes them ahead of `const T&`
+      if state::param_is_rref(state::fng(fd, state::F_PFIRST) + hidden + k) == 1 {
+        if state::is_rvalue(p) == 0 {
+          return -1
+        }
+      } else if state::is_ref(pt) == 1 && state::is_rvalue(p) == 1 {
+        r = r + 1
       }
       score = score + r
     } else {
@@ -862,7 +1155,10 @@ fn pick_go(args: i64) -> i64 {
     if state::fng(i, state::F_KIND) == kind && (state::fng(i, state::F_CLS) == cls
         || (kind == state::FK_METHOD && cls >= 0 && state::derives_from(cls, state::fng(i, state::F_CLS)) == 1)) {
       if ns < 0 {
-        if state::ns_visible(state::g(state::W_CURNS), state::fng(i, state::F_NS), 0) == 1 {
+        # a member is found through its class, wherever that class was declared
+        if kind != state::FK_FREE {
+          ok = 1
+        } else if state::ns_visible(state::g(state::W_CURNS), state::fng(i, state::F_NS), 0) == 1 {
           ok = 1
         }
       } else if state::fng(i, state::F_NS) == ns {
@@ -879,10 +1175,14 @@ fn pick_go(args: i64) -> i64 {
           hidden = 1
         }
         var sc = rank_fd(i, args, hidden)
+        # of a const and a non-const method that both fit, the object's constness decides
+        if sc >= 0 && kind == state::FK_METHOD {
+          sc = sc * 2 + i64(state::fn_is_const(i) != state::g(state::W_OBJCONST))
+        }
         if sc >= 0 && kind == state::FK_METHOD && cls >= 0 {
           let d = state::cls_distance(cls, state::fng(i, state::F_CLS))
           if d > 0 {
-            sc = sc + d * 4
+            sc = sc + d * 8
           }
         }
         if sc >= 0 {
@@ -910,7 +1210,19 @@ fn pick_fn_ns(ns: i64, toff: i64, tlen: i64, args: i64) -> i64 {
   state::s(state::W_PKKIND, state::FK_FREE)
   state::s(state::W_PKOFF, toff)
   state::s(state::W_PKLEN, tlen)
-  return pick_go(args)
+  var fd = pick_go(args)
+  var cur = -1
+  if ns >= 0 {
+    cur = state::ns_base(ns)
+  }
+  var d = 0
+  while fd < 0 && cur >= 0 && d < 32 {
+    state::s(state::W_PKNS, cur)
+    fd = pick_go(args)
+    cur = state::ns_base(cur)
+    d = wrapping_add(d, 1)
+  }
+  return fd
 }
 
 fn pick_fn_name(toff: i64, tlen: i64, args: i64) -> i64 {
@@ -969,6 +1281,51 @@ fn pick_ctor(cls: i64, args: i64) -> i64 {
 }
 
 # collect a linked list head/count via scratch; parse arguments after '('
+# `{...}` as an argument: the class it builds is known only once the callee is picked, so the
+# braces are skipped here and parsed again then
+fn brace_marker() -> i64 {
+  let n = ast::new(model::NK_INITLIST, model::TK_VOID)
+  ast::sval(n, tok::st_get(tok::S_POS))
+  var depth = 0
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_EOF {
+      state::fail()
+    }
+    if k == tok::K_LBRACE {
+      depth = wrapping_add(depth, 1)
+    }
+    if k == tok::K_RBRACE {
+      depth = wrapping_sub(depth, 1)
+    }
+    tok::advance()
+    if depth <= 0 {
+      more = 0
+    }
+  }
+  return n
+}
+
+# the object a skipped `{...}` argument builds for a parameter of type pt
+fn brace_arg(marker: i64, pt: i64) -> i64 {
+  var cls = pt
+  if state::is_ref(pt) == 1 {
+    cls = model::ty_base(pt)
+  }
+  if state::is_struct(cls) != 1 {
+    state::fail()
+  }
+  let saved = tok::st_get(tok::S_POS)
+  tok::st_set(tok::S_POS, ast::val(marker))
+  let v = brace_value(cls)
+  tok::st_set(tok::S_POS, saved)
+  if state::is_ref(pt) == 1 {
+    return mat(v)
+  }
+  return v
+}
+
 fn parse_args() -> i64 {
   if tok::peek_kind() != tok::K_LP {
     state::fail()
@@ -980,8 +1337,12 @@ fn parse_args() -> i64 {
   if tok::peek_kind() != tok::K_RP {
     var more = 1
     while more == 1 {
-      var e = parse_assign()
-      e = mat(e)
+      var e = -1
+      if tok::peek_kind() == tok::K_LBRACE {
+        e = brace_marker()
+      } else {
+        e = mat(parse_assign())
+      }
       ast::set_next(e, -1)
       if head < 0 {
         head = e
@@ -1027,11 +1388,19 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
     var arg = p
     if k < state::fng(fd, state::F_PN) - hidden {
       let pt = state::fn_param_ty(fd, hidden + k)
-      if state::is_ref(pt) == 1 {
-        arg = bind_ref(p, pt)
-      } else {
-        arg = cast_to(decay(p), pt)
+      var v = p
+      if ast::kind(p) == model::NK_INITLIST {
+        v = brace_arg(p, pt)
       }
+      if state::is_ref(pt) == 1 {
+        arg = bind_ref(v, pt)
+      } else if state::is_struct(pt) == 1 {
+        arg = param_value(v, pt)
+      } else {
+        arg = cast_to(decay(v), pt)
+      }
+    } else if ast::kind(p) == model::NK_INITLIST {
+      state::fail()
     }
     ast::set_next(arg, -1)
     if head < 0 {
@@ -1043,12 +1412,49 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
     k = wrapping_add(k, 1)
     p = nxt
   }
+  # default arguments, parsed where they are written
+  while k < state::fng(fd, state::F_PN) - hidden {
+    let at = state::parg(state::fng(fd, state::F_PFIRST) + hidden + k, state::P_AUX)
+    if at == 0 {
+      state::fail()
+    }
+    let saved = tok::st_get(tok::S_POS)
+    tok::st_set(tok::S_POS, at - 1)
+    let pt = state::fn_param_ty(fd, hidden + k)
+    var e = -1
+    if tok::peek_kind() == tok::K_LBRACE {
+      e = brace_arg(brace_marker(), pt)
+      if state::is_ref(pt) == 0 {
+        e = param_value(e, pt)
+      }
+    } else {
+      e = mat(parse_assign())
+    }
+    tok::st_set(tok::S_POS, saved)
+    if state::is_ref(pt) == 1 {
+      e = bind_ref(e, pt)
+    } else if state::is_struct(pt) == 0 {
+      e = cast_to(decay(e), pt)
+    }
+    ast::set_next(e, -1)
+    if head < 0 {
+      head = e
+    } else {
+      ast::set_next(last, e)
+    }
+    last = e
+    k = wrapping_add(k, 1)
+  }
   let rty = state::fng(fd, state::F_RTY)
   let c = ast::new(model::NK_CALL, rty)
   ast::set_a(c, head)
   ast::set_fn(c, fd)
   if state::is_ref(rty) == 1 {
-    return ast::un(model::NK_DEREF, model::ty_base(rty), c)
+    let d = ast::un(model::NK_DEREF, model::ty_base(rty), c)
+    if state::fn_is_rret(fd) == 1 {
+      state::xvalue_add(d)
+    }
+    return d
   }
   return c
 }
@@ -1085,13 +1491,9 @@ fn parse_qname(global: i64) -> i64 {
     state::fail()
   }
   tok::advance()
-  var cur = state::ns_find_child(ns, off, len)
+  # the qualifier is a namespace (or class) seen from here: this one or an enclosing one
+  var cur = state::ns_find_up(ns, off, len, 0)
   if cur < 0 {
-    # class qualified method/static? try class
-    let c = state::cls_find_name(ns, off, len, 0)
-    if c < 0 {
-      state::fail()
-    }
     state::fail()
   }
   var more = 1
@@ -1115,12 +1517,19 @@ fn parse_qname(global: i64) -> i64 {
       if tok::peek_kind() == tok::K_LP {
         let args = parse_args()
         let fd = pick_fn_ns(cur, o2, l2, args)
+        deduce_template(fd, o2, l2, args)
         if fd < 0 {
           state::fail()
         }
         return call_fd(fd, args, -1)
       }
       let gv = find_var_qualified(cur, o2, l2)
+      if gv < 0 {
+        let fv = only_function_in(cur, o2, l2)
+        if fv >= 0 {
+          return func_value(fv)
+        }
+      }
       if gv >= 0 {
         return var_expr(gv)
       }
@@ -1131,7 +1540,22 @@ fn parse_qname(global: i64) -> i64 {
   return -1
 }
 
+# the variable of namespace ns; a class namespace also has the ones of its base classes
 fn find_var_qualified(ns: i64, toff: i64, tlen: i64) -> i64 {
+  var cur = ns
+  var d = 0
+  while cur >= 0 && d < 32 {
+    let r = find_var_in(cur, toff, tlen)
+    if r >= 0 {
+      return r
+    }
+    cur = state::ns_base(cur)
+    d = wrapping_add(d, 1)
+  }
+  return -1
+}
+
+fn find_var_in(ns: i64, toff: i64, tlen: i64) -> i64 {
   var i = state::g(state::W_NSYM) - 1
   while i >= 0 {
     if state::syg(i, state::S_SCOPE) == 0 && state::syg(i, state::S_KIND) == state::SK_VAR
@@ -1147,6 +1571,37 @@ fn find_var_qualified(ns: i64, toff: i64, tlen: i64) -> i64 {
 # ---- primary expressions
 
 # the value of a constant integer expression; refused when it is not one
+# 1 when const_of can evaluate the tree
+fn is_constant(e: i64) -> i64 {
+  let k = ast::kind(e)
+  if k == model::NK_INT {
+    return 1
+  }
+  if k == model::NK_NEG || k == model::NK_CAST {
+    return is_constant(ast::a(e))
+  }
+  if k == model::NK_VAR {
+    if ast::sym(e) < 0 {
+      return 0
+    }
+    return i64(model::sy_get(ast::sym(e), state::SY_IS_CONST) == 1)
+  }
+  if (k >= model::NK_EQ && k <= model::NK_GE) || k == model::NK_LOGAND || k == model::NK_LOGOR
+      || k == model::NK_ADD || k == model::NK_SUB || k == model::NK_MUL || k == model::NK_SHL || k == model::NK_BITOR {
+    if is_constant(ast::a(e)) == 0 {
+      return 0
+    }
+    return is_constant(ast::b(e))
+  }
+  if k == model::NK_DIV || k == model::NK_REM {
+    if is_constant(ast::a(e)) == 0 || is_constant(ast::b(e)) == 0 {
+      return 0
+    }
+    return i64(const_of(ast::b(e)) > 0)
+  }
+  return 0
+}
+
 fn const_of(e: i64) -> i64 {
   let k = ast::kind(e)
   if k == model::NK_INT {
@@ -1160,6 +1615,30 @@ fn const_of(e: i64) -> i64 {
   }
   if k == model::NK_VAR && ast::sym(e) >= 0 && model::sy_get(ast::sym(e), state::SY_IS_CONST) == 1 {
     return model::sy_get(ast::sym(e), state::SY_CONSTV)
+  }
+  if k == model::NK_EQ || k == model::NK_NE || k == model::NK_LT || k == model::NK_LE || k == model::NK_GT || k == model::NK_GE
+      || k == model::NK_LOGAND || k == model::NK_LOGOR {
+    let x = const_of(ast::a(e))
+    let y = const_of(ast::b(e))
+    var r = 0
+    if k == model::NK_EQ {
+      r = i64(x == y)
+    } else if k == model::NK_NE {
+      r = i64(x != y)
+    } else if k == model::NK_LT {
+      r = i64(x < y)
+    } else if k == model::NK_LE {
+      r = i64(x <= y)
+    } else if k == model::NK_GT {
+      r = i64(x > y)
+    } else if k == model::NK_GE {
+      r = i64(x >= y)
+    } else if k == model::NK_LOGAND {
+      r = i64(x != 0 && y != 0)
+    } else {
+      r = i64(x != 0 || y != 0)
+    }
+    return r
   }
   if k == model::NK_ADD || k == model::NK_SUB || k == model::NK_MUL || k == model::NK_SHL || k == model::NK_BITOR {
     let a = const_of(ast::a(e))
@@ -1177,6 +1656,16 @@ fn const_of(e: i64) -> i64 {
       return a << (b & 63)
     }
     return a | b
+  }
+  if k == model::NK_DIV || k == model::NK_REM {
+    let a = const_of(ast::a(e))
+    let b = const_of(ast::b(e))
+    if b > 0 {
+      if k == model::NK_DIV {
+        return a / b
+      }
+      return a % b
+    }
   }
   state::fail()
   return 0
@@ -1236,9 +1725,22 @@ fn parse_primary() -> i64 {
     let off = tok::tv_get(p)
     let len = tok::tl_get(p)
     let ord = tok::tsf_get(p)
-    let t = state::ty_array(model::TK_CHAR, len + 1)
+    var so = off
+    var sl = len
+    # adjacent literals are one string
+    if tok::peek_kind() == tok::K_STR {
+      so = tok::name_begin()
+      put_source(off, len)
+      while tok::peek_kind() == tok::K_STR {
+        let q = tok::st_get(tok::S_POS)
+        put_source(tok::tv_get(q), tok::tl_get(q))
+        tok::advance()
+      }
+      sl = tok::name_len(so)
+    }
+    let t = state::ty_array(model::TK_CHAR, sl + 1)
     let n = ast::new(model::NK_STR, t)
-    ast::set_txt(n, off, len)
+    ast::set_txt(n, so, sl)
     ast::set_aux(n, ord)
     return n
   }
@@ -1304,6 +1806,10 @@ fn parse_primary() -> i64 {
       ast::set_aux(n0, 2)
       return n0
     }
+    if cidx0 >= 0 && tok::tk_get(p + 1) == tok::K_LBRACE {
+      tok::advance()
+      return brace_value(state::clg(cidx0, state::C_TY))
+    }
     tok::advance()
     if tok::peek_kind() == tok::K_LP {
       # a local, field or global variable of class type called through operator()
@@ -1323,19 +1829,39 @@ fn parse_primary() -> i64 {
       if gv0 >= 0 && state::is_struct(state::syg(gv0, state::S_TY)) == 1 {
         return var_expr(gv0)
       }
+      let fv = fnptr_named(toff, tlen)
+      if fv >= 0 {
+        return fv
+      }
       let args = parse_args()
       # method in the current class first, then free function
       if state::g(state::W_CURCLS) >= 0 {
+        state::s(state::W_OBJCONST, state::const_obj_marked(state::g(state::W_THISMSYM)))
         let m = pick_method(state::g(state::W_CURCLS), toff, tlen, args)
+        state::s(state::W_OBJCONST, 0)
         if m >= 0 {
           let obj = addr_of(ast::un(model::NK_DEREF, state::g(state::W_CURCLS), this_var()))
           return call_method_fd(m, args, obj)
         }
       }
       var fd = pick_fn_name(toff, tlen, args)
+      # argument-dependent lookup: the namespaces of the class arguments
+      var a = args
+      while fd < 0 && a >= 0 {
+        if state::is_struct(ast::ty(a)) == 1 {
+          let c = state::cls_of_ty(ast::ty(a))
+          if c >= 0 {
+            fd = pick_fn_ns(state::clg(c, state::C_NS), toff, tlen, args)
+          }
+        }
+        a = ast::next(a)
+      }
       deduce_template(fd, toff, tlen, args)
-      if fd < 0 && libc::declare_libc(toff, tlen) >= 0 {
-        fd = pick_fn_name(toff, tlen, args)
+      # `&&` evaluates both sides: the declaring call has to be nested
+      if fd < 0 {
+        if libc::declare_libc(toff, tlen) >= 0 {
+          fd = pick_fn_name(toff, tlen, args)
+        }
       }
       if fd < 0 {
         state::fail()
@@ -1369,11 +1895,19 @@ fn parse_primary() -> i64 {
     if gv >= 0 {
       return var_expr(gv)
     }
+    # a function's name as a value
+    let f = only_function(toff, tlen)
+    if f >= 0 {
+      return func_value(f)
+    }
     state::fail()
   }
   if k == tok::K_DCOLON {
     tok::advance()
     return parse_qname(1)
+  }
+  if k == tok::K_LBRACKET {
+    return lambda_value()
   }
   if k == tok::K_LP {
     tok::advance()
@@ -1388,14 +1922,365 @@ fn parse_primary() -> i64 {
   return -1
 }
 
+# 1 when class cls or a base of it has a method of that name
+fn has_method(cls: i64, toff: i64, tlen: i64) -> i64 {
+  var i = 0
+  let n = state::g(state::W_NFN)
+  while i < n {
+    if state::fng(i, state::F_KIND) == state::FK_METHOD && state::derives_from(cls, state::fng(i, state::F_CLS)) == 1
+        && state::name_tok_eq(toff, tlen, state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN)) == 1 {
+      return 1
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# 1 when e denotes a class object that was declared const (or is reached through such a symbol)
+fn is_const_obj(e: i64) -> i64 {
+  let k = ast::kind(e)
+  if k == model::NK_VAR {
+    return state::const_obj_marked(ast::sym(e))
+  }
+  if k == model::NK_DEREF || k == model::NK_MEMBER {
+    let a = ast::a(e)
+    if a >= 0 {
+      return is_const_obj(a)
+    }
+  }
+  return 0
+}
+
+# the free function of that name when there is exactly one
+fn only_function(toff: i64, tlen: i64) -> i64 {
+  var found = -1
+  var i = 0
+  let n = state::g(state::W_NFN)
+  while i < n {
+    if state::fng(i, state::F_KIND) == state::FK_FREE
+        && state::name_tok_eq(toff, tlen, state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN)) == 1
+        && state::ns_visible(state::g(state::W_CURNS), state::fng(i, state::F_NS), 0) == 1 {
+      if found >= 0 {
+        return -1
+      }
+      found = i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return found
+}
+
+# the free function of that name in namespace ns when there is exactly one
+fn only_function_in(ns: i64, toff: i64, tlen: i64) -> i64 {
+  var found = -1
+  var i = 0
+  let n = state::g(state::W_NFN)
+  while i < n {
+    if state::fng(i, state::F_KIND) == state::FK_FREE && state::fng(i, state::F_NS) == ns
+        && state::name_tok_eq(toff, tlen, state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN)) == 1 {
+      if found >= 0 {
+        return -1
+      }
+      found = i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return found
+}
+
+# the value of function fd: its function id, typed as a pointer to it (the lowering's representation)
+fn func_value(fd: i64) -> i64 {
+  let rty = state::fng(fd, state::F_RTY)
+  if state::is_struct(rty) == 1 || state::is_ref(rty) == 1 {
+    state::fail()
+  }
+  let f = model::ty_func_new(rty)
+  var k = 0
+  while k < state::fng(fd, state::F_PN) {
+    let pt = state::fn_param_ty(fd, k)
+    if state::is_struct(pt) == 1 {
+      state::fail()
+    }
+    model::ty_func_param(f, pt)
+    k = wrapping_add(k, 1)
+  }
+  var fid = state::fn_fid(fd)
+  if fid == 0 {
+    fid = state::g(state::W_NFIDN) + 16
+    state::s(state::W_NFIDN, state::g(state::W_NFIDN) + 1)
+    state::fn_fid_set(fd, fid)
+    state::fn_make_msyms(fd)
+    let ms = state::fng(fd, state::F_MSYM)
+    let ko = model::text_begin()
+    state::key_put(f)
+    model::sy_set(ms, SY_FID, fid)
+    model::sy_set(ms, SY_FKEY, ko)
+    model::sy_set(ms, SY_FKLEN, state::text_len_from(ko))
+    model::sy_set(ms, model::SY_GID, state::glob_next())
+  }
+  return mk_int(fid, state::ty_ptr(f))
+}
+
+# `name(` where name is a variable or a field holding a function pointer: that value, else -1
+fn fnptr_named(toff: i64, tlen: i64) -> i64 {
+  let ls = state::find_local(toff, tlen)
+  if ls >= 0 {
+    if state::is_fnptr(state::syg(ls, state::S_TY)) == 1 {
+      return var_expr(ls)
+    }
+    return -1
+  }
+  if state::g(state::W_CURCLS) >= 0 {
+    let cls = state::g(state::W_CURCLS)
+    let fi = field_find_tok(cls, toff, tlen)
+    if fi >= 0 {
+      if state::is_fnptr(model::ty_field_type(cls, fi)) == 1 {
+        return member_expr(ast::un(model::NK_DEREF, cls, this_var()), cls, fi)
+      }
+      return -1
+    }
+  }
+  let gv = state::find_global_var(toff, tlen)
+  if gv >= 0 && state::is_fnptr(state::syg(gv, state::S_TY)) == 1 {
+    return var_expr(gv)
+  }
+  return -1
+}
+
+# a call through the function pointer callee: the call the emitter dispatches on the function id
+fn indirect_call(callee: i64, args: i64) -> i64 {
+  let f = model::ty_base(ast::ty(callee))
+  let rty = model::ty_base(f)
+  let np = model::ty_nparams(f)
+  var head = -1
+  var last = -1
+  var p = args
+  var k = 0
+  while p >= 0 {
+    let nxt = ast::next(p)
+    if k >= np {
+      state::fail()
+    }
+    let pt = model::ty_param(f, k)
+    var a = p
+    if state::is_ref(pt) == 1 {
+      a = bind_ref(p, pt)
+    } else {
+      a = cast_to(decay(p), pt)
+    }
+    ast::set_next(a, -1)
+    if head < 0 {
+      head = a
+    } else {
+      ast::set_next(last, a)
+    }
+    last = a
+    k = wrapping_add(k, 1)
+    p = nxt
+  }
+  if k != np {
+    state::fail()
+  }
+  ast::set_next(callee, -1)
+  if head < 0 {
+    head = callee
+  } else {
+    ast::set_next(last, callee)
+  }
+  let name = model::text_begin()
+  fnptr_prefix()
+  state::key_put(f)
+  state::mput_byte(62)
+  let c = ast::new(model::NK_CALL, rty)
+  ast::set_fn(c, -1)
+  ast::set_a(c, head)
+  ast::set_txt(c, name, state::text_len_from(name))
+  state::fps_add(name, state::text_len_from(name), f)
+  return c
+}
+
+fn fnptr_prefix() -> i64 {
+  state::mput_byte(95)
+  state::mput_byte(95)
+  state::mput_byte(102)
+  state::mput_byte(116)
+  state::mput_byte(108)
+  state::mput_byte(95)
+  state::mput_byte(102)
+  state::mput_byte(110)
+  state::mput_byte(112)
+  state::mput_byte(116)
+  state::mput_byte(114)
+  state::mput_byte(95)
+  state::mput_byte(99)
+  state::mput_byte(97)
+  state::mput_byte(108)
+  state::mput_byte(108)
+  state::mput_byte(60)
+  return 0
+}
+
+# the value of the lambda at the cursor: its function, or its closure object filled from the enclosing variables
+fn lambda_value() -> i64 {
+  let i = state::lam_at(tok::st_get(tok::S_POS))
+  if i < 0 {
+    state::fail()
+  }
+  tok::st_set(tok::S_POS, state::lam(i, state::LA_END))
+  let cls = state::lam(i, state::LA_CLS)
+  if cls < 0 {
+    return func_value(state::lam(i, state::LA_FD))
+  }
+  let ms = pending_temp_decl(cls)
+  var f = 0
+  if state::lam(i, state::LA_THIS) == 1 {
+    let ft = model::ty_field_type(cls, f)
+    pending_stmt(mk_assign(ft, member_raw(var_node(ms, cls), cls, f), cast_to(this_var(), ft)))
+    f = wrapping_add(f, 1)
+  }
+  var k = 0
+  while k < state::lam(i, state::LA_NCAP) {
+    let c = state::lam(i, state::LA_CAP + k)
+    let si = c / 2
+    let ft = model::ty_field_type(cls, f)
+    let v = var_expr(si)
+    if c % 2 == 1 {
+      pending_stmt(mk_assign(ft, member_raw(var_node(ms, cls), cls, f), addr_of(v)))
+    } else if state::is_struct(ft) == 1 && state::find_copy_ctor(ft) >= 0 {
+      ast::set_next(v, -1)
+      pending_stmt(call_fd(state::find_copy_ctor(ft), v, addr_of(member_raw(var_node(ms, cls), cls, f))))
+    } else {
+      var src = v
+      if state::is_array(ft) == 1 {
+        state::fail()
+      }
+      if state::is_struct(ft) == 0 {
+        src = cast_to(decay(v), ft)
+      }
+      pending_stmt(mk_assign(ft, member_raw(var_node(ms, cls), cls, f), src))
+    }
+    f = wrapping_add(f, 1)
+    k = wrapping_add(k, 1)
+  }
+  return var_node(ms, cls)
+}
+
+fn put_source(off: i64, n: i64) -> i64 {
+  var k = 0
+  while k < n {
+    tok::name_put(tok::src_get(off + k))
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# `new T[n]{a, b}`: the allocation, then the listed values and zeros; n must be a constant
+fn new_array_list(t: i64, cnt: i64) -> i64 {
+  let n = const_of(cnt)
+  if state::is_struct(t) == 1 || state::is_array(t) == 1 || n < 0 || n > 4096 {
+    state::fail()
+  }
+  let pt = state::ty_ptr(t)
+  let tmp = pending_temp_decl(pt)
+  pending_stmt(mk_assign(pt, var_node(tmp, pt), build_new_array(t, cnt)))
+  tok::advance()
+  var k = 0
+  while k < n {
+    var v = -1
+    if tok::peek_kind() == tok::K_RBRACE {
+      v = mk_int(0, model::TK_INT)
+    } else {
+      v = mat(parse_assign())
+      if tok::peek_kind() == tok::K_COMMA {
+        tok::advance()
+      }
+    }
+    let at = ast::un(model::NK_DEREF, t, ptr_offset(model::NK_ADD, var_node(tmp, pt), mk_int(k, model::TK_INT)))
+    pending_stmt(mk_assign(t, at, cast_to(decay(v), t)))
+    k = wrapping_add(k, 1)
+  }
+  if tok::peek_kind() != tok::K_RBRACE {
+    state::fail()
+  }
+  tok::advance()
+  return var_node(tmp, pt)
+}
+
+# `new T{...}`: a constructor call, or the fields of an aggregate
+fn new_brace(t: i64) -> i64 {
+  if state::is_struct(t) == 1 && state::has_ctor(t) == 1 {
+    let args = parse_brace_args()
+    return build_new_scalar(t, args, 1)
+  }
+  let pt = state::ty_ptr(t)
+  let tmp = pending_temp_decl(pt)
+  pending_stmt(mk_assign(pt, var_node(tmp, pt), build_new_scalar(t, -1, 0)))
+  tok::advance()
+  let obj = ast::un(model::NK_DEREF, t, var_node(tmp, pt))
+  if state::is_struct(t) == 1 {
+    if state::base_of(t) >= 0 || state::cls_is_poly(t) == 1 {
+      state::fail()
+    }
+    aggregate_fill(obj, t, 1)
+  } else {
+    if tok::peek_kind() != tok::K_RBRACE {
+      pending_stmt(mk_assign(t, obj, cast_to(decay(mat(parse_assign())), t)))
+    } else {
+      pending_stmt(mk_assign(t, obj, cast_to(mk_int(0, model::TK_INT), t)))
+    }
+    if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+    tok::advance()
+  }
+  return var_node(tmp, pt)
+}
+
 # ---- postfix: member access, method calls, ++/--
+
+# `e++` and `e--`, the cursor on the operator
+fn post_inc(e0: i64) -> i64 {
+  let tk = tok::peek_kind()
+  let dec = i64(tk == tok::K_DEC)
+  tok::advance()
+  if state::is_struct(ast::ty(e0)) == 1 {
+    let oc = op_try_unary(tk, e0, 1)
+    if oc < 0 {
+      state::fail()
+    }
+    return oc
+  }
+  if is_lvalue(e0) == 0 {
+    state::fail()
+  }
+  var step = 1
+  if dec == 1 {
+    step = -1
+  }
+  let t = ast::ty(e0)
+  if state::is_ptr(t) == 1 {
+    step = step * model::ty_size(model::ty_base(t))
+  }
+  let n = ast::un(model::NK_POSTINC, t, e0)
+  ast::sval(n, step)
+  return n
+}
 
 fn postfix(e0: i64) -> i64 {
   var e = e0
   var more = 1
   while more == 1 {
     let k = tok::peek_kind()
-    if k == tok::K_DOT || k == tok::K_ARROW {
+    if k == tok::K_LP && state::is_fnptr(ast::ty(e)) == 1 {
+      let args = parse_args()
+      e = indirect_call(e, args)
+    } else if k == tok::K_LP && state::is_struct(ast::ty(e)) == 1 {
+      let args = parse_args()
+      e = op_try_call(e, args)
+      if e < 0 {
+        state::fail()
+      }
+    } else if k == tok::K_DOT || k == tok::K_ARROW {
       e = mat(e)
       var arrow = 0
       if k == tok::K_ARROW {
@@ -1411,20 +2296,45 @@ fn postfix(e0: i64) -> i64 {
       tok::advance()
       var base = e
       if arrow == 1 {
+        # a class with `operator->` hands the access on, until a pointer comes out
+        var hops = 0
+        while state::is_struct(ast::ty(e)) == 1 && hops < 8 {
+          e = op_try_unary(k, e, 0)
+          if e < 0 {
+            state::fail()
+          }
+          hops = wrapping_add(hops, 1)
+        }
         base = deref(e)
       }
       let cls = ast::ty(base)
       if state::is_struct(cls) == 0 {
         state::fail()
       }
+      var fpf = -1
       if tok::peek_kind() == tok::K_LP {
-        let args = parse_args()
-        let fd = pick_method(cls, noff, nlen, args)
-        if fd < 0 {
-          state::fail()
+        fpf = field_find_tok(cls, noff, nlen)
+        if fpf >= 0 && state::is_fnptr(model::ty_field_type(cls, fpf)) == 0 {
+          fpf = -1
         }
-        let obj = addr_of(base)
-        e = call_method_fd(fd, args, obj)
+      }
+      if fpf >= 0 {
+        e = member_expr(base, cls, fpf)
+      } else if tok::peek_kind() == tok::K_LP {
+        let args = parse_args()
+        state::s(state::W_OBJCONST, is_const_obj(base))
+        let fd = pick_method(cls, noff, nlen, args)
+        state::s(state::W_OBJCONST, 0)
+        if fd < 0 {
+          let sfd = pick_fn_ns(state::class_ns(cls), noff, nlen, args)
+          if state::class_ns(cls) < 0 || sfd < 0 {
+            state::fail()
+          }
+          e = call_fd(sfd, args, -1)
+        } else {
+          let obj = addr_of(base)
+          e = call_method_fd(fd, args, obj)
+        }
       } else {
         let fi = field_find_tok(cls, noff, nlen)
         if fi < 0 {
@@ -1433,7 +2343,7 @@ fn postfix(e0: i64) -> i64 {
         e = member_expr(base, cls, fi)
       }
     } else if k == tok::K_INC || k == tok::K_DEC {
-      state::fail()
+      e = post_inc(e)
     } else if k == tok::K_LP {
       let args = parse_args()
       let oc = op_try_call(e, args)
@@ -1500,12 +2410,78 @@ fn parse_type_name_only() -> i64 {
   return typ::spec_parse()
 }
 
+# `static_cast<T&>(x)` and `static_cast<T&&>(x)`: the object x seen as T (its class or a base of it)
+fn ref_cast(e: i64, t: i64) -> i64 {
+  let rref = state::g(state::W_DECL_RREF)
+  let base = model::ty_base(t)
+  let et = ast::ty(e)
+  let k = ast::kind(e)
+  if k != model::NK_VAR && k != model::NK_DEREF && k != model::NK_MEMBER {
+    state::fail()
+  }
+  var r = -1
+  if state::same_type(et, base) == 1 {
+    r = ast::un(model::NK_DEREF, base, ast::un(model::NK_ADDROF, state::ty_ptr(base), e))
+  } else if state::is_struct(et) == 1 && state::is_struct(base) == 1 && state::derives_from(et, base) == 1 {
+    let a = ast::un(model::NK_ADDROF, state::ty_ptr(et), e)
+    r = ast::un(model::NK_DEREF, base, ast::un(model::NK_CAST, state::ty_ptr(base), a))
+  } else {
+    state::fail()
+  }
+  if rref == 1 {
+    state::xvalue_add(r)
+  }
+  return r
+}
+
+# `dynamic_cast<D*>(p)`: a function, filled in at the end of the unit, that checks the object's class id
+fn dynamic_cast_ptr(e: i64, t: i64) -> i64 {
+  let st = ast::ty(e)
+  if state::is_ptr(t) == 0 || state::is_ptr(st) == 0 {
+    state::fail()
+  }
+  let d = model::ty_base(t)
+  let s = model::ty_base(st)
+  if state::is_struct(d) == 0 || state::is_struct(s) == 0 {
+    state::fail()
+  }
+  if d == s || state::derives_from(s, d) == 1 {
+    return cast_to(e, t)
+  }
+  if state::cls_is_poly(s) == 0 || state::derives_from(d, s) == 0 {
+    state::fail()
+  }
+  let o = model::text_begin()
+  state::mput_byte(95)
+  state::mput_byte(95)
+  state::mput_byte(100)
+  state::mput_byte(99)
+  let n = state::g(state::W_NDC)
+  state::mput_byte(48 + (n / 10) % 10)
+  state::mput_byte(48 + n % 10)
+  let fd = state::fn_new(o, state::text_len_from(o), state::FK_FREE, -1)
+  state::fnset(fd, state::F_NS, 0)
+  state::fnset(fd, state::F_RTY, t)
+  state::fn_param_add(fd, st, 0, 0)
+  state::fn_make_msyms(fd)
+  state::fnset(fd, state::F_DEFINED, 1)
+  state::dc_add(fd, d)
+  ast::set_next(e, -1)
+  let c = ast::new(model::NK_CALL, t)
+  ast::set_a(c, e)
+  ast::set_fn(c, fd)
+  return c
+}
+
 fn convert_cast(e0: i64, t: i64) -> i64 {
   let e = mat(e0)
   if state::is_void(t) == 1 {
     return ast::un(model::NK_CAST, model::TK_VOID, e)
   }
-  if state::is_ref(t) == 1 || state::is_struct(t) == 1 || state::is_struct(ast::ty(e)) == 1 {
+  if state::is_ref(t) == 1 {
+    return ref_cast(e, t)
+  }
+  if state::is_struct(t) == 1 || state::is_struct(ast::ty(e)) == 1 {
     state::fail()
   }
   return cast_to(decay(e), t)
@@ -1543,6 +2519,16 @@ fn parse_unary() -> i64 {
     expect(tok::K_RP)
     return convert_cast(parse_unary(), t)
   }
+  if state::word_at(at) == state::CW_DYNAMIC_CAST {
+    tok::advance()
+    expect(tok::K_LT)
+    let t = parse_type_name()
+    expect(tok::K_GT)
+    expect(tok::K_LP)
+    let e = mat(parse_expr())
+    expect(tok::K_RP)
+    return postfix(dynamic_cast_ptr(e, t))
+  }
   if is_named_cast(at) == 1 {
     tok::advance()
     expect(tok::K_LT)
@@ -1579,6 +2565,10 @@ fn parse_unary() -> i64 {
     if state::is_struct(ast::ty(e)) == 1 {
       let oc = op_try_unary(k, e, 0)
       if oc < 0 {
+        let b = to_cond(e)
+        if k == tok::K_NOT && state::is_struct(ast::ty(b)) == 0 {
+          return make_bin(model::NK_EQ, b, mk_int(0, ast::ty(b)))
+        }
         state::fail()
       }
       return oc
@@ -1611,11 +2601,25 @@ fn parse_unary() -> i64 {
   if k == tok::K_STAR {
     tok::advance()
     let e = parse_unary()
+    # `*f` of a function pointer is the same function
+    if state::is_fnptr(ast::ty(e)) == 1 {
+      return e
+    }
+    if state::is_struct(ast::ty(e)) == 1 {
+      let oc = op_try_unary(k, e, 0)
+      if oc < 0 {
+        state::fail()
+      }
+      return postfix(oc)
+    }
     return deref(e)
   }
   if k == tok::K_AMP {
     tok::advance()
     let e = parse_unary()
+    if ast::kind(e) == model::NK_INT && state::is_fnptr(ast::ty(e)) == 1 {
+      return e
+    }
     return addr_of(e)
   }
   if k == tok::K_INC || k == tok::K_DEC {
@@ -1646,30 +2650,7 @@ fn parse_unary() -> i64 {
   }
   let e0 = parse_primary()
   if tok::peek_kind() == tok::K_INC || tok::peek_kind() == tok::K_DEC {
-    let tk = tok::peek_kind()
-    let dec = i64(tk == tok::K_DEC)
-    tok::advance()
-    if state::is_struct(ast::ty(e0)) == 1 {
-      let oc = op_try_unary(tk, e0, 1)
-      if oc < 0 {
-        state::fail()
-      }
-      return oc
-    }
-    if is_lvalue(e0) == 0 {
-      state::fail()
-    }
-    var step = 1
-    if dec == 1 {
-      step = -1
-    }
-    let t = ast::ty(e0)
-    if state::is_ptr(t) == 1 {
-      step = step * model::ty_size(model::ty_base(t))
-    }
-    let n = ast::un(model::NK_POSTINC, t, e0)
-    ast::sval(n, step)
-    return n
+    return postfix(post_inc(e0))
   }
   return postfix(e0)
 }
@@ -1789,7 +2770,7 @@ fn ptr_offset(k: i64, p: i64, idx: i64) -> i64 {
 
 fn make_bin(k: i64, a0: i64, b0: i64) -> i64 {
   if k == model::NK_LOGAND || k == model::NK_LOGOR {
-    return ast::bin(k, model::TK_INT, a0, b0)
+    return ast::bin(k, model::TK_INT, to_cond(a0), to_cond(b0))
   }
   let a = decay(a0)
   let b = decay(b0)
@@ -1857,7 +2838,12 @@ fn parse_bin(minp: i64) -> i64 {
     } else {
       let bk = bin_kind(k)
       tok::advance()
-      let rhs = parse_bin(p + 1)
+      let pm = pending_mark()
+      let lm = state::live_count()
+      var rhs = parse_bin(p + 1)
+      if bk == model::NK_LOGAND || bk == model::NK_LOGOR {
+        rhs = pending_wrap(pm, lm, rhs)
+      }
       let oc = op_try_bin(k, lhs, rhs)
       if oc >= 0 {
         lhs = oc
@@ -1875,13 +2861,19 @@ fn parse_cond() -> i64 {
     return c
   }
   tok::advance()
+  c = mat(c)
+  let tm = pending_mark()
+  let tl = state::live_count()
   var t = parse_expr()
+  t = pending_wrap(tm, tl, t)
   if tok::peek_kind() != tok::K_COLON {
     state::fail()
   }
   tok::advance()
+  let fm = pending_mark()
+  let fl = state::live_count()
   var f = parse_cond()
-  c = mat(c)
+  f = pending_wrap(fm, fl, f)
   t = mat(t)
   f = mat(f)
   if state::is_array(ast::ty(t)) == 1 {
@@ -1905,7 +2897,7 @@ fn parse_cond() -> i64 {
     bf = cast_to(f, rt)
   }
   let n = ast::new(model::NK_COND, rt)
-  ast::set_a(n, c)
+  ast::set_a(n, to_cond(c))
   ast::set_b(n, bt)
   ast::set_c(n, bf)
   return n
@@ -1959,8 +2951,17 @@ fn parse_assign() -> i64 {
   let k = tok::peek_kind()
   if k == tok::K_ASSIGN {
     tok::advance()
-    var rhs = parse_assign()
-    lhs = mat(lhs)
+    var rhs = -1
+    if tok::peek_kind() == tok::K_LBRACE {
+      lhs = mat(lhs)
+      if state::is_struct(ast::ty(lhs)) != 1 {
+        state::fail()
+      }
+      rhs = brace_value(ast::ty(lhs))
+    } else {
+      rhs = parse_assign()
+      lhs = mat(lhs)
+    }
     rhs = mat(rhs)
     if state::is_struct(ast::ty(lhs)) == 1 {
       let oc = op_try_bin(k, lhs, rhs)
