@@ -26,6 +26,7 @@ built with `ruxc --lib=rux`; no `--allow-unverified`. Scratch files go to `$TMPD
 | `scan_number`, `parse_number` (integer side) | `load.h`, `load.cpp` | `numbers.rux` | `number.scn` |
 | `bind_field` | `load.cpp` | `fields.rux` | `bind.scn` |
 | `parse_double`, `parse_float`, `float_in_range` | `load.cpp` (`parse_floating`) | `floats.rux` (uses `rux/ccast/fnum.rux`) | `float.scn` |
+| `find`, `find_literal`, `find_loader`, `find_provider` | `plugin.cpp` | `registry.rux` (a table of this tree's plugins) | `registry.scn` |
 
 `ccplugin.rux` is the program: it reads a scenario on stdin (one case per line: an operation name, a TAB, the argument
 with `\\` and `\xHH` escapes), runs the operation and prints the result escaped the same way. The operation names are
@@ -39,8 +40,10 @@ Rux form yet. In order of what is needed next:
 
 - **Loaders** (`load.cpp`): `read_load_file`, `glob_pattern` and `glob_files` (directory walking), the
   JSON, CSV and TOML readers that fill a `Doc`, and `Parser::load_variable`, which needs the compiler's types.
-- **Registry** (`plugin.cpp`): `find`, `find_literal`, `find_loader`, `find_provider`, `find_collect`, `add_uses`,
-  `with_hook`, `set_warnings` and the registrar, which depend on the compiled-in plugin table.
+- **Registry** (`plugin.cpp`): `find_collect`, `add_uses`, `with_hook`, `set_warnings`, `warnings_on` and
+  `warning_flag`. The four lookups are ported (`registry.rux`) over a table of the five plugins in this tree (`csv`,
+  `json`, `re`, `sql`, `toml`). The reference harness registers the same fields, since it does not link the plugins,
+  so the table has to follow `plugins/` by hand.
 - **Plugin data** (`plugin.h`): `Diags`, `Out`, `Doc`, `Program`, `Decl`, `Type`. These need a Rux representation
   before any hook can be ported.
 - **Hooks** (`derive.cpp`, `view.cpp`, `collect.cpp`, `explain.cpp`) and the emitter (`emit.cpp`: output paths, the

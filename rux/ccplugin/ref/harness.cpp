@@ -11,6 +11,24 @@
 
 using namespace Ftl;
 
+// The plugins of this FTLC tree that have registry metadata (plugins/data, plugins/regex, plugins/sql). The reference
+// harness does not link the plugins, so it registers the same fields here: the name, the literal kinds, the loaders and
+// the providers, copied from each plugin's FTLC_PLUGIN declaration.
+namespace {
+const Plugin::Plugin reg_csv{.name = "csv", .loaders = {".csv"}};
+const Plugin::Registrar reg_csv_r{reg_csv};
+const Plugin::Plugin reg_json{.name = "json", .loaders = {".json"}};
+const Plugin::Registrar reg_json_r{reg_json};
+const Plugin::Plugin reg_re{.name = "re", .literals = {"re"}};
+const Plugin::Registrar reg_re_r{reg_re};
+const Plugin::Plugin reg_sql{.name = "sql", .providers = {".sql"}};
+const Plugin::Registrar reg_sql_r{reg_sql};
+const Plugin::Plugin reg_toml{.name = "toml", .loaders = {".toml"}};
+const Plugin::Registrar reg_toml_r{reg_toml};
+}
+
+static std::string plugin_name(const Plugin::Plugin* p) { return p ? std::string(p->name) : std::string("none"); }
+
 static std::string unesc_in(const std::string& s) {
     std::string r;
     for (usize i = 0; i < s.size(); ++i) {
@@ -110,6 +128,16 @@ int main() {
             std::printf("\n");
         } else if (op == "trim") {
             std::printf("%s\n", esc_out(std::string(Plugin::trim(arg))).c_str());
+        } else if (op == "rname") {
+            std::printf("%s\n", plugin_name(Plugin::find(arg)).c_str());
+        } else if (op == "rlit") {
+            std::printf("%s\n", plugin_name(Plugin::find_literal(arg)).c_str());
+        } else if (op == "rload") {
+            std::printf("%s\n", plugin_name(Plugin::find_loader(arg)).c_str());
+        } else if (op == "rprov") {
+            const char* ext = nullptr;
+            const Plugin::Plugin* p = Plugin::find_provider(arg, &ext);
+            std::printf("%s\n", p ? (std::string(p->name) + " " + ext).c_str() : "none");
         } else {
             // an operation that is not known is refused, as ccplugin does (status 3), never ignored
             std::fprintf(stderr, "unknown operation: %s\n", op.c_str());
