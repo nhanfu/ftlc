@@ -114,6 +114,7 @@ with_prog() {
     ccemit) "$action" ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib" "$ROOT/rux/ccast/fnum.rux" ;;
     meta) "$action" meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/parts" "$ROOT/rux/ccast" ;;
     minify) "$action" minify "$ROOT/rux/ccdriver/minify.rux" "$ROOT/rux/ccdriver/minify.rux" ;;
+    irprep) "$action" irprep "$ROOT/rux/ccdriver/irprep.rux" "$ROOT/rux/ccdriver/irprep.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
@@ -379,7 +380,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify va ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep va ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -420,7 +421,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify va ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep va ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   fi
@@ -509,10 +510,30 @@ compile_to_asm() {
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" || return 2
   "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" || return $?
   "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
+  unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
+  hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
   if [ "$OPT_LEVEL" -ge 1 ]; then
-    sed -e '/^func main(/,/^}/d' -e '/./,$!d' -e 's/@__rux_pf_[0-9][0-9]*/@printf/g' "$U/raw.ir" > "$U/unit.ir" || return 2
+    "$BUILD/irprep" < "$U/raw.ir" > "$U/unit.ir" 2> "$U/irflags" || return 2
     cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
     IR="$U/unit.ir"
+    read -r flagline < "$U/irflags" || flagline=
+    set -- $flagline
+    while [ $# -ge 2 ]; do
+      case $1 in
+        unreach) unreach=$2 ;;
+        alloca) alloca=$2 ;;
+        or) hasor=$2 ;;
+        byteload) byteload=$2 ;;
+        sext) hassext=$2 ;;
+        zext) haszext=$2 ;;
+        phi) hasphi=$2 ;;
+        smallstore) smallstore=$2 ;;
+        sar) hassar=$2 ;;
+        selfcall) selfcall=$2 ;;
+        const) hasconst=$2 ;;
+      esac
+      shift 2
+    done
   else
     IR="$U/raw.ir"
   fi
@@ -521,6 +542,22 @@ compile_to_asm() {
   if [ "$OPT_LEVEL" -ge 1 ]; then
     while read -r p tag; do
       [ -n "$p" ] || continue
+      run=1
+      case $p in
+        ccir-mem2reg)
+          if [ "$alloca" -eq 0 ] || [ "$unreach" -eq 1 ]; then run=0; fi ;;
+        ccfn-widen_counted_extensions)
+          if [ "$hasphi" -eq 0 ] || { [ "$hassext" -eq 0 ] && [ "$haszext" -eq 0 ]; }; then run=0; fi ;;
+        ccfn-combine_byte_loads)
+          if [ "$hasor" -eq 0 ] || [ "$byteload" -eq 0 ]; then run=0; fi ;;
+        ccfn-combine_byte_stores|ccfn-eliminate_dead_stores)
+          if [ "$hasconst" -eq 0 ] || [ "$smallstore" -eq 0 ]; then run=0; fi ;;
+        ccfn-widen_sign_extensions)
+          if [ "$hassext" -eq 0 ] || { [ "$hasphi" -eq 0 ] && [ "$hassar" -eq 0 ]; }; then run=0; fi ;;
+        ccir-tailrec)
+          if [ "$selfcall" -eq 0 ]; then run=0; fi ;;
+      esac
+      [ "$run" -eq 1 ] || continue
       [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
       rc=0
       if [ "$tag" = full ]; then
@@ -532,6 +569,7 @@ compile_to_asm() {
         tmp=$IR
         IR=$IRN
         IRN=$tmp
+        if [ "$p" = ccir-mem2reg ]; then hasphi=1; fi
       fi
     done < "$WORK/passes"
   fi
