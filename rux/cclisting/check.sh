@@ -2,7 +2,8 @@
 # Tests of the listing program cclisting.rux against the reference listing (ref/listing.cpp, FTLC's own AsmListing).
 # usage: check.sh [CASE.in...]   (default: every tests/cases/*.in)
 # A case NAME.in gives on the program's stdout the lines of NAME.expected, with exit status 0; NAME.status (when
-# present) gives another status (3: not supported yet, the stdout must then be empty).
+# present) gives another status (2: malformed, 3: not supported yet,
+# 5: a second dump is missing; the stdout must then be empty).
 # With REF=path/to/listing the reference is run again on each input and must give NAME.expected.
 # Scratch files go to $TMPDIR (set it to a private directory).
 here=$(cd "$(dirname "$0")" && pwd)

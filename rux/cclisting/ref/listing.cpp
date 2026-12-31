@@ -1,6 +1,7 @@
 // Reference listing: FTLC's own AsmListing::make (src/driver/asm_listing.cpp, unmodified) run on one input
 // file of the format documented in rux/cclisting/README.md. The ELF bytes of the input are written to a temporary
-// file, and make() runs objdump on that file itself, as the -S option of FTLC does. The listing goes to stdout;
+// file, and make() runs objdump on that file itself, as the -S option of FTLC does (the lines D, R
+// and T of the input, which hold objdump's output for the Rux program, are not used). The listing goes to stdout;
 // an error of make() goes to stderr with status 1; a malformed input ends with status 2.
 // The FTLC driver's main is renamed so this file provides main instead. Build it with ref/build.sh.
 #define main ftlc_driver_main
@@ -54,7 +55,7 @@ int main(int argc, char** argv) {
                 if (hi < 0 || lo < 0) return 2;
                 elf += char(hi * 16 + lo);
             }
-        } else if (tag != 'D') return 2;
+        } else if (tag != 'D' && tag != 'R' && tag != 'T') return 2;
     }
     String tmp_s = temp_root() + "/asmlisting-ref-XXXXXX";
     std::vector<char> tmpl(tmp_s.begin(), tmp_s.end());
