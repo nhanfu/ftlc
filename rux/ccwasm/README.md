@@ -38,23 +38,37 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
 - Function pointers: the `fnptr_table` dispatcher metadata, `call_indirect`
   through the function table (with the bounds guard and
   `fnptr_unchecked`), table and element sections, `__ftl_fnptr_raw`, and
-  the direct dispatcher/switch form.
+  the direct dispatcher/switch form. Calls to the Rux lowering's
+  `__ftl_fnptr_call<sig>` dispatch on the trailing function id against the
+  module's `fnid=` metadata and call the matching defined function.
+- Operand literals: full 64-bit integer constants and float literals passed
+  directly as instruction operands (the Rux lowering prints them inline)
+  are parsed with wrapping 64-bit arithmetic; float literals get an `f64`
+  argument type when recording an undefined function's signature.
 - Memory and globals: `GlobalAddr`/`StrAddr`, read-only/writable/TLS
   globals, tcb, bss ordering, global and string relocations (including
-  signed addends and deduplicated strings), data segment splitting.
+  signed addends and deduplicated strings), data segment splitting. A
+  metadata global with no `; data` record is treated as a zero-initialised
+  BSS object even when the ccdriver meta line says `zero=0` (as its meta
+  text always does), so zero globals never overlap following data.
 - `Syscall` asm operations that FTLC's wasm backend implements:
   `Trap Pause Mfence Barrier FrameAddr ThreadPtr ReturnAddr AtomicLoad
   Store Xchg Xadd Cas And Or Xor Nand Cas16` (the wasm backend lowers
-  these without atomic instructions, as FTLC does).
-- WASI imports used for output and runtime (`__wasi_fd_write`,
-  `__wasi_proc_exit`, `__wasi_args_*`, etc.) mapped to
-  `wasi_snapshot_preview1`, and the `__ftl_wasm_*` intrinsics
-  `memory_size`, `memory_grow`, `heap_base`, `trap`.
+  these without atomic instructions, as FTLC does), plus the Rux lowering's
+  volatile 64-bit accesses `Syscall 0, addr` (load) and
+  `Syscall 0, addr, value` (store).
+- Imports: undefined `__wasi_*` functions map to
+  `wasi_snapshot_preview1` with the prefix stripped, and other undefined
+  functions map to the `env` host module with their own name. The
+  `__ftl_wasm_*` intrinsics `memory_size`, `memory_grow`, `heap_base` and
+  `trap` are lowered inline.
 - `src/arch/wasm/structure.cpp` and `src/backend/flowgraph.cpp`: RPO,
   dominators, reducible CFG structuring with loops, blocks, if/else,
   br_if, br_table, phi edge copies and switch tables (including the
   zero-case switch as a branch); for irreducible CFGs the
-  `dispatch_loop` fallback is used.
+  `dispatch_loop` fallback is used. A switch whose cases are unsorted,
+  overlap, or wrap (negative i32 cases printed as their unsigned bit
+  patterns) uses a compare/branch chain instead of a huge `br_table`.
 - `src/os/wasi/wasm.cpp` `write_module` and entry generation: type/import/
   function/table/memory/global/export/element/code/data/custom-name
   sections, the entry `_start` (or `_initialize` for `reactor=1`) calling
@@ -80,6 +94,44 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
 - For an irreducible CFG the bytes of the structure differ from FTLC's
   `Dispatchers` path (the fallback `dispatch_loop` gives the same behaviour).
 
+## Running C programs through the Rux front end
+
+`c2wasm.sh` compiles a C source file through the Rux front end (pp, pf,
+meta and the ccsema lowering) and then feeds the IR and metadata to
+`ccwasm`:
+
+```sh
+RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp \
+  sh rux/ccwasm/c2wasm.sh [--wasm32] [-o out.wasm] source.c
+```
+
+`wasmrt.c` is compiled in the same translation unit. It provides the
+printf family (`printf`, `fprintf`, `sprintf`, `snprintf`, the `v*`
+forms, `__rux_printf`) using exact double-to-decimal conversion and the
+WASI `__wasi_fd_write`/`__wasi_proc_exit` output imports, defines the
+`__ftl_argc`/`__ftl_argv`/`environ` startup and `__ftl_exit` entry exit,
+and keeps `stdin`/`stdout`/`stderr`. It also provides `qsort`/`bsearch`
+so their C comparator callbacks stay inside wasm. Other libc calls
+(string/memory/ctype, allocation, file streams, scanf, math, fnmatch,
+strftime, ...) are imported from the host `env` module; `tests/run.mjs`
+implements that module for node and the WASI imports.
+
+The pf helper functions keep their fixed signatures and call
+`__rux_printf`, so arguments with side effects are evaluated in the same
+right-to-left order as the native build; remaining `printf` uses (dynamic
+format strings) are rewritten to `__rux_printf`.
+
+`check_c.sh` runs all 94 single-file `rux/ccdriver/tests/*.c` programs
+through this pipeline, executes them under node, and compares stdout and
+exit status with the native FTLC build:
+
+```sh
+RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh
+RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh --wasm32
+```
+
+All 94 pass for both wasm64 and wasm32.
+
 ## Test and comparison
 
 ```sh
@@ -88,9 +140,11 @@ RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check.sh
 
 `check.sh` builds the program and runs `tests/arith.ir`, `tests/control.ir`,
 `tests/memory.ir`, `tests/float.ir`, `tests/float_plain.ir`,
-`tests/fnptr.ir`, `tests/bulk.ir`, `tests/struct.ir` and a `--wasm32 -o`
+`tests/fnptr.ir`, `tests/bulk.ir`, `tests/struct.ir`,
+`tests/literals.ir`, `tests/fnptr_lower.ir`, `tests/volatile.ir`,
+`tests/switch_span.ir`, `tests/global_zero_meta.ir` and a `--wasm32 -o`
 case under `node`, checking exit values and a memory slice
-(`tests/run.mjs`).
+(`tests/run.mjs`); it then runs `check_c.sh` on the C corpus.
 
 Comparison with FTLC was also done by building the experimental wasm
 back end from the FTLC sources with `stage2` (`-DFTL_ARCH_WASM64
@@ -104,7 +158,10 @@ tables (including a dispatcher with comma-containing template names), the
 `-O0` output was byte-for-byte identical to FTLC's wasm module for both
 wasm64 and wasm32 (19/19 each). At `-O3` all 19 modules compiled and
 produced the same exit status and output under `node` (module bytes differ
-because the optimised codegen is not ported).
+because the optimised codegen is not ported). The 94 single-file C corpus
+programs (all using the Rux front end and the runtime above) also match
+the native FTLC build's stdout and exit status under node for both
+architectures.
 
 The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 `wasm2wat`, and `wat2wasm`.
@@ -112,6 +169,10 @@ The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 ## Layout
 
 - `ccwasm.rux`: entry point.
+- `c2wasm.sh`: compile a C file with the Rux front end plus `wasmrt.c` and
+  run `ccwasm` (or emit the combined IR with an `.ir` output name).
+- `wasmrt.c`: C runtime for the C-to-wasm pipeline (output, startup and
+  qsort/bsearch).
 - `parts/core.rux`: shared constants, arenas, data strings.
 - `parts/base.rux`: buffers, LEB128, type/opcode helpers.
 - `parts/struct.rux`: FlowGraph and `structure()`.
@@ -121,4 +182,4 @@ The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 - `parts/asm.rux`: Syscall asm operations and bulk memory call lowering.
 - `parts/module.rux`: metadata scan, entry, imports/types, function tables,
   data layout, sections, argument handling and output.
-- `tests/`: IR inputs, `run.mjs` and `check.sh` (this file's sibling script).
+- `tests/`: IR inputs, `run.mjs` and the check scripts.
