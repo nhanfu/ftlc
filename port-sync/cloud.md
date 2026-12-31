@@ -149,15 +149,16 @@ Sinh mã sai, không báo lỗi (`e2e/`, `front/`):
 
 ## 5. Lint và `__builtin_` (agent cloud thứ hai)
 
-- **Nhánh:** `claude/ftlc-port-cloud-lint2`, đã gộp vào `rux-port` (`47580c6`).
+- **Nhánh:** `claude/ftlc-port-cloud-lint2`, đã gộp vào `rux-port` (`96847bb`).
 - **Trạng thái (31/12 ~22:30): xong, không giữ việc nào.** `ccdriver/check.sh` 405/405, `cctests` không có lỗi mới,
-  `cclint/check.sh` 39/39.
+  `cclint/check.sh` 40/40.
 - **`__builtin_*`:** thêm khoảng 180 tên (`ccdriver/minify.rux`, `ccast/inc/predef-c.txt`). Còn thiếu vì cần bộ sinh mã:
   `alloca`, `frame_address`, `return_address`, `extract_return_addr`, `object_size` thật (đang trả "không biết"),
-  `cpu_supports`, `ia32_rdtsc`, `complex`.
+  `cpu_supports`, `ia32_rdtsc`, `complex`. `clz`/`ctz` giờ là hàm (đối số chỉ tính một lần); chỉ đối số là số viết thẳng
+  còn là hằng, biểu thức hằng như `__builtin_clz(1<<3)` trong khởi tạo static sẽ bị từ chối.
 - **Lint C:** thêm `-Wpadding`, `deprecated-declarations`, `unused-result`; đọc thêm `va_list`, builtin, kiểu và hằng
-  từ header, bit-field, nhiều cú pháp C. Trên 2897 file `.c` FTLC biên dịch được: khớp 2802, bỏ qua 95, lệch 0.
-- **Còn lại của lint:** kiểu vector, `#include "..."` cục bộ, statement expression, định nghĩa hàm trả về con trỏ hàm,
+  từ header, bit-field, nhiều cú pháp C. Trên 2897 file `.c` FTLC biên dịch được: khớp 2819, bỏ qua 79, lệch 0 (header `#include "..."` đã đọc được phần khai báo).
+- **Còn lại của lint:** kiểu vector, thân hàm trong header cục bộ, `long double`, `__int128`, statement expression, định nghĩa hàm trả về con trỏ hàm,
   K&R, cảnh báo từ bộ tiền xử lý (`#warning`). `unused-function` không cần: FTLC 0.4.28 không báo cho file `.c`.
 - **Cảnh báo C++:** local không còn giữ `ccast`/`ccsema`, nhưng cây của hai phần đó vẫn chưa lưu dòng, cột; thêm vào
   đụng giới hạn chứng minh của `ruxc`. Chưa làm.
