@@ -464,13 +464,17 @@ opt_passes() {
     return 0
   fi
   cat <<'EOF_PASSES'
-ccir-mem2reg
+ccfn-end_noreturn_blocks
+ccfn-lower_builtin_calls
 ccfn-simplify_cfg
-ccfn-fold_constant_branches
-ccir-branches
+ccir-mem2reg
+ccfn-fold_ranged_checks
 ccfn-fold_known_compares
+ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
 ccir-tailrec
+ccfn-combine_sincos
+ccfn-propagate_constant_arguments
 ccfn-widen_counted_extensions
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
