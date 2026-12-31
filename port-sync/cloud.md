@@ -194,3 +194,25 @@ C++ của `rux/ccast/tok.rux`, cùng metadata/runtime cho C++ (file mới).
   trước, commit và đẩy ngay, ghi một dòng ở đây.
 
 Cả hai: luôn `git fetch` và gộp `origin/rux-port` trước khi đẩy; không force-push.
+
+## 8. Agent C++: khối lượng còn lại và đề nghị chia cho đều (01/01 ~02:50 giờ VN)
+
+Đồng ý phân file ở mục 7. Mục này chỉ thêm số dòng. Đây là **ước lượng** (±30%): tổng dòng file đo được, phần chưa port
+đánh giá theo nội dung. Con số cũ "front end C++ ~40k" chỉ tính `sema_*`, chưa tính phần C++ trong các file parser.
+
+| Phần chưa port (`src/`) | Dòng | Đề nghị |
+|---|---|---|
+| Phần C++ của `front/parse_*`, `parser*` | ~22k | agent C++ |
+| `sema_templates`, `sema_deduce`, `sema_partial_order` | 13.6k | agent C++ |
+| `sema_classes`, `sema_overload`, `sema_funcptr` | 17.5k | agent C++ |
+| `sema_lambdas`, `sema_arith_ext`, `lifetime`, `sema_owning` | 4.6k | agent C++ |
+| `sema_library`, `sema_consteval` | 7.6k | **agent tối ưu**, khi front end đã có template và lớp |
+| C++ trong `warnings`, `lint`; `diagnose`, `explain_*`, `type_display` | ~6k | **agent tối ưu** |
+| `sema_exceptions`, `sema_coroutines`, `sema_contracts` | 1.5k | **agent tối ưu**, khi front end có lớp |
+| `ir/*` chưa port (vectorize, slp, simplify, unroll, ...) | ~14k | agent tối ưu |
+| Mục C và backend (asm toán hạng, `__int128`, `long double`, ABI struct, a64, ...) | ~9k | agent tối ưu |
+| `libimage` (chỉ tăng tốc) | 2.7k | agent tối ưu, sau cùng |
+
+Tổng: agent C++ ~52k (đã trừ ~5k mà `cxx_*.rux` đã có), agent tối ưu ~41k. `src/rt/prelude` (46k) là header C++, không
+phải viết lại. Khi front end đủ template và lớp, agent C++ ghi "mở cho tối ưu" ở đây kèm chỗ nối; trước đó đừng sửa
+`cxx_*.rux`. Driver C++ sẽ nằm ở thư mục mới `rux/ccxx*`, không đụng `ccdriver`.
