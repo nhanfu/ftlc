@@ -268,9 +268,38 @@ drives do not handle these shapes yet:
    function declarations in the token stream and marks their `fndef` so
    `ccemit` emits `.weak` instead of `.globl`. Static inline functions stay
    local, and a strong definition still overrides a weak inline one.
+6. `rux/ccsema` lowers a function pointer call returning a struct of at most
+   8 bytes as an external call (result in `rax`) even when the target is a
+   defined local function that takes the hidden struct-return pointer.
+   `irfin.rux` recognizes that call shape from the metadata signature and the
+   defined function headers, passes the caller's result slot as the first
+   argument, and drops the redundant store of the return value. This fixes
+   small-struct function-pointer calls without changing `ccemit`'s ABI.
 
 Known failures that belong to the untouched neighboring modules are recorded
 in `LOWER-BUGS.md`.
+
+## Fixes from EMIT-BUGS and the larger differential tests
+
+- `meta.rux` now evaluates floating-point constant initializers, including
+  arithmetic, casts, comparisons and `float` rounding, so global and static
+  `double`/`float` expressions such as `2.0 * 3.5 + 1.0` and `1.5f / 0.5f`
+  are written as data (EMIT-BUGS).
+- `meta.rux` parses `_Static_assert` and `static_assert` at file scope and in
+  functions, skips/collects block-scope function prototypes (including
+  `extern` declarations), and handles compound literals in static and global
+  initializers by capturing their normalized initializer ASTs and emitting the
+  anonymous `__ftl_clitN` globals and relocations in the right order
+  (EMIT-BUGS).
+- `irfin.rux` fixes small-struct function-pointer calls as described above.
+- The remaining EMIT-BUGS items already passed in this tree and are covered by
+  the tests: function-pointer dispatch name-length matching (`75_fnptr_prefix`,
+  `29_fnptr_prefix`), `const int` array bounds (`73_const_array_bound`),
+  `argc`/`argv` startup (`74_argc_argv`), cross-object callbacks
+  (`fnptr_lib`), `qsort` callbacks, libc `div` struct returns, and global
+  function pointers to libc (`98_fnptr_edges`).
+- `ftlc-rux.sh` now rebuilds a single-file stage program when its `.rux` source
+  is newer than the cached binary.
 
 ## Tests
 
@@ -292,7 +321,7 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-e2e \
 sh rux/ccdriver/check.sh
 ```
 
-The 98 single-file programs plus the eight multi-file projects under `tests/`
+The 102 single-file programs plus the eight multi-file projects under `tests/`
 cover return values, `#define`, local `#include` (macros and a header
 function), arithmetic, branches, loops, calls/recursion, pointers, switch,
 integer widths, `putchar`/`abs`/`exit` (including a `void exit` declaration),
@@ -311,17 +340,23 @@ and Dhrystone-like kernels). The four programs added in this round cover a
 large ABI matrix of small/big structs and unions, variadic stress with ten
 doubles/ints and forwarded `va_list`, deep static-local state and a function
 pointer edge suite (tables, returns, parity, variadic function pointers and
-libc function addresses). The eight multi-file projects are the previous
+libc function addresses); the four newest programs (99-102) cover static and
+file-scope compound literals, `_Static_assert` and block-scope function
+prototypes, global/static floating-point constant expressions, and
+small-struct function-pointer returns. The eight multi-file projects are the previous
 `project_multi`, `interp`, `ray`, `lz` and `chess` plus `fnptr_lib` (cross-file
 function pointer tables, returns, callbacks, variadic helpers and libc
 pointers), `inline_multi` (`static inline` and plain `inline` in a shared
 header with static locals) and `bigstruct_multi` (big/mixed structs passed and
 returned across files). Every project is also checked as separate `-c` objects
 linked directly, as an `ar` archive linked directly, via `-L DIR -lNAME`, as
-`-S` assembly linked later, and with `-E` preprocessing. `rux/cctests/reduced`
-adds listed front-end failures for computed goto, `long double`, struct `va_arg`
-and libc variadic function pointers. Stdout and exit status are compared with
-FTLC at `-O0`, `-O1` and `-O2`.
+`-S` assembly linked later, and with `-E` preprocessing. `rux/cctests/progs` also includes
+six larger differential programs (92-97) for varargs, struct by value, floating
+point, 64-bit/unsigned arithmetic, switch/function pointers and `setjmp`;
+`rux/cctests/reduced` adds listed front-end failures for `long double`, struct
+`va_arg` and libc variadic function pointers (computed goto now passes after
+the front-end update and was removed from `BUGS.md`). Stdout and exit status
+are compared with FTLC at `-O0`, `-O1` and `-O2`.
 
 ## Benchmarks
 

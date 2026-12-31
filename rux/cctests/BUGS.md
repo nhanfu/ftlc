@@ -6,12 +6,6 @@ produces the wrong result or refusal, as far as the IR and the driver's exit sta
 `reduced/`. The driver's stages exit with 10 (pp), 11 (pf), 12 (meta), 13 (lower), 14 (va); see `rux/ccdriver/ftlc-rux.sh`.
 
 
-## computed_goto
-
-Opts: -O0 -O1
-
-`rux/ccast` does not parse GNU label addresses (`&&label`) or computed `goto *ptr`; `lower` and `meta.rux` exit 3. FTLC builds and runs the program.
-
 ## long_double
 
 Opts: -O0 -O1
