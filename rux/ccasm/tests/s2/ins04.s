@@ -6,7 +6,7 @@ movq $-2147483649, %rax
 movq %rax, (%rax,%rbx,8)
 movq (%rbp,%rbx,1), %rax
 movq 0x7fffffff(%rax), %rax
-movq 0x80000000(%rax), %rax
+movq -2147483648(%rax), %rax
 movq 1(%r12,%r13,2), %rax
 movq -128(%rax), %rax
 movq 127(%rax), %rax
