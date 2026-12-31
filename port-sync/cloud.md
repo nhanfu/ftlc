@@ -15,6 +15,16 @@ nhiệm vụ được giao và nhánh đã push lúc 31/12 12:37; agent đó t�
   biến thể `sroa`, `hoist_loop_invariants` (cần thông tin bộ nhớ mà driver chưa có), và 8 bước `prepare_codegen` đã port
   nhưng chưa nối vào driver.
 
+## Cập nhật 31/12 18:30 trở đi ("port cho đến hết", cloud gộp thẳng vào `rux-port`)
+
+Đã gộp: nối 5 bước `prepare_codegen`; ghi `volatile` hẹp đúng độ rộng (trước đây ghi 8 byte); `__builtin_unreachable`,
+`__func__`, `case lo ... hi` (hằng số, qua `minify`); ba bước `thread_phi_branches`, `split_branch_compares`,
+`split_branch_conjunctions`.
+
+**Chặn:** chương trình `ccsema/lower` (gồm cả `ccast`) đã chạm giới hạn chứng minh của `ruxc` ("the proof slice ran out of
+space"): thêm vài dòng là không build được. `({...})`, `sizeof` struct vô danh / VLA, `packed` cần tách chương trình
+hoặc nâng giới hạn trong rul-lang trước.
+
 ## Tổng hợp nhánh cloud (31/12 14:20)
 
 Từ giờ chỉ còn **một** agent cloud (AArch64), giữ luôn file này. Các agent lint, công cụ, difftest đã được dừng
