@@ -190,3 +190,97 @@ int main(void) { return 0; }
 
 FTLC builds and runs it; `rux/ccdriver/ftlc-rux.sh` exits 1 from `pp`.
 `train/simd.c` is blocked here.
+
+## `rux/ccast`/`rux/ccsema`: `_Static_assert` is rejected
+
+Static assertions are parsed by neither the metadata parser nor the lowering
+front end:
+
+```c
+_Static_assert(sizeof(int) == 4, "int size");
+int main(void) { return 0; }
+```
+
+FTLC builds and runs it; `rux/ccdriver/ftlc-rux.sh` exits 3 from `lower` (and
+`meta.rux`).  The test suite avoids `_Static_assert`.
+
+## `rux/cccast`: GNU range designators are rejected
+
+The GNU extension `[first ... last]` in an array initializer stops the
+front end, while single positional designators work:
+
+```c
+int main(void) {
+  int a[10] = {[0 ... 4] = 7, [5 ... 9] = 3};
+  return a[3];
+}
+```
+
+FTLC compiles it; the Rux pipeline exits 3 from `lower`.
+
+## `rux/ccast`: `typeof` is rejected
+
+GNU `typeof` declarations are not accepted by the parser:
+
+```c
+int main(void) { int x = 1; typeof(x) y = x; return y; }
+```
+
+FTLC builds it and exits 1; the Rux pipeline exits 3.
+
+## `rux/ccast`: `regex.h` cannot be parsed
+
+Including the glibc regular-expression header fails in `lower`/`meta.rux`
+even for an empty program:
+
+```c
+#include <regex.h>
+int main(void) { regex_t r; return 0; }
+```
+
+FTLC builds it; the Rux pipeline exits 3.  `regcomp`, `regexec` and the rest
+of the header are therefore unavailable; `93_libc_misc.c` tests the POSIX
+APIs with headers that do parse (`fnmatch.h`, `time.h`, `errno.h`).
+
+## `rux/ccast`: `complex.h` and `tgmath.h` cannot be parsed
+
+`#include <complex.h>` and `#include <tgmath.h>` both make the front end exit
+3 (for example `double complex z = 1.0 + 2.0 * I;`), although plain floating
+point and the `double`/`float` math functions work:
+
+```c
+#include <complex.h>
+int main(void) { double complex z = 1.0 + 2.0 * I; return (int)creal(z); }
+```
+
+FTLC builds it; the Rux pipeline exits 3.
+
+## `rux/ccast`: common compiler builtins are not declared
+
+`__builtin_memcpy` (and similar compiler builtins not rewritten by the
+predefined header) is treated as an undeclared function call and rejected,
+while FTLC expands it:
+
+```c
+#include <string.h>
+int main(void) {
+  char a[8], b[8];
+  __builtin_memcpy(a, b, 8);
+  return a[0];
+}
+```
+
+FTLC compiles it; the Rux pipeline exits 3 from `lower`.
+
+## `rux/ccast/inc`: `stdatomic.h` is not provided
+
+The driver now supplies minimal `stdalign.h` and `stdnoreturn.h` headers of
+its own under `rux/ccdriver/inc`, but `rux/ccast/inc` has no `stdatomic.h`,
+so the standard atomic types and operations remain unavailable:
+
+```c
+#include <stdatomic.h>
+int main(void) { atomic_int x = 1; return atomic_load(&x); }
+```
+
+FTLC builds it; the Rux pipeline exits 3.

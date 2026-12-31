@@ -395,7 +395,7 @@ run_pp() {
   fi
   "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
     -I "$srcdir" "$@" \
-    -I "$ROOT/rux/ccast/inc" \
+    -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
     -I /usr/include/x86_64-linux-gnu -I /usr/include \
     "$src" > "$out"
 }
