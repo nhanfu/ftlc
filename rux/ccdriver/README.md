@@ -319,19 +319,45 @@ Measured numbers (GNU/Linux x86-64, `BENCH_ROUNDS=5`, ms per run):
 ### Compile time
 
 `rux/ccdriver/bench/compile_time.sh` builds each large multi-file test project
-(`interp`, `ray`, `lz`, `chess`) at `-O0`, `-O1` and `-O2` with the Rux driver
-and with the FTLC reference (`FTLC_NOCACHE=1`), averaging `COMPILE_ROUNDS`
-builds (3 below). The Rux driver's stage binaries were already built by an
-earlier invocation, so these numbers exclude the one-time compiler build; FTLC
-caching is disabled on every run. Milliseconds per full project build:
+(`interp`, `ray`, `lz`, `chess`, four `.c` files each) at `-O0`, `-O1` and
+`-O2` with the Rux driver and with the FTLC reference (`FTLC_NOCACHE=1`),
+averaging `COMPILE_ROUNDS` builds (3 below). The Rux driver's stage binaries
+were already built by an earlier invocation, so these numbers exclude the
+one-time compiler build; FTLC caching is disabled on every run. Milliseconds
+per full project build, before and after the driver speedups:
 
-| project | -O0 Rux | -O0 FTLC | -O1 Rux | -O1 FTLC | -O2 Rux | -O2 FTLC |
-|---|---:|---:|---:|---:|---:|---:|
-| interp | 297.7 | 11.1 | 2223.3 | 14.2 | 2207.1 | 15.3 |
-| ray    | 396.0 | 13.8 | 2407.1 | 21.2 | 2435.3 | 19.6 |
-| lz     | 332.8 | 10.8 | 2310.3 | 18.5 | 2326.5 | 17.0 |
-| chess  | 317.9 | 10.6 | 2351.2 | 15.9 | 2339.7 | 15.0 |
+| project | -O | Rux before | FTLC before | ratio | Rux after | FTLC after | ratio |
+|---|---|---:|---:|---:|---:|---:|---:|
+| interp | -O0 | 290.0 | 11.7 | 24.8x | 100.1 | 10.8 | 9.3x |
+| interp | -O1 | 1796.5 | 16.5 | 108.9x | 402.0 | 22.1 | 18.2x |
+| interp | -O2 | 1809.1 | 17.5 | 103.4x | 470.5 | 19.3 | 24.4x |
+| ray    | -O0 | 590.7 | 14.6 | 40.5x | 187.7 | 14.6 | 12.9x |
+| ray    | -O1 | 2477.2 | 30.3 | 81.8x | 494.3 | 24.8 | 19.9x |
+| ray    | -O2 | 2484.6 | 24.9 | 99.8x | 557.2 | 22.3 | 25.0x |
+| lz     | -O0 | 406.1 | 15.7 | 25.9x | 120.6 | 11.9 | 10.1x |
+| lz     | -O1 | 2005.0 | 19.9 | 100.8x | 410.9 | 18.2 | 22.6x |
+| lz     | -O2 | 2259.6 | 19.7 | 114.7x | 421.5 | 21.2 | 19.9x |
+| chess  | -O0 | 371.3 | 11.3 | 32.9x | 145.1 | 11.0 | 13.2x |
+| chess  | -O1 | 2350.0 | 16.3 | 144.2x | 474.3 | 19.5 | 24.3x |
+| chess  | -O2 | 2133.6 | 18.1 | 117.9x | 470.8 | 16.8 | 28.0x |
 
-The Rux pipeline is about 25-30x slower than FTLC at `-O0` and about 110-160x
-slower at `-O1`/`-O2`, where it runs the ported Rux IR passes as separate
-processes on every translation unit.
+Where the time went (profiling `interp -O1`: 1777 ms total, 321 ms with no
+passes): about 1456 ms was the per-unit pass chain and its shell plumbing.
+`strace -f` saw 1051 successful `execve`s for that one build (4738 execve
+lines including PATH probes), mostly hundreds of `grep`, `cat`, `mv`, `rm`,
+`find`, `dirname` and `basename` helpers around only 240 pass-program runs
+(60 passes x 4 translation units), plus repeated concatenation of `meta.rux`
+metadata before full-format passes because every pass prints plain IR again.
+
+The driver now precomputes the pass list and its full/plain tags once per
+invocation (one `grep` over all pass sources instead of two per pass per
+unit), runs passes over two alternating IR files with no per-pass temp name
+or `mv`, drops the unused metadata/IR fixup intermediates (rename/cleanup in
+one `awk`, `cat meta IR |` directly into full-format passes and `ccemit`),
+uses shell parameter expansion in place of `dirname`/`basename`, and checks
+stage staleness with shell globs instead of `find`. The four translation
+units of a project are compiled concurrently as bounded background jobs
+(`FTLC_RUX_JOBS`, online CPUs by default); the stage programs are still built
+once in the parent first. The same `interp -O1` build now performs 252
+successful `execve`s and runs in about 400 ms, with the pass chain still
+dominated by the separate Rux pass processes reading and printing the IR.
