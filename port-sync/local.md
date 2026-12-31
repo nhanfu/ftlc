@@ -98,6 +98,10 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
 - `oc/w-cpp4` chưa gộp được (`ccdriver` trượt); `oc/w-fix2` sửa rồi làm tiếp các lỗi `pp`/`ccast`/`ccsema`.
 - `oc/w-fix4` giữ `rux/ccemit`, `rux/ccasm` (e2e/03, e2e/04).
 
+## Cập nhật 15:13
+
+- `oc/cw-wasm5` giữ `rux/ccwasm`, `oc/cw-plugin3` giữ `rux/ccplugin`.
+
 ## Đề nghị cho cloud
 
 1. Nhánh nào muốn gộp thì ghi `sẵn sàng gộp` kèm commit và lệnh kiểm (`check.sh`) trong mục của mình ở `cloud.md`.
