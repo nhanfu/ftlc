@@ -39,8 +39,162 @@ fn is_decl_start() -> i64 {
   return 0
 }
 
+# element k of the array variable ms of type ty
+fn element_of(ms: i64, ty: i64, k: i64) -> i64 {
+  let et = model::ty_base(ty)
+  let off = expr::mk_int(k * model::ty_size(et), model::TK_LONG)
+  let base_p = expr::decay(expr::var_node(ms, ty))
+  return ast::un(model::NK_DEREF, et, ast::bin(model::NK_ADD, state::ty_ptr(et), base_p, off))
+}
+
+# the elements die last first
+fn destroy_elements(cls: i64, obj: i64) -> i64 {
+  let ty = ast::ty(obj)
+  let ms = ast::sym(obj)
+  var c = -1
+  var k = model::ty_count_of(ty)
+  while k > 0 {
+    k = wrapping_sub(k, 1)
+    c = ops::comma_join(c, ops::destroy_object(cls, element_of(ms, ty, k)))
+  }
+  if c < 0 {
+    return -1
+  }
+  return ops::expr_stmt(c)
+}
+
+# 1 when ty is an array of objects that have constructors or destructors
+fn is_object_array(ty: i64) -> i64 {
+  if state::is_array(ty) != 1 {
+    return 0
+  }
+  let et = model::ty_base(ty)
+  if state::is_struct(et) != 1 {
+    return 0
+  }
+  return i64(ops::class_needs_ctor(et) == 1 || ops::find_user_ctor(et) >= 0 || ops::class_has_dtor(et) == 1)
+}
+
+# 1 when what follows a declarator leaves an array to be default or list initialized
+fn at_array_init() -> i64 {
+  let k = tok::peek_kind()
+  if k == tok::K_ASSIGN {
+    return i64(tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_LBRACE)
+  }
+  return i64(k == tok::K_SEMI || k == tok::K_COMMA || k == tok::K_LBRACE)
+}
+
+# the elements of the braced list at the cursor, counted without parsing them
+fn count_list() -> i64 {
+  let saved = tok::st_get(tok::S_POS)
+  tok::advance()
+  var n = 0
+  var depth = 0
+  var any = 0
+  var more = 1
+  while more == 1 {
+    let k = tok::peek_kind()
+    if k == tok::K_EOF {
+      state::fail()
+    }
+    if depth == 0 && k == tok::K_RBRACE {
+      more = 0
+    } else {
+      if depth == 0 && k == tok::K_COMMA {
+        n = wrapping_add(n, 1)
+        any = 0
+      } else {
+        any = 1
+        if k == tok::K_LP || k == tok::K_LBRACE || k == tok::K_LBRACKET {
+          depth = wrapping_add(depth, 1)
+        } else if k == tok::K_RP || k == tok::K_RBRACE || k == tok::K_RBRACKET {
+          depth = wrapping_sub(depth, 1)
+        }
+      }
+      tok::advance()
+    }
+  }
+  tok::st_set(tok::S_POS, saved)
+  if any == 1 {
+    n = wrapping_add(n, 1)
+  }
+  return n
+}
+
+# build element obj of class et from the list entry at the cursor
+fn element_value(et: i64, obj: i64) -> i64 {
+  var e = -1
+  if tok::peek_kind() == tok::K_LBRACE {
+    e = expr::brace_value(et)
+  } else {
+    e = expr::parse_assign()
+  }
+  if expr::is_ctor_expr(e) == 1 {
+    return expr::call_fd(ast::fn_id(e), ast::a(e), expr::addr_of(obj))
+  }
+  let v = expr::mat(e)
+  if state::same_type(ast::ty(v), et) == 0 {
+    return ops::construct_object(et, obj, v)
+  }
+  if ast::kind(v) != model::NK_CALL {
+    let cp = ops::copy_construct(et, obj, v)
+    if cp >= 0 {
+      return cp
+    }
+  }
+  return ast::bin(model::NK_ASSIGN, et, obj, v)
+}
+
+# `T a[n];` or `T a[] = {...}` for objects: one constructor call per element; returns the calls
+# and leaves the type of the variable in model symbol ms
+fn construct_array(ms: i64, ty0: i64) -> i64 {
+  var ty = ty0
+  let et = model::ty_base(ty0)
+  if tok::peek_kind() == tok::K_ASSIGN {
+    tok::advance()
+  }
+  var listed = 0
+  var has_list = 0
+  if tok::peek_kind() == tok::K_LBRACE {
+    has_list = 1
+    listed = count_list()
+    if model::ty_count_of(ty) < 0 {
+      ty = state::ty_array(et, listed)
+      model::sy_set(ms, model::SY_TY, ty)
+    }
+    tok::advance()
+  }
+  let n = model::ty_count_of(ty)
+  if n < 0 || n > 64 || listed > n {
+    state::fail()
+  }
+  var init = -1
+  var k = 0
+  while k < n {
+    if k < listed {
+      init = ops::comma_join(init, element_value(et, element_of(ms, ty, k)))
+      if tok::peek_kind() == tok::K_COMMA {
+        tok::advance()
+      }
+    } else if ops::class_needs_ctor(et) == 1 || ops::find_user_ctor(et) >= 0 {
+      init = ops::comma_join(init, ops::construct_object(et, element_of(ms, ty, k), -1))
+    }
+    k = wrapping_add(k, 1)
+  }
+  if has_list == 1 {
+    if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+    tok::advance()
+  }
+  return init
+}
+
 # statement for a destructor call on object lvalue expr
 fn destroy_stmt(cls: i64, obj: i64) -> i64 {
+  if state::is_array(ast::ty(obj)) == 1 {
+    return destroy_elements(cls, obj)
+  }
   let c = ops::destroy_object(cls, obj)
   if c < 0 {
     return -1
@@ -391,6 +545,10 @@ fn parse_local_decl() -> i64 {
       }
       tok::advance()
       init = ops::construct_object(ty, expr::var_node(ms, ty), head_a)
+    } else if is_object_array(ty) == 1 && at_array_init() == 1 {
+      init = construct_array(ms, ty)
+      ty2 = model::sy_get(ms, model::SY_TY)
+      state::syset(si, state::S_TY, ty2)
     } else if tok::peek_kind() == tok::K_LBRACE || (tok::peek_kind() == tok::K_ASSIGN
         && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_LBRACE) {
       if tok::peek_kind() == tok::K_ASSIGN {
@@ -546,6 +704,11 @@ fn parse_local_decl() -> i64 {
       let cls = ty
       if ops::class_has_dtor(cls) == 1 {
         state::live_push(ms, ty, cls, state::depth())
+      }
+    } else if is_object_array(ty) == 1 {
+      let full = model::sy_get(ms, model::SY_TY)
+      if ops::class_has_dtor(model::ty_base(full)) == 1 {
+        state::live_push(ms, full, model::ty_base(full), state::depth())
       }
     }
     ast::set_next(d, -1)
