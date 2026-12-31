@@ -27,8 +27,20 @@ test_fail=0
 for src in "$here"/tests/*.c; do
   [ -f "$src" ] || continue
   name=$(basename "$src" .c)
-  "$scratch/tu" < "$src" > "$scratch/$name.out" 2>/dev/null
-  cmp -s "$scratch/$name.out" "$here/tests/$name.expected" || { echo "FAIL ccast test $name"; test_fail=$((test_fail + 1)); }
+  case $name in
+    reject-*)
+      "$scratch/tu" < "$src" > "$scratch/$name.out" 2>/dev/null
+      st=$?
+      if [ "$st" -ne 3 ] || [ -s "$scratch/$name.out" ]; then
+        echo "FAIL ccast test $name (want status 3, no output; got $st)"
+        test_fail=$((test_fail + 1))
+      fi
+      ;;
+    *)
+      "$scratch/tu" < "$src" > "$scratch/$name.out" 2>/dev/null
+      cmp -s "$scratch/$name.out" "$here/tests/$name.expected" || { echo "FAIL ccast test $name"; test_fail=$((test_fail + 1)); }
+      ;;
+  esac
 done
 echo "ccast tests: $test_fail failed"
 sh "$rux/ccparse/expr/check.sh" > "$scratch/expr.txt" 2>&1; expr_st=$?
