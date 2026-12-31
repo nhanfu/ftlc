@@ -4,7 +4,7 @@ Port of parts of `src/front/warnings.cpp` and `src/front/lint.cpp`. The referenc
 
 ```
 ruxc --lib=$PWD/rux rux/cclint/cclint.rux cclint
-(echo "file a.c"; ./cclint < a.c) | ccdiag          # ccdiag: rux/ccdiag
+(echo "file a.c"; ./cclint a.c < a.c) | ccdiag          # ccdiag: rux/ccdiag
 RUL_LANG=/path/to/rul-lang FTLC=/path/to/ftlc sh rux/cclint/check.sh
 ```
 
@@ -26,7 +26,9 @@ parentheses (assignment as a condition), self-assign, redundant-expr, duplicated
 unreachable-code, unused-variable, unused-parameter, return-type, implicit-fallthrough, sign-compare, type-limits,
 switch (on an enum), infinite-recursion, shift-count-overflow, shift-count-negative, array-compare, return-local-addr
 (a returned address of a local), sizeof-pointer, uninitialized, format (printf and scanf families of <stdio.h>), array-bounds, int-division, discarded-qualifiers,
-read-only-assignment.
+read-only-assignment, padding, deprecated-declarations, unused-result (warn_unused_result).
+
+`cclint NAME < FILE.c` takes the input's name for the messages that give a place in it.
 
 Not ported: the C++ checks, the warnings that
 need the preprocessor, attributes or function pointers, `lifetime.cpp`, `-W` options, pragmas, the fix preview under a
