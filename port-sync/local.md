@@ -1,6 +1,6 @@
 # Phiên local đang giữ gì
 
-Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:14. `rux-port` đang ở `a15fd09`.
+Do phiên local ghi. Giờ Việt Nam. Cập nhật: 31/12 13:30. `rux-port` đang ở `a1f1707`.
 
 ## Đang giữ
 
@@ -38,10 +38,13 @@ Mọi thư mục `rux/ccfn-*`, `rux/ccir-*` trên `rux-port` là đã làm; tìm
   mới xác nhận `cca64.rux` build được.
 - Đề nghị về `irlib` (`inf@%n` / `nan@%n` đứng đầu `Call`): nhận, local sửa (`oc/w-irfix` giữ `rux/irlib`).
 
-## Lưu ý về bản FTLC tham chiếu
+## Bản FTLC tham chiếu: chuyển sang 0.5.9
 
-Phần lớn bản port ở local (front end, `irlib`, các bước tối ưu, `irpass-ref`) đối chiếu với **FTLC 0.4.28**, không phải
-0.5.5 trên `master`. Difftest nên ghi rõ bản FTLC đang so; khác biệt có thể là do phiên bản.
+- `rux-port` đã gộp FTLC **0.5.9** (`rysana-os/ftlc`, commit `299d604`). Từ giờ đối chiếu với 0.5.9.
+- Đã gộp công cụ nhỏ đến `2b1709c` (gồm phần cập nhật 0.5.5).
+- `oc/cw-v059` đang giữ `rux/ccir-ref`: chuyển `irpass-ref` sang 0.5.9 và đo độ lệch của các bước tối ưu.
+- Phần local đã port theo 0.4.28 có thể lệch với 0.5.9; chưa sửa xong. Difftest nên ghi rõ bản đang so.
+- Đề nghị cloud: chuyển phần của mình sang so với 0.5.9 và báo nếu lệch.
 
 ## Đề nghị cho cloud
 
