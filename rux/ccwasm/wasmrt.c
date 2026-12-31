@@ -151,6 +151,7 @@ static void __rux_fmt_int(struct __rux_sink *s, unsigned long u, int neg, int ba
                           int upper, int flags, int width, int prec) {
   char dig[96];
   int nd = 0;
+  int orig_zero = u == 0 ? 1 : 0;
   if (u == 0) {
     if (prec == 0) {
       nd = 0;
@@ -187,7 +188,7 @@ static void __rux_fmt_int(struct __rux_sink *s, unsigned long u, int neg, int ba
     np = np + 1;
   }
   if ((flags & 16) != 0) {
-    if (base == 16 && (nd > 0 || prec != 0)) {
+    if (base == 16 && orig_zero == 0 && (nd > 0 || prec != 0)) {
       pre[np] = '0';
       pre[np + 1] = upper == 1 ? 'X' : 'x';
       np = np + 2;
@@ -547,12 +548,15 @@ static void __rux_fmt_float_e(struct __rux_sink *s, double v, int prec, int flag
   int e = dexp;
   if (e < 0) { out[o] = '-'; o = o + 1; e = -e; }
   else { out[o] = '+'; o = o + 1; }
-  if (e < 10) { out[o] = '0'; o = o + 1; }
   if (e >= 100) {
     char eb[8];
     unsigned long el = __rux_udec((unsigned long)e, eb);
     unsigned long j = 0;
     while (j < el) { out[o] = eb[j]; o = o + 1; j = j + 1; }
+  } else if (e < 10) {
+    out[o] = '0';
+    out[o + 1] = (char)(48 + e);
+    o = o + 2;
   } else {
     out[o] = (char)(48 + e / 10);
     out[o + 1] = (char)(48 + e % 10);
@@ -917,7 +921,27 @@ FILE *stdin = (FILE *)1;
 FILE *stdout = (FILE *)2;
 FILE *stderr = (FILE *)3;
 
+static void (*__rux_atexit_fns[32])(void);
+static int __rux_atexit_n;
+
+int __cxa_atexit(void (*fn)(void), void *arg, void *dso) {
+  (void)arg;
+  (void)dso;
+  if (__rux_atexit_n >= 32) return -1;
+  __rux_atexit_fns[__rux_atexit_n] = fn;
+  __rux_atexit_n = __rux_atexit_n + 1;
+  return 0;
+}
+
+int atexit(void (*fn)(void)) {
+  return __cxa_atexit(fn, 0, 0);
+}
+
 void __ftl_exit(int code) {
+  while (__rux_atexit_n > 0) {
+    __rux_atexit_n = __rux_atexit_n - 1;
+    __rux_atexit_fns[__rux_atexit_n]();
+  }
   __wasi_proc_exit(code);
 }
 

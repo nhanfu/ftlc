@@ -40,7 +40,10 @@ input; 4 an arena limit; 1 read/write error; 2 bad command line.
   `fnptr_unchecked`), table and element sections, `__ftl_fnptr_raw`, and
   the direct dispatcher/switch form. Calls to the Rux lowering's
   `__ftl_fnptr_call<sig>` dispatch on the trailing function id against the
-  module's `fnid=` metadata and call the matching defined function.
+  module's `fnid=`   metadata and call the matching defined function or an external `env`
+  import. Function symbol globals used by data relocations or `GlobalAddr`
+  resolve to their `fnid` values, and a dispatch with no matching target
+  emits an unconditional trap.
 - Operand literals: full 64-bit integer constants and float literals passed
   directly as instruction operands (the Rux lowering prints them inline)
   are parsed with wrapping 64-bit arithmetic; float literals get an `f64`
@@ -105,32 +108,36 @@ RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp \
   sh rux/ccwasm/c2wasm.sh [--wasm32] [-o out.wasm] source.c
 ```
 
-`wasmrt.c` is compiled in the same translation unit. It provides the
-printf family (`printf`, `fprintf`, `sprintf`, `snprintf`, the `v*`
-forms, `__rux_printf`) using exact double-to-decimal conversion and the
-WASI `__wasi_fd_write`/`__wasi_proc_exit` output imports, defines the
+`wasmrt.c` is compiled in the same translation unit after a `#line 1`
+directive so `__LINE__`/`__FILE__` keep the source's numbering. It
+provides the printf family (`printf`, `fprintf`, `sprintf`, `snprintf`,
+the `v*` forms, `__rux_printf`) using exact double-to-decimal conversion,
+two-digit `%e` exponents and the usual alternate-form rules, plus the
+WASI `__wasi_fd_write`/`__wasi_proc_exit` output imports. It defines the
 `__ftl_argc`/`__ftl_argv`/`environ` startup and `__ftl_exit` entry exit,
-and keeps `stdin`/`stdout`/`stderr`. It also provides `qsort`/`bsearch`
-so their C comparator callbacks stay inside wasm. Other libc calls
-(string/memory/ctype, allocation, file streams, scanf, math, fnmatch,
-strftime, ...) are imported from the host `env` module; `tests/run.mjs`
-implements that module for node and the WASI imports.
+keeps `stdin`/`stdout`/`stderr`, and runs `atexit`/`__cxa_atexit`
+handlers on exit. It also provides `qsort`/`bsearch` so their C
+comparator callbacks stay inside wasm. Other libc calls
+(string/memory/ctype, allocation, file streams, scanf, conversion, math,
+fnmatch, strftime, ...) are imported from the host `env` module;
+`tests/run.mjs` implements that module for node and the WASI imports.
 
 The pf helper functions keep their fixed signatures and call
 `__rux_printf`, so arguments with side effects are evaluated in the same
 right-to-left order as the native build; remaining `printf` uses (dynamic
 format strings) are rewritten to `__rux_printf`.
 
-`check_c.sh` runs all 94 single-file `rux/ccdriver/tests/*.c` programs
-through this pipeline, executes them under node, and compares stdout and
-exit status with the native FTLC build:
+`check_c.sh` runs the 98 single-file `rux/ccdriver/tests/*.c` programs and
+the regression programs in `rux/ccwasm/tests/c/*.c` through this pipeline,
+executes them under node, and compares stdout and exit status with the
+native FTLC build:
 
 ```sh
 RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh
 RUL_LANG=/path/to/rul-checkout TMPDIR=/tmp sh rux/ccwasm/check_c.sh --wasm32
 ```
 
-All 94 pass for both wasm64 and wasm32.
+All 101 pass for both wasm64 and wasm32.
 
 ## Test and comparison
 
@@ -158,10 +165,14 @@ tables (including a dispatcher with comma-containing template names), the
 `-O0` output was byte-for-byte identical to FTLC's wasm module for both
 wasm64 and wasm32 (19/19 each). At `-O3` all 19 modules compiled and
 produced the same exit status and output under `node` (module bytes differ
-because the optimised codegen is not ported). The 94 single-file C corpus
+because the optimised codegen is not ported). The 101 single-file C corpus
 programs (all using the Rux front end and the runtime above) also match
 the native FTLC build's stdout and exit status under node for both
-architectures.
+architectures. A wider sweep of 494 C inputs from `rux/ccsema/corpus`,
+`rux/ccsema/lower/tests` and `rux/cctests/progs` matches the native build
+on 482; the rest are 5 the native build also rejects, 4 the front end
+refuses, setjmp/longjmp, or undefined-behaviour programs (one uninitialised
+struct field and one integer division trap).
 
 The node tests use the machine's `node` v22 wasm runtime, `wasm-objdump`,
 `wasm2wat`, and `wat2wasm`.

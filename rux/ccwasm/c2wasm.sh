@@ -72,7 +72,11 @@ WORK=$(mktemp -d "$TMPDIR/c2wasm.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 
 INCDIR=$(dirname "$SRC")
-cat "$ROOT/rux/ccwasm/wasmrt.c" "$SRC" > "$WORK/src.c" || exit 2
+{
+  cat "$ROOT/rux/ccwasm/wasmrt.c" || exit 2
+  printf '\n#line 1 "%s"\n' "$SRC" || exit 2
+  cat "$SRC" || exit 2
+} > "$WORK/src.c" || exit 2
 # shellcheck disable=SC2086
 "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
   -I "$INCDIR" -D_DEFAULT_SOURCE=1 -Dmain=__rux_user_main $INC $DEF \
