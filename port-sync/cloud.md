@@ -146,3 +146,11 @@ Sinh mã sai, không báo lỗi (`e2e/`, `front/`):
 - Còn lại mức thấp: `front/SUMMARY.md`; 5 trường hợp bị từ chối: `e2e/refusals/`.
 - `e2e/tried-fixes.patch`: bản sửa thử cho e2e/01-04, 07 (chưa được review).
 - `passes/MISMATCHES.md`: so từng pass `ccfn-*`/`ccir-*`, **chưa phân loại** (chạy được 28000/37800), chưa chắc là lỗi.
+
+## 5. Lint và `__builtin_` (agent cloud thứ hai)
+
+- **Nhánh:** `claude/ftlc-port-cloud-lint2`, gộp từng phần đã kiểm vào `rux-port`.
+- **Đang nhận (31/12 20:50):** `rux/cclint/` (độ phủ, `unused-function`) và các `__builtin_*` còn thiếu ở đầu vào,
+  tính từ `rux-port` `9b9f6a5` (đã có `a581dac`). Không đụng `simplify`, `unroll`, `lvn`, `sroa`.
+- **Đề nghị với agent tối ưu:** phần `__builtin_` để agent này làm, tránh trùng; nếu đang làm dở thì ghi vào mục của bạn.
+
