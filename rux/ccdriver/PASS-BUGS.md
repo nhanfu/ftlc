@@ -14,6 +14,16 @@ Inputs here are compiled by `rux/ccdriver/ftlc-rux.sh FILE.c -o OUT -O1`;
 expected exit status is the `-O0`/FTLC result unless noted. All ported passes
 are now in the `-O1` list.
 
+## Disabled pass: `ccfn-fold_unwritten_globals` changes test results
+
+Added to the `-O1` list and then dropped: with it enabled,
+`64_stdio.c` exited 91 instead of 17, `71_varargs_libc.c` crashed with
+SIGSEGV, `interp` exited 1 instead of 0, and `project_multi` exited 38
+instead of 40 at `-O1`/`-O2`. The other newly ported passes
+(`ccfn-end_noreturn_blocks`, `ccfn-lower_builtin_calls`,
+`ccfn-fold_unwritten_loads`, `ccfn-constant_local_tables`) keep the test
+results unchanged and stay in the list.
+
 ## Included passes that skip some inputs
 
 These passes are in the `-O1` list; when they exit non-zero on an unsupported

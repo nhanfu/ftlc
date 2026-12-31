@@ -287,16 +287,20 @@ opt_passes() {
     return 0
   fi
   cat <<'EOF_PASSES'
+ccfn-end_noreturn_blocks
 ccir-constants
 ccir-mem2reg
 ccfn-merge_narrow_stores
+ccfn-lower_builtin_calls
 ccfn-lower_bit_builtins
 ccfn-lower_mem_builtins
+ccfn-fold_unwritten_loads
 ccfn-simplify_cfg
 ccfn-fold_constant_branches
 ccir-branches
 ccfn-fold_known_compares
 ccfn-eliminate_dead_code
+ccfn-constant_local_tables
 ccfn-fold_ranged_checks
 ccir-tailrec
 ccfn-thread_constant_branches
