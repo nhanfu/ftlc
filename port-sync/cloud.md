@@ -328,3 +328,9 @@ chương trình mẫu (bài còn lại vượt giới hạn 8 MB đầu vào c�
 **Có sửa `ccdriver/irfin.rux` (phần của luồng 1):** khi `GlobalAddr` của một hàm được gộp với bản tính trước, chuỗi
 so sánh/`Select` con trỏ hàm vẫn phải được nhận ra (trước đó chương trình gọi vào địa chỉ 0). Nếu sửa `irfin`, nhớ giữ
 `mark_shared_chain`. Tiếp theo: `sroa` phần còn thiếu.
+
+**Agent tối ưu 2 (mục 10), 01/01 ~12:10:** `rux-port` = `3aaaf1d`. `ccfn-sroa` giờ theo `sroa` của `memory.cpp`
+(module mới `irsroa/split`; chưa có phần vector): cho đúng IR của FTLC ở mọi hàm không dùng kiểu vector. `ccdriver`
+510/510. Hai chỗ sửa ngoài phần của tôi: (1) `ccdriver/irfin.rux` — lời gọi qua con trỏ hàm trả struct nhỏ được viết
+lại thành `CallP` giờ nạp lại giá trị kết quả từ ô nhớ (lvn chuyển tiếp giá trị đó cho các load sau); (2)
+`ccdriver/ftlc-rux.sh` — build lại pass khi `irsroa` đổi. Tiếp theo: `unroll`.
