@@ -656,6 +656,11 @@ compile_to_asm() {
     *.i) cp "$src" "$U/unit.i" || return 2 ;;
     *) echo "ftlc-rux.sh: cannot compile $src" >&2; return 2 ;;
   esac
+  # a unit that uses __int128 gets the type and its operator functions ahead of its own text
+  if grep -qwE '__int128|__int128_t|__uint128_t' "$U/unit.i"; then
+    { cat "$ROOT/rux/ccdriver/rt/int128.h" && awk -f "$ROOT/rux/ccdriver/int128.awk" "$U/unit.i"; } > "$U/unit.w.i" || return 2
+    mv "$U/unit.w.i" "$U/unit.i" || return 2
+  fi
 
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
   : > "$U/weak"
