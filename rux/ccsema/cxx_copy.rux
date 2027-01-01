@@ -1,0 +1,231 @@
+# rux/ccsema/cxx_copy.rux: the copy and move members a class (or a lambda's closure) gets implicitly.
+
+use ccast.tok
+use ccsema.model
+use ccsema.cxx_ast as ast
+use ccsema.cxx_state as state
+use ccsema.cxx_expr as expr
+use ccsema.cxx_ops as ops
+use ccsema.cxx_over as over
+
+# ---- the copy and move members a class gets from its bases and fields
+#
+# how: 0 the copy constructor, 1 copy assignment, 2 the move constructor. They are only made when a
+# base or field has a member of its own to run: otherwise copying the bytes is the same thing.
+
+# the `operator=` of class t that takes a t or a reference to one; -1 none
+fn assign_fd(t: i64) -> i64 {
+  let o = over::alias_make(tok::K_ASSIGN)
+  let len = state::text_len_from(o)
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if state::fng(i, state::F_CLS) == t && state::fng(i, state::F_KIND) == state::FK_METHOD
+        && state::fng(i, state::F_PN) == 2 {
+      if state::name_model_eq(o, len, state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN)) == 1 {
+        var pt = state::fn_param_ty(i, 1)
+        if state::is_ref(pt) == 1 {
+          pt = model::ty_base(pt)
+        }
+        if state::same_type(pt, t) == 1 {
+          return i
+        }
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+fn special_of(t: i64, how: i64) -> i64 {
+  if how == 1 {
+    return assign_fd(t)
+  }
+  if how == 2 {
+    let m = state::find_move_ctor(t)
+    if m >= 0 {
+      return m
+    }
+  }
+  return state::find_copy_ctor(t)
+}
+
+# 1 when a base or field of cls has the member that `how` would have to run
+fn members_have(cls: i64, how: i64) -> i64 {
+  let bty = state::base_of(cls)
+  if bty >= 0 {
+    if special_of(bty, how) >= 0 {
+      return 1
+    }
+  }
+  let cnt = model::ty_field_count(cls)
+  var i = state::base_field_count(cls)
+  while i < cnt {
+    let ft = state::elem_class(model::ty_field_type(cls, i))
+    if ft >= 0 {
+      if how == 2 {
+        if state::find_move_ctor(ft) >= 0 {
+          return 1
+        }
+      } else if special_of(ft, how) >= 0 {
+        return 1
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# the object behind pointer parameter k of the member fd, seen as class cls
+fn param_object(fd: i64, k: i64, cls: i64) -> i64 {
+  let pty = state::ty_ptr(cls)
+  return ast::un(model::NK_DEREF, cls, expr::var_node(state::fn_param_msym(fd, k), pty))
+}
+
+# field i of that object, or its element e when it is an array (e >= 0)
+fn param_field(fd: i64, k: i64, i: i64, e: i64) -> i64 {
+  let cls = state::fng(fd, state::F_CLS)
+  let m = expr::member_raw(param_object(fd, k, cls), cls, i)
+  if e < 0 {
+    return m
+  }
+  return expr::deref(expr::ptr_offset(model::NK_ADD, expr::decay(m), expr::mk_int(e, model::TK_INT)))
+}
+
+fn copy_value(d: i64, s: i64, how: i64) -> i64 {
+  let t = ast::ty(d)
+  if state::is_struct(t) == 1 {
+    let f = special_of(t, how)
+    if f >= 0 {
+      if how == 1 {
+        return expr::call_method_fd(f, s, expr::addr_of(d))
+      }
+      return expr::call_fd(f, s, expr::addr_of(d))
+    }
+  }
+  return ast::bin(model::NK_ASSIGN, t, d, s)
+}
+
+fn body_add(list: i64, e: i64) -> i64 {
+  let st = ast::new(model::NK_EXPR, model::TK_VOID)
+  ast::set_a(st, e)
+  ast::set_next(st, -1)
+  return ops::stmt_join(list, st)
+}
+
+# `d = s` for arrays d and s of type t, through a struct that holds just such an array
+fn block_copy(t: i64, d: i64, s: i64) -> i64 {
+  let w = model::ty_struct_new(0)
+  let name = model::text_begin()
+  state::mput_byte(98)
+  model::ty_field_add(w, name, 1, t)
+  model::ty_struct_finish(w)
+  let pw = state::ty_ptr(w)
+  let dp = ast::un(model::NK_CAST, pw, expr::addr_of(d))
+  let sp = ast::un(model::NK_CAST, pw, expr::addr_of(s))
+  return ast::bin(model::NK_ASSIGN, w, ast::un(model::NK_DEREF, w, dp), ast::un(model::NK_DEREF, w, sp))
+}
+
+fn make_copy(cls: i64, how: i64) -> i64 {
+  let c = state::cls_of_ty(cls)
+  if c < 0 {
+    state::fail()
+  }
+  var off = state::clg(c, state::C_NAME_OFF)
+  var len = state::clg(c, state::C_NAME_LEN)
+  var kind = state::FK_CTOR
+  if how == 1 {
+    off = over::alias_make(tok::K_ASSIGN)
+    len = state::text_len_from(off)
+    kind = state::FK_METHOD
+  }
+  let fd = state::fn_new(off, len, kind, cls)
+  state::fnset(fd, state::F_AUX, 8192)
+  state::fnset(fd, state::F_NS, state::clg(c, state::C_NS))
+  var rty = model::TK_VOID
+  if how == 1 {
+    rty = state::ty_ref(cls)
+  }
+  state::fnset(fd, state::F_RTY, rty)
+  state::fn_param_add(fd, state::ty_ptr(cls), 0, 0)
+  state::fn_param_add(fd, state::ty_ref(cls), 0, 0)
+  if how == 2 {
+    state::param_set_rref(state::fng(fd, state::F_PFIRST) + 1)
+  }
+  state::fn_make_msyms(fd)
+  var list = -1
+  let bty = state::base_of(cls)
+  if bty >= 0 {
+    let call = copy_value(param_object(fd, 0, bty), param_object(fd, 1, bty), how)
+    list = body_add(list, call)
+  }
+  if how != 1 {
+    let sc = expr::store_cid(cls, param_object(fd, 0, cls))
+    if sc >= 0 {
+      list = body_add(list, sc)
+    }
+  }
+  let cnt = model::ty_field_count(cls)
+  var i = state::base_field_count(cls)
+  if i == 0 && state::cls_is_poly(cls) == 1 {
+    i = 1
+  }
+  while i < cnt {
+    let ft = model::ty_field_type(cls, i)
+    var n = 1
+    var e = -1
+    if state::is_array(ft) == 1 {
+      n = model::ty_count_of(ft)
+      e = 0
+      if n > 64 {
+        if state::elem_class(ft) >= 0 {
+          state::fail()
+        }
+        # a long array of plain values is copied as one block of bytes
+        list = body_add(list, block_copy(ft, param_field(fd, 0, i, -1), param_field(fd, 1, i, -1)))
+        n = 0
+      }
+    }
+    var k = 0
+    while k < n {
+      var at = -1
+      if e >= 0 {
+        at = k
+      }
+      list = body_add(list, copy_value(param_field(fd, 0, i, at), param_field(fd, 1, i, at), how))
+      k = wrapping_add(k, 1)
+    }
+    i = wrapping_add(i, 1)
+  }
+  if how == 1 {
+    let ret = ast::new(model::NK_RETURN, model::TK_VOID)
+    ast::set_a(ret, expr::var_node(state::fn_param_msym(fd, 0), state::ty_ptr(cls)))
+    ast::set_next(ret, -1)
+    list = ops::stmt_join(list, ret)
+  }
+  let body = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(body, list)
+  state::fnset(fd, state::F_BODY, body)
+  state::fnset(fd, state::F_DEFINED, 1)
+  return fd
+}
+
+fn implicit_copies(cls: i64) -> i64 {
+  let moves = state::find_move_ctor(cls)
+  # a polymorphic class needs them too: a copy from a derived object must not take its class id
+  let poly = state::cls_is_poly(cls)
+  if members_have(cls, 0) == 1 || poly == 1 {
+    if state::find_copy_ctor(cls) < 0 && moves < 0 {
+      make_copy(cls, 0)
+      if members_have(cls, 2) == 1 && ops::find_user_dtor(cls) < 0 {
+        make_copy(cls, 2)
+      }
+    }
+  }
+  if members_have(cls, 1) == 1 || poly == 1 {
+    if assign_fd(cls) < 0 {
+      make_copy(cls, 1)
+    }
+  }
+  return 0
+}
