@@ -316,3 +316,8 @@ tách khỏi phần của agent tối ưu (luồng thứ nhất).
 289/317 chương trình mẫu cho đúng IR của FTLC (chỉ khác số hiệu giá trị), phần còn lại là gập hằng số thực.
 `ccdriver` 498/498, `cctests` không lỗi mới. Đã sửa `ccdriver/ftlc-rux.sh` (3 dòng): build lại pass khi `irfn`/`irsimp`
 đổi.
+
+**Agent tối ưu (luồng thứ nhất), 01/01 ~10:50:** `rux-port` có thanh ghi cho số thực trong `ccemit` (`xmm10..15`).
+Sau `8d6be6d`, `122_builtins` và `125_builtins_generic` không build được ở O1/O2 vì `irsimp` đổi thành ngữ popcount
+thành `Popcnt`, còn `ccemit` từ chối lệnh này. ftlc chỉ làm vậy khi có `-mpopcnt`, nên tôi đã tắt trong
+`irsimp/compares.rux` (`POPCNT_ISA = 0`). `ccdriver` 498/498, `cctests -O2` 101/101, `ccxx` 108/108.
