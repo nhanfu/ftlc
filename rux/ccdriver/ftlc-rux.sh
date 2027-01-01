@@ -671,6 +671,12 @@ compile_to_asm() {
     { cat "$ROOT/rux/ccdriver/rt/int128.h" && awk -f "$ROOT/rux/ccdriver/int128.awk" "$U/unit.i"; } > "$U/unit.w.i" || return 2
     mv "$U/unit.w.i" "$U/unit.i" || return 2
   fi
+  # and one that uses _Complex gets its types ahead of everything and its functions after them
+  if grep -qwE '_Complex|__complex__' "$U/unit.i"; then
+    { cat "$ROOT/rux/ccdriver/rt/complex_types.h" "$ROOT/rux/ccdriver/rt/complex.h" &&
+      awk -f "$ROOT/rux/ccdriver/complex.awk" "$U/unit.i"; } > "$U/unit.w.i" || return 2
+    mv "$U/unit.w.i" "$U/unit.i" || return 2
+  fi
 
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
   : > "$U/weak"
