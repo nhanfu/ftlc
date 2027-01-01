@@ -46,6 +46,7 @@ const W_ON = 12299
 const W_ARGS = 12300
 # the open namespaces (the token of `namespace`, plus 1; 0: none) and a `}` to close one with
 const W_NS1 = 12310
+const W_NKC = 12318
 const W_NS2 = 12311
 const W_RB = 12312
 # the number of argument tokens being matched against a pattern
@@ -1463,6 +1464,111 @@ fn name_of(n: i64) -> i64 {
 
 # ---- constant arguments
 
+# named integer constants of namespace scope (name offset, length, value): a template argument or an
+# `if constexpr` condition that names one reads its number
+arena kc: i64 len 1024
+
+# the value entry of the constant named at token i, or -1
+fn constant_at(i: i64) -> i64 {
+  if tok::tk_get(i) != tok::K_ID {
+    return -1
+  }
+  let n = tok::tl_get(i)
+  let off = tok::tv_get(i)
+  var e = 0
+  let count = get(W_NKC)
+  while e < count {
+    if kc[(e * 3 + 1) & 1023] == n {
+      let have = kc[(e * 3) & 1023]
+      var m = 0
+      while m < n && tok::src_get(have + m) == tok::src_get(off + m) {
+        m = wrapping_add(m, 1)
+      }
+      if m == n {
+        return e
+      }
+    }
+    e = wrapping_add(e, 1)
+  }
+  return -1
+}
+
+# 1 when token i stands for a constant here (not a member, a qualified name or a call)
+fn constant_use(i: i64) -> i64 {
+  if constant_at(i) < 0 {
+    return 0
+  }
+  if i > 0 {
+    let b = kind(i - 1)
+    if b == tok::K_DOT || b == tok::K_ARROW || b == tok::K_DCOLON {
+      return 0
+    }
+  }
+  let a = kind(i + 1)
+  return i64(a != tok::K_LP && a != tok::K_DCOLON)
+}
+
+# `constexpr TYPE NAME = expression of numbers;` at token i is remembered
+fn record_constant(i: i64) -> i64 {
+  var j = i
+  var constant = 0
+  var at = -1
+  while at < 0 && j < i + 10 {
+    let k = kind(j)
+    if k == tok::K_ASSIGN {
+      at = j
+    } else if k == tok::K_KW {
+      if tok::tv_get(j) == tok::KW_CONST {
+        constant = 1
+      }
+    } else if k == tok::K_ID {
+      if is_word(j, "CONSTEXPR.off", "CONSTEXPR.len") == 1 {
+        constant = 1
+      }
+    } else if k != tok::K_DCOLON {
+      return 0
+    }
+    j = wrapping_add(j, 1)
+  }
+  if constant != 1 || at < i + 2 || kind(at - 1) != tok::K_ID || get(W_NKC) >= 256 {
+    return 0
+  }
+  let first = get(W_NB)
+  j = at + 1
+  var ok = 1
+  while ok == 1 && kind(j) != tok::K_SEMI {
+    let k = kind(j)
+    if k == tok::K_NUM {
+      push(k, tok::tv_get(j), tok::tl_get(j), source_word(j))
+    } else if constant_use(j) == 1 {
+      push(tok::K_NUM, kc[(constant_at(j) * 3 + 2) & 1023], 1, source_word(j))
+    } else if k == tok::K_LP || k == tok::K_RP || k == tok::K_PLUS || k == tok::K_MINUS || k == tok::K_STAR
+        || k == tok::K_SHL || k == tok::K_SHR {
+      push(k, 0, 1, source_word(j))
+    } else {
+      ok = 0
+    }
+    j = wrapping_add(j, 1)
+    if j > at + 64 {
+      ok = 0
+    }
+  }
+  if ok == 1 && get(W_NB) > first {
+    ev[0] = first
+    ev[1] = get(W_NB)
+    let v = ev_or()
+    if ev[0] == get(W_NB) && v >= 0 {
+      let e = get(W_NKC)
+      kc[(e * 3) & 1023] = tok::tv_get(at - 1)
+      kc[(e * 3 + 1) & 1023] = tok::tl_get(at - 1)
+      kc[(e * 3 + 2) & 1023] = v
+      put(W_NKC, e + 1)
+    }
+  }
+  put(W_NB, first)
+  return 0
+}
+
 arena ev: i64 len 8
 # ev[0] the next pushed token of the expression, ev[1] its end
 
@@ -1491,8 +1597,23 @@ fn ev_primary() -> i64 {
   return 0
 }
 
-fn ev_rel() -> i64 {
+fn ev_shift() -> i64 {
   var v = ev_sum()
+  while ev[0] < ev[1] && (bk(ev[0]) == tok::K_SHL || bk(ev[0]) == tok::K_SHR) {
+    let k = bk(ev[0])
+    ev[0] = ev[0] + 1
+    let r = ev_sum()
+    if k == tok::K_SHL {
+      v = v << (r & 63)
+    } else {
+      v = v >> (r & 63)
+    }
+  }
+  return v
+}
+
+fn ev_rel() -> i64 {
+  var v = ev_shift()
   var more = 1
   while more == 1 {
     let i = ev[0]
@@ -1502,16 +1623,16 @@ fn ev_rel() -> i64 {
     }
     if k == tok::K_LT {
       ev[0] = i + 1
-      v = i64(v < ev_sum())
+      v = i64(v < ev_shift())
     } else if k == tok::K_GT {
       ev[0] = i + 1
-      v = i64(v > ev_sum())
+      v = i64(v > ev_shift())
     } else if k == tok::K_LE {
       ev[0] = i + 1
-      v = i64(v <= ev_sum())
+      v = i64(v <= ev_shift())
     } else if k == tok::K_GE {
       ev[0] = i + 1
-      v = i64(v >= ev_sum())
+      v = i64(v >= ev_shift())
     } else {
       more = 0
     }
@@ -1617,7 +1738,10 @@ fn fold(first: i64) -> i64 {
   }
   ev[0] = first
   ev[1] = n
-  let v = ev_sum()
+  let v = ev_or()
+  if ev[0] != n {
+    fail()
+  }
   put(W_NB, first)
   push(tok::K_NUM, v, 1, 0)
   return 0
@@ -1692,6 +1816,10 @@ fn push_argument_token(i: i64) -> i64 {
     return i + 1
   }
   if is_word(i, "TYPENAME.off", "TYPENAME.len") == 1 {
+    return i + 1
+  }
+  if constant_use(i) == 1 {
+    push(tok::K_NUM, kc[(constant_at(i) * 3 + 2) & 1023], 1, source_word(i))
     return i + 1
   }
   let t = template_at(i)
@@ -5894,6 +6022,7 @@ fn expand() -> i64 {
     } else if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
       i = add_template(i)
     } else {
+      record_constant(i)
       add_member_templates(i)
       i = decl_end(i)
     }
