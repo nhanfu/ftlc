@@ -29,6 +29,41 @@ use ccast.glob
 # the extra arguments of one call, on a stack of slots in exa (the count is tok's S_EXN)
 arena exa: i64 len 1024
 
+# __int128: a struct of two halves declared by rux/ccdriver/rt/int128.h, which the driver puts ahead of a unit that
+# uses the type; the operators on it are calls of the functions there. i128c: looked up, the signed type, the unsigned
+arena i128c: i64 len 4
+
+# the helper names of int128.h, as i128_name hashes them
+const H_S = 764689587423
+const H_U = 764716564515
+const H_ID = 25513292455
+const H_FS = 629686147915
+const H_FU = 629686147917
+const H_FD = 998183536535
+const H_TD = 798287934004
+const H_TF = 798287933609
+const H_LO = 25513292859
+const H_NZ = 25513293132
+const H_ADD = 43706291089
+const H_SUB = 43706602212
+const H_MUL = 43706499256
+const H_UDIV = 228010956372
+const H_SDIV = 228006460190
+const H_UREM = 228011196093
+const H_SREM = 228006699911
+const H_AND = 43706292399
+const H_OR = 25513293255
+const H_XOR = 43706687247
+const H_NOT = 43706515639
+const H_NEG = 43706514316
+const H_SHL = 43706600519
+const H_LSHR = 227990980833
+const H_ASHR = 227966251832
+const H_UCMP = 228010939729
+const H_SCMP = 228006443547
+const H_PRE = 644867022575
+const H_POST = 803105421026
+
 # the abstract declarator stack of type_at: at most 4 nested rows of 32 words (op count, then kind/arg pairs)
 arena tda: i64 len 65536
 const TA_ROW = 32
@@ -483,6 +518,411 @@ fn has_effects(e: i64) -> i64 {
   }
   return 0
 }
+# a hash of the n bytes of a name at s
+fn i128_name(s: i64, n: i64) -> i64 {
+  var h = 0
+  var i = 0
+  while i < n && i < 64 {
+    h = (wrapping_add(wrapping_mul(h, 131), tok::src_get(s + i))) & 1099511627775
+    i = wrapping_add(i, 1)
+  }
+  return h
+}
+
+# the innermost symbol whose name hashes to h: a struct tag (fun == 0) or a function (fun == 1)
+fn i128_find(h: i64, fun: i64) -> i64 {
+  var i = 0
+  while i < tok::ns() {
+    let k = sym::yk_get(i)
+    var want = i64(k == sym::SY_STRUCTTAG)
+    if fun == 1 {
+      want = i64(k == sym::SY_IFUNC || k == sym::SY_OFUNC)
+    }
+    if want == 1 {
+      let len = sym::yn_get(i)
+      if len > 8 && len < 32 && i128_name(sym::ys_get(i), len) == h {
+        return i
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+# 1 when t is __int128, 2 when it is unsigned __int128, else 0. The tags come first in a unit that uses them.
+fn i128_kind(t: i64) -> i64 {
+  if t < cty::TY_DERIVED {
+    return 0
+  }
+  if cty::ty_is_struct(t) == 0 {
+    return 0
+  }
+  if i128c[0] == 0 {
+    i128c[0] = 1
+    i128c[1] = -1
+    i128c[2] = -1
+    let a = i128_find(H_S, 0)
+    let b = i128_find(H_U, 0)
+    if a >= 0 && b >= 0 {
+      i128c[1] = sym::yt_get(a)
+      i128c[2] = sym::yt_get(b)
+      initlist::set_i128(i128c[1], i128c[2], i128_find(H_FS, 1), i128_find(H_FU, 1))
+    }
+  }
+  if t == i128c[1] {
+    return 1
+  }
+  if t == i128c[2] {
+    return 2
+  }
+  return 0
+}
+
+# a call of the helper function (symbol s) on a and, when b >= 0, b; its value has the type t
+fn i128_call(s: i64, a: i64, b: i64, t: i64) -> i64 {
+  if s < 0 {
+    tok::fail(7)
+  }
+  ast::nx_set(a, -1)
+  if b >= 0 {
+    ast::nx_set(a, b)
+    ast::nx_set(b, -1)
+  }
+  let c = ast::new_node(ast::N_CALL, sym::ys_get(s), sym::yn_get(s), a)
+  ast::nt_set(c, t)
+  return c
+}
+
+fn i128_num(v: i64, t: i64) -> i64 {
+  let m = ast::new_node(ast::N_INT, v, 0, -1)
+  ast::nt_set(m, t)
+  return m
+}
+
+# a condition: an __int128 value is compared with 0, any other value is left as it is
+fn i128_truth(e: i64) -> i64 {
+  if i128_kind(ty_of(e)) == 0 {
+    return e
+  }
+  return i128_call(i128_find(H_NZ, 1), e, -1, cty::TY_INT)
+}
+
+# the conversion of e to t when one of the two types is __int128
+fn i128_conv(e: i64, t: i64) -> i64 {
+  let st = ty_of(e)
+  let kt = i128_kind(t)
+  if kt != 0 {
+    if i128_kind(st) != 0 {
+      return i128_call(i128_find(H_ID, 1), e, -1, t)
+    }
+    if cty::ty_is_float_b(st) {
+      let x = conv(e, cty::TY_DOUBLE)
+      return i128_call(i128_find(H_FD, 1), x, i128_num(i64(kt == 1), cty::TY_INT), t)
+    }
+    if cty::ty_is_ptr_b(st) || (cty::ty_is_int_b(st) && cty::ty_unsigned_b(st)) {
+      return i128_call(i128_find(H_FU, 1), conv(e, cty::TY_ULONG), -1, t)
+    }
+    if cty::ty_is_int_b(st) {
+      return i128_call(i128_find(H_FS, 1), conv(e, cty::TY_LONG), -1, t)
+    }
+    tok::fail(3)
+  }
+  let ks = i128_kind(st)
+  if t == cty::TY_BOOL {
+    return conv(i128_truth(e), t)
+  }
+  if cty::ty_is_float_b(t) {
+    var h = i128_find(H_TD, 1)
+    if t == cty::TY_FLOAT {
+      h = i128_find(H_TF, 1)
+    }
+    return i128_call(h, e, i128_num(i64(ks == 1), cty::TY_INT), t)
+  }
+  if cty::ty_is_int_b(t) || cty::ty_is_ptr_b(t) {
+    return conv(i128_call(i128_find(H_LO, 1), e, -1, cty::TY_ULONG), t)
+  }
+  tok::fail(8)
+  return -1
+}
+
+# the helper of the arithmetic operator k
+fn i128_op(k: i64, uns: i64) -> i64 {
+  if k == ast::N_ADD {
+    return i128_find(H_ADD, 1)
+  }
+  if k == ast::N_SUB {
+    return i128_find(H_SUB, 1)
+  }
+  if k == ast::N_MUL {
+    return i128_find(H_MUL, 1)
+  }
+  if k == ast::N_BITAND {
+    return i128_find(H_AND, 1)
+  }
+  if k == ast::N_BITOR {
+    return i128_find(H_OR, 1)
+  }
+  if k == ast::N_BITXOR {
+    return i128_find(H_XOR, 1)
+  }
+  if k == ast::N_DIV {
+    if uns == 1 {
+      return i128_find(H_UDIV, 1)
+    }
+    return i128_find(H_SDIV, 1)
+  }
+  if k == ast::N_REM {
+    if uns == 1 {
+      return i128_find(H_UREM, 1)
+    }
+    return i128_find(H_SREM, 1)
+  }
+  return -1
+}
+
+# a binary operator with an __int128 operand (both decayed)
+fn i128_binary(k: i64, a: i64, b: i64) -> i64 {
+  let ta = op_ty(a)
+  let tb = op_ty(b)
+  let ka = i128_kind(ta)
+  let kb = i128_kind(tb)
+  if k == ast::N_SHL || k == ast::N_SHR {
+    if ka == 0 {
+      return make_bin(k, a, conv(b, cty::TY_INT))
+    }
+    var h = i128_find(H_SHL, 1)
+    if k == ast::N_SHR {
+      if ka == 2 {
+        h = i128_find(H_LSHR, 1)
+      } else {
+        h = i128_find(H_ASHR, 1)
+      }
+    }
+    return i128_call(h, a, conv(b, cty::TY_INT), ta)
+  }
+  # with a pointer the other operand is an offset; with a float it is converted to that type
+  var other = -1
+  if cty::ty_is_ptr_b(ta) || cty::ty_is_ptr_b(tb) {
+    other = cty::TY_LONG
+  } else if cty::ty_is_float_b(ta) {
+    other = ta
+  } else if cty::ty_is_float_b(tb) {
+    other = tb
+  }
+  if other >= 0 {
+    var x = a
+    var y = b
+    if ka != 0 {
+      x = conv(a, other)
+    }
+    if kb != 0 {
+      y = conv(b, other)
+    }
+    return make_bin(k, x, y)
+  }
+  let uns = i64(ka == 2 || kb == 2)
+  var t = i128c[1]
+  if uns == 1 {
+    t = i128c[2]
+  }
+  let x = conv(a, t)
+  let y = conv(b, t)
+  if is_compare(k) == 1 {
+    var h = i128_find(H_SCMP, 1)
+    if uns == 1 {
+      h = i128_find(H_UCMP, 1)
+    }
+    return make_bin(k, i128_call(h, x, y, cty::TY_INT), i128_num(0, cty::TY_INT))
+  }
+  return i128_call(i128_op(k, uns), x, y, t)
+}
+
+# the halves of the last constant i128_const found
+arena i128v: i64 len 2
+
+fn i128_below(a: i64, b: i64) -> i64 {
+  let top = -9223372036854775807 - 1
+  return i64((a ^ top) < (b ^ top))
+}
+
+fn i128_mulhi(a: i64, b: i64) -> i64 {
+  let m = 4294967295
+  let al = a & m
+  let ah = u_shr(a, 32)
+  let bl = b & m
+  let bh = u_shr(b, 32)
+  let m1 = wrapping_add(wrapping_mul(ah, bl), u_shr(wrapping_mul(al, bl), 32))
+  let m2 = wrapping_add(wrapping_mul(al, bh), m1 & m)
+  return wrapping_add(wrapping_add(wrapping_mul(ah, bh), u_shr(m1, 32)), u_shr(m2, 32))
+}
+
+fn i128_shl64(x: i64, n: i64) -> i64 {
+  var v = x
+  var i = 0
+  while i < n && i < 64 {
+    v = wrapping_add(v, v)
+    i = wrapping_add(i, 1)
+  }
+  return v
+}
+
+# the constant shift h (H_SHL, H_LSHR or H_ASHR) of the halves in i128v by n
+fn i128_shift(h: i64, n: i64) -> i64 {
+  let lo = i128v[0]
+  let hi = i128v[1]
+  let s = n & 127
+  if s == 0 {
+    return 0
+  }
+  if h == H_SHL {
+    if s >= 64 {
+      i128v[1] = i128_shl64(lo, s - 64)
+      i128v[0] = 0
+    } else {
+      i128v[1] = i128_shl64(hi, s) | u_shr(lo, 64 - s)
+      i128v[0] = i128_shl64(lo, s)
+    }
+    return 0
+  }
+  var fill = 0
+  if h == H_ASHR && hi < 0 {
+    fill = -1
+  }
+  if s >= 64 {
+    var x = u_shr(hi, s - 64)
+    if fill == -1 && s > 64 {
+      x = x | i128_shl64(-1, 128 - s)
+    }
+    i128v[0] = x
+    i128v[1] = fill
+  } else {
+    i128v[0] = u_shr(lo, s) | i128_shl64(hi, 64 - s)
+    var x = u_shr(hi, s)
+    if fill == -1 {
+      x = x | i128_shl64(-1, 64 - s)
+    }
+    i128v[1] = x
+  }
+  return 0
+}
+
+# 1 when the __int128 expression e is a constant, its halves then in i128v (static storage needs the bytes)
+fn i128_const(e: i64) -> i64 {
+  let k = ast::kind_of(e)
+  if k == ast::N_INT {
+    let v = ast::nv_get(e)
+    var hi = 0
+    if cty::ty_unsigned(ty_of(e)) == 0 && v < 0 {
+      hi = -1
+    }
+    i128v[0] = v
+    i128v[1] = hi
+    return 1
+  }
+  if k != ast::N_CALL {
+    return 0
+  }
+  let h = i128_name(ast::nv_get(e), ast::nl_get(e))
+  let a = ast::na_get(e)
+  if a < 0 {
+    return 0
+  }
+  if h == H_FS || h == H_FU {
+    if ast::kind_of(a) != ast::N_INT {
+      return 0
+    }
+    let v = ast::nv_get(a)
+    var hi = 0
+    if h == H_FS && v < 0 {
+      hi = -1
+    }
+    i128v[0] = v
+    i128v[1] = hi
+    return 1
+  }
+  if i128_const(a) == 0 {
+    return 0
+  }
+  let al = i128v[0]
+  let ah = i128v[1]
+  if h == H_ID {
+    return 1
+  }
+  if h == H_NOT {
+    i128v[0] = al ^ -1
+    i128v[1] = ah ^ -1
+    return 1
+  }
+  if h == H_NEG {
+    i128v[0] = wrapping_sub(0, al)
+    i128v[1] = wrapping_sub(wrapping_sub(0, ah), i64(al != 0))
+    return 1
+  }
+  let b = ast::nx_get(a)
+  if b < 0 {
+    return 0
+  }
+  if h == H_SHL || h == H_LSHR || h == H_ASHR {
+    if ast::kind_of(b) != ast::N_INT {
+      return 0
+    }
+    i128_shift(h, ast::nv_get(b))
+    return 1
+  }
+  if i128_const(b) == 0 {
+    return 0
+  }
+  let bl = i128v[0]
+  let bh = i128v[1]
+  if h == H_ADD {
+    let lo = wrapping_add(al, bl)
+    i128v[0] = lo
+    i128v[1] = wrapping_add(wrapping_add(ah, bh), i128_below(lo, al))
+  } else if h == H_SUB {
+    i128v[0] = wrapping_sub(al, bl)
+    i128v[1] = wrapping_sub(wrapping_sub(ah, bh), i128_below(al, bl))
+  } else if h == H_MUL {
+    i128v[0] = wrapping_mul(al, bl)
+    i128v[1] = wrapping_add(i128_mulhi(al, bl), wrapping_add(wrapping_mul(al, bh), wrapping_mul(ah, bl)))
+  } else if h == H_AND {
+    i128v[0] = al & bl
+    i128v[1] = ah & bh
+  } else if h == H_OR {
+    i128v[0] = al | bl
+    i128v[1] = ah | bh
+  } else if h == H_XOR {
+    i128v[0] = al ^ bl
+    i128v[1] = ah ^ bh
+  } else {
+    return 0
+  }
+  return 1
+}
+
+# a constant __int128 value of type t as the list {low, high}; -1 when e is not one
+fn i128_list(e: i64, t: i64) -> i64 {
+  if i128_const(e) == 0 {
+    return -1
+  }
+  let lo = i128_num(i128v[0], cty::TY_ULONG)
+  let hi = i128_num(i128v[1], cty::TY_ULONG)
+  ast::nx_set(lo, hi)
+  ast::nx_set(hi, -1)
+  let n = ast::new_node(ast::N_INITLIST, 0, 0, lo)
+  ast::nt_set(n, t)
+  return n
+}
+
+# ++ and -- on an __int128 object: post == 1 gives the value before the change
+fn i128_incdec(a: i64, step: i64, post: i64) -> i64 {
+  let t = ty_of(a)
+  var h = i128_find(H_PRE, 1)
+  if post == 1 {
+    h = i128_find(H_POST, 1)
+  }
+  return i128_call(h, make_addrof(a), i128_num(step, cty::TY_LONG), t)
+}
+
 # the value e converted to the type t. An array is decayed first. A constant converted to an integer or pointer type is
 # retyped (its value wrapped to an integer type); another node is wrapped in a Cast to t, unless it already has type t
 fn conv(e: i64, t: i64) -> i64 {
@@ -490,6 +930,9 @@ fn conv(e: i64, t: i64) -> i64 {
   let st = ty_of(e)
   if st == t {
     return e
+  }
+  if i128_kind(st) != 0 || i128_kind(t) != 0 {
+    return i128_conv(e, t)
   }
   let ek = ast::kind_of(e)
   if cty::ty_is_int_b(t) {
@@ -807,12 +1250,15 @@ fn make_bin(k: i64, a: i64, b: i64) -> i64 {
       ast::nt_set(c, cty::TY_INT)
       return c
     }
-    return ast::new_bin(k, a, b)
+    return ast::new_bin(k, i128_truth(a), i128_truth(b))
   }
   a = decay(a)
   b = decay(b)
   let ta = op_ty(a)
   let tb = op_ty(b)
+  if i128_kind(ta) != 0 || i128_kind(tb) != 0 {
+    return i128_binary(k, a, b)
+  }
   if k == ast::N_ADD || k == ast::N_SUB {
     let pa = cty::ty_is_ptr(ta)
     let pb = cty::ty_is_ptr(tb)
@@ -873,6 +1319,13 @@ fn make_bin(k: i64, a: i64, b: i64) -> i64 {
 }
 # the node of the unary kind k (N_NEG, N_BITNOT) on a: the operand is promoted, a constant is folded
 fn make_unary(k: i64, a: i64) -> i64 {
+  if i128_kind(op_ty(a)) != 0 {
+    var h = i128_find(H_NEG, 1)
+    if k == ast::N_BITNOT {
+      h = i128_find(H_NOT, 1)
+    }
+    return i128_call(h, a, -1, ty_of(a))
+  }
   if cty::ty_is_arith(op_ty(a)) == 0 {
     tok::fail(3)
   }
@@ -2089,8 +2542,12 @@ fn postfix_ops(e0: i64) -> i64 {
         step = step * elem_size(t)
       }
       tok::advance()
-      e = ast::new_node(ast::N_POSTINC, step, 0, e)
-      ast::nt_set(e, t)
+      if i128_kind(t) != 0 {
+        e = i128_incdec(e, step, 1)
+      } else {
+        e = ast::new_node(ast::N_POSTINC, step, 0, e)
+        ast::nt_set(e, t)
+      }
     } else if k == tok::K_LBRACKET {
       tok::advance()
       let idx = parse_expr()
@@ -2220,13 +2677,16 @@ fn parse_unary() -> i64 {
     if ast::kind_of(a) == ast::N_INT {
       return conv(a, cty::ty_promote(ty_of(a)))
     }
+    if i128_kind(ty_of(a)) != 0 {
+      return i128_call(i128_find(H_ID, 1), a, -1, ty_of(a))
+    }
     let c = ast::new_node(ast::N_CAST, 0, 0, a)
     ast::nt_set(c, cty::ty_promote(op_ty(a)))
     return c
   }
   if k == tok::K_NOT {
     tok::advance()
-    let a = parse_unary()
+    let a = i128_truth(parse_unary())
     let zero = ast::new_node(ast::N_INT, 0, 0, -1)
     let ta = ty_of(a)
     if cty::ty_is_ptr_b(ta) || cty::ty_is_array_b(ta) {
@@ -2267,6 +2727,9 @@ fn parse_unary() -> i64 {
       tok::fail(3)
     }
     let t = ty_of(a)
+    if i128_kind(t) != 0 {
+      return i128_incdec(a, step, 0)
+    }
     if cty::ty_is_ptr_b(t) {
       step = step * elem_size(t)
     }
@@ -2395,8 +2858,9 @@ fn parse_bin(minp: i64) -> i64 {
 }
 # the conditional operator, right associative. The two values have the common type of the usual conversions
 fn parse_cond() -> i64 {
-  let c = parse_bin(1)
+  var c = parse_bin(1)
   if tok::peek_is(tok::K_QUEST) {
+    c = i128_truth(c)
     tok::advance()
     var b = parse_expr()
     if tok::peek_not(tok::K_COLON) {
@@ -2410,7 +2874,19 @@ fn parse_cond() -> i64 {
     # op_ty: a narrow bit-field arm takes part as int
     var tb = op_ty(b)
     var td = op_ty(d)
-    if (tb & td) == cty::TY_VOID {
+    let kb = i128_kind(tb)
+    let kd = i128_kind(td)
+    if kb != 0 || kd != 0 {
+      if cty::ty_is_float_b(tb) {
+        t = tb
+      } else if cty::ty_is_float_b(td) {
+        t = td
+      } else if kb == 2 || kd == 2 {
+        t = i128c[2]
+      } else {
+        t = i128c[1]
+      }
+    } else if tb == cty::TY_VOID && td == cty::TY_VOID {
       t = cty::TY_VOID
     } else if cty::ty_is_arith_b(tb) && cty::ty_is_arith_b(td) {
       t = cty::ty_common(tb, td)
@@ -2526,7 +3002,7 @@ fn parse_assign() -> i64 {
     let rt = ty_of(rhs)
     var pre_rhs = -1
     var rnode = rhs
-    let rsc = cty::ty_is_int(rt) + cty::ty_is_ptr(rt) + cty::ty_is_float(rt)
+    let rsc = cty::ty_is_int(rt) + cty::ty_is_ptr(rt) + cty::ty_is_float(rt) + i128_kind(rt)
     if has_effects(rhs) == 1 && 0 < rsc {
       let id = new_temp_id()
       let tv = temp_var_node(rt, id)
@@ -2565,7 +3041,14 @@ fn parse_init_item() -> i64 {
   if tok::peek_is(tok::K_DOT) || tok::peek_is(tok::K_LBRACKET) {
     return parse_designated()
   }
-  return parse_assign()
+  let v = parse_assign()
+  if tok::st_get((tok::S_GINIT)) != 0 && i128_kind(ty_of(v)) != 0 {
+    let list = i128_list(v, ty_of(v))
+    if list >= 0 {
+      return list
+    }
+  }
+  return v
 }
 # one designator chain: `.name`, `[const]`, nested, then `= initializer`
 fn parse_designated() -> i64 {
@@ -3612,6 +4095,14 @@ fn func_callable(ft: i64) -> i64 {
 fn parse_declarator(spec: i64, param: i64) -> i64 {
   let kind = parse_decl_core(spec, param, 0)
   take_leave(CL_DECL)
+  # an alignment the declared type already has says nothing (linux/types.h: `__u128 __attribute__((aligned(16)))`)
+  if at_layout_attr() == 1 {
+    let a = take_layout_attrs(0)
+    let sym = tok::st_get((tok::S_DSYM))
+    if a % 2 != 0 || sym < 0 || a / 2 > cty::ty_align(sym::yt_get(sym)) {
+      tok::fail(3)
+    }
+  }
   return kind
 }
 
@@ -3908,7 +4399,7 @@ fn parse_initializer_typed(t: i64) -> i64 {
       tok::st_set((tok::S_INIT), str)
       return ty
     }
-    if cty::ty_is_array_b(ty) || cty::ty_is_struct_b(ty) {
+    if cty::ty_is_array_b(ty) || (cty::ty_is_struct_b(ty) && i128_kind(ty) == 0) {
       let norm = initlist::normalize(ty, list)
       if cty::ty_is_array_b(ty) && cty::ty_count(ty) < 0 {
         ty = cty::ty_array(cty::ty_base(ty), init_count(norm))
@@ -3926,6 +4417,13 @@ fn parse_initializer_typed(t: i64) -> i64 {
     return ty
   }
   let rhs = parse_assign()
+  if i128_kind(ty) != 0 && tok::st_get((tok::S_GINIT)) != 0 {
+    let list = i128_list(conv(rhs, ty), ty)
+    if list >= 0 {
+      tok::st_set((tok::S_INIT), initlist::normalize(ty, list))
+      return ty
+    }
+  }
   if cty::ty_is_array_b(ty) {
     if ast::kind_of(rhs) != ast::N_STR {
       tok::fail(3)
@@ -4369,7 +4867,7 @@ fn parse_stmt() -> i64 {
   if tok::at_kw_b(tok::KW_IF) {
     tok::advance()
     tok::expect(tok::K_LP)
-    let c = parse_expr()
+    let c = i128_truth(parse_expr())
     tok::expect(tok::K_RP)
     let t = parse_scoped_stmt()
     var e = -1
@@ -4386,7 +4884,7 @@ fn parse_stmt() -> i64 {
   if tok::at_kw_b(tok::KW_WHILE) {
     tok::advance()
     tok::expect(tok::K_LP)
-    let c = parse_expr()
+    let c = i128_truth(parse_expr())
     tok::expect(tok::K_RP)
     let b = parse_loop_body()
     let m = ast::new_stmt(ast::S_WHILE)
@@ -4402,7 +4900,7 @@ fn parse_stmt() -> i64 {
     }
     tok::advance()
     tok::expect(tok::K_LP)
-    let c = parse_expr()
+    let c = i128_truth(parse_expr())
     tok::expect(tok::K_RP)
     tok::expect(tok::K_SEMI)
     let m = ast::new_stmt(ast::S_DOWHILE)
@@ -4431,7 +4929,7 @@ fn parse_stmt() -> i64 {
     if tok::peek_is(tok::K_SEMI) {
       tok::advance()
     } else {
-      cond = parse_expr()
+      cond = i128_truth(parse_expr())
       tok::expect(tok::K_SEMI)
     }
     var step = -1
