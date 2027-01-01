@@ -927,6 +927,47 @@ fn braced_with_defaults(cls: i64) -> i64 {
   return state::cls_defaults(cls)
 }
 
+# the zeroing of field i of the object in ms, when it has no default member initializer and is a scalar
+fn zero_field(ms: i64, cls: i64, ind: i64, i: i64) -> i64 {
+  let ft = model::ty_field_type(cls, i)
+  if state::dmi_find(cls, i) >= 0 || state::is_struct(ft) == 1 || state::is_array(ft) == 1 {
+    return -1
+  }
+  var obj = -1
+  if ind == 1 {
+    obj = ast::un(model::NK_DEREF, cls, var_node(ms, state::ty_ptr(cls)))
+  } else {
+    obj = var_node(ms, cls)
+  }
+  return mk_assign(ft, member_raw(obj, cls, i), cast_to(mk_int(0, model::TK_INT), ft))
+}
+
+# 1 when `.name` comes next in a braced list
+fn designator_ahead() -> i64 {
+  let p = tok::st_get(tok::S_POS)
+  return i64(tok::peek_kind() == tok::K_DOT && tok::tk_get(p + 1) == tok::K_ID)
+}
+
+# the field of cls that the designator at the cursor names
+fn designated_field(cls: i64) -> i64 {
+  let p = tok::st_get(tok::S_POS) + 1
+  let j = field_find_tok(cls, tok::tv_get(p), tok::tl_get(p))
+  if j < 0 {
+    state::fail()
+  }
+  return j
+}
+
+# past `.name` and its `=`
+fn skip_designator() -> i64 {
+  tok::advance()
+  tok::advance()
+  if tok::peek_kind() == tok::K_ASSIGN {
+    tok::advance()
+  }
+  return 0
+}
+
 # the assignments of the listed values to the fields of the object in symbol ms (through it when ind is 1),
 # as one expression; -1 when there is none. The other fields keep what the constructor stored.
 fn defaulted_fill(ms: i64, cls: i64, ind: i64) -> i64 {
@@ -935,6 +976,21 @@ fn defaulted_fill(ms: i64, cls: i64, ind: i64) -> i64 {
   var chain = -1
   var i = 0
   while i < n && tok::peek_kind() != tok::K_RBRACE {
+    if designator_ahead() == 1 {
+      let j = designated_field(cls)
+      if j < i {
+        state::fail()
+      }
+      # the fields passed over keep their initializers, and the plain ones are zero
+      while i < j {
+        let zero = zero_field(ms, cls, ind, i)
+        if zero >= 0 {
+          chain = chain_add(chain, zero)
+        }
+        i = wrapping_add(i, 1)
+      }
+      skip_designator()
+    }
     let ft = model::ty_field_type(cls, i)
     if state::is_array(ft) == 1 {
       state::fail()
@@ -957,11 +1013,16 @@ fn defaulted_fill(ms: i64, cls: i64, ind: i64) -> i64 {
       set = ast::bin(model::NK_ASSIGN, cls, obj, v)
       i = n
     } else {
-      var src = v
+      let m = member_raw(obj, cls, i)
       if state::is_struct(ft) == 0 {
-        src = cast_to(decay(v), ft)
+        set = mk_assign(ft, m, cast_to(decay(v), ft))
+      } else {
+        # a class member was constructed already: assigned, through its operator=
+        set = op_try_bin(tok::K_ASSIGN, m, v)
+        if set < 0 {
+          set = assign_node(model::NK_ASSIGN, m, v)
+        }
       }
-      set = mk_assign(ft, member_raw(obj, cls, i), src)
       i = wrapping_add(i, 1)
     }
     if chain < 0 {
@@ -979,20 +1040,9 @@ fn defaulted_fill(ms: i64, cls: i64, ind: i64) -> i64 {
   tok::advance()
   # the rest without a default member initializer are zero
   while i < n {
-    let ft = model::ty_field_type(cls, i)
-    if state::dmi_find(cls, i) < 0 && state::is_struct(ft) == 0 && state::is_array(ft) == 0 {
-      var obj = -1
-      if ind == 1 {
-        obj = ast::un(model::NK_DEREF, cls, var_node(ms, state::ty_ptr(cls)))
-      } else {
-        obj = var_node(ms, cls)
-      }
-      let zero = mk_assign(ft, member_raw(obj, cls, i), cast_to(mk_int(0, model::TK_INT), ft))
-      if chain < 0 {
-        chain = zero
-      } else {
-        chain = ast::bin(model::NK_COMMA, ast::ty(zero), chain, zero)
-      }
+    let zero = zero_field(ms, cls, ind, i)
+    if zero >= 0 {
+      chain = chain_add(chain, zero)
     }
     i = wrapping_add(i, 1)
   }
@@ -1163,9 +1213,22 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
     if more == 1 && tok::peek_kind() == tok::K_RBRACE {
       more = 0
     }
+    var listed = more
+    if more == 1 && designator_ahead() == 1 {
+      let j = designated_field(cls)
+      if j < i {
+        state::fail()
+      }
+      if j == i {
+        skip_designator()
+      } else {
+        # a field the list skips is value-initialized
+        listed = 0
+      }
+    }
     if state::is_array(ft) == 1 {
       var mode = 0
-      if more == 1 {
+      if listed == 1 {
         mode = 2
         if tok::peek_kind() == tok::K_LBRACE {
           tok::advance()
@@ -1175,8 +1238,8 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
       chain = chain_add(chain, array_fill(member_raw(obj, cls, i), ft, mode))
     } else if state::is_struct(ft) == 1 {
       if state::has_ctor(ft) == 1 || state::cls_is_poly(ft) == 1 {
-        chain = chain_add(chain, member_object(member_raw(obj, cls, i), ft, more))
-      } else if more == 1 {
+        chain = chain_add(chain, member_object(member_raw(obj, cls, i), ft, listed))
+      } else if listed == 1 {
         if tok::peek_kind() != tok::K_LBRACE {
           state::fail()
         }
@@ -1187,14 +1250,14 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
       }
     } else {
       var v = -1
-      if more == 1 {
+      if listed == 1 {
         v = mat(parse_assign())
       } else {
         v = mk_int(0, model::TK_INT)
       }
       chain = chain_add(chain, mk_assign(ft, member_raw(obj, cls, i), cast_to(decay(v), ft)))
     }
-    if more == 1 && tok::peek_kind() == tok::K_COMMA {
+    if listed == 1 && tok::peek_kind() == tok::K_COMMA {
       tok::advance()
     }
     i = wrapping_add(i, 1)
@@ -1388,7 +1451,12 @@ fn parse_brace_args() -> i64 {
   var head = -1
   var last = -1
   while tok::peek_kind() != tok::K_RBRACE {
-    let a = parse_assign()
+    var a = -1
+    if tok::peek_kind() == tok::K_LBRACE {
+      a = brace_marker()
+    } else {
+      a = parse_assign()
+    }
     ast::set_next(a, -1)
     if head < 0 {
       head = a
@@ -1503,7 +1571,12 @@ fn op_try_bin(k: i64, lhs0: i64, rhs0: i64) -> i64 {
     }
   }
   if k == tok::K_EQ && state::is_struct(lt) == 1 && state::same_type(lt, rt) == 1 && state::cls_default_eq(lt) == 1 {
-    return fields_equal(lt, lhs, rhs)
+    return defaulted_compare(k, lhs, rhs)
+  }
+  if (k == tok::K_LT || k == tok::K_GT || k == tok::K_LE || k == tok::K_GE) && state::is_struct(lt) == 1 {
+    if state::same_type(lt, rt) == 1 && state::cls_default_ord(lt) == 1 {
+      return defaulted_compare(k, lhs, rhs)
+    }
   }
   return -1
 }
@@ -1526,10 +1599,56 @@ fn is_plain_object(e: i64) -> i64 {
   return 0
 }
 
-fn fields_equal(cls: i64, a: i64, b: i64) -> i64 {
-  if is_plain_object(a) != 1 || is_plain_object(b) != 1 {
-    state::fail()
+# a defaulted comparison of two objects: operands that are not plain are held by temporaries first
+fn defaulted_compare(k: i64, a: i64, b: i64) -> i64 {
+  let cls = ast::ty(a)
+  var x = a
+  var set_x = -1
+  if is_plain_object(a) != 1 {
+    let ms = held_object(a)
+    set_x = hold_assign(ms, a)
+    x = held_use(ms, cls, a)
   }
+  var y = b
+  var set_y = -1
+  if is_plain_object(b) != 1 {
+    let ms = held_object(b)
+    set_y = hold_assign(ms, b)
+    y = held_use(ms, cls, b)
+  }
+  var r = -1
+  if k == tok::K_EQ {
+    r = fields_equal(cls, x, y)
+  } else {
+    r = fields_ordered(k, x, y)
+  }
+  return comma2(set_x, comma2(set_y, r))
+}
+
+# a temporary for e: the object itself for a call result by value, else its address
+fn held_object(e: i64) -> i64 {
+  if ast::kind(e) == model::NK_CALL {
+    return pending_temp_decl(ast::ty(e))
+  }
+  return pending_temp_decl(state::ty_ptr(ast::ty(e)))
+}
+
+fn hold_assign(ms: i64, e: i64) -> i64 {
+  if ast::kind(e) == model::NK_CALL {
+    return mk_assign(ast::ty(e), var_node(ms, ast::ty(e)), e)
+  }
+  let pt = state::ty_ptr(ast::ty(e))
+  return mk_assign(pt, var_node(ms, pt), addr_of(e))
+}
+
+fn held_use(ms: i64, cls: i64, e: i64) -> i64 {
+  if ast::kind(e) == model::NK_CALL {
+    return var_node(ms, cls)
+  }
+  return ast::un(model::NK_DEREF, cls, var_node(ms, state::ty_ptr(cls)))
+}
+
+fn fields_equal(cls: i64, a: i64, b: i64) -> i64 {
   let n = model::ty_field_count(cls)
   var all = mk_int(1, model::TK_INT)
   var i = 0
@@ -1553,6 +1672,54 @@ fn fields_equal(cls: i64, a: i64, b: i64) -> i64 {
     i = wrapping_add(i, 1)
   }
   return all
+}
+
+# the defaulted ordering: `a > b` is `b < a`, `a <= b` is `!(b < a)` and `a >= b` is `!(a < b)`
+fn fields_ordered(k: i64, a: i64, b: i64) -> i64 {
+  if k == tok::K_LT {
+    return fields_less(a, b, 0)
+  }
+  if k == tok::K_GT {
+    return fields_less(b, a, 0)
+  }
+  var less = -1
+  if k == tok::K_LE {
+    less = fields_less(b, a, 0)
+  } else {
+    less = fields_less(a, b, 0)
+  }
+  return make_bin(model::NK_EQ, less, mk_int(0, model::TK_INT))
+}
+
+# 1 when the fields of a from index i on are lexicographically before those of b
+fn fields_less(a: i64, b: i64, i: i64) -> i64 {
+  let cls = ast::ty(a)
+  if i >= model::ty_field_count(cls) {
+    return mk_int(0, model::TK_INT)
+  }
+  let first = field_less(a, b, i)
+  let back = field_less(b, a, i)
+  let same = make_bin(model::NK_EQ, back, mk_int(0, model::TK_INT))
+  let rest = make_bin(model::NK_LOGAND, same, fields_less(a, b, i + 1))
+  return make_bin(model::NK_LOGOR, first, rest)
+}
+
+fn field_less(a: i64, b: i64, i: i64) -> i64 {
+  let cls = ast::ty(a)
+  let ft = model::ty_field_type(cls, i)
+  if state::is_array(ft) == 1 {
+    state::fail()
+  }
+  let x = member_raw(a, cls, i)
+  let y = member_raw(b, cls, i)
+  if state::is_struct(ft) == 1 {
+    let one = op_try_bin(tok::K_LT, x, y)
+    if one < 0 {
+      state::fail()
+    }
+    return one
+  }
+  return make_bin(model::NK_LT, x, y)
 }
 
 # try a unary operator (or prefix/postfix ++/--): post 1 for postfix
