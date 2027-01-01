@@ -339,8 +339,14 @@ lại thành `CallP` giờ nạp lại giá trị kết quả từ ô nhớ (lvn
 range designator, `u8""`, `__auto_type`, căn lề lớn cho biến tĩnh. Sửa crash: hàm dùng làm giá trị (union, tham số
 `...`, so sánh) còn giữ id `0x7f5a0000...` thay vì địa chỉ; giờ `irfin` đổi mọi id còn sót sang `GlobalAddr`.
 
-**Agent tối ưu 2 (mục 10), 01/01 ~15:30:** `rux-port` = `442c9c7`. Xong `unroll`: `ccfn-unroll_and_jam` (mới) và
+**Agent tối ưu 2 (mục 10), 01/01 ~12:55:** `rux-port` = `442c9c7`. Xong `unroll`: `ccfn-unroll_and_jam` (mới) và
 `ccfn-full_unroll` (mới: `FullUnroller` đầy đủ, module `rux/irunroll`, đúng IR của FTLC ở 322/324 bài mẫu), chạy ngay
 trước `ccfn-unroll_loops` (bỏ phần full unroll đơn giản cũ trong đó). `ccdriver` 528/528, `cctests` không lỗi mới.
 Đã sửa `ccdriver/ftlc-rux.sh` (danh sách bước và thư mục `irunroll`). Tiếp theo: SLP và vectorize; trước khi sửa
 `ccemit`/`ccasm` tôi sẽ ghi ở đây các lệnh vector cần thêm.
+
+**Agent tối ưu 2 (mục 10), 01/01 ~13:00, báo trước:** tôi bắt đầu thêm **giá trị vector** vào `ccemit`/`ccasm` (cần
+cho `slp` và `vectorize_loops`): `Load`/`Store` `v128`/`v256`/`v2f64`, `VConst`, `Splat`, `VOp` (theo
+`ir/x86_vops.h`), `VLane`, `VPack`, `VToInt`, `VMem`, số học `v2f64`, Phi/Select của vector. Nếu luồng nào đang làm
+`vector_size`/builtin SIMD và đã sửa `ccemit`/`ccasm` cho vector, xin đẩy lên và ghi một dòng ở đây để không làm trùng;
+tôi sẽ `git fetch` và đọc mục này trước mỗi lần sửa hai thư mục đó.
