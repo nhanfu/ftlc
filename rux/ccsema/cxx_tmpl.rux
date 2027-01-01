@@ -53,6 +53,7 @@ const W_MATCHN = 12313
 # the function pointer types a request names, which need typedefs in front of it
 const W_NFPL = 12314
 # the pack element being written, plus 1 (0: none), and the function parameter packs in hand
+const W_FWDU = 12317
 const W_ELEM = 12315
 const W_NFPK = 12316
 
@@ -171,6 +172,7 @@ data tw {
   REQUEST = "__ftl_inst"
   DIGITS = "0123456789"
   CONSTEXPR = "constexpr"
+  NULLPTR = "nullptr"
   STD = "std"
   TUPLE = "tuple"
   GET = "get"
@@ -1083,7 +1085,9 @@ fn discover_member(t: i64) -> i64 {
       put(W_NFPK, 0)
       bind_outer(t, fr)
       put(W_FRAME, fr)
+      put(W_FWDU, 1)
       discover(tg(t, T_START), tg(t, T_END))
+      put(W_FWDU, 0)
       put(W_FRAME, saved)
       put(W_NFPK, packs)
       put(W_NFRAME, fr)
@@ -1933,6 +1937,15 @@ fn use_template(t: i64, i: i64) -> i64 {
     put(IDONE_BASE + (inst & 1023), 0)
     instantiate(t, fr, inst)
     put(IDONE_BASE + (inst & 1023), 1)
+  } else if get(W_FWDU) == 1 && get(IDONE_BASE + (inst & 1023)) == 0 {
+    # a member template names a class that is still being written: declare it in front
+    let c1 = get(W_NS1)
+    let c2 = get(W_NS2)
+    ns_switch(tg(t, T_NS1), tg(t, T_NS2))
+    emit(tok::K_KW, 24, 6, 0)
+    emit(tok::K_ID, ig(inst, I_NAME), ig(inst, I_LEN), 0)
+    emit(tok::K_SEMI, 0, 1, 0)
+    ns_switch(c1, c2)
   }
   put(W_NFRAME, fr)
   put(W_NB, mark)
@@ -2683,12 +2696,81 @@ fn instance_closures(off: i64, n: i64) -> i64 {
   return 0
 }
 
+# 1 when the class instance named off..off+n is not written out yet
+fn unwritten(off: i64, n: i64) -> i64 {
+  let inst = find_instance(off, n)
+  if inst < 0 {
+    return 1
+  }
+  return i64(get(IDONE_BASE + (inst & 1023)) == 0)
+}
+
 # `struct Name;` for the class named at argument token a
 fn forward_class(a: i64) -> i64 {
   # `struct` is keyword 24
   emit(tok::K_KW, 24, 6, bf(a))
   emit(tok::K_ID, bv(a), bl(a), bf(a))
   emit(tok::K_SEMI, 0, 1, bf(a))
+  return 0
+}
+
+# 1 when the unit defines a class, not a template, of the name at argument token a
+fn defines_plain_class(a: i64) -> i64 {
+  # only classes of the global scope: `struct string;` there would not be std's
+  let n = tok::st_get(tok::S_TN)
+  var i = 0
+  var depth = 0
+  while i + 2 < n && kind(i) != tok::K_EOF {
+    var is_class = 0
+    if kind(i) == tok::K_LBRACE {
+      depth = wrapping_add(depth, 1)
+    } else if kind(i) == tok::K_RBRACE {
+      depth = wrapping_sub(depth, 1)
+    } else if kind(i) == tok::K_KW {
+      is_class = i64(tok::tv_get(i) == 24)
+    } else if is_word(i, "CLASS.off", "CLASS.len") == 1 {
+      is_class = 1
+    }
+    if is_class == 1 && depth == 0 && kind(i + 1) == tok::K_ID {
+      if kind(i + 2) == tok::K_LBRACE || kind(i + 2) == tok::K_COLON {
+        if same_text(tok::tv_get(i + 1), tok::tl_get(i + 1), bv(a), bl(a)) == 1 {
+          return 1
+        }
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# the instance of function template that request r asks for may be written before a class it names is
+# defined: declare those in front
+fn forward_plain(r: i64) -> i64 {
+  let t = rg(r, R_T)
+  var p = 0
+  while p < tg(t, T_NP) {
+    let a = rg(r, R_AFIRST + p)
+    var k = 0
+    while k < rg(r, R_ACOUNT + p) {
+      if bk(a + k) == tok::K_ID {
+        var qualified = 0
+        if k > 0 {
+          qualified = i64(bk(a + k - 1) == tok::K_DCOLON)
+        }
+        if qualified == 0 {
+          if defines_plain_class(a + k) == 1 {
+            let c1 = get(W_NS1)
+            let c2 = get(W_NS2)
+            ns_switch(0, 0)
+            forward_class(a + k)
+            ns_switch(c1, c2)
+          }
+        }
+      }
+      k = wrapping_add(k, 1)
+    }
+    p = wrapping_add(p, 1)
+  }
   return 0
 }
 
@@ -2706,7 +2788,7 @@ fn closure_forwards(r: i64) -> i64 {
         # an instance of a class template that is written later
         let ct = instance_of(a + k)
         if ct >= 0 {
-          if find_instance(bv(a + k), bl(a + k)) < 0 {
+          if unwritten(bv(a + k), bl(a + k)) == 1 {
             let c1 = get(W_NS1)
             let c2 = get(W_NS2)
             ns_switch(tg(ct, T_NS1), tg(ct, T_NS2))
@@ -2788,6 +2870,9 @@ fn run_requests(t: i64) -> i64 {
       fp(fr, F_PACK, tg(t, T_PACK))
       let elem = get(W_ELEM)
       put(W_ELEM, 0)
+      if tg(t, T_KIND) == TK_FUNC {
+        forward_plain(r)
+      }
       if rg(r, R_NA) > 0 {
         instantiate(t, fr, rg(r, R_NA) - 1)
       } else if (ready == 1 || names_closure(r) == 1) && tg(t, T_KIND) == TK_FUNC {
@@ -2822,6 +2907,44 @@ fn emit_argument(p: i64) -> i64 {
     k = wrapping_add(k, 1)
   }
   return 0
+}
+
+# 1 when `P()` or `P{}` starts at token i, not after `new`, and P stands for a pointer type
+fn null_pointer_value(i: i64) -> i64 {
+  let open = kind(i + 1)
+  if i64(open == tok::K_LP && kind(i + 2) == tok::K_RP) != 1 {
+    if i64(open == tok::K_LBRACE && kind(i + 2) == tok::K_RBRACE) != 1 {
+      return 0
+    }
+  }
+  if i == 0 {
+    return 0
+  }
+  # only where a value starts: not `new T()`, `.~T()` or `operator T()`
+  let before = kind(i - 1)
+  let returned = i64(before == tok::K_KW && tok::tv_get(i - 1) == tok::KW_RETURN)
+  if returned != 1 && before != tok::K_ASSIGN && before != tok::K_LP && before != tok::K_COMMA
+      && before != tok::K_LBRACE && before != tok::K_QUEST && before != tok::K_COLON && before != tok::K_EQ
+      && before != tok::K_NE {
+    return 0
+  }
+  let p = param_of(i)
+  let fr = get(W_FRAME)
+  let n = fg(fr, F_ACOUNT + p)
+  if n < 1 || get(W_ELEM) > 0 {
+    return 0
+  }
+  return i64(bk(fg(fr, F_AFIRST + p) + n - 1) == tok::K_STAR)
+}
+
+fn nullptr_name() -> i64 {
+  let start = tok::name_begin()
+  var k = 0
+  while k < "NULLPTR.len" {
+    tok::name_put(ch("NULLPTR.off" + k))
+    k = wrapping_add(k, 1)
+  }
+  return start
 }
 
 # 1 when token i is `const` before a template parameter that stands for a pointer type
@@ -3214,8 +3337,14 @@ fn rewrite(s: i64, e: i64, t: i64, inst: i64) -> i64 {
       emit_token(i)
       i = wrapping_add(i, 2)
     } else if p >= 0 {
-      emit_argument(p)
-      i = wrapping_add(i, 1)
+      if null_pointer_value(i) == 1 {
+        # `T()` and `T{}` with T a pointer type: `T *()` would name a function
+        emit(tok::K_ID, nullptr_name(), "NULLPTR.len", source_word(i))
+        i = i + 3
+      } else {
+        emit_argument(p)
+        i = wrapping_add(i, 1)
+      }
     } else if is_word(i, "TYPENAME.off", "TYPENAME.len") == 1 {
       i = wrapping_add(i, 1)
     } else if u >= 0 && kind(i + 1) == tok::K_LT && tg(u, T_KIND) == TK_ALIAS {
@@ -4277,12 +4406,29 @@ fn declare_crtp(i: i64) -> i64 {
   } else if is_word(i, "CLASS.off", "CLASS.len") == 1 {
     is_class = 1
   }
-  if is_class != 1 || kind(i + 1) != tok::K_ID || kind(i + 2) != tok::K_COLON {
+  if is_class != 1 || kind(i + 1) != tok::K_ID {
     return 0
   }
-  var j = i + 3
-  var d = 0
   var named = 0
+  # the same for a member that holds X in a template: `struct X { vector<X> kids; };`
+  if kind(i + 2) == tok::K_LBRACE {
+    let close = matching(i + 2, tok::K_LBRACE, tok::K_RBRACE)
+    var k = i + 3
+    while k < close {
+      if same_id(k, i + 1) == 1 {
+        if kind(k - 1) == tok::K_LT || kind(k - 1) == tok::K_COMMA {
+          if kind(k + 1) == tok::K_GT || kind(k + 1) == tok::K_SHR || kind(k + 1) == tok::K_COMMA || kind(k + 1) == tok::K_STAR {
+            named = 1
+          }
+        }
+      }
+      k = wrapping_add(k, 1)
+    }
+  } else if kind(i + 2) != tok::K_COLON {
+    return 0
+  }
+  var j = i + 2
+  var d = 0
   while kind(j) != tok::K_LBRACE && kind(j) != tok::K_SEMI && kind(j) != tok::K_EOF {
     if kind(j) == tok::K_LT {
       d = wrapping_add(d, 1)
