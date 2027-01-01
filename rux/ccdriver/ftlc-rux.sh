@@ -676,7 +676,11 @@ compile_to_asm() {
   : > "$U/weak"
   if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c" "$U/weak"; fi
   # meta also writes the functions of the unit's inline assembly on standard error
-  "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" 2> "$U/asm.s" || { rc=$?; cat "$U/asm.s" >&2; return "$rc"; }
+  "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" 2> "$U/asm.s" || {
+    rc=$?
+    awk -v input="$src" -f "$ROOT/rux/ccdriver/diagnose.awk" "$U/asm.s" "$U/unit.i" >&2 || cat "$U/asm.s" >&2
+    return "$rc"
+  }
   "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
   # a call of a weak function must not be bound to this unit's body: the optimizer sees an unknown function
   while read -r name; do

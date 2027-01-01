@@ -8,6 +8,8 @@
 #include <array>
 #include <bitset>
 #include <chrono>
+#include <format>
+#include <print>
 #include <ratio>
 #include <cassert>
 #include <cfloat>
@@ -32,6 +34,7 @@
 #include <queue>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stack>
 #include <stdexcept>

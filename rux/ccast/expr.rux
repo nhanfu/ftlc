@@ -2095,7 +2095,7 @@ fn parse_primary() -> i64 {
       }
       let lv = limits::get(tok::tv_get(p), tok::tl_get(p))
       if limits::found() == 0 {
-        tok::fail(3)
+        tok::fail_why(1, p)
         return -1
       }
       let m = ast::new_node(ast::N_INT, lv, 0, -1)
@@ -2139,6 +2139,9 @@ fn parse_primary() -> i64 {
     if yki == sym::SY_OBJ && (cty::ty_is_ptr_b(yt) || cty::ty_is_array_b(yt) || cty::ty_is_float_b(yt) || cty::ty_is_struct_b(yt)) {
       let v = ast::new_node(ast::N_VAR, sym::ys_get(y), sym::yn_get(y), -1)
       ast::nt_set(v, yt)
+      if sym::vd_count(y) > 0 {
+        return vd_use(y, v)
+      }
       return v
     }
     if yki == sym::SY_IFUNC || yki == sym::SY_OFUNC {
@@ -2412,7 +2415,7 @@ fn parse_call(e: i64, fty: i64, symidx: i64) -> i64 {
           nextra = wrapping_add(nextra, 1)
         } else {
           if variadic == 0 && noproto == 0 {
-            tok::fail(3)
+            tok::fail_why(8, tok::pos() - 1)
           }
           addarg = pv
         }
@@ -2435,10 +2438,10 @@ fn parse_call(e: i64, fty: i64, symidx: i64) -> i64 {
     }
   }
   if tok::peek_not(tok::K_RP) {
-    tok::fail(3)
+    tok::fail_why(3, tok::pos() - 1)
   }
   if cnt < np && noproto == 0 {
-    tok::fail(3)
+    tok::fail_why(9, tok::pos())
   }
   if variadic == 1 && libc_va == 0 {
     let packed = pack_varargs(base, nextra)
@@ -2555,7 +2558,7 @@ fn make_member(obj: i64, arrow: i64, noff: i64, nlen: i64) -> i64 {
   }
   let m = member_path(o, st, noff, nlen)
   if m < 0 {
-    tok::fail(3)
+    tok::fail_why(6, tok::pos() - 1)
   }
   return m
 }
@@ -2738,6 +2741,11 @@ fn parse_unary() -> i64 {
   if k == tok::K_STAR {
     tok::advance()
     let a = parse_unary()
+    # *p of a variable array of rows is its first row, the same address
+    if vdp[8] == a + 1 && vdp[10] == 0 - 1 {
+      row_note(a, vdp[9], 1)
+      return a
+    }
     return make_deref(a)
   }
   if k == tok::K_AMP {
@@ -2796,6 +2804,15 @@ fn parse_unary() -> i64 {
       size = sz_or_al(al, t)
     } else {
       let a = parse_unary()
+      # the size of one row of a variable array of rows
+      if vdp[8] == a + 1 && vdp[10] > 0 {
+        let ry = vdp[9]
+        let cnt = row_elems(ry, vdp[10] - 1)
+        let es = ast::new_node(ast::N_INT, elem_size(ty_of(a)), 0, -1)
+        ast::nt_set(es, cty::TY_LONG)
+        vdp[8] = 0
+        return conv(make_bin(ast::N_MUL, cnt, es), cty::TY_ULONG)
+      }
       if ast::kind_of(a) == ast::N_VAR {
         let y = sym::sym_find_value(ast::nv_get(a), ast::nl_get(a))
         if y >= 0 && ((sym::qual_get(y) / 16) % 2) == 1 {
@@ -3027,7 +3044,7 @@ fn parse_assign() -> i64 {
   let k = tok::peek_kind()
   if k == tok::K_ASSIGN {
     if is_lvalue(lhs) == 0 || const_var(lhs) == 1 {
-      tok::fail(3)
+      tok::fail_why(7, tok::pos())
     }
     tok::advance()
     let rhs = conv(parse_assign(), ty_of(lhs))
@@ -3038,7 +3055,7 @@ fn parse_assign() -> i64 {
   let cn = compound_node(k)
   if cn >= 0 {
     if is_lvalue(lhs) == 0 || const_var(lhs) == 1 {
-      tok::fail(3)
+      tok::fail_why(7, tok::pos())
     }
     tok::advance()
     let rhs = parse_assign()
@@ -3852,6 +3869,10 @@ fn at_void_params() -> i64 {
 #   the count, whether all are scalars, whether variadic and whether there is no prototype.
 const MAXPAR = 64
 arena pty: i64 len 4096
+# rows of a variable size, all in one region: cells 0..4 the inner dimensions of the declarator just parsed (count,
+# then up to 4); cell 7 is 1 inside a parameter; cells 8..10 the last row value made from such an array (node + 1, its
+# symbol, how many dimensions it has taken); from 16 the same as 0..4 for each parameter of each frame
+arena vdp: i64 len 4096
 const OPSB = 0
 const OPS_ROW = 64
 const PB = 512
@@ -4075,6 +4096,11 @@ fn parse_params_at(d: i64) -> i64 {
     } else {
       let spec = parse_specs(1)
       var pt = parse_decl_core(spec, 1, d + 2)
+      var j = 0
+      while j < 5 {
+        vdp[(16 + ((d & 7) * 64 + (np & 63)) * 5 + j) & 4095] = vdp[j & 7]
+        j = wrapping_add(j, 1)
+      }
       let q = row_qual_get(d + 2)
       if cty::ty_is_array_b(pt) {
         pt = cty::ty_ptr(cty::ty_base(pt))
@@ -4153,7 +4179,10 @@ fn parse_decl_ops(depth: i64, param: i64) -> i64 {
       row_set(depth, 3, 1)
     }
     let s0 = row_opn(depth)
+    let sg = vdp[7]
+    vdp[7] = param
     parse_suffixes(depth)
+    vdp[7] = sg
     row_reverse(depth, s0, row_opn(depth))
     let inn = row_opn(depth + 1)
     var k = 0
@@ -4167,7 +4196,10 @@ fn parse_decl_ops(depth: i64, param: i64) -> i64 {
   if param == 1 {
     skip_param_dim(depth)
   }
+  let sp = vdp[7]
+  vdp[7] = param
   parse_suffixes(depth)
+  vdp[7] = sp
   row_reverse(depth, s0, row_opn(depth))
   return 0
 }
@@ -4200,6 +4232,39 @@ fn skip_param_dim(depth: i64) -> i64 {
 }
 
 # the suffixes of a direct declarator: [count] and (params), appended in token order
+# inside a parameter, a dimension that names something other than an enumerator is parsed when the function's body
+# is, where the parameters are in scope: its first token, or -1 when it can be parsed now
+fn deferred_dim() -> i64 {
+  var k = tok::pos()
+  var nest = 0
+  var named = 0
+  while nest >= 0 {
+    let t = tok::tk_get(k)
+    if t == tok::K_EOF || t == tok::K_LBRACE {
+      return -1
+    }
+    if t == tok::K_LBRACKET {
+      nest += 1
+    } else if t == tok::K_RBRACKET {
+      nest -= 1
+    } else if t == tok::K_ID {
+      let y = sym::sym_find_value(tok::tv_get(k), tok::tl_get(k))
+      if y < 0 || sym::yk_get(y) != sym::SY_ENUM {
+        named = 1
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  if named == 0 {
+    return -1
+  }
+  let first = tok::pos()
+  tok::seek(k - 1)
+  return first
+}
+
+const DEFER = 100000000
+
 fn parse_suffixes(depth: i64) -> i64 {
   var more = 1
   while more == 1 {
@@ -4209,7 +4274,13 @@ fn parse_suffixes(depth: i64) -> i64 {
         tok::advance()
       }
       var count = -1
-      if tok::peek_not(tok::K_RBRACKET) {
+      var later = -1
+      if vdp[7] == 1 && tok::peek_not(tok::K_RBRACKET) {
+        later = deferred_dim()
+      }
+      if later >= 0 {
+        count = 0 - DEFER - later
+      } else if tok::peek_not(tok::K_RBRACKET) {
         let ve = parse_cond()
         if const_ok(ve) == 1 {
           count = const_value(ve)
@@ -4324,10 +4395,49 @@ fn parse_decl_core(spec: i64, param: i64, depth: i64) -> i64 {
   var last_frame = -1
   var krflag = 0
   let nop = row_opn(depth)
+  # rows of a variable size: a[n][m] or (*p)[m] with a variable m. The inner dimensions leave the type (which keeps
+  # the element) and are recorded in vdp, outermost first.
+  var inner = 0
+  vdp[0] = 0
+  if nop >= 2 {
+    var vari = 0
+    var plain = 1
+    var i = 0
+    while i < nop - 1 {
+      if row_opk(depth, i) != OPK_ARRAY {
+        plain = 0
+      } else if row_opa(depth, i) <= -2 {
+        vari = 1
+      }
+      i = wrapping_add(i, 1)
+    }
+    if vari == 1 && plain == 1 && row_opk(depth, nop - 1) != OPK_FUNC {
+      inner = nop - 1
+      if inner > 4 {
+        tok::fail(3)
+      }
+      vdp[0] = inner
+      var j = 0
+      while j < inner {
+        vdp[(1 + inner - 1 - j) & 7] = row_opa(depth, j)
+        j = wrapping_add(j, 1)
+      }
+    }
+  }
   var k = 0
   while k < nop {
     let op = row_opk(depth, k)
-    let arg = row_opa(depth, k)
+    var arg = row_opa(depth, k)
+    if k < inner {
+      k = wrapping_add(k, 1)
+      continue
+    }
+    # a variable array of rows is one pointer also when its outermost size is constant
+    if inner > 0 && op == OPK_ARRAY && arg >= 0 && param == 0 {
+      let cn = ast::new_node(ast::N_INT, arg, 0, -1)
+      ast::nt_set(cn, cty::TY_INT)
+      arg = -2 - cn
+    }
     if op == OPK_PTR {
       t = cty::ty_ptr_qual(t, curq)
       curq = arg
@@ -4423,6 +4533,14 @@ fn parse_decl_core(spec: i64, param: i64, depth: i64) -> i64 {
         let ps = sym::sym_push(pb_noff(last_frame, j2), pb_nlen(last_frame, j2), pk, 0)
         sym::yt_set(ps, pt)
         sym::qual_set(ps, pb_qual(last_frame, j2))
+        let pv = 16 + ((last_frame & 7) * 64 + (j2 & 63)) * 5
+        let nd = vdp[pv & 4095]
+        sym::vd_set_count(ps, nd)
+        var i = 0
+        while i < nd {
+          sym::vd_set(ps * 4 + i, vdp[(pv + 1 + i) & 4095])
+          i = wrapping_add(i, 1)
+        }
         j2 = wrapping_add(j2, 1)
       }
     }
@@ -4722,6 +4840,165 @@ fn vla_size_decl(m: i64, last: i64, value: i64, sym: i64) -> i64 {
   return d
 }
 
+# ---- arrays whose rows have a variable size: the symbol points to the element, and the rows are computed here.
+# A dimension (sym::vd_get) is -(c + 1) for the constant c, -DEFER - token for a parameter's not yet parsed one, or the
+# name (offset * 4096 + length) of a hidden variable that holds it.
+
+fn dim_ref(val: i64) -> i64 {
+  if val < 0 {
+    let c = ast::new_node(ast::N_INT, 0 - val - 1, 0, -1)
+    ast::nt_set(c, cty::TY_LONG)
+    return c
+  }
+  let n = ast::new_node(ast::N_VAR, val / 4096, val % 4096, -1)
+  ast::nt_set(n, cty::TY_ULONG)
+  return conv(n, cty::TY_LONG)
+}
+
+# the number of elements of the rows that remain after from dimensions
+fn row_elems(y: i64, from: i64) -> i64 {
+  var r = -1
+  var i = from
+  while i < sym::vd_count(y) {
+    let d = dim_ref(sym::vd_get(y * 4 + i))
+    if r < 0 {
+      r = d
+    } else {
+      r = make_bin(ast::N_MUL, r, d)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return r
+}
+
+fn row_note(node: i64, y: i64, depth: i64) -> i64 {
+  vdp[8] = node + 1
+  vdp[9] = y
+  vdp[10] = depth
+  return 0
+}
+
+# a use of the variable y (its node v): all its subscripts give an element, fewer give a row (a pointer to its first
+# element); by itself it may only be passed on, compared or assigned, since arithmetic on it would step by elements
+fn vd_use(y: i64, v: i64) -> i64 {
+  if tok::peek_not(tok::K_LBRACKET) {
+    let k = tok::peek_kind()
+    if k != tok::K_RP && k != tok::K_COMMA && k != tok::K_SEMI && k != tok::K_ASSIGN && k != tok::K_EQ && k != tok::K_NE && k != tok::K_ANDAND && k != tok::K_OROR && k != tok::K_QUEST && k != tok::K_COLON && k != tok::K_RBRACE {
+      tok::fail(3)
+    }
+    row_note(v, y, 0 - 1)
+    return v
+  }
+  let n = sym::vd_count(y)
+  var off = -1
+  var k = 0
+  while k <= n && tok::peek_is(tok::K_LBRACKET) {
+    tok::advance()
+    var idx = conv(parse_expr(), cty::TY_LONG)
+    tok::expect(tok::K_RBRACKET)
+    if k < n {
+      idx = make_bin(ast::N_MUL, idx, row_elems(y, k))
+    }
+    if off < 0 {
+      off = idx
+    } else {
+      off = make_bin(ast::N_ADD, off, idx)
+    }
+    k = wrapping_add(k, 1)
+  }
+  if k == n + 1 {
+    return make_index(v, off)
+  }
+  let row = make_bin(ast::N_ADD, v, off)
+  row_note(row, y, k)
+  return row
+}
+
+# evaluate the inner dimensions of y (locals: nodes; parameters: tokens to parse) into hidden variables declared in
+# the block m after last; the new last statement
+fn vd_declare(m: i64, last: i64, y: i64) -> i64 {
+  var at = last
+  var i = 0
+  while i < sym::vd_count(y) {
+    var val = sym::vd_get(y * 4 + i)
+    var node = -1
+    if val <= 0 - DEFER {
+      let save = tok::pos()
+      tok::seek(0 - DEFER - val)
+      node = parse_cond()
+      tok::seek(save)
+      val = -2 - node
+      if const_ok(node) == 1 {
+        val = const_value(node)
+      }
+    }
+    if val >= 0 {
+      sym::vd_set(y * 4 + i, 0 - val - 1)
+    } else if val <= -2 {
+      node = -2 - val
+      let c = tok::st_get((tok::S_STC))
+      tok::st_set((tok::S_STC), c + 1)
+      let no = tok::name_begin()
+      tok::name_put(46)
+      tok::name_put(118)
+      tok::name_put(100)
+      name_put_num(c)
+      let key = no * 4096 + (tok::name_len(no) & 4095)
+      sym::vd_set(y * 4 + i, key)
+      let d = ast::new_stmt(ast::S_DECL)
+      let lhs = ast::new_node(ast::N_VAR, key / 4096, key % 4096, -1)
+      ast::nt_set(lhs, cty::TY_ULONG)
+      ast::sx_set(d, lhs)
+      let use_ = ast::new_node(ast::N_VAR, key / 4096, key % 4096, -1)
+      ast::nt_set(use_, cty::TY_ULONG)
+      let asg = ast::new_bin(ast::N_ASSIGN, use_, conv(node, cty::TY_ULONG))
+      ast::nt_set(asg, cty::TY_ULONG)
+      ast::se_set(d, asg)
+      if at < 0 {
+        ast::sl_set(m, d)
+      } else {
+        ast::snx_set(at, d)
+      }
+      at = d
+    } else {
+      tok::fail(3)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return at
+}
+
+# give the symbol just declared the inner dimensions of its declarator
+fn vd_apply(m: i64, last: i64, y: i64) -> i64 {
+  let nd = vdp[0]
+  sym::vd_set_count(y, nd)
+  var i = 0
+  while i < nd {
+    sym::vd_set(y * 4 + i, vdp[(1 + i) & 7])
+    i = wrapping_add(i, 1)
+  }
+  return vd_declare(m, last, y)
+}
+
+# 1 when the declarator just parsed has rows of a variable size
+fn vd_declared() -> i64 {
+  return i64(vdp[0] > 0)
+}
+
+# the parameters of the function fsym with variable rows: their hidden variables go in the block pre; the last one
+fn vd_params(fsym: i64, pre: i64) -> i64 {
+  vdp[8] = 0
+  var last = -1
+  var ps = fsym + 1
+  while ps < tok::ns() {
+    if sym::vd_count(ps) > 0 {
+      last = vd_declare(pre, last, ps)
+    }
+    ps = wrapping_add(ps, 1)
+  }
+  return last
+}
+
 # a use of that hidden variable
 fn vla_size_ref(sym: i64) -> i64 {
   let v = sym::val_get(sym)
@@ -4748,6 +5025,12 @@ fn parse_local_decl() -> i64 {
     cl_set(CL_DECL, 0)
     let kind = parse_declarator(spec, 0)
     let sym = tok::st_get((tok::S_DSYM))
+    if vdp[0] > 0 && kind != DK_FUNC {
+      if ext == 1 || istd == 1 || isstatic == 1 {
+        tok::fail(3)
+      }
+      last = vd_apply(m, last, sym)
+    }
     var leave = cl_get(CL_DECL)
     if leave == 0 {
       leave = spec_leave
@@ -4795,7 +5078,10 @@ fn parse_local_decl() -> i64 {
         let elem = cty::ty_base(t)
         let szlit = ast::new_node(ast::N_INT, cty::ty_size(elem), 0, -1)
         ast::nt_set(szlit, cty::TY_LONG)
-        let szm = make_bin(ast::N_MUL, vla, szlit)
+        var szm = make_bin(ast::N_MUL, vla, szlit)
+        if sym::vd_count(sym) > 0 {
+          szm = make_bin(ast::N_MUL, conv(szm, cty::TY_LONG), row_elems(sym, 0))
+        }
         # the byte size goes in a hidden variable, which sizeof reads
         last = vla_size_decl(m, last, conv(szm, cty::TY_ULONG), sym)
         let szc = vla_size_ref(sym)
