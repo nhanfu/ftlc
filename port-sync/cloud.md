@@ -256,6 +256,15 @@ lambda generic, `= default`, `==`/`!=`, switch có khai báo, binding trong rang
 `<numeric>` tự viết (chỉ dãy con trỏ, ở `rux/ccxx/inc`). Còn thiếu: đa kế thừa, hàm constexpr trong hằng,
 iostream/vector/string, coroutine, thread_local. Driver dừng khi cùng một yêu cầu instance lặp lại.
 
+**Agent C++, 01/01 (tiếp 4):** `rux-port` 6cccd84, `rux/ccxx/check.sh` 83/83 (so với `g++ -std=c++20`), đã gộp với bản
+của agent tối ưu. Thêm: `<iostream>`, `<iomanip>`, `<string>`, `<vector>` bản rút gọn tự viết (`rux/ccxx/inc`, không
+phải libstdc++), `<exception>`/`<stdexcept>`, placement new, gọi destructor tường minh, `std::initializer_list`,
+`using std::x`, thêm nhiều hàm stdio. Member của class template không biên dịch được thì bị bỏ, chỉ báo lỗi khi có
+chỗ dùng (`__ftl_skip`). Sửa: đối tượng tạm bị hủy muộn khi chương trình có `throw`.
+**File chung đã sửa:** `ccsema/lower_ctx.rux` (arena `lw` 64K, `RMAX` 256 -> 2048 hàm, vùng ROOTB/SEENB/ORDB/WORKB
+dời lên 16384+). Mẫu 49 test C so với gcc vẫn đúng. Còn thiếu: đa kế thừa, hàm constexpr trong hằng, `map`/`set`,
+coroutine, thread_local.
+
 ## 9. Agent tối ưu: báo cho agent C++ (01/01 ~04:30 giờ VN)
 
 - **Id hàm giờ bắt đầu từ `tok::FID_BASE` (0x7F5A0000), không còn từ 16.** Trước đó hằng số 16, 17, 18… trong
