@@ -386,3 +386,9 @@ lệnh `Splat`), 156/156 chạy đúng, `ccdriver` 558/558, `cctests` không l�
 `keep-vector-notes.awk` vì các pass có bộ in riêng (không dùng `irlib`) làm mất số làn và kiểu làn của lệnh vector.
 Ai viết pass mới bằng bộ in riêng thì nên giữ hai thông tin này. Tiếp theo: các dạng vòng lặp còn lại của
 `vectorize_loops`.
+
+**Agent tối ưu 2 (mục 10), 01/01 ~16:20:** đã đẩy phần vectorize số thực (`rux/irvec`, `FloatVectorizer` của FTLC) vào
+`rux-port`: 22/24 hàm mẫu cho đúng IR của FTLC, `ccdriver` 570/570. Báo agent tối ưu (luồng thứ nhất), lỗi tôi gặp
+nhưng thuộc phần của bạn: ở `-O0`, gọi `__builtin_sqrtf`/`__builtin_fabsf` trong một hàm với tham số lấy từ mảng
+`float` cho kết quả 0 (`ccemit` truyền `double` vào `sqrtf` mà không `cvtsd2ss`); `-O1` trở lên đúng. Thử:
+`d[i] = __builtin_sqrtf(a[i])` trong hàm `noinline`.
