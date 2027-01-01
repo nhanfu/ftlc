@@ -3039,7 +3039,10 @@ fn parse_init_item() -> i64 {
   if tok::peek_is(tok::K_LBRACE) {
     return parse_init_list()
   }
-  if tok::peek_is(tok::K_DOT) || tok::peek_is(tok::K_LBRACKET) {
+  if tok::peek_is(tok::K_LBRACKET) {
+    return parse_index_item()
+  }
+  if tok::peek_is(tok::K_DOT) {
     return parse_designated()
   }
   let v = parse_assign()
@@ -3051,6 +3054,47 @@ fn parse_init_item() -> i64 {
   }
   return v
 }
+# an item that starts with `[`: one designator, or the GNU range `[lo ... hi] = value`, which gives a chain of one
+# designator per index (the value is parsed again for each, as a node can stand in one place only)
+fn parse_index_item() -> i64 {
+  let start = tok::pos()
+  tok::advance()
+  let e = parse_cond()
+  if tok::peek_not(tok::K_ELLIPSIS) {
+    tok::st_set(tok::S_POS, start)
+    return parse_designated()
+  }
+  tok::advance()
+  let lo = const_value(e)
+  let hi = const_value(parse_cond())
+  tok::expect(tok::K_RBRACKET)
+  tok::expect(tok::K_ASSIGN)
+  if lo < 0 || hi < lo || hi - lo >= 65536 {
+    tok::fail(3)
+  }
+  let vp = tok::pos()
+  var first = -1
+  var last = -1
+  var i = lo
+  while i <= hi {
+    tok::st_set(tok::S_POS, vp)
+    let val = parse_init_item()
+    let d = ast::new_node(ast::N_DESIG, 0, 0, val)
+    let en = ast::new_node(ast::N_INT, i, 0, -1)
+    ast::nt_set(en, ty_of(e))
+    ast::nb_set(d, en)
+    ast::nx_set(d, -1)
+    if first < 0 {
+      first = d
+    } else {
+      ast::nx_set(last, d)
+    }
+    last = d
+    i += 1
+  }
+  return first
+}
+
 # one designator chain: `.name`, `[const]`, nested, then `= initializer`
 fn parse_designated() -> i64 {
   var noff = 0
@@ -3107,6 +3151,10 @@ fn parse_init_list() -> i64 {
         ast::nx_set(last, item)
       }
       last = item
+      # a range designator gives a chain of items
+      while ast::kind_of(last) == ast::N_DESIG && ast::nx_get(last) >= 0 {
+        last = ast::nx_get(last)
+      }
       if tok::peek_is(tok::K_COMMA) {
         tok::advance()
       } else {
@@ -3448,7 +3496,8 @@ fn at_layout_attr() -> i64 {
 # consume any layout attribute markers, merged into a (packed + 2 * alignment)
 fn take_layout_attrs(a: i64) -> i64 {
   var packed = a % 2
-  var al = a / 2
+  var al = (a % 65536) / 2
+  var pk = a / 65536
   while at_layout_attr() == 1 {
     let p = tok::pos()
     let off = tok::tv_get(p)
@@ -3462,9 +3511,13 @@ fn take_layout_attrs(a: i64) -> i64 {
     if k + 1 < n && tok::src_get(off + k) == 112 && tok::src_get(off + k + 1) == 49 {
       packed = 1
     }
+    # __rux_a0k<n>: made by the minifier under `#pragma pack(n)`
+    if k + 1 < n && tok::src_get(off + k) == 107 {
+      pk = attr_digits(off, k + 1, n) / 1024
+    }
     tok::advance()
   }
-  return al * 2 + packed
+  return al * 2 + packed + 65536 * pk
 }
 
 fn parse_struct_spec(is_union: i64) -> i64 {
@@ -3581,8 +3634,12 @@ fn parse_struct_spec(is_union: i64) -> i64 {
   }
   tok::expect(tok::K_RBRACE)
   sattr = take_layout_attrs(sattr)
-  if sattr != 0 {
-    cty::ty_struct_attr(t, sattr)
+  let pk = sattr / 65536
+  if sattr % 65536 != 0 {
+    cty::ty_struct_attr(t, sattr % 65536)
+  }
+  if pk != 0 {
+    cty::ty_struct_pack(t, pk)
   }
   cty::ty_struct_finish(t)
   if hastag == 0 {
@@ -4032,8 +4089,38 @@ fn parse_decl_ops(depth: i64, param: i64) -> i64 {
     return 0
   }
   let s0 = row_opn(depth)
+  if param == 1 {
+    skip_param_dim(depth)
+  }
   parse_suffixes(depth)
   row_reverse(depth, s0, row_opn(depth))
+  return 0
+}
+
+# a parameter's outermost dimension is dropped (the array is a pointer), and it may name an earlier parameter, which
+# is not a symbol here: a dimension without a call is skipped, not parsed
+fn skip_param_dim(depth: i64) -> i64 {
+  if tok::peek_not(tok::K_LBRACKET) {
+    return 0
+  }
+  var k = tok::pos() + 1
+  var nest = 1
+  while nest > 0 {
+    let t = tok::tk_get(k)
+    if t == tok::K_EOF || t == tok::K_LP || t == tok::K_LBRACE {
+      return 0
+    }
+    if t == tok::K_LBRACKET {
+      nest += 1
+    } else if t == tok::K_RBRACKET {
+      nest -= 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  while tok::pos() < k {
+    tok::advance()
+  }
+  row_add_op(depth, OPK_ARRAY, -1)
   return 0
 }
 
@@ -4043,7 +4130,7 @@ fn parse_suffixes(depth: i64) -> i64 {
   while more == 1 {
     if tok::peek_is(tok::K_LBRACKET) {
       tok::advance()
-      while tok::peek_is(tok::K_KW) && (tok::tv_get((tok::pos())) == 25 || tok::tv_get((tok::pos())) == 26 || tok::tv_get((tok::pos())) == 29) {
+      while tok::peek_is(tok::K_KW) && (tok::tv_get((tok::pos())) == 25 || tok::tv_get((tok::pos())) == 26 || tok::tv_get((tok::pos())) == 29 || tok::tv_get((tok::pos())) == 37) {
         tok::advance()
       }
       var count = -1
