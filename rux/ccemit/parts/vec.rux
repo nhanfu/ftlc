@@ -1,0 +1,876 @@
+# rux/ccemit/parts/vec.rux: the module parts.vec of ccemit, the code for vector values (v2f64, v128, v256).
+#
+# Every vector value has a 32-byte stack slot of its own. An instruction loads its operands into xmm0..xmm2 (ymm),
+# works on them and stores the result: no vector value stays in a register. The instructions are written as .byte
+# lines, so ccasm needs no vector mnemonics; VOp's immediate already is an x86 encoding (FTLC ir/x86_vops.h), and the
+# other ops follow FTLC's Codegen::vec_int and vec_to_int (arch/x64/codegen.cpp). 256-bit code ends with vzeroupper.
+# Not handled (exit 3): EVEX and string-compare VOps, masked loads and gathers (VMem), vector call arguments.
+
+use parts.defs
+use irlib.ir
+use parts.out
+use parts.base
+use parts.fp
+use parts.ops
+
+data d0 {
+  S_KMEM = "mem"
+  S_KI8 = "i8"
+  S_KI16 = "i16"
+  S_KI32 = "i32"
+  S_KI64 = "i64"
+  S_KF32 = "f32"
+  S_KF64 = "f64"
+  S_VBYTE = "\t.byte "
+  S_VSEP = ", "
+  S_VNL = "\n"
+}
+
+# slot[id]: the rbp offset of the vector value id (0: none); scr[id]: the scratch slot of a vector phi
+arena slot: i64 len 262144
+arena scr: i64 len 262144
+arena bf: i64 len 64
+
+const NBF = 0
+
+fn is_vec_ty(t: i64) -> i64 {
+  if t == 6 || t == 8 || t == 9 || t == 10 {
+    return 1
+  }
+  return 0
+}
+
+# assigns the slots of a function's vector values above `cursor`; returns the new cursor
+fn prep(fi: i64, cursor: i64) -> i64 {
+  var c = cursor
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        if is_vec_ty(ir::inst_get(ii, ir::IN_TY)) == 1 {
+          let ty = ir::inst_get(ii, ir::IN_TY)
+          if ty == 10 {
+            out::fail(3)
+          }
+          let id = ir::inst_get(ii, ir::IN_ID)
+          c = ((c + 15) / 16) * 16 + 32
+          slot[id & 262143] = c
+          if ir::inst_get(ii, ir::IN_OP) == defs::O_PHI {
+            c = c + 32
+            scr[id & 262143] = c
+          }
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return c
+}
+
+# the lane type of a vector instruction: IN_MEM_TY, or the full format's "mem=" key
+fn lane_of(ii: i64) -> i64 {
+  let m = ir::inst_get(ii, ir::IN_MEM_TY)
+  if m > 0 {
+    return m
+  }
+  let k = ir::inst_key(ii, "S_KMEM.off", "S_KMEM.len")
+  if k < 0 {
+    return 0
+  }
+  if ir::kv_is(k, "S_KI32.off", "S_KI32.len") == 1 {
+    return defs::TY_I32
+  }
+  if ir::kv_is(k, "S_KI64.off", "S_KI64.len") == 1 {
+    return defs::TY_I64
+  }
+  if ir::kv_is(k, "S_KI8.off", "S_KI8.len") == 1 {
+    return defs::TY_I8
+  }
+  if ir::kv_is(k, "S_KI16.off", "S_KI16.len") == 1 {
+    return defs::TY_I16
+  }
+  if ir::kv_is(k, "S_KF32.off", "S_KF32.len") == 1 {
+    return defs::TY_F32
+  }
+  if ir::kv_is(k, "S_KF64.off", "S_KF64.len") == 1 {
+    return defs::TY_F64
+  }
+  return 0
+}
+
+# ---- byte output: bytes are gathered in bf and written as one .byte line
+
+fn put(c: i64) -> i64 {
+  let n = bf[NBF]
+  if n < 1 || n > 62 {
+    bf[1] = c & 255
+    bf[NBF] = 2
+    return 0
+  }
+  bf[n & 63] = c & 255
+  bf[NBF] = n + 1
+  return 0
+}
+
+fn put32(v: i64) -> i64 {
+  put(v)
+  put(v >> 8)
+  put(v >> 16)
+  put(v >> 24)
+  return 0
+}
+
+fn flush(outb: arena u8, gs: arena i64) -> i64 {
+  let n = bf[NBF]
+  if n <= 1 {
+    return 0
+  }
+  out::ob_str(outb, gs, "S_VBYTE.off", "S_VBYTE.len")
+  var k = 1
+  while k < n && k < 64 {
+    if k > 1 {
+      out::ob_str(outb, gs, "S_VSEP.off", "S_VSEP.len")
+    }
+    out::ob_num(outb, gs, bf[k & 63])
+    k = k + 1
+  }
+  out::ob_str(outb, gs, "S_VNL.off", "S_VNL.len")
+  bf[NBF] = 0
+  return 0
+}
+
+# An instruction description: the opcode map (1 = 0F, 2 = 0F38, 3 = 0F3A), the prefix (0, 102 = 66, 242 = F2,
+# 243 = F3), the opcode, plus 512 for VEX.W / REX.W, plus 1024 for a 256-bit VEX form, plus 2048 for VEX.
+fn enc(map: i64, pfx: i64, op: i64, flags: i64) -> i64 {
+  return op | (map << 12) | (pfx << 16) | flags
+}
+
+const F_W = 512
+const F_L = 1024
+const F_V = 2048
+
+fn vex_pp(pfx: i64) -> i64 {
+  if pfx == 102 {
+    return 1
+  }
+  if pfx == 243 {
+    return 2
+  }
+  if pfx == 242 {
+    return 3
+  }
+  return 0
+}
+
+# the prefixes and opcode of e; reg and vvvv are register numbers below 8
+fn opcode(e: i64, vvvv: i64) -> i64 {
+  let op = e & 255
+  let map = (e >> 12) & 15
+  let pfx = (e >> 16) & 255
+  var w = 0
+  if (e & F_W) != 0 {
+    w = 1
+  }
+  var l = 0
+  if (e & F_L) != 0 {
+    l = 1
+  }
+  if (e & F_V) != 0 {
+    let v = (15 - (vvvv & 15)) & 15
+    if map == 1 && w == 0 {
+      put(197)
+      put(128 | (v << 3) | (l << 2) | vex_pp(pfx))
+    } else {
+      put(196)
+      put(224 | map)
+      put((w << 7) | (v << 3) | (l << 2) | vex_pp(pfx))
+    }
+    put(op)
+    return 0
+  }
+  if pfx != 0 {
+    put(pfx)
+  }
+  if w == 1 {
+    put(72)
+  }
+  put(15)
+  if map == 2 {
+    put(56)
+  } else if map == 3 {
+    put(58)
+  }
+  put(op)
+  return 0
+}
+
+# e with register operands reg and rm
+fn rr(outb: arena u8, gs: arena i64, e: i64, reg: i64, rm: i64) -> i64 {
+  opcode(e, 0)
+  put(192 | ((reg & 7) << 3) | (rm & 7))
+  return 0
+}
+
+fn rr3(e: i64, reg: i64, vvvv: i64, rm: i64) -> i64 {
+  opcode(e, vvvv)
+  put(192 | ((reg & 7) << 3) | (rm & 7))
+  return 0
+}
+
+# e with register operand reg and the memory operand (%rax)
+fn rm_rax(e: i64, reg: i64) -> i64 {
+  opcode(e, 0)
+  put((reg & 7) << 3)
+  return 0
+}
+
+# e with register operand reg and the memory operand -off(%rbp)
+fn rm_rbp(e: i64, reg: i64, off: i64) -> i64 {
+  opcode(e, 0)
+  put(133 | ((reg & 7) << 3))
+  put32(0 - off)
+  return 0
+}
+
+# ---- moves
+
+fn mov_enc(wide: i64, store: i64) -> i64 {
+  var op = 111
+  if store == 1 {
+    op = 127
+  }
+  if wide == 1 {
+    return enc(1, 243, op, F_V | F_L)
+  }
+  return enc(1, 243, op, 0)
+}
+
+fn wide_of(ty: i64) -> i64 {
+  if ty == 9 {
+    return 1
+  }
+  return 0
+}
+
+fn slot_of(v: i64) -> i64 {
+  if v < 0 || v >= 262144 {
+    out::fail(3)
+  }
+  let s = slot[v & 262143]
+  if s <= 0 {
+    out::fail(3)
+  }
+  return s
+}
+
+# the type of operand oi (0 for a plain number)
+fn oty(vty: arena i64, oi: i64) -> i64 {
+  return base::operand_type(vty, oi)
+}
+
+# operand oi into xmm/ymm r: a vector from its slot, a float as ccemit keeps it (a double), an integer through rax
+fn load_vec(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, oi: i64, r: i64) -> i64 {
+  let t = oty(vty, oi)
+  if is_vec_ty(t) == 1 {
+    rm_rbp(mov_enc(wide_of(t), 0), r, slot_of(ir::op_get(oi, ir::OP_VAL)))
+    flush(outb, gs)
+    return 0
+  }
+  if base::is_float_ty(t) == 1 {
+    fp::load_fop(outb, gs, vty, oi, r, t)
+    if t == defs::TY_F32 {
+      # cvtsd2ss
+      rr(outb, gs, enc(1, 242, 90, 0), r, r)
+      flush(outb, gs)
+    }
+    return 0
+  }
+  base::load_op(outb, gs, vloc, oi, 0)
+  rr(outb, gs, enc(1, 102, 110, F_W), r, 0)
+  flush(outb, gs)
+  return 0
+}
+
+fn store_result(outb: arena u8, gs: arena i64, ty: i64, id: i64, r: i64) -> i64 {
+  let wide = wide_of(ty)
+  rm_rbp(mov_enc(wide, 1), r, slot_of(id))
+  if wide == 1 {
+    zeroupper()
+  }
+  flush(outb, gs)
+  return 0
+}
+
+fn zeroupper() -> i64 {
+  put(197)
+  put(248)
+  put(119)
+  return 0
+}
+
+# ---- phi moves (called from parts.branch)
+
+fn phi_copy(outb: arena u8, gs: arena i64, ty: i64, dst_off: i64, src_off: i64) -> i64 {
+  let wide = wide_of(ty)
+  rm_rbp(mov_enc(wide, 0), 0, src_off)
+  rm_rbp(mov_enc(wide, 1), 0, dst_off)
+  flush(outb, gs)
+  return 0
+}
+
+fn value_off(id: i64) -> i64 {
+  return slot_of(id)
+}
+
+fn scratch_off(id: i64) -> i64 {
+  return scr[id & 262143]
+}
+
+# ---- instructions
+
+# Loads, stores and every instruction with a vector result
+fn emit(outb: arena u8, gs: arena i64, vty: arena i64, meta_gl: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  if op == defs::O_STORE {
+    let t = oty(vty, ob + 1)
+    base::load_op(outb, gs, vloc, ob, 0)
+    let mty = ir::inst_get(ii, ir::IN_MEM_TY)
+    let wide = wide_of(mty)
+    if is_vec_ty(t) == 0 {
+      out::fail(3)
+    }
+    rm_rbp(mov_enc(wide, 0), 0, slot_of(ir::op_get(ob + 1, ir::OP_VAL)))
+    rm_rax(mov_enc(wide, 1), 0)
+    if wide == 1 {
+      zeroupper()
+    }
+    flush(outb, gs)
+    return 0
+  }
+  if op == defs::O_LOAD {
+    base::load_op(outb, gs, vloc, ob, 0)
+    rm_rax(mov_enc(wide_of(ty), 0), 0)
+  } else if op == defs::O_VCONST {
+    ops::emit_globaladdr(outb, gs, meta_gl, ii)
+    rm_rax(mov_enc(wide_of(ty), 0), 0)
+  } else if op == defs::O_VMEM {
+    vmem(outb, gs, vty, vloc, ii)
+    if ty == 0 {
+      return 0
+    }
+  } else if op == defs::O_COPY {
+    load_vec(outb, gs, vty, vloc, ob, 0)
+  } else if op == defs::O_SELECT {
+    select(outb, gs, vty, vloc, ii)
+  } else if op == defs::O_SPLAT {
+    splat(outb, gs, vty, vloc, ii)
+  } else if op == defs::O_VOP {
+    vop(outb, gs, vty, vloc, ii)
+  } else if op == defs::O_VPACK {
+    load_vec(outb, gs, vty, vloc, ob, 0)
+    load_vec(outb, gs, vty, vloc, ob + 1, 1)
+    rr(outb, gs, enc(1, 102, 20, 0), 0, 1)
+  } else {
+    lane_op(outb, gs, vty, vloc, ii)
+  }
+  flush(outb, gs)
+  store_result(outb, gs, ty, id, 0)
+  return 0
+}
+
+# AVX2 masked loads and stores and gathers (VMem with a vector mask): the immediate is the opcode in map 0F38, with
+# FTLC's vop_w and vop_l256 bits, and for a gather the scale at vop_imm_shift
+fn vmem(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let code = ir::inst_get(ii, ir::IN_HEXIMM)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if n < 2 || n > 4 || is_vec_ty(oty(vty, ob + 1)) == 0 {
+    out::fail(3)
+  }
+  var flags = F_V
+  if (code & (1 << 28)) != 0 {
+    flags = flags | F_W
+  }
+  if (code & (1 << 15)) != 0 {
+    flags = flags | F_L
+  }
+  var opc = code & 255
+  if n == 3 {
+    opc = opc + 2
+  }
+  let e = enc(2, 102, opc, flags)
+  # the mask in ymm1, then the value to store (ymm0), or the index (ymm2) and the source (ymm0) of a gather
+  load_vec(outb, gs, vty, vloc, ob + 1, 1)
+  if n == 3 {
+    load_vec(outb, gs, vty, vloc, ob + 2, 0)
+  } else if n == 4 {
+    load_vec(outb, gs, vty, vloc, ob + 2, 2)
+    load_vec(outb, gs, vty, vloc, ob + 3, 0)
+  }
+  base::load_op(outb, gs, vloc, ob, 0)
+  opcode(e, 1)
+  if n == 4 {
+    let s = (code >> 16) & 255
+    var lg = 0
+    if s == 2 {
+      lg = 1
+    } else if s == 4 {
+      lg = 2
+    } else if s == 8 {
+      lg = 3
+    }
+    put(4)
+    put((lg << 6) | (2 << 3))
+  } else {
+    put(0)
+  }
+  if ty == 0 {
+    if (code & (1 << 15)) != 0 {
+      zeroupper()
+    }
+    flush(outb, gs)
+  }
+  return 0
+}
+
+# rax = the slot of the chosen operand, then the vector is read from there
+fn select(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  base::load_op(outb, gs, vloc, ob, 0)
+  var bits = 0
+  if base::operand_bits(vty, ob, defs::TY_I32) == 64 {
+    bits = F_W
+  }
+  # mov %rax, %rdx
+  put(72)
+  put(137)
+  put(194)
+  flush(outb, gs)
+  lea_slot(0, slot_of(ir::op_get(ob + 1, ir::OP_VAL)))
+  lea_slot(1, slot_of(ir::op_get(ob + 2, ir::OP_VAL)))
+  flush(outb, gs)
+  # test %edx, %edx ; cmove %rcx, %rax
+  if bits != 0 {
+    put(72)
+  }
+  put(133)
+  put(210)
+  put(72)
+  put(15)
+  put(68)
+  put(193)
+  rm_rax(mov_enc(wide_of(ty), 0), 0)
+  return 0
+}
+
+# lea -off(%rbp), %rax (r 0) or %rcx (r 1)
+fn lea_slot(r: i64, off: i64) -> i64 {
+  put(72)
+  put(141)
+  put(133 | ((r & 7) << 3))
+  put32(0 - off)
+  return 0
+}
+
+fn splat(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let lane = lane_of(ii)
+  let imm = ir::inst_get(ii, ir::IN_IMM)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var fp = 0
+  if lane == defs::TY_F32 || lane == defs::TY_F64 {
+    fp = 1
+    fp::load_fop(outb, gs, vty, ob, 0, lane)
+    if lane == defs::TY_F32 {
+      rr(outb, gs, enc(1, 242, 90, 0), 0, 0)
+      if imm == 1 {
+        # only lane 0 is kept: through eax, which clears the rest
+        rr(outb, gs, enc(1, 102, 126, 0), 0, 0)
+        rr(outb, gs, enc(1, 102, 110, 0), 0, 0)
+      } else if imm == 0 {
+        rr(outb, gs, enc(1, 0, 198, 0), 0, 0)
+        put(0)
+      }
+    } else if imm == 1 {
+      rr(outb, gs, enc(1, 243, 126, 0), 0, 0)
+    } else if imm == 0 {
+      rr(outb, gs, enc(1, 102, 20, 0), 0, 0)
+    }
+  } else {
+    base::load_op(outb, gs, vloc, ob, 0)
+    var w = 0
+    if lane == defs::TY_I64 {
+      w = F_W
+    }
+    rr(outb, gs, enc(1, 102, 110, w), 0, 0)
+    if imm == 0 {
+      if lane == defs::TY_I8 {
+        rr(outb, gs, enc(1, 102, 96, 0), 0, 0)
+      }
+      if lane == defs::TY_I8 || lane == defs::TY_I16 {
+        rr(outb, gs, enc(1, 102, 97, 0), 0, 0)
+      }
+      if lane == defs::TY_I64 {
+        rr(outb, gs, enc(1, 102, 108, 0), 0, 0)
+      } else {
+        rr(outb, gs, enc(1, 102, 112, 0), 0, 0)
+        put(0)
+      }
+    }
+  }
+  if wide_of(ty) == 1 {
+    flush(outb, gs)
+    if imm == 0 {
+      # vinsertf128 $1, %xmm0, %ymm0, %ymm0
+      rr3(enc(3, 102, 24, F_V | F_L), 0, 0, 0)
+      put(1)
+    } else {
+      # a VEX.128 move clears the upper half
+      rr(outb, gs, enc(1, 102, 111, F_V), 0, 0)
+    }
+  }
+  flush(outb, gs)
+  return fp
+}
+
+# a VOp: its immediate is the encoding (FTLC ir/x86_vops.h)
+fn vop(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let code = ir::inst_get(ii, ir::IN_HEXIMM)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  if (code & (1 << 37)) != 0 || (code & (1 << 50)) != 0 || n < 1 || n > 3 {
+    out::fail(3)
+  }
+  let opc = code & 255
+  var map = 1
+  let m = (code >> 8) & 3
+  if m == 1 {
+    map = 2
+  } else if m == 2 {
+    map = 3
+  }
+  var pfx = 102
+  let p = (code >> 10) & 3
+  if p == 1 {
+    pfx = 242
+  } else if p == 2 {
+    pfx = 243
+  } else if p == 3 {
+    pfx = 0
+  }
+  var flags = 0
+  if (code & (1 << 28)) != 0 {
+    flags = F_W
+  }
+  if (code & (1 << 15)) != 0 {
+    flags = flags | F_L
+  }
+  # FTLC: the VEX form when the encoding asks for it
+  var vex = 0
+  if (code & ((1 << 33) | (1 << 15) | (1 << 46))) != 0 && (code & (1 << 36)) == 0 {
+    vex = 1
+    flags = flags | F_V
+  }
+  let e = enc(map, pfx, opc, flags)
+  let has_imm = (code >> 12) & 1
+  let imm8 = (code >> 16) & 255
+  let ext_form = (code >> 13) & 1
+  let ext = (code >> 24) & 7
+  let unary = (code >> 14) & 1
+  let is4 = (code >> 34) & 1
+  let xmm0 = (code >> 35) & 1
+  let rev = (code >> 32) & 1
+  let dst_src = (code >> 46) & 1
+  if xmm0 == 1 {
+    # the mask is xmm0 without being named: x in xmm1, y in xmm2
+    load_vec(outb, gs, vty, vloc, ob, 1)
+    load_vec(outb, gs, vty, vloc, ob + 1, 2)
+    load_vec(outb, gs, vty, vloc, ob + 2, 0)
+    rr(outb, gs, e, 1, 2)
+    if has_imm == 1 {
+      put(imm8)
+    }
+    flush(outb, gs)
+    rr(outb, gs, enc(1, 243, 111, 0), 0, 1)
+    return 0
+  }
+  load_vec(outb, gs, vty, vloc, ob, 0)
+  if n > 1 {
+    load_vec(outb, gs, vty, vloc, ob + 1, 1)
+  }
+  if n > 2 {
+    load_vec(outb, gs, vty, vloc, ob + 2, 2)
+  }
+  if vex == 1 {
+    if ext_form == 1 {
+      rr3(e, ext, 0, 0)
+    } else if rev == 1 {
+      rr3(e, 0, 0, 0)
+    } else if dst_src == 1 {
+      rr3(e, 0, 1, 2)
+    } else if unary == 1 {
+      rr3(e, 0, 0, 0)
+    } else {
+      rr3(e, 0, 0, 1)
+    }
+    if is4 == 1 {
+      put(2 << 4)
+    } else if has_imm == 1 {
+      put(imm8)
+    }
+    return 0
+  }
+  if ext_form == 1 {
+    rr(outb, gs, e, ext, 0)
+  } else if unary == 1 {
+    rr(outb, gs, e, 0, 0)
+  } else {
+    rr(outb, gs, e, 0, 1)
+  }
+  if has_imm == 1 {
+    put(imm8)
+  }
+  return 0
+}
+
+# element-wise ops and shifts by FTLC's vec_int
+fn lane_op(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let lane = lane_of(ii)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var vf = 0
+  if wide_of(ty) == 1 {
+    vf = F_V | F_L
+  }
+  if lane == defs::TY_F32 || lane == defs::TY_F64 || ty == 6 {
+    var pfx = 102
+    if lane == defs::TY_F32 {
+      pfx = 0
+    }
+    var c = 0
+    if op == defs::O_FADD {
+      c = 88
+    } else if op == defs::O_FSUB {
+      c = 92
+    } else if op == defs::O_FMUL {
+      c = 89
+    } else if op == defs::O_FDIV {
+      c = 94
+    } else if op == defs::O_FMIN {
+      c = 93
+    } else if op == defs::O_FMAX {
+      c = 95
+    } else if op == defs::O_FSQRT {
+      c = 81
+    } else {
+      out::fail(3)
+    }
+    load_vec(outb, gs, vty, vloc, ob, 0)
+    if c != 81 {
+      load_vec(outb, gs, vty, vloc, ob + 1, 1)
+      rr3(enc(1, pfx, c, vf), 0, 0, 1)
+    } else {
+      rr(outb, gs, enc(1, pfx, c, vf), 0, 0)
+    }
+    return 0
+  }
+  var li = 3
+  if lane == defs::TY_I8 {
+    li = 0
+  } else if lane == defs::TY_I16 {
+    li = 1
+  } else if lane == defs::TY_I32 {
+    li = 2
+  } else if lane != defs::TY_I64 {
+    out::fail(3)
+  }
+  if op == defs::O_SHL || op == defs::O_SHR || op == defs::O_SAR {
+    shift(outb, gs, vty, vloc, ii, li)
+    return 0
+  }
+  var map = 1
+  var c = 0
+  if op == defs::O_ADD {
+    c = 252 + li
+    if li == 3 {
+      c = 212
+    }
+  } else if op == defs::O_SUB {
+    c = 248 + li
+  } else if op == defs::O_EQ {
+    c = 116 + li
+    if li == 3 {
+      c = 41
+      map = 2
+    }
+  } else if op == defs::O_SGT {
+    c = 100 + li
+    if li == 3 {
+      c = 55
+      map = 2
+    }
+  } else if op == defs::O_VSAD {
+    c = 246
+  } else if op == defs::O_AND {
+    c = 219
+  } else if op == defs::O_OR {
+    c = 235
+  } else if op == defs::O_XOR {
+    c = 239
+  } else {
+    out::fail(3)
+  }
+  load_vec(outb, gs, vty, vloc, ob, 0)
+  load_vec(outb, gs, vty, vloc, ob + 1, 1)
+  if vf != 0 {
+    rr3(enc(map, 102, c, vf), 0, 0, 1)
+  } else {
+    rr(outb, gs, enc(map, 102, c, 0), 0, 1)
+  }
+  return 0
+}
+
+fn shift(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64, li: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  var vf = 0
+  if wide_of(ty) == 1 {
+    vf = F_V | F_L
+  }
+  if li == 0 || (op == defs::O_SAR && li == 3) {
+    out::fail(3)
+  }
+  let k = ob + 1
+  if ir::op_get(k, ir::OP_KIND) == ir::K_NUM {
+    let count = base::parse_dec(ir::op_get(k, ir::OP_OFF), ir::op_get(k, ir::OP_LEN))
+    var ext = 6
+    if op == defs::O_SHR {
+      ext = 2
+    } else if op == defs::O_SAR {
+      ext = 4
+    }
+    load_vec(outb, gs, vty, vloc, ob, 0)
+    if vf != 0 {
+      rr3(enc(1, 102, 112 + li, vf), ext, 0, 0)
+    } else {
+      rr(outb, gs, enc(1, 102, 112 + li, 0), ext, 0)
+    }
+    put(count)
+    return 0
+  }
+  var c = 240 + li
+  if op == defs::O_SHR {
+    c = 208 + li
+  } else if op == defs::O_SAR {
+    c = 224 + li
+  }
+  load_vec(outb, gs, vty, vloc, ob, 0)
+  base::load_op(outb, gs, vloc, k, 0)
+  rr(outb, gs, enc(1, 102, 110, F_W), 1, 0)
+  if vf != 0 {
+    rr3(enc(1, 102, c, vf), 0, 0, 1)
+  } else {
+    rr(outb, gs, enc(1, 102, c, 0), 0, 1)
+  }
+  return 0
+}
+
+# VLane and VToInt: a scalar result, left in xmm0 for a float and in rax for an integer
+fn emit_scalar(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let imm = ir::inst_get(ii, ir::IN_IMM)
+  let src = oty(vty, ob)
+  load_vec(outb, gs, vty, vloc, ob, 0)
+  if op == defs::O_VLANE {
+    if imm != 0 {
+      rr(outb, gs, enc(1, 102, 21, 0), 0, 0)
+    }
+    if ty == defs::TY_F32 {
+      rr(outb, gs, enc(1, 243, 90, 0), 0, 0)
+    }
+    flush(outb, gs)
+    return 0
+  }
+  if base::is_float_ty(ty) == 1 {
+    if ty == defs::TY_F32 {
+      rr(outb, gs, enc(1, 243, 90, 0), 0, 0)
+    }
+    flush(outb, gs)
+    return 0
+  }
+  var l = 0
+  if src == 9 {
+    l = F_V | F_L
+  }
+  let kind = imm & 255
+  var w = 0
+  if ty == defs::TY_I64 {
+    w = F_W
+  }
+  if imm >= 12 && imm <= 14 {
+    # ptest x, y: Z, C or neither
+    load_vec(outb, gs, vty, vloc, ob + 1, 1)
+    rr(outb, gs, enc(2, 102, 23, l), 0, 1)
+    var cc = 148
+    if imm == 13 {
+      cc = 146
+    } else if imm == 14 {
+      cc = 151
+    }
+    put(15)
+    put(cc)
+    put(192)
+    put(15)
+    put(182)
+    put(192)
+  } else if kind == 11 {
+    let bytes = (imm >> 16) & 255
+    let lane = (imm >> 8) & 255
+    if bytes == 2 {
+      rr(outb, gs, enc(1, 102, 197, 0), 0, 0)
+    } else if bytes == 1 {
+      rr(outb, gs, enc(3, 102, 20, 0), 0, 0)
+    } else if bytes == 8 {
+      rr(outb, gs, enc(3, 102, 22, F_W), 0, 0)
+    } else {
+      rr(outb, gs, enc(3, 102, 22, 0), 0, 0)
+    }
+    put(lane)
+  } else if imm == 7 || imm == 8 {
+    rr(outb, gs, enc(1, 243, 45, w), 0, 0)
+  } else if imm == 9 || imm == 10 {
+    rr(outb, gs, enc(1, 242, 45, w), 0, 0)
+  } else if imm == 0 {
+    rr(outb, gs, enc(1, 102, 215, l), 0, 0)
+  } else if imm == 1 {
+    rr(outb, gs, enc(1, 0, 80, l), 0, 0)
+  } else if imm == 2 {
+    rr(outb, gs, enc(1, 102, 80, l), 0, 0)
+  } else if imm == 3 {
+    rr(outb, gs, enc(1, 102, 126, F_W), 0, 0)
+  } else if imm == 4 {
+    rr(outb, gs, enc(1, 102, 126, 0), 0, 0)
+  } else {
+    out::fail(3)
+  }
+  if src == 9 {
+    zeroupper()
+  }
+  flush(outb, gs)
+  return 0
+}
