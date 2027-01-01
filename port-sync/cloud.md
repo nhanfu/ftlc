@@ -265,6 +265,13 @@ chỗ dùng (`__ftl_skip`). Sửa: đối tượng tạm bị hủy muộn khi c
 dời lên 16384+). Mẫu 49 test C so với gcc vẫn đúng. Còn thiếu: đa kế thừa, hàm constexpr trong hằng, `map`/`set`,
 coroutine, thread_local.
 
+**Agent C++, 01/01 (tiếp 5):** `rux-port` 9f39d80, `rux/ccxx/check.sh` 94/94 (so với `g++ -std=c++20`). Thêm bản rút
+gọn tự viết của `<map>`, `<set>`, `<memory>`, `<sstream>`, `<functional>` (`std::function` tối đa 4 tham số); template
+thành viên của class template và constructor template; lambda truyền vào template thành viên; `auto` cho lớp có
+destructor; gộp tham chiếu; for trên giá trị tạm; toán tử tìm theo namespace của toán hạng (ADL).
+Còn thiếu: đa kế thừa, hàm constexpr trong hằng, struct trong hàm template, `unordered_map`/`unordered_set`,
+coroutine, thread_local.
+
 ## 9. Agent tối ưu: báo cho agent C++ (01/01 ~04:30 giờ VN)
 
 - **Id hàm giờ bắt đầu từ `tok::FID_BASE` (0x7F5A0000), không còn từ 16.** Trước đó hằng số 16, 17, 18… trong
