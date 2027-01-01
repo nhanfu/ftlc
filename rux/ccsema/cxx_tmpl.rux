@@ -479,6 +479,16 @@ fn read_pattern(t: i64, k: i64, s: i64, e: i64) -> i64 {
   var depth = 0
   while j < e && kind(j) != tok::K_ASSIGN {
     let u = template_at(j)
+    if u < 0 && kind(j) == tok::K_ID && kind(j + 1) == tok::K_LT && tparam_at(t, j) < 0 {
+      # a class template declared and never defined (`__hiter<U>` where <unordered_set> is not included):
+      # no argument is one of its instances
+      let after = angle_end(j + 1)
+      if kind(after) != tok::K_DCOLON {
+        ps(t, k, P_CLS, -2)
+        j = after
+        continue
+      }
+    }
     if u >= 0 && kind(j + 1) == tok::K_LT {
       ps(t, k, P_CLS, u)
       var a = j + 2
@@ -509,7 +519,7 @@ fn read_pattern(t: i64, k: i64, s: i64, e: i64) -> i64 {
       ps(t, k, P_ARRN, nontype_at(t, j + 1))
       depth = wrapping_add(depth, 1)
       j = wrapping_add(j, 2)
-    } else if tparam_at(t, j) >= 0 && pp(t, k, P_CLS) < 0 {
+    } else if tparam_at(t, j) >= 0 && pp(t, k, P_CLS) == -1 {
       ps(t, k, P_TP, tparam_at(t, j))
     } else if kind(j) == tok::K_STAR || kind(j) == tok::K_LBRACKET {
       depth = wrapping_add(depth, 1)
@@ -518,7 +528,7 @@ fn read_pattern(t: i64, k: i64, s: i64, e: i64) -> i64 {
   }
   ps(t, k, P_DEPTH, depth)
   var fwd = 0
-  if pp(t, k, P_TP) >= 0 && pp(t, k, P_CLS) < 0 && depth == 0 && tparam_at(t, s) >= 0 && kind(s + 1) == tok::K_ANDAND {
+  if pp(t, k, P_TP) >= 0 && pp(t, k, P_CLS) == -1 && depth == 0 && tparam_at(t, s) >= 0 && kind(s + 1) == tok::K_ANDAND {
     fwd = 1
   }
   ps(t, k, P_FWD, fwd)
@@ -846,16 +856,27 @@ fn instance_body(s: i64, e: i64, ct: i64, inst: i64) -> i64 {
   members_of(ct, off, n)
   instance_closures(off, n)
   let close = matching(open, tok::K_LBRACE, tok::K_RBRACE) - 1
-  var from = s
-  var marked = 0
   let nt = get(W_NT)
+  # the classes the body needs are written before it: it goes out in pieces, between its member templates
+  var from = s
   var t = 0
   while t < nt {
     if instance_member(t, off, n) == 1 && tg(t, T_START) >= from && tg(t, T_START) < close {
-      var start = tg(t, T_START)
-      while start > from && is_word(start, "TEMPLATE.off", "TEMPLATE.len") != 1 {
-        start = wrapping_sub(start, 1)
-      }
+      discover(from, template_word(from, tg(t, T_START)))
+      discover_member(t)
+      from = tg(t, T_END)
+    }
+    t = wrapping_add(t, 1)
+  }
+  if from > s {
+    discover(from, close)
+  }
+  from = s
+  var marked = 0
+  t = 0
+  while t < nt {
+    if instance_member(t, off, n) == 1 && tg(t, T_START) >= from && tg(t, T_START) < close {
+      let start = template_word(from, tg(t, T_START))
       rewrite(from, start, ct, inst)
       from = tg(t, T_END)
       if marked == 0 && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
@@ -956,11 +977,25 @@ fn emit_class(i: i64, e: i64) -> i64 {
   var marked = 0
   var t = 0
   while t < n {
+    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_OWNER) == i + 1 {
+      discover_member(t)
+    }
+    t = wrapping_add(t, 1)
+  }
+  t = 0
+  while t < n {
     if tg(t, T_KIND) == TK_MEMFN && tg(t, T_OWNER) == i + 1 && tg(t, T_START) >= i && tg(t, T_START) < e {
-      var start = tg(t, T_START)
-      while start > from && is_word(start, "TEMPLATE.off", "TEMPLATE.len") != 1 {
-        start = wrapping_sub(start, 1)
-      }
+      discover(from, template_word(from, tg(t, T_START)))
+      from = tg(t, T_END)
+    }
+    t = wrapping_add(t, 1)
+  }
+  discover(from, close)
+  from = i
+  t = 0
+  while t < n {
+    if tg(t, T_KIND) == TK_MEMFN && tg(t, T_OWNER) == i + 1 && tg(t, T_START) >= i && tg(t, T_START) < e {
+      let start = template_word(from, tg(t, T_START))
       rewrite(from, start, -1, -1)
       from = tg(t, T_END)
       if marked == 0 && same_text(tg(t, T_NAME), tg(t, T_LEN), tg(t, T_CNAME), tg(t, T_CLEN)) == 1 {
@@ -980,6 +1015,46 @@ fn emit_class(i: i64, e: i64) -> i64 {
   }
   rewrite(close, e, -1, -1)
   return 0
+}
+
+# the instances that the asked instances of member template t need must be written before the class, not
+# inside it
+fn discover_member(t: i64) -> i64 {
+  var r = 0
+  while r < get(W_NR) {
+    if rg(r, R_T) == t && rg(r, R_DONE) == 0 {
+      let fr = new_frame()
+      var p = 0
+      while p < tg(t, T_NP) {
+        fp(fr, F_PNAME + p, tg(t, T_PNAME + p))
+        fp(fr, F_AFIRST + p, rg(r, R_AFIRST + p))
+        fp(fr, F_ACOUNT + p, rg(r, R_ACOUNT + p))
+        p = wrapping_add(p, 1)
+      }
+      fp(fr, F_NP, tg(t, T_NP))
+      fp(fr, F_PACK, tg(t, T_PACK))
+      let saved = get(W_FRAME)
+      let packs = get(W_NFPK)
+      put(W_NFPK, 0)
+      bind_outer(t, fr)
+      put(W_FRAME, fr)
+      discover(tg(t, T_START), tg(t, T_END))
+      put(W_FRAME, saved)
+      put(W_NFPK, packs)
+      put(W_NFRAME, fr)
+    }
+    r = wrapping_add(r, 1)
+  }
+  return 0
+}
+
+# the `template` that begins the member template whose declaration starts at token at, not before from
+fn template_word(from: i64, at: i64) -> i64 {
+  var start = at
+  while start > from && is_word(start, "TEMPLATE.off", "TEMPLATE.len") != 1 {
+    start = wrapping_sub(start, 1)
+  }
+  return start
 }
 
 # `C(__ftl_never &, __ftl_never &);` for the constructor template t: C has a constructor of its own, so
@@ -2226,6 +2301,18 @@ fn discover_pass(s: i64, e: i64, requests: i64) -> i64 {
     } else if t >= 0 && kind(i + 1) == tok::K_LT && param_of(i) < 0 {
       if tg(t, T_KIND) == TK_ALIAS {
         i = expand_alias(t, i + 1, AL_FIND)
+      } else if names_pack(i + 1) == 1 {
+        # `f<A>(a)...`: one instance per element, none when the pack is empty
+        let count = pack_count()
+        var j = 0
+        while j < count {
+          put(W_ELEM, j + 1)
+          use_template(t, i + 1)
+          put(W_CLOSE, 0)
+          put(W_ELEM, 0)
+          j = wrapping_add(j, 1)
+        }
+        i = angle_end(i + 1)
       } else {
         i = use_template(t, i + 1)
       }
@@ -2759,6 +2846,23 @@ fn item_end(i: i64, e: i64) -> i64 {
     j = wrapping_add(j, 1)
   }
   return e
+}
+
+# 1 when the argument list opening at i names the parameter pack of the template being written out
+fn names_pack(i: i64) -> i64 {
+  if in_pack_context() != 1 {
+    return 0
+  }
+  let fr = get(W_FRAME)
+  let end = angle_end(i)
+  var j = i + 1
+  while j < end {
+    if param_of(j) >= 0 && fg(fr, F_PACK) == param_of(j) + 1 {
+      return 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
 }
 
 # the item s..end when it is `pattern...` or `type ... name`: written out once per element; returns 1
@@ -3373,6 +3477,9 @@ fn strip_ref(t: i64) -> i64 {
 fn match_parameter(t: i64, k: i64, ty0: i64) -> i64 {
   let p = pp(t, k, P_TP)
   let cls = pp(t, k, P_CLS)
+  if cls == -2 {
+    return 0
+  }
   if p < 0 && cls < 0 {
     return 1
   }
@@ -3465,11 +3572,19 @@ fn model_text_is(off: i64, n: i64, inst: i64) -> i64 {
 fn deduce(off: i64, n: i64, nargs: i64) -> i64 {
   let nt = get(W_NT)
   var t = 0
-  while t < nt {
-    if tg(t, T_KIND) == TK_FUNC && tg(t, T_NFP) == nargs && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
-      try_deduce(t, nargs)
+  var most = 6
+  while most >= 0 {
+    t = 0
+    while t < nt {
+      if tg(t, T_KIND) == TK_FUNC && tg(t, T_NFP) == nargs && same_text(tg(t, T_NAME), tg(t, T_LEN), off, n) == 1 {
+        let says = specialization_of(t)
+        if says == most || (most == 6 && says > 6) {
+          try_deduce(t, nargs)
+        }
+      }
+      t = wrapping_add(t, 1)
     }
-    t = wrapping_add(t, 1)
+    most = wrapping_sub(most, 1)
   }
   # then the templates with a parameter pack
   t = 0
@@ -3666,6 +3781,79 @@ fn print_request(off: i64, n: i64) -> i64 {
   return 0
 }
 
+# 1 when templates a and b are overloads of one name
+fn same_family(a: i64, b: i64) -> i64 {
+  let k = tg(a, T_KIND)
+  if tg(b, T_KIND) != k {
+    return 0
+  }
+  if k == TK_MEMFN && tg(a, T_OWNER) != tg(b, T_OWNER) {
+    return 0
+  }
+  return same_text(tg(a, T_NAME), tg(a, T_LEN), tg(b, T_NAME), tg(b, T_LEN))
+}
+
+# the place of template t among its overloads; -1 when it is the only one
+fn family_ordinal(t: i64) -> i64 {
+  let n = get(W_NT)
+  var u = 0
+  var before = 0
+  var count = 0
+  while u < n {
+    if same_family(t, u) == 1 {
+      count = wrapping_add(count, 1)
+      if u < t {
+        before = wrapping_add(before, 1)
+      }
+    }
+    u = wrapping_add(u, 1)
+  }
+  if count < 2 {
+    return -1
+  }
+  return before
+}
+
+# the overload of t's name at place ordinal
+fn family_member(t: i64, ordinal: i64) -> i64 {
+  let n = get(W_NT)
+  var u = 0
+  var k = 0
+  while u < n {
+    if same_family(t, u) == 1 {
+      if k == ordinal {
+        return u
+      }
+      k = wrapping_add(k, 1)
+    }
+    u = wrapping_add(u, 1)
+  }
+  return t
+}
+
+# how much template t says about its parameters: the `*`, `<...>` and `[N]` of their patterns (the tokens are
+# gone by the time a call is deduced). Of two templates that both deduce, the one that says more is asked for
+# first (`f(T *)` before `f(T)`)
+fn specialization_of(t: i64) -> i64 {
+  var n = tg(t, T_NFP)
+  if n >= 100 {
+    n = n - 101
+  }
+  var k = 0
+  var score = 0
+  while k < n && k < 6 {
+    score = wrapping_add(score, pp(t, k, P_DEPTH))
+    if pp(t, k, P_CLS) != -1 {
+      score = wrapping_add(score, 1)
+    }
+    if pp(t, k, P_ARRN) >= 0 {
+      score = wrapping_add(score, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  return score
+}
+
 # the function template named at token i that a request with its argument list means: among several
 # of the name, one with as many parameters as arguments, else one with a parameter pack
 fn function_for_request(i: i64) -> i64 {
@@ -3705,6 +3893,12 @@ fn function_for_request(i: i64) -> i64 {
 
 # the name a request gives template t: `name`, or `Class::name` for a member template
 fn put_request_name(t: i64) -> i64 {
+  let ordinal = family_ordinal(t)
+  if ordinal >= 0 {
+    # several templates of one name: the request says which
+    put_number(ordinal)
+    tok::name_put(32)
+  }
   if tg(t, T_KIND) == TK_MEMFN {
     put_text(tg(t, T_CNAME), tg(t, T_CLEN))
     tok::name_put(58)
@@ -3715,8 +3909,14 @@ fn put_request_name(t: i64) -> i64 {
 }
 
 # `__ftl_inst Name<types>;` at token i: record it; returns the index after it
-fn add_request(i: i64) -> i64 {
+fn add_request(i0: i64) -> i64 {
   var t = -1
+  var i = i0
+  var ordinal = -1
+  if kind(i0 + 1) == tok::K_NUM {
+    ordinal = tok::tv_get(i0 + 1)
+    i = i0 + 1
+  }
   var angle = i + 2
   if kind(i + 2) == tok::K_DCOLON {
     t = member_template_at(i + 1, i + 3)
@@ -3733,6 +3933,9 @@ fn add_request(i: i64) -> i64 {
   }
   if t < 0 || kind(angle) != tok::K_LT {
     fail()
+  }
+  if ordinal >= 0 {
+    t = family_member(t, ordinal)
   }
   let fr = new_frame()
   put(W_FRAME, -1)
