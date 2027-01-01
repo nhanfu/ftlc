@@ -119,7 +119,7 @@ const T_NFP = 26
 # the parameters of the function templates, for deduction: 8 words each, at most 6 per template.
 # P_TP the template parameter (or -1), P_DEPTH the pointer levels, P_CLS a class template for `X<...>` (or -1), then
 # P_CARG + k the template parameter in position k of its argument list
-arena pm: i64 len 16384
+arena pm: i64 len 32768
 const P_TP = 0
 const P_DEPTH = 1
 const P_CLS = 2
@@ -177,6 +177,8 @@ data tw {
   STD = "std"
   TUPLE = "tuple"
   VARIANT = "variant"
+  DECLTYPE = "decltype"
+  AUTOWORD = "auto"
   GET = "get"
   PRINTF = "printf"
   PUTS = "puts"
@@ -199,11 +201,11 @@ fn put(i: i64, v: i64) -> i64 {
 }
 
 fn tg(t: i64, f: i64) -> i64 {
-  return get(T_BASE + (t & 255) * 32 + (f & 31))
+  return get(T_BASE + (t & 511) * 32 + (f & 31))
 }
 
 fn tp(t: i64, f: i64, v: i64) -> i64 {
-  return put(T_BASE + (t & 255) * 32 + (f & 31), v)
+  return put(T_BASE + (t & 511) * 32 + (f & 31), v)
 }
 
 fn ig(n: i64, f: i64) -> i64 {
@@ -440,11 +442,11 @@ fn read_params(t: i64, i: i64) -> i64 {
 }
 
 fn pp(t: i64, k: i64, f: i64) -> i64 {
-  return pm[((t & 255) * 48 + (k & 7) * 8 + (f & 7)) & 16383]
+  return pm[((t & 511) * 48 + (k & 7) * 8 + (f & 7)) & 32767]
 }
 
 fn ps(t: i64, k: i64, f: i64, v: i64) -> i64 {
-  pm[((t & 255) * 48 + (k & 7) * 8 + (f & 7)) & 16383] = v
+  pm[((t & 511) * 48 + (k & 7) * 8 + (f & 7)) & 32767] = v
   return 0
 }
 
@@ -583,7 +585,7 @@ fn read_patterns(t: i64, i: i64) -> i64 {
 # record the template declaration that starts at token i (`template`); returns the index after it
 fn add_template(i: i64) -> i64 {
   let t = get(W_NT)
-  if t >= 255 {
+  if t >= 511 {
     fail()
   }
   if kind(i + 1) != tok::K_LT {
@@ -721,7 +723,7 @@ fn add_member_templates(i: i64) -> i64 {
 
 fn add_member_template(i: i64, owner: i64) -> i64 {
   let t = get(W_NT)
-  if t >= 248 || kind(i + 1) != tok::K_LT {
+  if t >= 504 || kind(i + 1) != tok::K_LT {
     fail()
   }
   let s = read_params(t, i + 1)
@@ -816,6 +818,36 @@ fn class_of(src: i64) -> i64 {
   return src
 }
 
+# 1 when the first argument of partial specialization u is a plain word, and the instance name off..off+n of
+# class template ct is `ct__word` or `ct__word_...`
+fn first_argument_named(u: i64, ct: i64, off: i64, n: i64) -> i64 {
+  let j = tg(u, T_PAT) + 1
+  let k = kind(j)
+  if (k != tok::K_KW && k != tok::K_ID) || (kind(j + 1) != tok::K_COMMA && kind(j + 1) != tok::K_GT) {
+    return 0
+  }
+  if pattern_param(u, j) >= 0 {
+    return 0
+  }
+  let at = tg(ct, T_LEN) + 2
+  var from = tok::tv_get(j)
+  if k == tok::K_KW {
+    from = source_word(j) / 1048576
+  }
+  let len = tok::tl_get(j)
+  if at + len > n {
+    return 0
+  }
+  var m = 0
+  while m < len {
+    if tok::src_get(off + at + m) != tok::src_get(from + m) {
+      return 0
+    }
+    m = wrapping_add(m, 1)
+  }
+  return i64(at + len == n || tok::src_get(off + at + len) == 95)
+}
+
 # the full specialization of ct that the instance named off..off+n is, or ct
 fn source_of(ct: i64, off: i64, n: i64) -> i64 {
   let nt = get(W_NT)
@@ -839,7 +871,36 @@ fn source_of(ct: i64, off: i64, n: i64) -> i64 {
     }
     u = wrapping_add(u, 1)
   }
-  return ct
+  # ... or the partial specialization that fits the instance's arguments best
+  let inst = find_instance(off, n)
+  if inst < 0 {
+    # a request read before the instance is made: a specialization is told by a literal first argument
+    u = 0
+    while u < nt {
+      if tg(u, T_KIND) == TK_PARTIAL && tg(u, T_OWNER) == ct && template_brace(u) >= 0 {
+        if first_argument_named(u, ct, off, n) == 1 {
+          return u
+        }
+      }
+      u = wrapping_add(u, 1)
+    }
+  }
+  var found = ct
+  var score = -1
+  u = 0
+  while inst >= 0 && u < nt {
+    if tg(u, T_KIND) == TK_PARTIAL && tg(u, T_OWNER) == ct && template_brace(u) >= 0 {
+      let pf = new_frame()
+      let sc = partial_match(u, inst, pf)
+      put(W_NFRAME, pf)
+      if sc > score {
+        score = sc
+        found = u
+      }
+    }
+    u = wrapping_add(u, 1)
+  }
+  return found
 }
 
 # the records of the member templates of class template ct for its instance named off..off+n, made once;
@@ -3641,7 +3702,8 @@ fn print_forward(t: i64) -> i64 {
   if c < 0 {
     return 0
   }
-  if state::clg(c, state::C_NS) != 0 {
+  let closes = open_namespaces(state::clg(c, state::C_NS), 0)
+  if closes < 0 {
     return 0
   }
   dump::out_byte(115)
@@ -3658,8 +3720,49 @@ fn print_forward(t: i64) -> i64 {
     i = wrapping_add(i, 1)
   }
   dump::out_byte(59)
+  var b = 0
+  while b < closes {
+    dump::out_byte(125)
+    b = wrapping_add(b, 1)
+  }
   dump::out_byte(10)
   return 0
+}
+
+# `namespace a{ namespace b{` for namespace ns; returns how many were opened, -1 for one not handled
+fn open_namespaces(ns: i64, depth: i64) -> i64 {
+  if ns == 0 {
+    return 0
+  }
+  if ns < 0 || depth > 4 {
+    return -1
+  }
+  let n = state::nsg(ns, state::N_NAME_LEN)
+  if n <= 0 {
+    return -1
+  }
+  let outer = open_namespaces(state::nsg(ns, state::N_PARENT), depth + 1)
+  if outer < 0 {
+    return -1
+  }
+  dump::out_byte(110)
+  dump::out_byte(97)
+  dump::out_byte(109)
+  dump::out_byte(101)
+  dump::out_byte(115)
+  dump::out_byte(112)
+  dump::out_byte(97)
+  dump::out_byte(99)
+  dump::out_byte(101)
+  dump::out_byte(32)
+  let off = state::nsg(ns, state::N_NAME_OFF)
+  var i = 0
+  while i < n {
+    dump::out_byte(i64(model::src_at(off + i)))
+    i = wrapping_add(i, 1)
+  }
+  dump::out_byte(123)
+  return wrapping_add(outer, 1)
 }
 
 # the typedef of function pointer type t, written to the output
@@ -3712,18 +3815,13 @@ fn print_typedef(t: i64) -> i64 {
   return 0
 }
 
-# `q::` for a class in namespace (or class) q, outermost first; std's classes are found without
+# `q::` for a class in namespace (or class) q, outermost first
 fn say_scope(ns: i64, depth: i64) -> i64 {
   if ns <= 0 || depth > 8 {
     return 0
   }
   let off = state::nsg(ns, state::N_NAME_OFF)
   let n = state::nsg(ns, state::N_NAME_LEN)
-  if n == 3 {
-    if model::src_at(off) == 115 && model::src_at(off + 1) == 116 && model::src_at(off + 2) == 100 {
-      return 0
-    }
-  }
   say_scope(state::nsg(ns, state::N_PARENT), depth + 1)
   var i = 0
   while i < n {
@@ -5109,6 +5207,51 @@ fn close_gap(s: i64, drop: i64) -> i64 {
 
 # the token after the simple statement that starts at token i
 fn statement_end(i: i64) -> i64 {
+  if kind(i) == tok::K_LBRACE {
+    return matching(i, tok::K_LBRACE, tok::K_RBRACE)
+  }
+  if kind(i) == tok::K_KW {
+    let w = tok::tv_get(i)
+    if w == tok::KW_IF || w == tok::KW_FOR || w == tok::KW_WHILE || w == tok::KW_SWITCH {
+      var open = i + 1
+      while kind(open) != tok::K_LP && kind(open) != tok::K_EOF {
+        open = wrapping_add(open, 1)
+      }
+      var end = statement_end(matching(open, tok::K_LP, tok::K_RP))
+      if w == tok::KW_IF && kind(end) == tok::K_KW && tok::tv_get(end) == tok::KW_ELSE {
+        end = statement_end(end + 1)
+      }
+      return end
+    }
+    if w == tok::KW_DO {
+      return expression_end(statement_end(i + 1))
+    }
+  }
+  if kind(i) == tok::K_ID && kind(i + 1) == tok::K_LBRACE && is_try(i) == 1 {
+    var end = matching(i + 1, tok::K_LBRACE, tok::K_RBRACE)
+    # `catch (...) { }`
+    while kind(end) == tok::K_ID && kind(end + 1) == tok::K_LP {
+      let close = matching(end + 1, tok::K_LP, tok::K_RP)
+      if kind(close) != tok::K_LBRACE {
+        return end
+      }
+      end = matching(close, tok::K_LBRACE, tok::K_RBRACE)
+    }
+    return end
+  }
+  return expression_end(i)
+}
+
+fn is_try(i: i64) -> i64 {
+  if tok::tl_get(i) != 3 {
+    return 0
+  }
+  let at = tok::tv_get(i)
+  return i64(tok::src_get(at) == 116 && tok::src_get(at + 1) == 114 && tok::src_get(at + 2) == 121)
+}
+
+# the token after the `;` that ends the expression or declaration at i
+fn expression_end(i: i64) -> i64 {
   var end = i
   var d = 0
   while kind(end) != tok::K_EOF && i64(kind(end) == tok::K_SEMI && d == 0) != 1 {
@@ -5781,6 +5924,144 @@ fn tuple_words() -> i64 {
   return 0
 }
 
+# an identifier `std` or `function` written into the output
+fn emit_std(i: i64) -> i64 {
+  let start = tok::name_begin()
+  tok::name_put(115)
+  tok::name_put(116)
+  tok::name_put(100)
+  emit(tok::K_ID, start, tok::name_len(start), source_word(i))
+  return 0
+}
+
+fn emit_function_word(i: i64) -> i64 {
+  let start = tok::name_begin()
+  tok::name_put(102)
+  tok::name_put(117)
+  tok::name_put(110)
+  tok::name_put(99)
+  tok::name_put(116)
+  tok::name_put(105)
+  tok::name_put(111)
+  tok::name_put(110)
+  emit(tok::K_ID, start, tok::name_len(start), source_word(i))
+  return 0
+}
+
+# the `[` of the lambda that the variable named at token n was set to, before token i; -1 none
+fn lambda_variable(n: i64, i: i64) -> i64 {
+  var found = -1
+  var j = 0
+  while j + 2 < i {
+    if kind(j) == tok::K_ID && kind(j + 1) == tok::K_ASSIGN && kind(j + 2) == tok::K_LBRACKET {
+      if same_text(tok::tv_get(j), tok::tl_get(j), tok::tv_get(n), tok::tl_get(n)) == 1 {
+        found = j + 2
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return found
+}
+
+# the parameters between lp and rp, each without its name
+fn emit_parameter_types(lp: i64, rp: i64) -> i64 {
+  var j = lp + 1
+  var first = j
+  var d = 0
+  while j <= rp {
+    let k = kind(j)
+    if k == tok::K_LT || k == tok::K_LP {
+      d = wrapping_add(d, 1)
+    } else if k == tok::K_GT || k == tok::K_RP && j < rp {
+      d = wrapping_sub(d, 1)
+    } else if k == tok::K_SHR {
+      d = wrapping_sub(d, 2)
+    }
+    if j == rp || (k == tok::K_COMMA && d == 0) {
+      var end = j
+      if end - first >= 2 && kind(end - 1) == tok::K_ID && kind(end - 2) != tok::K_DCOLON {
+        end = wrapping_sub(end, 1)
+      }
+      var t = first
+      while t < end {
+        emit_token(t)
+        t = wrapping_add(t, 1)
+      }
+      if j < rp {
+        emit_token(j)
+      }
+      first = j + 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
+}
+
+# `decltype(cmp)` as a template argument, cmp a lambda (a comparator): the function type of the lambda
+fn lambda_decltypes() -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  if has_functional(n) == 0 {
+    return 0
+  }
+  put(W_NOUT, 0)
+  var changed = 0
+  var i = 0
+  while i < n {
+    var open = -1
+    if i > 0 && is_word(i, "DECLTYPE.off", "DECLTYPE.len") == 1 && kind(i + 1) == tok::K_LP {
+      if kind(i + 2) == tok::K_ID && kind(i + 3) == tok::K_RP && (kind(i - 1) == tok::K_COMMA || kind(i - 1) == tok::K_LT) {
+        open = lambda_variable(i + 2, i)
+      }
+    }
+    if open >= 0 {
+      let lp = matching(open, tok::K_LBRACKET, tok::K_RBRACKET)
+      var usable = i64(kind(lp) == tok::K_LP)
+      var rp = lp
+      if usable == 1 {
+        rp = matching(lp, tok::K_LP, tok::K_RP) - 1
+        var j = lp
+        while j < rp {
+          if is_word(j, "AUTOWORD.off", "AUTOWORD.len") == 1 || (kind(j) == tok::K_KW && tok::tv_get(j) == 33) {
+            usable = 0
+          }
+          j = wrapping_add(j, 1)
+        }
+      }
+      if usable == 1 {
+        changed = 1
+        emit_std(i)
+        emit(tok::K_DCOLON, 0, 2, source_word(i))
+        emit_function_word(i)
+        emit(tok::K_LT, 0, 1, source_word(i))
+        if kind(rp + 1) == tok::K_ARROW {
+          var j = rp + 2
+          while kind(j) != tok::K_LBRACE && kind(j) != tok::K_EOF {
+            emit_token(j)
+            j = wrapping_add(j, 1)
+          }
+        } else {
+          # `bool`
+          emit(tok::K_KW, 11, 4, source_word(i))
+        }
+        emit(tok::K_LP, 0, 1, source_word(i))
+        if rp > lp + 1 {
+          emit_parameter_types(lp, rp)
+        }
+        emit(tok::K_RP, 0, 1, source_word(i))
+        emit(tok::K_GT, 0, 1, source_word(i))
+        i = i + 4
+        continue
+      }
+    }
+    emit_token(i)
+    i = wrapping_add(i, 1)
+  }
+  if changed == 1 {
+    commit_output()
+  }
+  return 0
+}
+
 # `function<R(A, B)>` becomes `__ftl_fn2<R, A, B>`
 fn function_types() -> i64 {
   let n = tok::st_get(tok::S_TN)
@@ -6054,6 +6335,7 @@ fn list_extrema() -> i64 {
 fn run() -> i64 {
   drop_attributes()
   abbreviate()
+  lambda_decltypes()
   function_types()
   recursive_functions()
   tuple_words()
