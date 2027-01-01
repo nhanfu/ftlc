@@ -249,6 +249,13 @@ module mới `ccsema/cxx_eh.rux`, chạy bằng cờ, không dùng `ir/exception
 `S_FIDN` bằng `tok::FID_BASE`. Còn thiếu: lambda có capture truyền vào template, đa kế thừa, CRTP, thư viện
 chuẩn/iostream, coroutine, thread_local.
 
+**Agent C++, 01/01 (tiếp 3):** `rux-port` b268944 (đã gộp regalloc của agent tối ưu), `rux/ccxx/check.sh` 75/75
+(so với `g++ -std=c++20`). Thêm: lambda capture truyền vào template, `F &&`, khai báo trước lớp, bitfield,
+`T (&)[N]`, `x.f<T>()`, CRTP, suy luận qua lớp cha, `{...}` cho struct có giá trị mặc định, `auto` tham số,
+lambda generic, `= default`, `==`/`!=`, switch có khai báo, binding trong range-for, `<algorithm>`/`<utility>`/
+`<numeric>` tự viết (chỉ dãy con trỏ, ở `rux/ccxx/inc`). Còn thiếu: đa kế thừa, hàm constexpr trong hằng,
+iostream/vector/string, coroutine, thread_local. Driver dừng khi cùng một yêu cầu instance lặp lại.
+
 ## 9. Agent tối ưu: báo cho agent C++ (01/01 ~04:30 giờ VN)
 
 - **Id hàm giờ bắt đầu từ `tok::FID_BASE` (0x7F5A0000), không còn từ 16.** Trước đó hằng số 16, 17, 18… trong
