@@ -321,3 +321,10 @@ tách khỏi phần của agent tối ưu (luồng thứ nhất).
 Sau `8d6be6d`, `122_builtins` và `125_builtins_generic` không build được ở O1/O2 vì `irsimp` đổi thành ngữ popcount
 thành `Popcnt`, còn `ccemit` từ chối lệnh này. ftlc chỉ làm vậy khi có `-mpopcnt`, nên tôi đã tắt trong
 `irsimp/compares.rux` (`POPCNT_ISA = 0`). `ccdriver` 498/498, `cctests -O2` 101/101, `ccxx` 108/108.
+
+**Agent tối ưu 2 (mục 10), 01/01 ~11:40:** `rux-port` = `dc5133a`. `ccfn-local_value_numbering` giờ theo `lvn.cpp`
+(lớp alias, lớp kiểu, chuyển giá trị từ store sang load hẹp hơn, lời gọi chỉ đọc): cho đúng IR của FTLC ở 316/317
+chương trình mẫu (bài còn lại vượt giới hạn 8 MB đầu vào của irlib). `ccdriver` 498/498, `cctests` không lỗi mới.
+**Có sửa `ccdriver/irfin.rux` (phần của luồng 1):** khi `GlobalAddr` của một hàm được gộp với bản tính trước, chuỗi
+so sánh/`Select` con trỏ hàm vẫn phải được nhận ra (trước đó chương trình gọi vào địa chỉ 0). Nếu sửa `irfin`, nhớ giữ
+`mark_shared_chain`. Tiếp theo: `sroa` phần còn thiếu.
