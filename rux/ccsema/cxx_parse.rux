@@ -1208,10 +1208,20 @@ fn parse_class_def() -> i64 {
   # standard declares for it, so that every way of making an object runs it
   if ops::find_user_ctor(ty) < 0 && (state::dmi_find(ty, -1) >= 0
       || (static_init::run_mode() == 1 && ops::class_needs_ctor(ty) == 1)) {
+    if state::dmi_find(ty, -1) >= 0 {
+      if ops::find_user_ctor(ty) < 0 {
+        state::cls_mark_defaults(ty)
+      }
+    }
     implicit_ctor(ty)
   }
   if static_init::run_mode() == 1 && model::ty_is_union(ty) == 0 {
     implicit_copies(ty)
+  }
+  # a CRTP base: its bodies use the derived class, which is not defined yet
+  let waits = state::waits_on(cls)
+  if waits >= 0 {
+    state::defer_wait(first_def, waits, cns)
   }
   var di = first_def
   while di < state::g(state::W_NDEF) {
@@ -1221,6 +1231,19 @@ fn parse_class_def() -> i64 {
     di = wrapping_add(di, 1)
   }
   state::s(state::W_NDEF, first_def)
+  if declared >= 0 {
+    var wi = 0
+    while wi < state::g(state::W_NWAIT) {
+      if state::wait_get(wi, 5) == declared {
+        state::wait_done(wi)
+        tok::st_set(tok::S_POS, state::wait_get(wi, 3))
+        state::s(state::W_CURNS, state::wait_get(wi, 4))
+        state::s(state::W_CURCLS, state::wait_get(wi, 1))
+        parse_fn_rest(state::wait_get(wi, 0), state::wait_get(wi, 1), state::wait_get(wi, 2))
+      }
+      wi = wrapping_add(wi, 1)
+    }
+  }
   tok::st_set(tok::S_POS, after)
   state::s(state::W_CURCLS, saved_cls)
   state::s(state::W_CURNS, outer_ns)
@@ -1259,12 +1282,85 @@ fn implicit_ctor(cls: i64) -> i64 {
   return 0
 }
 
+# `= default` on a copy or move member keeps the implicit one, and on `operator==` compares the fields:
+# 1 when the declaration at the cursor was one of these, and is consumed
+fn defaulted_member(cls: i64) -> i64 {
+  var j = tok::st_get(tok::S_POS)
+  var open = -1
+  while open < 0 {
+    let k = tok::tk_get(j)
+    if k == tok::K_SEMI || k == tok::K_LBRACE || k == tok::K_RBRACE || k == tok::K_EOF || k == tok::K_ASSIGN {
+      if k != tok::K_ASSIGN || tok::tk_get(j + 1) != tok::K_LP {
+        return 0
+      }
+    }
+    if k == tok::K_LP {
+      open = j
+    } else {
+      j = wrapping_add(j, 1)
+    }
+  }
+  var d = 0
+  var e = open
+  var more = 1
+  while more == 1 {
+    let k = tok::tk_get(e)
+    if k == tok::K_EOF {
+      return 0
+    }
+    if k == tok::K_LP {
+      d = wrapping_add(d, 1)
+    } else if k == tok::K_RP {
+      d = wrapping_sub(d, 1)
+    }
+    e = wrapping_add(e, 1)
+    if d == 0 {
+      more = 0
+    }
+  }
+  while tok::tk_get(e) == tok::K_AMP || tok::tk_get(e) == tok::K_ID
+      || (tok::tk_get(e) == tok::K_KW && tok::tv_get(e) == 25) {
+    e = wrapping_add(e, 1)
+  }
+  if tok::tk_get(e) != tok::K_ASSIGN || tok::tk_get(e + 1) != tok::K_KW {
+    return 0
+  }
+  if tok::tv_get(e + 1) != 20 || tok::tk_get(e + 2) != tok::K_SEMI || tok::tk_get(open + 1) == tok::K_RP {
+    return 0
+  }
+  var eq = 0
+  var copy = 0
+  if open >= 2 && tok::tk_get(open - 2) == tok::K_ID {
+    if state::word_at(open - 2) == state::CW_OPERATOR {
+      eq = i64(tok::tk_get(open - 1) == tok::K_EQ)
+      copy = i64(tok::tk_get(open - 1) == tok::K_ASSIGN)
+    }
+  }
+  if open >= 1 && tok::tk_get(open - 1) == tok::K_ID {
+    let c = state::cls_of_ty(cls)
+    if state::name_tok_eq(tok::tv_get(open - 1), tok::tl_get(open - 1), state::clg(c, state::C_NAME_OFF),
+        state::clg(c, state::C_NAME_LEN)) == 1 {
+      copy = 1
+    }
+  }
+  if eq == 1 {
+    state::cls_mark_eq(cls)
+  } else if copy != 1 {
+    return 0
+  }
+  tok::st_set(tok::S_POS, e + 3)
+  return 1
+}
+
 fn parse_class_member(cls: i64) -> i64 {
   var is_virt = 0
   let p0 = tok::st_get(tok::S_POS)
   if tok::tk_get(p0) == tok::K_ID && state::word_at(p0) == state::CW_VIRTUAL {
     is_virt = 1
     tok::advance()
+  }
+  if defaulted_member(cls) == 1 {
+    return 0
   }
   let p = tok::st_get(tok::S_POS)
   let k = tok::tk_get(p)
@@ -1450,11 +1546,24 @@ fn parse_class_member(cls: i64) -> i64 {
 fn parse_fields(cls: i64, base: i64) -> i64 {
   var more = 1
   while more == 1 {
-    let ty = typ::declarator(base, 0)
-    let noff = state::g(state::W_DNAME_OFF)
-    let nlen = state::g(state::W_DNAME_LEN)
-    let mo = state::mcopy_tok(noff, nlen)
-    model::ty_field_add(cls, mo, nlen, ty)
+    # an unnamed bit field `: n` only pads
+    var ty = base
+    var mo = 0
+    var nlen = 0
+    if tok::peek_kind() != tok::K_COLON {
+      ty = typ::declarator(base, 0)
+      nlen = state::g(state::W_DNAME_LEN)
+      mo = state::mcopy_tok(state::g(state::W_DNAME_OFF), nlen)
+    }
+    let fi = model::ty_field_add(cls, mo, nlen, ty)
+    if tok::peek_kind() == tok::K_COLON {
+      tok::advance()
+      let width = expr::const_of(expr::parse_cond())
+      if width < 0 || width > 64 || state::is_int(ty) != 1 {
+        state::fail()
+      }
+      model::ty_field_set_bits(fi, width)
+    }
     if tok::peek_kind() == tok::K_ASSIGN || tok::peek_kind() == tok::K_LBRACE {
       state::dmi_add(cls, model::ty_field_count(cls) - 1, tok::st_get(tok::S_POS))
       skip_member_initializer()

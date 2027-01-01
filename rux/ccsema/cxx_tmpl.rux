@@ -122,6 +122,8 @@ const P_CLS = 2
 const P_CARG = 3
 # 1 for a forwarding reference `T &&`: an lvalue argument makes T a reference
 const P_FWD = 7
+# the parameter that is an array's length in `T (&)[N]`; shares a slot that class patterns use
+const P_ARRN = 6
 # the arguments of the instances (16 words each: the count, then first and count per argument)
 arena ia: i64 len 16384
 # the deduction in hand: argument types, the binding of each template parameter, the request texts seen
@@ -156,6 +158,8 @@ data tw {
   T_FNPTR = "__ftlfp"
   T_TYPEDEF = "typedef"
   OPERATOR = "operator"
+  ABBR = "__abbr"
+  ELEM = "__elem"
   REQUEST = "__ftl_inst"
   DIGITS = "0123456789"
   CONSTEXPR = "constexpr"
@@ -442,6 +446,15 @@ fn tparam_at(t: i64, i: i64) -> i64 {
   return -1
 }
 
+# the non-type template parameter named at token i; -1 none
+fn nontype_at(t: i64, i: i64) -> i64 {
+  let p = tparam_at(t, i)
+  if p >= 0 && tg(t, T_PNONTYPE + (p & 7)) == 1 {
+    return p
+  }
+  return -1
+}
+
 # the pattern of the function parameter in the tokens s..e
 fn read_pattern(t: i64, k: i64, s: i64, e: i64) -> i64 {
   ps(t, k, P_TP, -1)
@@ -481,6 +494,11 @@ fn read_pattern(t: i64, k: i64, s: i64, e: i64) -> i64 {
         }
       }
       j = a
+    } else if kind(j) == tok::K_LBRACKET && kind(j + 2) == tok::K_RBRACKET && nontype_at(t, j + 1) >= 0 {
+      # `T (&)[N]`: N is the length of the array
+      ps(t, k, P_ARRN, nontype_at(t, j + 1))
+      depth = wrapping_add(depth, 1)
+      j = wrapping_add(j, 2)
     } else if tparam_at(t, j) >= 0 && pp(t, k, P_CLS) < 0 {
       ps(t, k, P_TP, tparam_at(t, j))
     } else if kind(j) == tok::K_STAR || kind(j) == tok::K_LBRACKET {
@@ -2024,7 +2042,9 @@ fn run_requests(t: i64) -> i64 {
       fp(fr, F_PACK, tg(t, T_PACK))
       let elem = get(W_ELEM)
       put(W_ELEM, 0)
-      if names_closure(r) == 1 && tg(t, T_KIND) == TK_FUNC {
+      if rg(r, R_NA) > 0 {
+        instantiate(t, fr, rg(r, R_NA) - 1)
+      } else if names_closure(r) == 1 && tg(t, T_KIND) == TK_FUNC {
         declare_late(t, fr, r)
       } else {
         instantiate(t, fr, -1)
@@ -2441,6 +2461,13 @@ fn rewrite(s: i64, e: i64, t: i64, inst: i64) -> i64 {
       put(W_CLOSE, 0)
       let n = get(W_CUR_I)
       emit(tok::K_ID, ig(n, I_NAME), ig(n, I_LEN), 0)
+    } else if rewrite_explicit_here(i) == 1 {
+      i = rewrite_explicit(i)
+    } else if inst >= 0 && t >= 0 && tg(t, T_KIND) == TK_MEMFN && kind(i) == tok::K_ID
+        && same_text(tok::tv_get(i), tok::tl_get(i), tg(t, T_NAME), tg(t, T_LEN)) == 1 {
+      # the definition of an explicit instance of a member template takes the instance's name
+      emit(tok::K_ID, ig(inst, I_NAME), ig(inst, I_LEN), source_word(i))
+      i = wrapping_add(i, 1)
     } else if u >= 0 && u == t && inst >= 0 {
       emit(tok::K_ID, ig(inst, I_NAME), ig(inst, I_LEN), source_word(i))
       i = wrapping_add(i, 1)
@@ -2755,6 +2782,14 @@ fn match_parameter(t: i64, k: i64, ty0: i64) -> i64 {
     ty = ty0
   }
   var d = pp(t, k, P_DEPTH)
+  let arrn = pp(t, k, P_ARRN)
+  if cls < 0 && arrn >= 0 {
+    if state::is_array(ty) == 0 || model::ty_count_of(ty) < 0 {
+      return 0
+    }
+    da[(DA_KIND + arrn) & 63] = 3
+    da[(DA_VAL + arrn) & 63] = model::ty_count_of(ty)
+  }
   if d == 0 && state::is_array(ty) == 1 {
     ty = state::ty_ptr(model::ty_base(ty))
   }
@@ -2771,6 +2806,21 @@ fn match_parameter(t: i64, k: i64, ty0: i64) -> i64 {
   if state::is_struct(ty) == 0 {
     return 0
   }
+  # the class itself, else the nearest base that is an instance of the template
+  var at = ty
+  var hops = 0
+  while at >= 0 && hops < 8 {
+    if match_instance(t, k, cls, at) == 1 {
+      return 1
+    }
+    at = state::base_of(at)
+    hops = wrapping_add(hops, 1)
+  }
+  return 0
+}
+
+# bind the parameters of `X<...>` from class type ty when it is an instance of X
+fn match_instance(t: i64, k: i64, cls: i64, ty: i64) -> i64 {
   let c = state::cls_of_ty(ty)
   if c < 0 {
     return 0
@@ -2926,7 +2976,10 @@ fn try_deduce(t: i64, nargs: i64) -> i64 {
     if p > 0 {
       say_byte(44)
     }
-    if how == 1 {
+    if how == 3 {
+      put_number(da[(DA_VAL + p) & 63])
+      put(W_WORD, 1)
+    } else if how == 1 {
       if say_bound(da[(DA_VAL + p) & 63]) == 0 {
         return 0
       }
@@ -3057,6 +3110,7 @@ fn add_request(i: i64) -> i64 {
   remember_request(start, tok::name_len(start))
   rp(r, R_T, t)
   rp(r, R_DONE, 0)
+  rp(r, R_NA, 0)
   var p = 0
   while p < tg(t, T_NP) {
     rp(r, R_AFIRST + p, fg(fr, F_AFIRST + p))
@@ -3069,6 +3123,131 @@ fn add_request(i: i64) -> i64 {
     fail()
   }
   return j + 1
+}
+
+# ---- explicit member template calls, `x.name<types>(...)`
+
+# a member template that a call with explicit arguments at token i means; -1 when token i starts none
+fn explicit_member_at(i: i64, from: i64) -> i64 {
+  if kind(i) != tok::K_ID || kind(i + 1) != tok::K_LT || i == 0
+      || i64(kind(i - 1) == tok::K_DOT || kind(i - 1) == tok::K_ARROW) != 1 {
+    return -1
+  }
+  let n = get(W_NT)
+  var t = from
+  while t < n {
+    # nested: `&&` would evaluate angle_end for a plain `<` too
+    if tg(t, T_KIND) == TK_MEMFN && same_text(tok::tv_get(i), tok::tl_get(i), tg(t, T_NAME), tg(t, T_LEN)) == 1 {
+      if kind(angle_end(i + 1)) == tok::K_LP {
+        return t
+      }
+    }
+    t = wrapping_add(t, 1)
+  }
+  return -1
+}
+
+# their instances are asked for before the classes that hold them are written out
+fn scan_explicit_members(n: i64) -> i64 {
+  var i = 0
+  while i < n && kind(i) != tok::K_EOF {
+    if is_word(i, "TEMPLATE.off", "TEMPLATE.len") == 1 {
+      i = template_end(i)
+      continue
+    }
+    var t = explicit_member_at(i, 0)
+    while t >= 0 {
+      let fr = new_frame()
+      put(W_FRAME, -1)
+      read_args(t, i + 1, fr)
+      put(W_CLOSE, 0)
+      let start = mangle(t, fr)
+      let len = tok::name_len(start)
+      if find_instance(start, len) < 0 {
+        let inst = add_instance(t, start, len)
+        keep_arguments(inst, fr)
+        let r = get(W_NR)
+        if r >= 120 {
+          fail()
+        }
+        rp(r, R_T, t)
+        rp(r, R_DONE, 0)
+        rp(r, R_NA, inst + 1)
+        var p = 0
+        while p < tg(t, T_NP) {
+          rp(r, R_AFIRST + p, fg(fr, F_AFIRST + p))
+          rp(r, R_ACOUNT + p, fg(fr, F_ACOUNT + p))
+          p = wrapping_add(p, 1)
+        }
+        put(W_NR, r + 1)
+      }
+      put(W_NFRAME, fr)
+      t = explicit_member_at(i, t + 1)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+fn rewrite_explicit_here(i: i64) -> i64 {
+  return i64(explicit_member_at(i, 0) >= 0)
+}
+
+# write the instance name of the explicit member call at token i; returns the index after its arguments, or i
+fn rewrite_explicit(i: i64) -> i64 {
+  let t = explicit_member_at(i, 0)
+  if t < 0 {
+    return i
+  }
+  let fr = new_frame()
+  let mark = get(W_NB)
+  let j = read_args(t, i + 1, fr)
+  put(W_CLOSE, 0)
+  let start = mangle(t, fr)
+  let len = tok::name_len(start)
+  let inst = find_instance(start, len)
+  put(W_NFRAME, fr)
+  put(W_NB, mark)
+  if inst < 0 {
+    fail()
+  }
+  emit(tok::K_ID, ig(inst, I_NAME), ig(inst, I_LEN), source_word(i))
+  return j
+}
+
+# `struct X : Base<X>` names X before it is defined: declare it first
+fn declare_crtp(i: i64) -> i64 {
+  var is_class = 0
+  if kind(i) == tok::K_KW {
+    # `struct` is keyword 24
+    is_class = i64(tok::tv_get(i) == 24)
+  } else if is_word(i, "CLASS.off", "CLASS.len") == 1 {
+    is_class = 1
+  }
+  if is_class != 1 || kind(i + 1) != tok::K_ID || kind(i + 2) != tok::K_COLON {
+    return 0
+  }
+  var j = i + 3
+  var d = 0
+  var named = 0
+  while kind(j) != tok::K_LBRACE && kind(j) != tok::K_SEMI && kind(j) != tok::K_EOF {
+    if kind(j) == tok::K_LT {
+      d = wrapping_add(d, 1)
+    } else if kind(j) == tok::K_GT {
+      d = wrapping_sub(d, 1)
+    } else if kind(j) == tok::K_SHR {
+      d = wrapping_sub(d, 2)
+    } else if d > 0 && same_id(j, i + 1) == 1 {
+      named = 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  if named == 1 {
+    emit_token(i)
+    emit_token(i + 1)
+    emit(tok::K_SEMI, 0, 1, source_word(i))
+  }
+  return 0
 }
 
 # ---- the pass
@@ -3165,13 +3344,32 @@ fn after_using_std(i: i64) -> i64 {
   return i
 }
 
+# 1 when the unit declares `namespace std` (our own <algorithm> and friends do)
+fn declares_std() -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  var i = 0
+  while i + 1 < n {
+    if is_word(i, "NAMESPACE.off", "NAMESPACE.len") == 1 {
+      if is_word(i + 1, "STD.off", "STD.len") == 1 && tok::tk_get(i + 2) == tok::K_LBRACE {
+        return 1
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
 # take the attributes `[[...]]` out of the stream: none of them changes what a program does here
 fn drop_attributes() -> i64 {
   let n = tok::st_get(tok::S_TN)
+  let keep = declares_std()
   var i = 0
   var m = 0
   while i < n {
-    let u = after_using_std(i)
+    var u = i
+    if keep == 0 {
+      u = after_using_std(i)
+    }
     if u != i {
       i = u
     } else if is_word(i, "NAMESPACE.off", "NAMESPACE.len") == 1 && tok::tk_get(i + 1) == tok::K_LBRACE {
@@ -3210,8 +3408,242 @@ fn drop_attributes() -> i64 {
   return 0
 }
 
+# ---- abbreviated function templates: `void f(auto x)` is `template<class A> void f(A x)`
+
+# the `auto` parameters in the parameter list opening at p; 0 when p does not open a function's
+fn auto_parameters(p: i64) -> i64 {
+  if kind(p) != tok::K_LP || p < 2 || kind(p - 1) != tok::K_ID {
+    return 0
+  }
+  let before = kind(p - 2)
+  if i64(before == tok::K_ID || before == tok::K_KW || before == tok::K_STAR || before == tok::K_AMP
+      || before == tok::K_GT) != 1 {
+    return 0
+  }
+  var j = p + 1
+  var d = 1
+  var count = 0
+  while d > 0 && kind(j) != tok::K_EOF {
+    if kind(j) == tok::K_LP {
+      d = wrapping_add(d, 1)
+    } else if kind(j) == tok::K_RP {
+      d = wrapping_sub(d, 1)
+    } else if d == 1 && kind(j) == tok::K_KW && tok::tv_get(j) == 33 {
+      count = wrapping_add(count, 1)
+    }
+    j = wrapping_add(j, 1)
+  }
+  # a definition or a declaration follows a parameter list, not an expression
+  let after = kind(j)
+  if i64(after == tok::K_LBRACE || after == tok::K_SEMI || after == tok::K_ARROW || after == tok::K_KW
+      || after == tok::K_ID || after == tok::K_COLON) != 1 {
+    return 0
+  }
+  return count
+}
+
+# the first token of the declaration that holds token p
+fn declaration_start(p: i64) -> i64 {
+  var s = p
+  var more = 1
+  while more == 1 && s > 0 {
+    let k = kind(s - 1)
+    if k == tok::K_SEMI || k == tok::K_LBRACE || k == tok::K_RBRACE || k == tok::K_COLON {
+      more = 0
+    } else {
+      s = wrapping_sub(s, 1)
+    }
+  }
+  return s
+}
+
+# make token i the word at ("..off", "..len") of tw, with the digit after it when digit >= 0
+fn word_token(i: i64, off: i64, n: i64, digit: i64) -> i64 {
+  let o = tok::name_begin()
+  var k = 0
+  while k < n {
+    tok::name_put(ch(off + k))
+    k = wrapping_add(k, 1)
+  }
+  if digit >= 0 {
+    tok::name_put(48 + (digit % 10))
+  }
+  tok::tk_set(i, tok::K_ID)
+  tok::tv_set(i, o)
+  tok::tl_set(i, tok::name_len(o))
+  return 0
+}
+
+fn punct_token(i: i64, k: i64, like: i64) -> i64 {
+  tok::tk_set(i, k)
+  tok::tv_set(i, 0)
+  tok::tl_set(i, 1)
+  tok::tsp_set(i, tok::tpos_get(like), tok::tsf_get(like))
+  return 0
+}
+
+# a token copy
+fn move_token(to: i64, from: i64) -> i64 {
+  tok::tk_set(to, tok::tk_get(from))
+  tok::tv_set(to, tok::tv_get(from))
+  tok::tl_set(to, tok::tl_get(from))
+  tok::tsp_set(to, tok::tpos_get(from), tok::tsf_get(from))
+  return 0
+}
+
+# move the tokens from s on by add places to the right
+fn open_gap(s: i64, add: i64) -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  if n + add >= 262000 {
+    fail()
+  }
+  var i = n - 1
+  while i >= s {
+    move_token(i + add, i)
+    i = wrapping_sub(i, 1)
+  }
+  tok::st_set(tok::S_TN, n + add)
+  return 0
+}
+
+# remove the `drop` tokens at s
+fn close_gap(s: i64, drop: i64) -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  var i = s + drop
+  while i < n {
+    move_token(i - drop, i)
+    i = wrapping_add(i, 1)
+  }
+  tok::st_set(tok::S_TN, n - drop)
+  return 0
+}
+
+# `for (auto &[a, b] : range) body` is `for (auto &__elem : range) { auto &[a, b] = __elem; body }`
+fn split_binding_loop(p: i64) -> i64 {
+  if kind(p) != tok::K_KW || tok::tv_get(p) != tok::KW_FOR || kind(p + 1) != tok::K_LP {
+    return 0
+  }
+  var j = p + 2
+  var auto_at = -1
+  var open = -1
+  while open < 0 && j < p + 8 {
+    if kind(j) == tok::K_KW && tok::tv_get(j) == 33 {
+      auto_at = j
+    } else if kind(j) == tok::K_LBRACKET && auto_at >= 0 {
+      open = j
+    }
+    j = wrapping_add(j, 1)
+  }
+  if open < 0 {
+    return 0
+  }
+  var close = open
+  while kind(close) != tok::K_RBRACKET && kind(close) != tok::K_EOF {
+    close = wrapping_add(close, 1)
+  }
+  if kind(close + 1) != tok::K_COLON {
+    return 0
+  }
+  let body = matching(p + 1, tok::K_LP, tok::K_RP)
+  var end = body
+  if kind(body) == tok::K_LBRACE {
+    end = matching(body, tok::K_LBRACE, tok::K_RBRACE)
+  } else {
+    var d = 0
+    while kind(end) != tok::K_EOF && i64(kind(end) == tok::K_SEMI && d == 0) != 1 {
+      if kind(end) == tok::K_LP || kind(end) == tok::K_LBRACE {
+        d = wrapping_add(d, 1)
+      } else if kind(end) == tok::K_RP || kind(end) == tok::K_RBRACE {
+        d = wrapping_sub(d, 1)
+      }
+      end = wrapping_add(end, 1)
+    }
+    end = wrapping_add(end, 1)
+    # braces around a body that has none
+    open_gap(end, 1)
+    punct_token(end, tok::K_RBRACE, body)
+    open_gap(body, 1)
+    punct_token(body, tok::K_LBRACE, body + 1)
+  }
+  # the declaration at the top of the body, from the tokens `auto ... ]`
+  var s = p + 2
+  let head = close + 1 - s
+  let add = head + 3
+  let at = body + 1
+  open_gap(at, add)
+  var k = 0
+  while k < head {
+    move_token(at + k, s + k)
+    k = wrapping_add(k, 1)
+  }
+  punct_token(at + head, tok::K_ASSIGN, at)
+  punct_token(at + head + 1, tok::K_ID, at)
+  word_token(at + head + 1, "ELEM.off", "ELEM.len", -1)
+  punct_token(at + head + 2, tok::K_SEMI, at)
+  # and the loop variable in place of the names
+  word_token(open, "ELEM.off", "ELEM.len", -1)
+  close_gap(open + 1, close - open)
+  return 0
+}
+
+# give the function whose parameter list opens at p, with count `auto`s, a template header
+fn abbreviate_at(p: i64, count: i64) -> i64 {
+  let s = declaration_start(p)
+  if is_word(s, "TEMPLATE.off", "TEMPLATE.len") == 1 || count > 6 {
+    fail()
+  }
+  let add = count * 3 + 2
+  open_gap(s, add)
+  let like = s + add
+  var q = s
+  while q < s + add {
+    punct_token(q, tok::K_COMMA, like)
+    q = wrapping_add(q, 1)
+  }
+  word_token(s, "TEMPLATE.off", "TEMPLATE.len", -1)
+  punct_token(s + 1, tok::K_LT, like)
+  var k = 0
+  var at = s + 2
+  while k < count {
+    word_token(at, "CLASS.off", "CLASS.len", -1)
+    word_token(at + 1, "ABBR.off", "ABBR.len", k)
+    at = at + 2
+    if k + 1 < count {
+      punct_token(at, tok::K_COMMA, like)
+      at = wrapping_add(at, 1)
+    }
+    k = wrapping_add(k, 1)
+  }
+  punct_token(at, tok::K_GT, like)
+  # the parameters take the new names
+  var j = p + add + 1
+  var seen = 0
+  while seen < count && kind(j) != tok::K_EOF {
+    if kind(j) == tok::K_KW && tok::tv_get(j) == 33 {
+      word_token(j, "ABBR.off", "ABBR.len", seen)
+      seen = wrapping_add(seen, 1)
+    }
+    j = wrapping_add(j, 1)
+  }
+  return add
+}
+
+fn abbreviate() -> i64 {
+  var i = 0
+  while i < tok::st_get(tok::S_TN) && kind(i) != tok::K_EOF {
+    split_binding_loop(i)
+    let count = auto_parameters(i)
+    if count > 0 {
+      i = i + abbreviate_at(i, count)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
 fn run() -> i64 {
   drop_attributes()
+  abbreviate()
   let n = tok::st_get(tok::S_TN)
   put(W_FRAME, -1)
   # the templates first, so that uses before a definition's end resolve
@@ -3250,6 +3682,7 @@ fn run() -> i64 {
       i = decl_end(i)
     }
   }
+  scan_explicit_members(n)
   # a request keeps its argument tokens for the whole pass
   put(W_NOUT, 0)
   i = 0
@@ -3267,6 +3700,7 @@ fn run() -> i64 {
       e = template_end(i)
     } else {
       e = decl_end(i)
+      declare_crtp(i)
       if has_member_templates(i) == 1 {
         emit_class(i, e)
       } else if is_word(i, "REQUEST.off", "REQUEST.len") == 0 {

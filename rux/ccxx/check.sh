@@ -12,7 +12,7 @@ pass=0 fail=0 refused=0
 for f in "$@"; do
   [ -f "$f" ] || continue
   b=$(basename "$f" .cpp)
-  g++ -w -std=c++17 "$f" -o "$W/ref" 2> "$W/err" || { echo "BAD $b: g++ does not compile it"; fail=$((fail+1)); continue; }
+  g++ -w -std=c++20 "$f" -o "$W/ref" 2> "$W/err" || { echo "BAD $b: g++ does not compile it"; fail=$((fail+1)); continue; }
   timeout 10 "$W/ref" > "$W/want" 2>/dev/null; want=$?
   rm -f "$W/got.bin"
   timeout 600 sh "$here/ftlc-rux-cxx.sh" -o "$W/got.bin" "$f" > "$W/log" 2>&1; rc=$?

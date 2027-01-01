@@ -788,8 +788,101 @@ fn mat(n: i64) -> i64 {
   return n
 }
 
+# 1 when `{...}` with values comes next and cls is an aggregate with default member initializers
+fn braced_with_defaults(cls: i64) -> i64 {
+  if state::is_struct(cls) == 0 || tok::peek_kind() != tok::K_LBRACE {
+    return 0
+  }
+  return state::cls_defaults(cls)
+}
+
+# the assignments of the listed values to the fields of the object in symbol ms (through it when ind is 1),
+# as one expression; -1 when there is none. The other fields keep what the constructor stored.
+fn defaulted_fill(ms: i64, cls: i64, ind: i64) -> i64 {
+  tok::advance()
+  let n = model::ty_field_count(cls)
+  var chain = -1
+  var i = 0
+  while i < n && tok::peek_kind() != tok::K_RBRACE {
+    let ft = model::ty_field_type(cls, i)
+    if state::is_array(ft) == 1 {
+      state::fail()
+    }
+    var obj = -1
+    if ind == 1 {
+      obj = ast::un(model::NK_DEREF, cls, var_node(ms, state::ty_ptr(cls)))
+    } else {
+      obj = var_node(ms, cls)
+    }
+    var v = -1
+    if state::is_struct(ft) == 1 && tok::peek_kind() == tok::K_LBRACE {
+      v = brace_value(ft)
+    } else {
+      v = mat(parse_assign())
+    }
+    var set = -1
+    if i == 0 && tok::peek_kind() == tok::K_RBRACE && state::same_type(ast::ty(v), cls) == 1 {
+      # `T{other}` copies
+      set = ast::bin(model::NK_ASSIGN, cls, obj, v)
+      i = n
+    } else {
+      var src = v
+      if state::is_struct(ft) == 0 {
+        src = cast_to(decay(v), ft)
+      }
+      set = mk_assign(ft, member_raw(obj, cls, i), src)
+      i = wrapping_add(i, 1)
+    }
+    if chain < 0 {
+      chain = set
+    } else {
+      chain = ast::bin(model::NK_COMMA, ast::ty(set), chain, set)
+    }
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    }
+  }
+  if tok::peek_kind() != tok::K_RBRACE {
+    state::fail()
+  }
+  tok::advance()
+  # the rest without a default member initializer are zero
+  while i < n {
+    let ft = model::ty_field_type(cls, i)
+    if state::dmi_find(cls, i) < 0 && state::is_struct(ft) == 0 && state::is_array(ft) == 0 {
+      var obj = -1
+      if ind == 1 {
+        obj = ast::un(model::NK_DEREF, cls, var_node(ms, state::ty_ptr(cls)))
+      } else {
+        obj = var_node(ms, cls)
+      }
+      let zero = mk_assign(ft, member_raw(obj, cls, i), cast_to(mk_int(0, model::TK_INT), ft))
+      if chain < 0 {
+        chain = zero
+      } else {
+        chain = ast::bin(model::NK_COMMA, ast::ty(zero), chain, zero)
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return chain
+}
+
 # `{...}` as a value of class cls, the cursor on the brace: a constructor call, or the fields of an aggregate
 fn brace_value(cls: i64) -> i64 {
+  if braced_with_defaults(cls) == 1 {
+    let dms = pending_temp_decl(cls)
+    let fd0 = pick_ctor(cls, -1)
+    if fd0 < 0 {
+      state::fail()
+    }
+    pending_stmt(call_fd(fd0, -1, addr_of(var_node(dms, cls))))
+    let fill = defaulted_fill(dms, cls, 0)
+    if fill >= 0 {
+      pending_stmt(fill)
+    }
+    return var_node(dms, cls)
+  }
   if state::has_ctor(cls) == 1 {
     let args = parse_brace_args()
     let fd = pick_ctor(cls, args)
@@ -963,7 +1056,64 @@ fn op_try_bin(k: i64, lhs0: i64, rhs0: i64) -> i64 {
   }
   ast::set_next(lhs, old_l)
   ast::set_next(rhs, old_r)
+  # `a != b` is `!(a == b)`, and a defaulted `==` compares the fields; k is the operator's token
+  if k == tok::K_NE {
+    let eq = op_try_bin(tok::K_EQ, lhs, rhs)
+    if eq >= 0 {
+      return make_bin(model::NK_EQ, eq, mk_int(0, model::TK_INT))
+    }
+  }
+  if k == tok::K_EQ && state::is_struct(lt) == 1 && state::same_type(lt, rt) == 1 && state::cls_default_eq(lt) == 1 {
+    return fields_equal(lt, lhs, rhs)
+  }
   return -1
+}
+
+# 1 when e can be read again without doing anything twice
+fn is_plain_object(e: i64) -> i64 {
+  var x = e
+  var hops = 0
+  while hops < 8 {
+    let k = ast::kind(x)
+    if k == model::NK_VAR {
+      return 1
+    }
+    if k != model::NK_DEREF && k != model::NK_MEMBER {
+      return 0
+    }
+    x = ast::a(x)
+    hops = wrapping_add(hops, 1)
+  }
+  return 0
+}
+
+fn fields_equal(cls: i64, a: i64, b: i64) -> i64 {
+  if is_plain_object(a) != 1 || is_plain_object(b) != 1 {
+    state::fail()
+  }
+  let n = model::ty_field_count(cls)
+  var all = mk_int(1, model::TK_INT)
+  var i = 0
+  while i < n {
+    let ft = model::ty_field_type(cls, i)
+    if state::is_array(ft) == 1 {
+      state::fail()
+    }
+    var one = -1
+    let x = member_raw(a, cls, i)
+    let y = member_raw(b, cls, i)
+    if state::is_struct(ft) == 1 {
+      one = op_try_bin(tok::K_EQ, x, y)
+      if one < 0 {
+        state::fail()
+      }
+    } else {
+      one = make_bin(model::NK_EQ, x, y)
+    }
+    all = make_bin(model::NK_LOGAND, all, one)
+    i = wrapping_add(i, 1)
+  }
+  return all
 }
 
 # try a unary operator (or prefix/postfix ++/--): post 1 for postfix
@@ -1127,6 +1277,19 @@ fn sret_obj(rty: i64) -> i64 {
 # ---- function/overload lookup
 
 fn rank_arg(arg_ty0: i64, param_ty: i64) -> i64 {
+  # a reference to an array takes the array itself
+  if state::is_ref(param_ty) == 1 && state::is_array(model::ty_base(param_ty)) == 1 {
+    let want = model::ty_base(param_ty)
+    var have = arg_ty0
+    if state::is_ref(have) == 1 {
+      have = model::ty_base(have)
+    }
+    if state::is_array(have) == 1 && model::ty_count_of(have) == model::ty_count_of(want)
+        && state::same_type(model::ty_base(have), model::ty_base(want)) == 1 {
+      return 0
+    }
+    return -1
+  }
   let at = decay_ty(arg_ty0)
   if state::same_type(at, param_ty) == 1 {
     return 0
@@ -2539,6 +2702,16 @@ fn new_array_list(t: i64, cnt: i64) -> i64 {
 
 # `new T{...}`: a constructor call, or the fields of an aggregate
 fn new_brace(t: i64) -> i64 {
+  if braced_with_defaults(t) == 1 {
+    let dpt = state::ty_ptr(t)
+    let dtmp = pending_temp_decl(dpt)
+    pending_stmt(mk_assign(dpt, var_node(dtmp, dpt), build_new_scalar(t, -1, 1)))
+    let fill = defaulted_fill(dtmp, t, 1)
+    if fill >= 0 {
+      pending_stmt(fill)
+    }
+    return var_node(dtmp, dpt)
+  }
   if state::is_struct(t) == 1 && state::has_ctor(t) == 1 {
     let args = parse_brace_args()
     return build_new_scalar(t, args, 1)
