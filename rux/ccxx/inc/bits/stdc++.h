@@ -34,6 +34,7 @@
 #include <queue>
 #include <random>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stack>
 #include <stdexcept>
