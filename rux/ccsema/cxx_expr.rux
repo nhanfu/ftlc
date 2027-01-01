@@ -8,6 +8,7 @@ use ccsema.cxx_tmpl as tmpl
 use ccsema.cxx_eh as eh
 use ccsema.cxx_libc as libc
 use ccsema.cxx_state as state
+use ccsema.cxx_cexpr as cexpr
 use ccsema.cxx_type as typ
 use ccsema.cxx_over as over
 use ccsema.cxx_virt as virt
@@ -135,7 +136,8 @@ fn cast_to(e: i64, t: i64) -> i64 {
     return e
   }
   let k = ast::kind(e)
-  if state::is_struct(from) == 1 && state::is_struct(t) != 1 && state::is_void(t) != 1 && state::is_ref(t) != 1 {
+  if state::is_struct(from) == 1 && (state::is_struct(t) != 1 || state::class_converts(from, t) == 1)
+      && state::is_void(t) != 1 && state::is_ref(t) != 1 {
     var fd = state::conversion_fn(from, t, 0)
     if fd < 0 {
       # `operator bool` converts to every arithmetic type
@@ -1649,6 +1651,31 @@ fn takes_exactly(fd: i64, args: i64) -> i64 {
   return i64(p < 0 && k == state::fng(fd, state::F_PN))
 }
 
+# a member template `operator()` may need a new instance for these arguments
+fn deduce_call_operator(fd: i64, cls: i64, args: i64) -> i64 {
+  let c = state::cls_of_ty(cls)
+  if c < 0 || tmpl::has_call_template(c) == 0 {
+    return 0
+  }
+  var n = 0
+  var exact = i64(fd >= 0)
+  var q = args
+  while q >= 0 {
+    if fd >= 0 {
+      if n + 1 >= state::fng(fd, state::F_PN) || rank_arg(ast::ty(q), state::fn_param_ty(fd, n + 1)) != 0 {
+        exact = 0
+      }
+    }
+    tmpl::set_argument(n, ast::ty(q), i64(state::is_rvalue(q) == 0))
+    n = wrapping_add(n, 1)
+    q = ast::next(q)
+  }
+  if exact == 1 {
+    return 0
+  }
+  return tmpl::deduce_call(c, n)
+}
+
 # try operator() on a struct lvalue
 fn op_try_call(e0: i64, args: i64) -> i64 {
   let e = mat(e0)
@@ -1674,6 +1701,7 @@ fn op_try_call(e0: i64, args: i64) -> i64 {
     }
   } else {
     mfd = over::pick_member_model(lt, aoff, alen, args)
+    deduce_call_operator(mfd, lt, args)
   }
   if mfd < 0 {
     return -1
@@ -1919,7 +1947,7 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
           cls = model::ty_base(pt)
         }
         if state::is_struct(cls) == 1 {
-          if conversion_ctor(cls, p) < 0 {
+          if conversion_ctor(cls, p) < 0 && state::class_converts(ast::ty(p), cls) != 1 {
             return -1
           }
         } else if state::is_struct(ast::ty(p)) != 1 || state::conversion_fn(ast::ty(p), cls, 1) < 0 {
@@ -2234,12 +2262,18 @@ fn converted(p: i64, pt: i64) -> i64 {
   if state::is_struct(cls) != 1 || state::is_ref(ast::ty(p)) == 1 {
     return p
   }
+  var v = -1
   if state::is_struct(ast::ty(p)) == 1 {
     if conversion_ctor(cls, p) < 0 {
-      return p
+      if state::class_converts(ast::ty(p), cls) != 1 {
+        return p
+      }
+      v = cast_to(p, cls)
     }
   }
-  let v = constructed(cls, p)
+  if v < 0 {
+    v = constructed(cls, p)
+  }
   if state::is_ref(pt) == 1 {
     return mat(v)
   }
@@ -2678,11 +2712,28 @@ fn parse_qname(global: i64) -> i64 {
     if gv >= 0 {
       return var_expr(gv)
     }
+    # a function's name as a value (`::toupper`), declared here when it is one of the C library's
+    var fv = only_function_in(0, off, len)
+    if fv < 0 {
+      if libc::declare_libc(off, len) >= 0 {
+        fv = only_function_in(0, off, len)
+      }
+    }
+    if fv >= 0 {
+      return func_value(fv)
+    }
     state::fail()
   }
   tok::advance()
   # the qualifier is a namespace (or class) seen from here: this one or an enclosing one
   var cur = state::ns_find_up(ns, off, len, 0)
+  if cur < 0 {
+    # a class seen through `using namespace`: `string::npos`
+    let seen = state::cls_find_name(ns, off, len, 0)
+    if seen >= 0 {
+      cur = state::class_ns(state::clg(seen, state::C_TY))
+    }
+  }
   if cur < 0 {
     state::fail()
   }
@@ -2698,10 +2749,13 @@ fn parse_qname(global: i64) -> i64 {
     if tok::peek_kind() == tok::K_DCOLON {
       tok::advance()
       let nx = state::ns_find_child(cur, o2, l2)
-      if nx < 0 {
+      # `ns::E::name`: the enumerators of E are constants of ns itself
+      if nx < 0 && tok::peek_kind() != tok::K_ID {
         state::fail()
       }
-      cur = nx
+      if nx >= 0 {
+        cur = nx
+      }
     } else {
       more = 0
       # `ns::Class(...)` or `ns::Class{...}`
@@ -2732,6 +2786,10 @@ fn parse_qname(global: i64) -> i64 {
       }
       if gv >= 0 {
         return var_expr(gv)
+      }
+      let cs = state::find_class_const(cur, o2, l2)
+      if cs >= 0 {
+        return mk_int(state::syg(cs, state::S_AUX), state::syg(cs, state::S_TY))
       }
       state::fail()
     }
@@ -2822,6 +2880,12 @@ fn is_constant(e: i64) -> i64 {
     }
     return i64(const_of(ast::b(e)) > 0)
   }
+  # calls and the rest are run (cxx_cexpr)
+  if k == model::NK_CALL || k == model::NK_COND || k == model::NK_LOGNOT || k == model::NK_BITNOT
+      || k == model::NK_BITAND || k == model::NK_BITXOR || k == model::NK_SHR {
+    cexpr::value(e)
+    return i64(cexpr::failed() == 0)
+  }
   return 0
 }
 
@@ -2890,8 +2954,11 @@ fn const_of(e: i64) -> i64 {
       return a % b
     }
   }
-  state::fail()
-  return 0
+  let v = cexpr::value(e)
+  if cexpr::failed() == 1 {
+    state::fail()
+  }
+  return v
 }
 
 fn parse_primary() -> i64 {
@@ -3011,6 +3078,16 @@ fn parse_primary() -> i64 {
         let cns = state::class_ns(state::clg(q, state::C_TY))
         if cns >= 0 {
           cs = state::find_class_const(cns, tok::tv_get(p + 2), tok::tl_get(p + 2))
+          # `Class::E::name` of an enum inside the class
+          if cs < 0 && tok::tk_get(p + 3) == tok::K_DCOLON && tok::tk_get(p + 4) == tok::K_ID {
+            if state::cls_find_name(cns, tok::tv_get(p + 2), tok::tl_get(p + 2), 0) < 0 {
+              cs = state::find_class_const(cns, tok::tv_get(p + 4), tok::tl_get(p + 4))
+              if cs >= 0 {
+                tok::advance()
+                tok::advance()
+              }
+            }
+          }
         }
       } else if state::find_named(toff, tlen, state::SK_TYPE) >= 0 {
         cs = state::find_named(tok::tv_get(p + 2), tok::tl_get(p + 2), state::SK_CONST)

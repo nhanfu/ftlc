@@ -1,0 +1,556 @@
+# rux/ccsema/cxx_cexpr.rux: constant expressions over the tree, calls of functions included. A function is run on
+# its body when a constant is needed (`int a[fact(4)]`, `case fact(5):`, `constexpr int N = sq(3);`): integer
+# locals, `if`, the loops, `return`. Anything else (a global written to, a pointer, a float, a call that is not of
+# a defined free function) makes the expression not a constant.
+
+use ccsema.model
+use ccsema.cxx_state as state
+use ccsema.cxx_ast as ast
+
+# ce[0] bindings, ce[1] failed, ce[2] steps taken, ce[3] the returned value, ce[4] calls open, ce[5] the first
+# binding of the function being run; bindings (symbol, value) from ce[16]
+arena ce: i64 len 4096
+
+const STEPS = 2000000
+const BINDINGS = 2000
+
+# ast::aux of cxx_eh's tests of the exception flag
+const EH_TEST = 7
+
+# how a statement ended
+const S_NEXT = 0
+const S_RETURN = 1
+const S_BREAK = 2
+const S_CONTINUE = 3
+
+fn get(i: i64) -> i64 {
+  return ce[i & 4095]
+}
+
+fn put(i: i64, v: i64) -> i64 {
+  ce[i & 4095] = v
+  return 0
+}
+
+fn refuse() -> i64 {
+  put(1, 1)
+  return 0
+}
+
+fn failed() -> i64 {
+  return get(1)
+}
+
+fn reset() -> i64 {
+  put(0, 0)
+  put(1, 0)
+  put(2, 0)
+  put(4, 0)
+  put(5, 0)
+  return 0
+}
+
+# the value of expression e; failed() says whether it is a constant
+fn value(e: i64) -> i64 {
+  reset()
+  return eval(e)
+}
+
+# count a step; 0 when there were too many
+fn step() -> i64 {
+  let n = get(2)
+  if n >= STEPS {
+    refuse()
+    return 0
+  }
+  put(2, n + 1)
+  return 1
+}
+
+fn bind(sym: i64, v: i64) -> i64 {
+  let n = get(0)
+  if n >= BINDINGS {
+    return refuse()
+  }
+  put(16 + n * 2, sym)
+  put(17 + n * 2, v)
+  put(0, n + 1)
+  return 0
+}
+
+# the binding of symbol sym in the function being run, or -1
+fn find(sym: i64) -> i64 {
+  var i = get(0) - 1
+  let first = get(5)
+  while i >= first {
+    if get(16 + i * 2) == sym {
+      return i
+    }
+    i = wrapping_sub(i, 1)
+  }
+  return -1
+}
+
+fn is_integer(t: i64) -> i64 {
+  let k = model::ty_kind(t)
+  return i64(k >= model::TK_BOOL && k <= model::TK_ULONG)
+}
+
+# v as a value of the integer type t
+fn narrow(v: i64, t: i64) -> i64 {
+  let k = model::ty_kind(t)
+  if k == model::TK_BOOL {
+    return i64(v != 0)
+  }
+  let size = model::ty_size(t)
+  var bits = 64
+  if size == 1 {
+    bits = 8
+  } else if size == 2 {
+    bits = 16
+  } else if size == 4 {
+    bits = 32
+  }
+  if bits == 64 {
+    return v
+  }
+  let full = 1 << (bits & 63)
+  var r = v & (full - 1)
+  if model::ty_signed(t) == 1 {
+    if r >= (full >> 1) {
+      r = wrapping_sub(r, full)
+    }
+  }
+  return r
+}
+
+# x < y as unsigned 64 bit numbers
+fn below(x: i64, y: i64) -> i64 {
+  return i64(x < y) ^ i64(x < 0) ^ i64(y < 0)
+}
+
+# x >> n without the sign
+fn shift_down(x: i64, n: i64) -> i64 {
+  let by = n & 63
+  if by == 0 {
+    return x
+  }
+  return (x >> by) & wrapping_sub(1 << ((64 - by) & 63), 1)
+}
+
+# x / y (x % y when rem is 1) as unsigned 64 bit numbers, a bit at a time
+fn udivide(x: i64, y: i64, rem: i64) -> i64 {
+  var q = 0
+  var r = 0
+  var i = 63
+  while i >= 0 {
+    let high = i64(r < 0)
+    r = (r << 1) | ((x >> (i & 63)) & 1)
+    if high == 1 || below(r, y) == 0 {
+      r = wrapping_sub(r, y)
+      q = q | (1 << (i & 63))
+    }
+    i = wrapping_sub(i, 1)
+  }
+  if rem == 1 {
+    return r
+  }
+  return q
+}
+
+# x / y or x % y; unsigned 64 bit ones when uns is 1
+fn divide(k: i64, x: i64, y: i64, uns: i64) -> i64 {
+  if y == 0 {
+    return refuse()
+  }
+  if uns == 1 {
+    return udivide(x, y, i64(k == model::NK_REM))
+  }
+  var d = y
+  var negative = 0
+  if d < 0 {
+    d = wrapping_sub(0, d)
+    negative = 1
+  }
+  if d > 0 {
+    if k == model::NK_REM {
+      return x % d
+    }
+    if negative == 1 {
+      return wrapping_sub(0, x / d)
+    }
+    return x / d
+  }
+  return refuse()
+}
+
+fn compare(k: i64, x: i64, y: i64, uns: i64) -> i64 {
+  if k == model::NK_EQ {
+    return i64(x == y)
+  }
+  if k == model::NK_NE {
+    return i64(x != y)
+  }
+  var less = i64(x < y)
+  var more = i64(x > y)
+  if uns == 1 {
+    less = below(x, y)
+    more = below(y, x)
+  }
+  if k == model::NK_LT {
+    return less
+  }
+  if k == model::NK_GT {
+    return more
+  }
+  if k == model::NK_LE {
+    return 1 - more
+  }
+  return 1 - less
+}
+
+fn arithmetic(k: i64, x: i64, y: i64, uns: i64) -> i64 {
+  if k == model::NK_ADD {
+    return wrapping_add(x, y)
+  }
+  if k == model::NK_SUB {
+    return wrapping_sub(x, y)
+  }
+  if k == model::NK_MUL {
+    return wrapping_mul(x, y)
+  }
+  if k == model::NK_BITAND {
+    return x & y
+  }
+  if k == model::NK_BITOR {
+    return x | y
+  }
+  if k == model::NK_BITXOR {
+    return x ^ y
+  }
+  if k == model::NK_SHL {
+    return x << (y & 63)
+  }
+  if k == model::NK_SHR {
+    if uns == 1 {
+      return shift_down(x, y)
+    }
+    return x >> (y & 63)
+  }
+  return divide(k, x, y, uns)
+}
+
+# the symbol that the lvalue e names, or -1
+fn target(e: i64) -> i64 {
+  var v = e
+  if ast::kind(v) == model::NK_DEREF {
+    v = ast::a(v)
+  }
+  if ast::kind(v) != model::NK_VAR {
+    return -1
+  }
+  return ast::sym(v)
+}
+
+fn eval(e: i64) -> i64 {
+  if failed() == 1 {
+    return 0
+  }
+  if e < 0 {
+    return refuse()
+  }
+  if step() == 0 {
+    return 0
+  }
+  let k = ast::kind(e)
+  if k == model::NK_INT {
+    return ast::val(e)
+  }
+  if is_integer(ast::ty(e)) != 1 {
+    return refuse()
+  }
+  if k == model::NK_VAR || k == model::NK_DEREF {
+    let s = target(e)
+    if s < 0 {
+      return refuse()
+    }
+    let at = find(s)
+    if at >= 0 {
+      return get(17 + at * 2)
+    }
+    if model::sy_get(s, state::SY_IS_CONST) == 1 {
+      return model::sy_get(s, state::SY_CONSTV)
+    }
+    return refuse()
+  }
+  if k == model::NK_NEG {
+    return narrow(wrapping_sub(0, eval(ast::a(e))), ast::ty(e))
+  }
+  if k == model::NK_BITNOT {
+    return narrow(wrapping_sub(-1, eval(ast::a(e))), ast::ty(e))
+  }
+  if k == model::NK_LOGNOT {
+    return i64(eval(ast::a(e)) == 0)
+  }
+  if k == model::NK_CAST {
+    return narrow(eval(ast::a(e)), ast::ty(e))
+  }
+  if k == model::NK_LOGAND {
+    if eval(ast::a(e)) == 0 {
+      return 0
+    }
+    return i64(eval(ast::b(e)) != 0)
+  }
+  if k == model::NK_LOGOR {
+    if eval(ast::a(e)) != 0 {
+      return 1
+    }
+    return i64(eval(ast::b(e)) != 0)
+  }
+  if k == model::NK_COND {
+    if eval(ast::a(e)) != 0 {
+      return eval(ast::b(e))
+    }
+    return eval(ast::c(e))
+  }
+  if k == model::NK_COMMA {
+    eval(ast::a(e))
+    return eval(ast::b(e))
+  }
+  if k == model::NK_ASSIGN {
+    let v = eval(ast::b(e))
+    let at = find(target(ast::a(e)))
+    if at < 0 {
+      return refuse()
+    }
+    put(17 + at * 2, v)
+    return v
+  }
+  if k == model::NK_PREINC || k == model::NK_POSTINC {
+    let at = find(target(ast::a(e)))
+    if at < 0 {
+      return refuse()
+    }
+    let old = get(17 + at * 2)
+    let now = narrow(wrapping_add(old, ast::val(e)), ast::ty(e))
+    put(17 + at * 2, now)
+    if k == model::NK_PREINC {
+      return now
+    }
+    return old
+  }
+  if k == model::NK_STMTEXPR {
+    # a call with the test of the exception flag after it (cxx_eh): the call is its first statement
+    let first = ast::a(ast::a(e))
+    if first >= 0 && ast::kind(first) == model::NK_DECL {
+      return eval(ast::b(ast::a(first)))
+    }
+    if first >= 0 && ast::kind(first) == model::NK_EXPR {
+      return eval(ast::a(first))
+    }
+    return refuse()
+  }
+  if k == model::NK_CALL {
+    return narrow(call(ast::fn_id(e), ast::a(e)), ast::ty(e))
+  }
+  if k >= model::NK_ADD && k <= model::NK_GE {
+    let x = eval(ast::a(e))
+    let y = eval(ast::b(e))
+    # the operands have one type by now, except a shift's right one
+    let t = ast::ty(ast::a(e))
+    var uns = 0
+    if model::ty_kind(t) == model::TK_ULONG {
+      uns = 1
+    }
+    if k >= model::NK_EQ && k <= model::NK_GE {
+      return compare(k, x, y, uns)
+    }
+    return narrow(arithmetic(k, x, y, uns), ast::ty(e))
+  }
+  return refuse()
+}
+
+# 1 when fd is a free function with a body here
+fn runnable(fd: i64) -> i64 {
+  if fd < 0 {
+    return 0
+  }
+  if state::fng(fd, state::F_KIND) != state::FK_FREE || state::fng(fd, state::F_BODY) < 0 {
+    return 0
+  }
+  return i64(is_integer(state::fng(fd, state::F_RTY)) == 1)
+}
+
+# call function fd: its arguments are the expressions args, linked
+fn call(fd: i64, args: i64) -> i64 {
+  if runnable(fd) != 1 {
+    return refuse()
+  }
+  let mark = get(0)
+  var p = args
+  var n = 0
+  while p >= 0 {
+    # evaluated before any is bound, so that they see the caller's variables
+    let v = eval(p)
+    bind(-1, v)
+    p = ast::next(p)
+    n = wrapping_add(n, 1)
+  }
+  return run(fd, mark, n)
+}
+
+# an argument value for call_pushed
+fn push_argument(v: i64) -> i64 {
+  return bind(-1, v)
+}
+
+fn mark() -> i64 {
+  return get(0)
+}
+
+# run fd with the n values bound from `at` on as its arguments
+fn run(fd: i64, at: i64, n: i64) -> i64 {
+  if failed() == 1 {
+    return 0
+  }
+  if n != state::fng(fd, state::F_PN) || get(4) >= 200 {
+    return refuse()
+  }
+  var k = 0
+  while k < n {
+    put(16 + (at + k) * 2, state::fn_param_msym(fd, k))
+    k = wrapping_add(k, 1)
+  }
+  let outer = get(5)
+  put(5, at)
+  put(4, get(4) + 1)
+  put(3, 0)
+  let how = exec(state::fng(fd, state::F_BODY))
+  put(4, get(4) - 1)
+  put(5, outer)
+  put(0, at)
+  if how != S_RETURN {
+    return refuse()
+  }
+  return get(3)
+}
+
+# the statements from s on
+fn exec_list(s: i64) -> i64 {
+  var at = s
+  while at >= 0 && failed() == 0 {
+    let how = exec(at)
+    if how != S_NEXT {
+      return how
+    }
+    at = ast::next(at)
+  }
+  return S_NEXT
+}
+
+# a loop with condition cnd (-1: always), body and step (-1: none); the condition comes first when first is 1
+fn exec_loop(cnd: i64, body: i64, inc: i64, first: i64) -> i64 {
+  var test = first
+  var more = 1
+  while more == 1 && failed() == 0 {
+    if step() == 0 {
+      break
+    }
+    if test == 1 && cnd >= 0 {
+      if eval(cnd) == 0 {
+        break
+      }
+    }
+    test = 1
+    let how = exec(body)
+    if how == S_RETURN {
+      return S_RETURN
+    }
+    if how == S_BREAK {
+      break
+    }
+    if inc >= 0 {
+      eval_any(inc)
+    }
+  }
+  return S_NEXT
+}
+
+# an expression evaluated for what it does
+fn eval_any(e: i64) -> i64 {
+  if e >= 0 {
+    eval(e)
+  }
+  return 0
+}
+
+fn exec(s: i64) -> i64 {
+  if s < 0 || failed() == 1 {
+    return S_NEXT
+  }
+  if step() == 0 {
+    return S_NEXT
+  }
+  let k = ast::kind(s)
+  if k == model::NK_BLOCK {
+    return exec_list(ast::a(s))
+  }
+  if k == model::NK_EXPR {
+    eval_any(ast::a(s))
+    return S_NEXT
+  }
+  if k == model::NK_DECL {
+    let init = ast::a(s)
+    var v = 0
+    if init >= 0 {
+      if ast::kind(init) == model::NK_ASSIGN {
+        v = eval(ast::b(init))
+      } else {
+        v = eval(init)
+      }
+    }
+    # a symbol is one variable: run again (in a loop) it keeps its place
+    let at = find(ast::sym(s))
+    if at >= 0 {
+      put(17 + at * 2, v)
+    } else {
+      bind(ast::sym(s), v)
+    }
+    return S_NEXT
+  }
+  if k == model::NK_IF {
+    if ast::aux(s) == EH_TEST {
+      return S_NEXT
+    }
+    if eval(ast::a(s)) != 0 {
+      return exec(ast::b(s))
+    }
+    return exec(ast::c(s))
+  }
+  if k == model::NK_RETURN {
+    let v = eval(ast::a(s))
+    put(3, v)
+    return S_RETURN
+  }
+  if k == model::NK_WHILE {
+    return exec_loop(ast::a(s), ast::b(s), -1, 1)
+  }
+  if k == model::NK_DOWHILE {
+    return exec_loop(ast::a(s), ast::b(s), -1, 0)
+  }
+  if k == model::NK_FOR {
+    exec(ast::b(s))
+    return exec_loop(ast::a(s), ast::c(s), ast::d(s), 1)
+  }
+  if k == model::NK_BREAK {
+    return S_BREAK
+  }
+  if k == model::NK_CONTINUE {
+    return S_CONTINUE
+  }
+  if k == model::NK_EMPTY {
+    return S_NEXT
+  }
+  refuse()
+  return S_NEXT
+}

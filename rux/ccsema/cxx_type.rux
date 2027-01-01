@@ -3,6 +3,7 @@
 use ccast.tok
 use ccsema.model
 use ccsema.cxx_state as state
+use ccsema.cxx_cexpr as cexpr
 
 arena tpr: i64 len 4096
 const TP_TY = 0
@@ -549,7 +550,7 @@ fn is_type_at(p: i64) -> i64 {
   return 0
 }
 
-# an array bound: numbers and named constants joined by + - * (left to right, * first)
+# an array bound: a constant expression read here (its tree would come from a module that uses this one)
 fn bound_primary() -> i64 {
   let p = tok::st_get(tok::S_POS)
   let k = tok::tk_get(p)
@@ -557,13 +558,32 @@ fn bound_primary() -> i64 {
   if k == tok::K_NUM {
     return tok::tv_get(p)
   }
+  if k == tok::K_MINUS {
+    return wrapping_sub(0, bound_primary())
+  }
+  if k == tok::K_PLUS {
+    return bound_primary()
+  }
+  if k == tok::K_NOT {
+    return i64(bound_primary() == 0)
+  }
+  if k == tok::K_TILDE {
+    return wrapping_sub(-1, bound_primary())
+  }
+  if k == tok::K_ID && tok::peek_kind() == tok::K_LP {
+    return bound_call(p)
+  }
   if k == tok::K_LP {
-    let v = array_bound()
+    let v = bound_binary(1)
+    var chosen = v
+    if tok::peek_kind() == tok::K_QUEST {
+      chosen = bound_choice(v)
+    }
     if tok::peek_kind() != tok::K_RP {
       state::fail()
     }
     tok::advance()
-    return v
+    return chosen
   }
   if k == tok::K_KW && tok::tv_get(p) == tok::KW_SIZEOF && tok::peek_kind() == tok::K_LP {
     tok::advance()
@@ -613,50 +633,203 @@ fn bound_primary() -> i64 {
   return 0
 }
 
-fn bound_term() -> i64 {
+# `name(a, b)`: a call of a function with up to four arguments, run now
+fn bound_call(p: i64) -> i64 {
+  tok::advance()
+  var x0 = 0
+  var x1 = 0
+  var x2 = 0
+  var x3 = 0
+  var n = 0
+  while tok::peek_kind() != tok::K_RP {
+    let v = array_bound()
+    if n == 0 {
+      x0 = v
+    } else if n == 1 {
+      x1 = v
+    } else if n == 2 {
+      x2 = v
+    } else if n == 3 {
+      x3 = v
+    } else {
+      state::fail()
+    }
+    n = wrapping_add(n, 1)
+    if tok::peek_kind() != tok::K_COMMA {
+      break
+    }
+    tok::advance()
+  }
+  if tok::peek_kind() != tok::K_RP {
+    state::fail()
+  }
+  tok::advance()
+  var fd = -1
+  var i = 0
+  let count = state::g(state::W_NFN)
+  while i < count {
+    if state::fng(i, state::F_KIND) == state::FK_FREE && state::fng(i, state::F_PN) == n
+        && state::name_tok_eq(tok::tv_get(p), tok::tl_get(p), state::fng(i, state::F_ALIAS_OFF),
+            state::fng(i, state::F_ALIAS_LEN)) == 1
+        && state::ns_visible(state::g(state::W_CURNS), state::fng(i, state::F_NS), 0) == 1 {
+      fd = i
+    }
+    i = wrapping_add(i, 1)
+  }
+  if fd < 0 {
+    state::fail()
+  }
+  cexpr::reset()
+  var k = 0
+  while k < n {
+    if k == 0 {
+      cexpr::push_argument(x0)
+    } else if k == 1 {
+      cexpr::push_argument(x1)
+    } else if k == 2 {
+      cexpr::push_argument(x2)
+    } else {
+      cexpr::push_argument(x3)
+    }
+    k = wrapping_add(k, 1)
+  }
+  let v = cexpr::run(fd, 0, n)
+  if cexpr::failed() == 1 {
+    state::fail()
+  }
+  return v
+}
+
+# the precedence of binary operator k in a bound, 0 for none
+fn bound_prec(k: i64) -> i64 {
+  if k == tok::K_OROR {
+    return 1
+  }
+  if k == tok::K_ANDAND {
+    return 2
+  }
+  if k == tok::K_PIPE {
+    return 3
+  }
+  if k == tok::K_CARET {
+    return 4
+  }
+  if k == tok::K_AMP {
+    return 5
+  }
+  if k == tok::K_EQ || k == tok::K_NE {
+    return 6
+  }
+  if k >= tok::K_LT && k <= tok::K_GE {
+    return 7
+  }
+  if k == tok::K_SHL || k == tok::K_SHR {
+    return 8
+  }
+  if k == tok::K_PLUS || k == tok::K_MINUS {
+    return 9
+  }
+  if k == tok::K_STAR || k == tok::K_SLASH || k == tok::K_PERCENT {
+    return 10
+  }
+  return 0
+}
+
+fn bound_apply(k: i64, x: i64, y: i64) -> i64 {
+  if k == tok::K_PLUS {
+    return wrapping_add(x, y)
+  }
+  if k == tok::K_MINUS {
+    return wrapping_sub(x, y)
+  }
+  if k == tok::K_STAR {
+    return wrapping_mul(x, y)
+  }
+  if k == tok::K_SLASH || k == tok::K_PERCENT {
+    if y > 0 {
+      if k == tok::K_SLASH {
+        return x / y
+      }
+      return x % y
+    }
+    state::fail()
+    return 0
+  }
+  if k == tok::K_SHL {
+    return x << (y & 63)
+  }
+  if k == tok::K_SHR {
+    return x >> (y & 63)
+  }
+  if k == tok::K_AMP {
+    return x & y
+  }
+  if k == tok::K_PIPE {
+    return x | y
+  }
+  if k == tok::K_CARET {
+    return x ^ y
+  }
+  if k == tok::K_EQ {
+    return i64(x == y)
+  }
+  if k == tok::K_NE {
+    return i64(x != y)
+  }
+  if k == tok::K_LT {
+    return i64(x < y)
+  }
+  if k == tok::K_GT {
+    return i64(x > y)
+  }
+  if k == tok::K_LE {
+    return i64(x <= y)
+  }
+  if k == tok::K_GE {
+    return i64(x >= y)
+  }
+  if k == tok::K_ANDAND {
+    return i64(x != 0 && y != 0)
+  }
+  return i64(x != 0 || y != 0)
+}
+
+# operands joined by operators of precedence at least minp
+fn bound_binary(minp: i64) -> i64 {
   var v = bound_primary()
   var more = 1
   while more == 1 {
     let k = tok::peek_kind()
-    if k == tok::K_STAR {
-      tok::advance()
-      v = wrapping_mul(v, bound_primary())
-    } else if k == tok::K_SLASH || k == tok::K_PERCENT {
-      tok::advance()
-      let d = bound_primary()
-      if d > 0 {
-        if k == tok::K_SLASH {
-          v = v / d
-        } else {
-          v = v % d
-        }
-      } else {
-        state::fail()
-      }
-    } else if k == tok::K_SHL {
-      tok::advance()
-      v = v << (bound_primary() & 63)
-    } else {
+    let p = bound_prec(k)
+    if p == 0 || p < minp {
       more = 0
+    } else {
+      tok::advance()
+      v = bound_apply(k, v, bound_binary(p + 1))
     }
   }
   return v
 }
 
+# `? a : b` after the condition c (both sides are read, so a division by zero in the other one is refused)
+fn bound_choice(c: i64) -> i64 {
+  tok::advance()
+  let x = array_bound()
+  if tok::peek_kind() != tok::K_COLON {
+    state::fail()
+  }
+  tok::advance()
+  let y = array_bound()
+  if c != 0 {
+    return x
+  }
+  return y
+}
+
 fn array_bound() -> i64 {
-  var v = bound_term()
-  var more = 1
-  while more == 1 {
-    let k = tok::peek_kind()
-    if k == tok::K_PLUS {
-      tok::advance()
-      v = wrapping_add(v, bound_term())
-    } else if k == tok::K_MINUS {
-      tok::advance()
-      v = wrapping_sub(v, bound_term())
-    } else {
-      more = 0
-    }
+  let v = bound_binary(1)
+  if tok::peek_kind() == tok::K_QUEST {
+    return bound_choice(v)
   }
   return v
 }
