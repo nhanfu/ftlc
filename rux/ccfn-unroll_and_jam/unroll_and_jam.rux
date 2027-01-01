@@ -1,0 +1,1506 @@
+# rux/ccfn-unroll_and_jam: FTLC's unroll_and_jam (src/ir/unroll_jam.cpp) on irlib.ir.
+#   unroll_and_jam < IR.txt > IR.txt
+# An outer counted loop whose inner loop is one block runs two outer iterations per trip, their inner bodies side by
+# side, when the memory accesses of the two do not depend on each other (checked at run time where needed); the old
+# loop finishes the remaining iterations. One loop nest per function and run.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+use irlib.alias
+
+const O_ALLOCA = 3
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_OR = 17
+const O_SHL = 19
+const O_SLT = 33
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_SEXT = 59
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_BR = 89
+const O_CONDBR = 90
+const O_UNREACHABLE = 93
+
+const MAXI = 24
+const MAXH = 16
+const MAXL = 64
+
+# A value is an operand record index (>= 0) or -(id + 1) for the value id.
+# one arena: the two value maps (0 = absent, else value + BIAS), the memo of eval_at and its stamps, and small lists
+arena w: i64 slot 0 len 2097152
+const R_M1 = 0
+const R_M2 = 262144
+const R_EV = 524288
+const R_EVS = 786432
+const R_STORES = 1048576
+const R_LOADS = 1048640
+const R_CHECK = 1048704
+const R_STL = 1048768
+const R_STH = 1048832
+const R_ACC = 1048896
+const R_ACC1 = 1048960
+const R_ACC2 = 1049024
+const R_C = 1049088
+const R_OLD = 1049152
+const R_CLONE = 1053248
+const IDMASK = 262143
+const BIAS = 1099511627776
+
+arena g: i64 slot 1 len 64
+const G_F = 0
+const G_PRE = 1
+const G_H = 2
+const G_I = 3
+const G_LT = 4
+const G_P = 5
+const G_E = 6
+const G_H2 = 7
+const G_I2 = 8
+const G_L2 = 9
+const G_R = 10
+const G_P2 = 11
+const G_NACC = 12
+const G_NST = 13
+const G_NLD = 14
+const G_NCHK = 15
+const G_STAMP = 16
+const G_SELF = 17
+const G_HL = 18
+const G_K = 19
+const G_KN = 20
+const G_J = 21
+const G_JN = 22
+const G_JC = 23
+const G_KB = 24
+const G_K0 = 25
+const G_KL = 26
+const G_K22 = 27
+const G_K2 = 28
+const G_J2 = 29
+const G_SAVE = 30
+
+fn ref_of(id: i64) -> i64 {
+  return 0 - 1 - id
+}
+
+fn die(c: i64) -> i64 {
+  sys_exit(c)
+  return 0
+}
+
+# ---- blocks
+
+fn bidx(k: i64) -> i64 {
+  return ir::fn_block(g[G_F], k)
+}
+
+fn ninsts(k: i64) -> i64 {
+  return ir::blk_get(bidx(k), ir::BK_NINSTS)
+}
+
+fn npreds(k: i64) -> i64 {
+  return ir::blk_get(bidx(k), ir::BK_NPREDS)
+}
+
+fn pred(k: i64, j: i64) -> i64 {
+  return ir::pred_get(ir::blk_get(bidx(k), ir::BK_PRED_BEGIN) + j)
+}
+
+fn inst_at(k: i64, j: i64) -> i64 {
+  return ir::blk_inst(bidx(k), j)
+}
+
+fn term(k: i64) -> i64 {
+  let n = ninsts(k)
+  if n == 0 {
+    return 0 - 1
+  }
+  return inst_at(k, n - 1)
+}
+
+fn nsuccs(k: i64) -> i64 {
+  let t = term(k)
+  if t < 0 {
+    return 0
+  }
+  let o = ir::inst_get(t, ir::IN_OP)
+  if o == O_BR {
+    return 1
+  }
+  if o == O_CONDBR {
+    return 2
+  }
+  return 0
+}
+
+fn succ(k: i64, i: i64) -> i64 {
+  let t = term(k)
+  if i == 0 {
+    return ir::inst_get(t, ir::IN_TARGET0)
+  }
+  return ir::inst_get(t, ir::IN_TARGET1)
+}
+
+fn is_switch_or_other(k: i64) -> i64 {
+  let t = term(k)
+  if t < 0 {
+    return 1
+  }
+  let o = ir::inst_get(t, ir::IN_OP)
+  return i64(o != O_BR && o != O_CONDBR)
+}
+
+# ---- operands
+
+fn opn(i: i64, m: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_OP_BEGIN) + m
+}
+
+fn nops(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_NOPS)
+}
+
+fn op_of(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_OP)
+}
+
+fn ty_of(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_TY)
+}
+
+fn val(i: i64) -> i64 {
+  return ref_of(ir::inst_get(i, ir::IN_ID))
+}
+
+# the value id of a value, or -1 for a number
+fn vid(v: i64) -> i64 {
+  if v < 0 {
+    return 0 - 1 - v
+  }
+  if ir::op_get(v, ir::OP_KIND) == ir::K_REF {
+    return ir::op_get(v, ir::OP_VAL)
+  }
+  return 0 - 1
+}
+
+fn is_num(v: i64) -> i64 {
+  return i64(v >= 0 && ir::op_get(v, ir::OP_KIND) == ir::K_NUM)
+}
+
+fn num_is(v: i64, x: i64) -> i64 {
+  return i64(is_num(v) == 1 && values::is_small(v) == 1 && values::int_of(v) == x)
+}
+
+fn same(a: i64, b: i64) -> i64 {
+  if is_num(a) == 1 {
+    return i64(is_num(b) == 1 && values::int_of(a) == values::int_of(b))
+  }
+  return i64(is_num(b) == 0 && vid(a) >= 0 && vid(a) == vid(b))
+}
+
+# the defining instruction of a value, or -1
+fn def_of(v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 {
+    return 0 - 1
+  }
+  return values::def(id)
+}
+
+fn blk_pos_of(i: i64) -> i64 {
+  let bi = ir::inst_get(i, ir::IN_BLK)
+  return bi - ir::fn_block(g[G_F], 0)
+}
+
+# 1 when value v is defined in the outer loop (H, I, Lt, P)
+fn in_l(v: i64) -> i64 {
+  let d = def_of(v)
+  if d < 0 {
+    return 0
+  }
+  let b = blk_pos_of(d)
+  return i64(b == g[G_H] || b == g[G_I] || b == g[G_LT] || b == g[G_P])
+}
+
+fn has_nsw(i: i64) -> i64 {
+  let kb = ir::inst_get(i, ir::IN_KEY_BEGIN)
+  var k = 0
+  while k < ir::inst_get(i, ir::IN_NKEYS) {
+    let ki = kb + k
+    let off = ir::key_get(ki, ir::KY_KOFF)
+    if ir::key_get(ki, ir::KY_KLEN) == 3 && ir::inb(off) == 110 && ir::inb(off + 1) == 115 && ir::inb(off + 2) == 119 {
+      return 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn tsize(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 || t == 7 {
+    return 4
+  }
+  if t == 4 || t == 5 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+fn vec_ty(t: i64) -> i64 {
+  return i64(t == 6 || t >= 8)
+}
+
+# ---- building instructions (inside a run of one block)
+
+# put value v as the next operand of instruction i
+fn put(i: i64, v: i64) -> i64 {
+  if v >= 0 {
+    edit::op_add_copy(i, v)
+  } else {
+    ir::op_add_ref(i, 0 - 1 - v)
+  }
+  return 0
+}
+
+fn kind(op: i64, ty: i64) -> i64 {
+  return ((ty + 1) << 8) | op
+}
+
+fn make(op_ty: i64) -> i64 {
+  let ty = (op_ty >> 8) - 1
+  if ty < 0 {
+    ir::new_id(g[G_F])
+  }
+  return edit::run_new(g[G_F], op_ty & 255, ty)
+}
+
+fn make1(op_ty: i64, a: i64) -> i64 {
+  let i = make(op_ty)
+  put(i, a)
+  return val(i)
+}
+
+fn make2(op_ty: i64, a: i64, b: i64) -> i64 {
+  let i = make(op_ty)
+  put(i, a)
+  put(i, b)
+  return val(i)
+}
+
+fn make_num(op_ty: i64, a: i64, n: i64) -> i64 {
+  let i = make(op_ty)
+  put(i, a)
+  values::op_add_int(i, n)
+  return val(i)
+}
+
+fn br(t: i64) -> i64 {
+  let i = make(kind(O_BR, 0 - 1))
+  ir::inst_set(i, ir::IN_TARGET0, t)
+  return 0
+}
+
+fn condbr(c: i64, t: i64, f: i64) -> i64 {
+  let i = make(kind(O_CONDBR, 0 - 1))
+  put(i, c)
+  ir::inst_set(i, ir::IN_TARGET0, t)
+  ir::inst_set(i, ir::IN_TARGET1, f)
+  return 0
+}
+
+# ---- value maps
+
+fn map_get(base: i64, v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 {
+    return v
+  }
+  let m = w[(base + (id & IDMASK)) & 2097151]
+  if m == 0 {
+    return v
+  }
+  return m - BIAS
+}
+
+fn map_set(base: i64, id: i64, v: i64) -> i64 {
+  w[(base + (id & IDMASK)) & 2097151] = v + BIAS
+  return 0
+}
+
+# copy of instruction src with operands mapped through the map at base; maps src's value
+fn clone(src: i64, base: i64) -> i64 {
+  let ty = ty_of(src)
+  let n = nops(src)
+  if n > 60 {
+    die(3)
+  }
+  var m = 0
+  while m < n {
+    w[(R_CLONE + (m & 63)) & 2097151] = map_get(base, opn(src, m))
+    m += 1
+  }
+  let c = make(kind(op_of(src), ty))
+  var x = 3
+  while x <= 11 {
+    ir::inst_set(c, x, ir::inst_get(src, x))
+    x += 1
+  }
+  x = 23
+  while x <= 27 {
+    ir::inst_set(c, x, ir::inst_get(src, x))
+    x += 1
+  }
+  m = 0
+  while m < n {
+    put(c, w[(R_CLONE + (m & 63)) & 2097151])
+    m += 1
+  }
+  if ty >= 0 {
+    map_set(base, ir::inst_get(src, ir::IN_ID), val(c))
+  }
+  return c
+}
+
+# ---- the dependence tests
+
+fn variant(v: i64, depth: i64) -> i64 {
+  if vid(v) >= 0 && (vid(v) == g[G_K] || vid(v) == g[G_J]) {
+    return 1
+  }
+  if in_l(v) == 0 || depth > 40 {
+    return 0
+  }
+  let d = def_of(v)
+  var m = 0
+  while m < nops(d) {
+    if variant(opn(d, m), depth + 1) == 1 {
+      return 1
+    }
+    m += 1
+  }
+  return 0
+}
+
+fn is_kj(v: i64) -> i64 {
+  let id = vid(v)
+  return i64(id >= 0 && (id == g[G_K] || id == g[G_J]))
+}
+
+fn affine(v: i64, depth: i64) -> i64 {
+  if is_kj(v) == 1 || in_l(v) == 0 {
+    return 1
+  }
+  let d = def_of(v)
+  let o = op_of(d)
+  if depth > 12 || o == O_PHI {
+    return 0
+  }
+  if o == O_MUL {
+    if variant(opn(d, 0), 0) == 1 && variant(opn(d, 1), 0) == 1 {
+      return 0
+    }
+  } else if o == O_SHL {
+    if is_num(opn(d, 1)) == 0 {
+      return 0
+    }
+  } else if o == O_SEXT {
+    let x = opn(d, 0)
+    let xd = def_of(x)
+    if is_kj(x) == 0 {
+      if xd < 0 {
+        return 0
+      }
+      let xo = op_of(xd)
+      if !(has_nsw(xd) == 1 && (xo == O_ADD || xo == O_SUB || xo == O_MUL)) {
+        return 0
+      }
+    }
+  } else if o != O_ADD && o != O_SUB {
+    return 0
+  }
+  if (o == O_ADD || o == O_SUB || o == O_MUL) && ty_of(d) == ir::TY_I32 && has_nsw(d) == 0 {
+    return 0
+  }
+  var m = 0
+  while m < nops(d) {
+    if affine(opn(d, m), depth + 1) == 0 {
+      return 0
+    }
+    m += 1
+  }
+  return 1
+}
+
+fn injective_in(a: i64, j: i64, width: i64) -> i64 {
+  let d = def_of(a)
+  if d < 0 || op_of(d) != O_ADD || ty_of(d) != ir::TY_I64 {
+    return 0
+  }
+  var s = 0
+  while s < 2 {
+    let inv = opn(d, s)
+    let x = opn(d, 1 - s)
+    s += 1
+    if in_l(inv) == 1 {
+      continue
+    }
+    var st = 0
+    if vid(x) >= 0 && vid(x) == j {
+      st = 1
+    } else {
+      let xd = def_of(x)
+      if xd >= 0 && blk_pos_of(xd) == g[G_I] && (op_of(xd) == O_SHL || op_of(xd) == O_MUL) && vid(opn(xd, 0)) == j {
+        let c = opn(xd, 1)
+        if is_num(c) == 1 && values::is_small(c) == 1 {
+          let cv = values::int_of(c)
+          if op_of(xd) == O_MUL {
+            st = cv
+          } else if cv >= 0 && cv < 8 {
+            st = 1 << cv
+          }
+        }
+      }
+    }
+    if st >= width {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn depends_on_header(a: i64, depth: i64) -> i64 {
+  let d = def_of(a)
+  if d < 0 {
+    return 0
+  }
+  let b = blk_pos_of(d)
+  if b == g[G_H] || b == g[G_P] {
+    return 1
+  }
+  if b != g[G_I] || op_of(d) == O_PHI || depth > 40 {
+    return 0
+  }
+  var m = 0
+  while m < nops(d) {
+    if depends_on_header(opn(d, m), depth + 1) == 1 {
+      return 1
+    }
+    m += 1
+  }
+  return 0
+}
+
+# 1 when the accesses through a and b never overlap
+fn disjoint(a: i64, b: i64) -> i64 {
+  if vid(a) < 0 || vid(b) < 0 {
+    return 0
+  }
+  return alias::disjoint_id(vid(a), vid(b))
+}
+
+# ---- the loop test
+
+# an inner loop block I: preds 2 (one itself), a CondBr whose first target is itself, counted by a Slt
+fn counted_inner() -> i64 {
+  let bi = g[G_I]
+  if npreds(bi) != 2 || nsuccs(bi) != 2 || succ(bi, 0) != bi || succ(bi, 1) == bi {
+    return 0
+  }
+  let self = i64(pred(bi, 0) != bi)
+  if pred(bi, self) != bi {
+    return 0
+  }
+  g[G_SELF] = self
+  let pre = pred(bi, 1 - self)
+  if pre == bi || nsuccs(pre) != 1 {
+    return 0
+  }
+  g[G_PRE] = pre
+  g[G_E] = succ(bi, 1)
+  let t = term(bi)
+  let cmp = def_of(opn(t, 0))
+  if cmp < 0 || op_of(cmp) != O_SLT || blk_pos_of(cmp) != bi {
+    return 0
+  }
+  let next = def_of(opn(cmp, 0))
+  if next < 0 || op_of(next) != O_ADD || is_num(opn(next, 1)) == 0 {
+    return 0
+  }
+  let bound = opn(cmp, 1)
+  let bd = def_of(bound)
+  if bd >= 0 && blk_pos_of(bd) == bi {
+    return 0
+  }
+  if is_num(bound) == 1 && ir::op_get(bound, ir::OP_CST) == 1 {
+    let cd = values::def(ir::op_get(bound, ir::OP_VAL))
+    if cd >= 0 && blk_pos_of(cd) == bi {
+      return 0
+    }
+  }
+  let iv = def_of(opn(next, 0))
+  if iv < 0 || op_of(iv) != O_PHI || blk_pos_of(iv) != bi || nops(iv) != 2 {
+    return 0
+  }
+  if phi_in(iv, bi) < 0 || def_of(phi_in(iv, bi)) != next {
+    return 0
+  }
+  g[G_J] = ir::inst_get(iv, ir::IN_ID)
+  g[G_JN] = next
+  g[G_JC] = cmp
+  g[G_SAVE] = iv
+  return 1
+}
+
+# the operand of phi i that comes from block position p, or -1
+fn phi_in(i: i64, p: i64) -> i64 {
+  var m = 0
+  while m < nops(i) {
+    if ir::op_get(opn(i, m), ir::OP_PRED) == p {
+      return opn(i, m)
+    }
+    m += 1
+  }
+  return 0 - 1
+}
+
+fn outer_shape() -> i64 {
+  let bi = g[G_I]
+  var h = g[G_PRE]
+  let lt = g[G_E]
+  g[G_LT] = lt
+  g[G_P] = 0 - 1
+  if npreds(h) == 1 && nsuccs(h) == 1 && ninsts(h) <= MAXH {
+    let gd = pred(h, 0)
+    if nsuccs(gd) == 2 && succ(gd, 0) == h && succ(gd, 1) == lt && op_of(term(gd)) == O_CONDBR {
+      g[G_P] = h
+      h = gd
+    }
+  }
+  g[G_H] = h
+  var want = 1
+  if g[G_P] >= 0 {
+    want = 2
+  }
+  if ninsts(h) > MAXH || npreds(lt) != want || nsuccs(lt) != 2 || npreds(h) != 2 {
+    return 0
+  }
+  let lbr = term(lt)
+  if op_of(lbr) != O_CONDBR || succ(lt, 0) != h {
+    return 0
+  }
+  let e = succ(lt, 1)
+  var hl = 0 - 1
+  if pred(h, 0) == lt {
+    hl = 0
+  } else if pred(h, 1) == lt {
+    hl = 1
+  }
+  if hl < 0 {
+    return 0
+  }
+  g[G_HL] = hl
+  let pre = pred(h, 1 - hl)
+  if nsuccs(pre) != 1 || pre == e || e == h || e == bi {
+    return 0
+  }
+  g[G_PRE] = pre
+  g[G_E] = e
+  return 1
+}
+
+fn counter_ok() -> i64 {
+  let h = g[G_H]
+  let lt = g[G_LT]
+  var k = 0 - 1
+  var j = 0
+  while j < ninsts(h) {
+    let i = inst_at(h, j)
+    j += 1
+    if ir::inst_get(i, ir::IN_DEAD) != 0 {
+      continue
+    }
+    if op_of(i) == O_PHI {
+      if k >= 0 {
+        return 0
+      }
+      k = i
+    }
+  }
+  if k < 0 || (ty_of(k) != ir::TY_I32 && ty_of(k) != ir::TY_I64) {
+    return 0
+  }
+  let kid = ir::inst_get(k, ir::IN_ID)
+  g[G_K] = kid
+  let knv = phi_in(k, lt)
+  let kn = def_of(knv)
+  let lbr = term(lt)
+  let kc = def_of(opn(lbr, 0))
+  if kn < 0 || op_of(kn) != O_ADD || vid(opn(kn, 0)) != kid || num_is(opn(kn, 1), 1) == 0 || blk_pos_of(kn) != lt {
+    return 0
+  }
+  if kc < 0 || op_of(kc) != O_SLT || def_of(opn(kc, 0)) != kn || blk_pos_of(kc) != lt {
+    return 0
+  }
+  j = 0
+  while j < ninsts(lt) {
+    let i = inst_at(lt, j)
+    j += 1
+    if i != kn && i != kc && i != lbr && op_of(i) != 0 && ir::inst_get(i, ir::IN_DEAD) == 0 {
+      return 0
+    }
+  }
+  g[G_KN] = ir::inst_get(kn, ir::IN_ID)
+  g[G_KB] = opn(kc, 1)
+  g[G_K0] = phi_in(k, g[G_PRE])
+  return i64(g[G_K0] >= 0)
+}
+
+# the phis of I other than j
+fn collect_accs() -> i64 {
+  let bi = g[G_I]
+  var n = 0
+  var j = 0
+  while j < ninsts(bi) {
+    let i = inst_at(bi, j)
+    j += 1
+    if op_of(i) == O_PHI && ir::inst_get(i, ir::IN_ID) != g[G_J] {
+      if n >= MAXL {
+        return 0
+      }
+      w[(R_ACC + (n & 63)) & 2097151] = i
+      n += 1
+    }
+  }
+  g[G_NACC] = n
+  return 1
+}
+
+fn invariant_ok() -> i64 {
+  let h = g[G_H]
+  let p = g[G_P]
+  if p >= 0 {
+    if in_l(opn(term(h), 0)) == 1 {
+      return 0
+    }
+    var j = 0
+    while j < ninsts(p) {
+      if op_of(inst_at(p, j)) == O_PHI {
+        return 0
+      }
+      j += 1
+    }
+  }
+  let jc = g[G_JC]
+  let iv = g[G_SAVE]
+  let init = phi_in(iv, g[G_PRE_I])
+  if in_l(opn(jc, 1)) == 1 || init < 0 || in_l(init) == 1 || in_l(g[G_KB]) == 1 {
+    return 0
+  }
+  var q = 0
+  while q < g[G_NACC] {
+    let a = w[(R_ACC + (q & 63)) & 2097151]
+    if nops(a) != 2 {
+      return 0
+    }
+    let back = phi_in(a, g[G_I])
+    let bd = def_of(back)
+    if bd < 0 || blk_pos_of(bd) != g[G_I] || phi_in(a, g[G_PRE_I]) < 0 {
+      return 0
+    }
+    q += 1
+  }
+  return 1
+}
+
+# stores and loads of block b; 0 when it has something else that stops the transform
+fn collect_mem(b: i64, reduce: i64) -> i64 {
+  var j = 0
+  while j < ninsts(b) {
+    let i = inst_at(b, j)
+    j += 1
+    if ir::inst_get(i, ir::IN_DEAD) != 0 {
+      continue
+    }
+    let o = op_of(i)
+    if o == O_PHI || o == O_BR || o == O_CONDBR || o == 0 || o == 1 {
+      continue
+    }
+    if o == O_LOAD {
+      let n = g[G_NLD]
+      if n >= MAXL {
+        return 0
+      }
+      w[(R_LOADS + (n & 63)) & 2097151] = i
+      g[G_NLD] = n + 1
+    } else if o == O_STORE && (b == g[G_I] || reduce == 1) {
+      let n = g[G_NST]
+      if n >= MAXL {
+        return 0
+      }
+      w[(R_STORES + (n & 63)) & 2097151] = i
+      g[G_NST] = n + 1
+    } else if o == O_STORE || o == O_CALL || o == O_SYSCALL || o == O_MEMCOPY || o == O_VMEM || (o >= O_BR && o <= O_UNREACHABLE) || o == O_ALLOCA || vec_ty(ty_of(i)) == 1 {
+      return 0
+    }
+  }
+  return 1
+}
+
+fn store_at(q: i64) -> i64 {
+  return w[(R_STORES + (q & 63)) & 2097151]
+}
+
+fn load_at(q: i64) -> i64 {
+  return w[(R_LOADS + (q & 63)) & 2097151]
+}
+
+fn stores_apart() -> i64 {
+  var a = 0
+  while a < g[G_NST] {
+    var b = 0
+    while b < g[G_NST] {
+      let x = opn(store_at(a), 0)
+      let y = opn(store_at(b), 0)
+      if a != b && same(x, y) == 0 && disjoint(x, y) == 0 {
+        return 0
+      }
+      b += 1
+    }
+    a += 1
+  }
+  return 1
+}
+
+fn reduce_ok() -> i64 {
+  var a = 0
+  while a < g[G_NST] {
+    let s = store_at(a)
+    if injective_in(opn(s, 0), g[G_K], tsize(ir::inst_get(s, ir::IN_MEM_TY))) == 0 {
+      return 0
+    }
+    a += 1
+  }
+  var l = 0
+  while l < g[G_NLD] {
+    let x = load_at(l)
+    a = 0
+    while a < g[G_NST] {
+      let s = store_at(a)
+      if !(same(opn(s, 0), opn(x, 0)) == 1 && ir::inst_get(s, ir::IN_MEM_TY) == ir::inst_get(x, ir::IN_MEM_TY)) && disjoint(opn(s, 0), opn(x, 0)) == 0 {
+        return 0
+      }
+      a += 1
+    }
+    l += 1
+  }
+  return 1
+}
+
+# 1 when a load through x reads the place of one of the stores
+fn same_place(x: i64) -> i64 {
+  var a = 0
+  while a < g[G_NST] {
+    let s = store_at(a)
+    if same(opn(s, 0), opn(x, 0)) == 1 && ir::inst_get(s, ir::IN_MEM_TY) == ir::inst_get(x, ir::IN_MEM_TY) {
+      return 1
+    }
+    a += 1
+  }
+  return 0
+}
+
+fn apart_from_all(x: i64, except_same: i64) -> i64 {
+  var a = 0
+  while a < g[G_NST] {
+    let y = opn(store_at(a), 0)
+    if !(except_same == 1 && same(y, x) == 1) && disjoint(y, x) == 0 {
+      return 0
+    }
+    a += 1
+  }
+  return 1
+}
+
+# the loads of the loop that is not a reduction: 1 when some value is read and written back (and fills the checked list)
+fn plain_ok() -> i64 {
+  var a = 0
+  while a < g[G_NST] {
+    let s = store_at(a)
+    let x = opn(s, 0)
+    if depends_on_header(x, 0) == 1 || injective_in(x, g[G_J], tsize(ir::inst_get(s, ir::IN_MEM_TY))) == 0 {
+      return 0
+    }
+    a += 1
+  }
+  var rmw = 0
+  var l = 0
+  while l < g[G_NLD] {
+    let li = load_at(l)
+    let x = opn(li, 0)
+    l += 1
+    if same_place(li) == 1 && blk_pos_of(li) == g[G_I] {
+      if apart_from_all(x, 1) == 0 {
+        return 0
+      }
+      rmw = 1
+      continue
+    }
+    if apart_from_all(x, 0) == 1 {
+      continue
+    }
+    if affine(x, 0) == 0 {
+      return 0
+    }
+    let n = g[G_NCHK]
+    if n >= MAXL {
+      return 0
+    }
+    w[(R_CHECK + (n & 63)) & 2097151] = li
+    g[G_NCHK] = n + 1
+  }
+  return rmw
+}
+
+fn checked_ok() -> i64 {
+  if g[G_NCHK] == 0 {
+    return 1
+  }
+  if num_is(opn(g[G_JN], 1), 1) == 0 {
+    return 0
+  }
+  var a = 0
+  while a < g[G_NST] {
+    if affine(opn(store_at(a), 0), 0) == 0 {
+      return 0
+    }
+    a += 1
+  }
+  return 1
+}
+
+# no value of the loop is read outside it, except kn by phis of E
+fn outside_ok() -> i64 {
+  let f = g[G_F]
+  var b = 0
+  while b < ir::fn_get(f, ir::FN_NBLOCKS) {
+    if b != g[G_H] && b != g[G_I] && b != g[G_LT] && b != g[G_P] {
+      var j = 0
+      while j < ninsts(b) {
+        let i = inst_at(b, j)
+        j += 1
+        if ir::inst_get(i, ir::IN_DEAD) != 0 {
+          continue
+        }
+        var m = 0
+        while m < nops(i) {
+          let v = opn(i, m)
+          if in_l(v) == 1 && !(b == g[G_E] && op_of(i) == O_PHI && vid(v) == g[G_KN]) {
+            return 0
+          }
+          m += 1
+        }
+      }
+    }
+    b += 1
+  }
+  return 1
+}
+
+const G_PRE_I = 31
+
+fn try_loop(bi: i64) -> i64 {
+  g[G_I] = bi
+  g[G_P] = 0 - 1
+  if ninsts(bi) > MAXI || counted_inner() == 0 {
+    return 0
+  }
+  g[G_PRE_I] = g[G_PRE]
+  if outer_shape() == 0 || counter_ok() == 0 || collect_accs() == 0 {
+    return 0
+  }
+  if invariant_ok() == 0 {
+    return 0
+  }
+  var reduce = 0
+  if g[G_NACC] > 0 {
+    reduce = 1
+  }
+  g[G_NST] = 0
+  g[G_NLD] = 0
+  g[G_NCHK] = 0
+  if collect_mem(g[G_H], reduce) == 0 || collect_mem(g[G_I], reduce) == 0 {
+    return 0
+  }
+  if g[G_P] >= 0 && collect_mem(g[G_P], reduce) == 0 {
+    return 0
+  }
+  if g[G_NST] == 0 || stores_apart() == 0 {
+    return 0
+  }
+  if reduce == 1 {
+    if reduce_ok() == 0 {
+      return 0
+    }
+  } else if plain_ok() == 0 {
+    return 0
+  }
+  if checked_ok() == 0 || outside_ok() == 0 {
+    return 0
+  }
+  transform()
+  return 1
+}
+
+# ---- the transform
+
+# the value of v at outer value kv and inner value jv, computed in the current run (kv, jv at R_C + 0, 1)
+fn eval_at(v: i64, depth: i64) -> i64 {
+  let id = vid(v)
+  if id >= 0 && id == g[G_K] {
+    return w[(R_C + 0) & 2097151]
+  }
+  if id >= 0 && id == g[G_J] {
+    return w[(R_C + 1) & 2097151]
+  }
+  if in_l(v) == 0 || depth > 16 {
+    return v
+  }
+  if w[(R_EVS + (id & IDMASK)) & 2097151] == g[G_STAMP] {
+    return w[(R_EV + (id & IDMASK)) & 2097151] - BIAS
+  }
+  let d = def_of(v)
+  let n = nops(d)
+  if n < 1 || n > 2 {
+    die(3)
+  }
+  let a = eval_at(opn(d, 0), depth + 1)
+  var b = 0
+  if n == 2 {
+    b = eval_at(opn(d, 1), depth + 1)
+  }
+  let c = make(kind(op_of(d), ty_of(d)))
+  var x = 3
+  while x <= 11 {
+    ir::inst_set(c, x, ir::inst_get(d, x))
+    x += 1
+  }
+  put(c, a)
+  if n == 2 {
+    put(c, b)
+  }
+  let r = val(c)
+  w[(R_EVS + (id & IDMASK)) & 2097151] = g[G_STAMP]
+  w[(R_EV + (id & IDMASK)) & 2097151] = r + BIAS
+  return r
+}
+
+# corner q of (k0 | kl) x (j0 | jl): the address a there; appended to the corner list unless already present
+fn corner(a: i64, q: i64, n: i64) -> i64 {
+  var kv = g[G_K0]
+  if q >= 2 {
+    kv = g[G_KL]
+  }
+  var jv = w[(R_C + 8) & 2097151]
+  if (q & 1) == 1 {
+    jv = w[(R_C + 9) & 2097151]
+  }
+  w[(R_C + 0) & 2097151] = kv
+  w[(R_C + 1) & 2097151] = jv
+  g[G_STAMP] = g[G_STAMP] + 1
+  let v = eval_at(a, 0)
+  var k = 0
+  while k < n {
+    if w[(R_C + 2 + (k & 3)) & 2097151] == v || same(w[(R_C + 2 + (k & 3)) & 2097151], v) == 1 {
+      return n
+    }
+    k += 1
+  }
+  w[(R_C + 2 + (n & 3)) & 2097151] = v
+  return n + 1
+}
+
+# lo and hi (exclusive) of the bytes that the access a of width bytes covers; at R_C + 6 and R_C + 7
+fn covered_bytes(a: i64, width: i64) -> i64 {
+  var n = 0
+  var q = 0
+  while q < 4 {
+    n = corner(a, q, n)
+    q += 1
+  }
+  var mn = w[(R_C + 2) & 2097151]
+  var mx = mn
+  q = 1
+  while q < n {
+    let c = w[(R_C + 2 + (q & 3)) & 2097151]
+    let lt = make2(kind(O_ULT, ir::TY_I32), c, mn)
+    mn = pick(lt, c, mn)
+    let gt = make2(kind(O_UGT, ir::TY_I32), c, mx)
+    mx = pick(gt, c, mx)
+    q += 1
+  }
+  w[(R_C + 6) & 2097151] = mn
+  w[(R_C + 7) & 2097151] = make_num(kind(O_ADD, ir::TY_I64), mx, width)
+  return 0
+}
+
+fn pick(c: i64, a: i64, b: i64) -> i64 {
+  let i = make(kind(O_SELECT, ir::TY_I64))
+  put(i, c)
+  put(i, a)
+  put(i, b)
+  return val(i)
+}
+
+# the run-time separation checks; c0 in, c0 out
+fn checks(c0: i64) -> i64 {
+  if g[G_NCHK] == 0 {
+    return c0
+  }
+  let iv = g[G_SAVE]
+  let jt = ty_of(iv)
+  let j0 = phi_in(iv, g[G_PRE_I])
+  let n = opn(g[G_JC], 1)
+  let nl = make_num(kind(O_SUB, jt), n, 1)
+  let lt = make2(kind(O_SLT, ir::TY_I32), nl, j0)
+  let i = make(kind(O_SELECT, jt))
+  put(i, lt)
+  put(i, j0)
+  put(i, nl)
+  w[(R_C + 8) & 2097151] = j0
+  w[(R_C + 9) & 2097151] = val(i)
+  let bi = g[G_I]
+  var ns = 0
+  var q = 0
+  while q < ninsts(bi) {
+    let s = inst_at(bi, q)
+    q += 1
+    if op_of(s) == O_STORE && ir::inst_get(s, ir::IN_DEAD) == 0 {
+      if ns >= MAXL {
+        die(3)
+      }
+      covered_bytes(opn(s, 0), tsize(ir::inst_get(s, ir::IN_MEM_TY)))
+      w[(R_STL + (ns & 63)) & 2097151] = w[(R_C + 6) & 2097151]
+      w[(R_STH + (ns & 63)) & 2097151] = w[(R_C + 7) & 2097151]
+      ns += 1
+    }
+  }
+  var c = c0
+  var l = 0
+  while l < g[G_NCHK] {
+    let li = w[(R_CHECK + (l & 63)) & 2097151]
+    covered_bytes(opn(li, 0), tsize(ir::inst_get(li, ir::IN_MEM_TY)))
+    let lo = w[(R_C + 6) & 2097151]
+    let hi = w[(R_C + 7) & 2097151]
+    q = 0
+    while q < ns {
+      let a = make2(kind(O_ULE, ir::TY_I32), hi, w[(R_STL + (q & 63)) & 2097151])
+      let b = make2(kind(O_ULE, ir::TY_I32), w[(R_STH + (q & 63)) & 2097151], lo)
+      let sep = make2(kind(O_OR, ir::TY_I32), a, b)
+      c = make2(kind(O_AND, ir::TY_I32), c, sep)
+      q += 1
+    }
+    l += 1
+  }
+  return c
+}
+
+fn new_blocks() -> i64 {
+  let f = g[G_F]
+  g[G_H2] = edit::new_block(f)
+  g[G_I2] = edit::new_block(f)
+  g[G_L2] = edit::new_block(f)
+  g[G_R] = edit::new_block(f)
+  g[G_P2] = 0 - 1
+  if g[G_P] >= 0 {
+    g[G_P2] = edit::new_block(f)
+  }
+  return 0
+}
+
+# pre: its own instructions, then the guard of the new loop, branching to H2 or to the old loop
+fn rewrite_pre() -> i64 {
+  let f = g[G_F]
+  let pre = g[G_PRE]
+  let b0 = ir::blk_get(bidx(pre), ir::BK_INST_BEGIN)
+  let n = ninsts(pre)
+  let kt = ty_of(values::def(g[G_K]))
+  edit::run_begin()
+  var j = 0
+  while j < n - 1 {
+    edit::run_copy(b0 + j)
+    j += 1
+  }
+  let k01 = make_num(kind(O_ADD, kt), g[G_K0], 1)
+  var c0 = make2(kind(O_SLT, ir::TY_I32), k01, g[G_KB])
+  g[G_KL] = make_num(kind(O_SUB, kt), g[G_KB], 1)
+  c0 = checks(c0)
+  condbr(c0, g[G_H2], g[G_H])
+  edit::run_end(f, pre)
+  return 0
+}
+
+fn begin_block() -> i64 {
+  edit::run_begin()
+  return 0
+}
+
+fn fill_h2() -> i64 {
+  let f = g[G_F]
+  let h = g[G_H]
+  let k = values::def(g[G_K])
+  let kt = ty_of(k)
+  begin_block()
+  let k2 = make(kind(O_PHI, kt))
+  g[G_K2] = k2
+  map_set(R_M1, g[G_K], val(k2))
+  let kp1 = make_num(kind(O_ADD, kt), val(k2), 1)
+  map_set(R_M2, g[G_K], kp1)
+  clone_body(h, R_M1)
+  clone_body(h, R_M2)
+  if g[G_P] >= 0 {
+    condbr(opn(term(h), 0), g[G_P2], g[G_L2])
+  } else {
+    br(g[G_I2])
+  }
+  edit::run_end(f, g[G_H2])
+  return 0
+}
+
+# the non-phi, non-terminator instructions of block b
+fn clone_body(b: i64, base: i64) -> i64 {
+  var j = 0
+  let n = ninsts(b)
+  while j < n - 1 {
+    let i = inst_at(b, j)
+    j += 1
+    if op_of(i) != O_PHI && ir::inst_get(i, ir::IN_DEAD) == 0 && op_of(i) != 0 && op_of(i) != 1 {
+      clone(i, base)
+    }
+  }
+  return 0
+}
+
+fn fill_p2() -> i64 {
+  if g[G_P] < 0 {
+    return 0
+  }
+  begin_block()
+  clone_body(g[G_P], R_M1)
+  clone_body(g[G_P], R_M2)
+  br(g[G_I2])
+  edit::run_end(g[G_F], g[G_P2])
+  return 0
+}
+
+fn acc_at(q: i64) -> i64 {
+  return w[(R_ACC + (q & 63)) & 2097151]
+}
+
+fn fill_i2() -> i64 {
+  let bi = g[G_I]
+  let iv = g[G_SAVE]
+  let jn = g[G_JN]
+  let jc = g[G_JC]
+  begin_block()
+  let j2 = make(kind(O_PHI, ty_of(iv)))
+  g[G_J2] = j2
+  map_set(R_M1, g[G_J], val(j2))
+  map_set(R_M2, g[G_J], val(j2))
+  var q = 0
+  while q < g[G_NACC] {
+    let a = acc_at(q)
+    let p1 = make(kind(O_PHI, ty_of(a)))
+    let p2 = make(kind(O_PHI, ty_of(a)))
+    w[(R_ACC1 + (q & 63)) & 2097151] = p1
+    w[(R_ACC2 + (q & 63)) & 2097151] = p2
+    map_set(R_M1, ir::inst_get(a, ir::IN_ID), val(p1))
+    map_set(R_M2, ir::inst_get(a, ir::IN_ID), val(p2))
+    q += 1
+  }
+  let n = ninsts(bi)
+  var j = 0
+  while j < n - 1 {
+    let i = inst_at(bi, j)
+    j += 1
+    if op_of(i) != O_PHI && ir::inst_get(i, ir::IN_DEAD) == 0 && op_of(i) != 0 && op_of(i) != 1 {
+      clone(i, R_M1)
+    }
+  }
+  map_set(R_M2, ir::inst_get(jn, ir::IN_ID), map_get(R_M1, val(jn)))
+  map_set(R_M2, ir::inst_get(jc, ir::IN_ID), map_get(R_M1, val(jc)))
+  j = 0
+  while j < n - 1 {
+    let i = inst_at(bi, j)
+    j += 1
+    if op_of(i) != O_PHI && ir::inst_get(i, ir::IN_DEAD) == 0 && op_of(i) != 0 && op_of(i) != 1 && i != jn && i != jc {
+      clone(i, R_M2)
+    }
+  }
+  condbr(map_get(R_M1, val(jc)), g[G_I2], g[G_L2])
+  edit::run_end(g[G_F], g[G_I2])
+  return 0
+}
+
+fn fill_l2_r() -> i64 {
+  let f = g[G_F]
+  let kt = ty_of(values::def(g[G_K]))
+  begin_block()
+  let k22 = make_num(kind(O_ADD, kt), val(g[G_K2]), 2)
+  g[G_K22] = k22
+  let c2 = make2(kind(O_SLT, ir::TY_I32), k22, g[G_KL])
+  condbr(c2, g[G_H2], g[G_R])
+  edit::run_end(f, g[G_L2])
+  begin_block()
+  let c3 = make2(kind(O_SLT, ir::TY_I32), k22, g[G_KB])
+  condbr(c3, g[G_H], g[G_E])
+  edit::run_end(f, g[G_R])
+  return 0
+}
+
+# start phi i anew; operands follow with phi_add
+fn phi_begin(i: i64) -> i64 {
+  edit::ops_begin(i)
+  return 0
+}
+
+fn phi_add(i: i64, v: i64, p: i64) -> i64 {
+  put(i, v)
+  let at = ir::inst_get(i, ir::IN_OP_BEGIN) + ir::inst_get(i, ir::IN_NOPS) - 1
+  ir::op_set(at, ir::OP_PRED, p)
+  return 0
+}
+
+fn fill_phis() -> i64 {
+  let pre = g[G_PRE]
+  let from = from_of_i2()
+  phi_begin(g[G_K2])
+  phi_add(g[G_K2], g[G_K0], pre)
+  phi_add(g[G_K2], g[G_K22], g[G_L2])
+  let iv = g[G_SAVE]
+  let jn = g[G_JN]
+  let j2 = g[G_J2]
+  phi_begin(j2)
+  phi_add(j2, phi_in(iv, g[G_PRE_I]), from)
+  phi_add(j2, map_get(R_M1, val(jn)), g[G_I2])
+  var q = 0
+  while q < g[G_NACC] {
+    let a = acc_at(q)
+    let init = phi_in(a, g[G_PRE_I])
+    let next = phi_in(a, g[G_I])
+    let p1 = w[(R_ACC1 + (q & 63)) & 2097151]
+    let p2 = w[(R_ACC2 + (q & 63)) & 2097151]
+    fill_acc(p1, map_get(R_M1, init), map_get(R_M1, next))
+    fill_acc(p2, map_get(R_M2, init), map_get(R_M2, next))
+    q += 1
+  }
+  return 0
+}
+
+fn from_of_i2() -> i64 {
+  if g[G_P] >= 0 {
+    return g[G_P2]
+  }
+  return g[G_H2]
+}
+
+fn fill_acc(p: i64, init: i64, next: i64) -> i64 {
+  phi_begin(p)
+  phi_add(p, init, from_of_i2())
+  phi_add(p, next, g[G_I2])
+  return 0
+}
+
+fn preds_of(k: i64, a: i64, b: i64) -> i64 {
+  let f = g[G_F]
+  edit::preds_begin(f, k)
+  edit::pred_push(f, k, a)
+  if b >= 0 {
+    edit::pred_push(f, k, b)
+  }
+  return 0
+}
+
+fn append_pred(k: i64, p: i64) -> i64 {
+  let f = g[G_F]
+  let n = npreds(k)
+  if n > 4000 {
+    die(3)
+  }
+  var j = 0
+  while j < n {
+    w[(R_OLD + (j & 4095)) & 2097151] = pred(k, j)
+    j += 1
+  }
+  edit::preds_begin(f, k)
+  j = 0
+  while j < n {
+    edit::pred_push(f, k, w[(R_OLD + (j & 4095)) & 2097151])
+    j += 1
+  }
+  edit::pred_push(f, k, p)
+  return 0
+}
+
+# rewrite phi i with its operands and one more value v from block p
+fn extend_phi(i: i64, v: i64, p: i64) -> i64 {
+  let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+  let no = ir::inst_get(i, ir::IN_NOPS)
+  phi_begin(i)
+  var k = 0
+  while k < no {
+    edit::op_add_copy(i, ob + k)
+    k += 1
+  }
+  return phi_add(i, v, p)
+}
+
+fn fill_preds() -> i64 {
+  let from = from_of_i2()
+  preds_of(g[G_H2], g[G_PRE], g[G_L2])
+  if g[G_P] >= 0 {
+    preds_of(g[G_P2], g[G_H2], 0 - 1)
+  }
+  preds_of(g[G_I2], from, g[G_I2])
+  if g[G_P] >= 0 {
+    preds_of(g[G_L2], g[G_I2], g[G_H2])
+  } else {
+    preds_of(g[G_L2], g[G_I2], 0 - 1)
+  }
+  preds_of(g[G_R], g[G_L2], 0 - 1)
+  return 0
+}
+
+# H and E get R as one more predecessor
+fn exits() -> i64 {
+  let h = g[G_H]
+  let e = g[G_E]
+  let r = g[G_R]
+  append_pred(h, r)
+  var j = 0
+  while j < ninsts(h) {
+    let i = inst_at(h, j)
+    j += 1
+    if op_of(i) == O_PHI && ir::inst_get(i, ir::IN_ID) == g[G_K] {
+      extend_phi(i, g[G_K22], r)
+    }
+  }
+  append_pred(e, r)
+  j = 0
+  while j < ninsts(e) {
+    let i = inst_at(e, j)
+    j += 1
+    if op_of(i) == O_PHI && ir::inst_get(i, ir::IN_DEAD) == 0 {
+      var v = phi_in(i, g[G_LT])
+      if v < 0 {
+        die(3)
+      }
+      if vid(v) == g[G_KN] {
+        v = g[G_K22]
+      }
+      extend_phi(i, v, r)
+    }
+  }
+  return 0
+}
+
+fn clear_maps() -> i64 {
+  var k = 0
+  while k < 262144 {
+    w[(R_M1 + k) & 2097151] = 0
+    w[(R_M2 + k) & 2097151] = 0
+    k += 1
+  }
+  return 0
+}
+
+fn transform() -> i64 {
+  clear_maps()
+  new_blocks()
+  rewrite_pre()
+  fill_h2()
+  fill_p2()
+  fill_i2()
+  fill_l2_r()
+  fill_phis()
+  fill_preds()
+  exits()
+  return 0
+}
+
+# 1 when some block of function f loops on itself and stores
+fn candidate() -> i64 {
+  let f = g[G_F]
+  var b = 0
+  while b < ir::fn_get(f, ir::FN_NBLOCKS) {
+    if is_switch_or_other(b) == 0 && (succ(b, 0) == b || (nsuccs(b) == 2 && succ(b, 1) == b)) {
+      var j = 0
+      while j < ninsts(b) {
+        if op_of(inst_at(b, j)) == O_STORE {
+          return 1
+        }
+        j += 1
+      }
+    }
+    b += 1
+  }
+  return 0
+}
+
+fn run(f: i64) -> i64 {
+  g[G_F] = f
+  if ir::fn_get(f, ir::FN_NBLOCKS) == 0 || candidate() == 0 {
+    return 0
+  }
+  values::build_defs(f)
+  alias::analyze(f)
+  let n = ir::fn_get(f, ir::FN_NBLOCKS)
+  var b = 0
+  while b < n {
+    if try_loop(b) == 1 {
+      return 1
+    }
+    b += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    run(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
