@@ -357,3 +357,10 @@ hàm không gọi hàm nào thì cả `xmm2..7` (`regalloc.rux: float_assign`, `
 `xmm0/1` là thanh ghi tạm. `emit_float_arith` giờ đọc toán hạng thứ hai thẳng từ thanh ghi (`fp.rux: fop_reg`). Nếu
 vector cần `ymm`/`xmm` riêng thì hãy trừ các thanh ghi đó ra. Cũng đã thêm bit-field trong struct packed và sửa ép kiểu
 bit-field. Tôi làm tiếp phần C ở `ccast`/`ccsema` (VLA nhiều chiều, `_Complex`).
+
+**Agent tối ưu 2 (mục 10), 01/01 ~14:20:** `rux-port` = `40c0e95`. `ccemit` sinh được lệnh vector (module mới
+`ccemit/parts/vec`, mỗi giá trị vector một ô stack 32 byte, mã hoá bằng `.byte` nên `ccasm` không phải thêm lệnh);
+54 chương trình mẫu dựng từ IR đã tối ưu của FTLC (`irpass-ref all`) chạy đúng như gcc. Driver giờ chạy
+`vectorize_loops` (phần đã port) và bỏ `scalarize_vectors`. Hai chỗ ngoài phần của tôi: `irlib/ir.rux` in và đọc
+`; mem=T` cho lệnh vector (để bước sau biết kiểu làn); `ccemit` trong hàm có lệnh vector không cấp `xmm2..7` cho số
+thực. `ccdriver` 534/534, `cctests` không lỗi mới. Tiếp theo: `slp` và các dạng vòng lặp còn lại của `vectorize_loops`.
