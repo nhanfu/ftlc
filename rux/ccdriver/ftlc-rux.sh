@@ -566,6 +566,10 @@ ccfn-count_up_loops
 ccfn-eliminate_dead_code
 ccfn-fill_loops_as_memset
 ccfn-remove_empty_counted_loops
+ccfn-vectorize_loops
+ccfn-simplify
+ccfn-fold_constant_branches
+ccfn-eliminate_dead_code
 ccfn-full_unroll
 ccfn-unroll_loops
 ccfn-simplify
@@ -618,7 +622,6 @@ ccfn-disjoint_ors_as_adds
 ccfn-widen_scaled_int_indexes
 ccfn-divide_by_constants
 ccfn-pair_divisions
-ccfn-scalarize_vectors
 EOF_PASSES
 }
 
