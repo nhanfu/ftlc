@@ -554,17 +554,7 @@ fn brace_ctor_list() -> i64 {
 
 # the guarded construction of the function-local static object ms of class ty
 fn static_object(ms: i64, ty: i64) -> i64 {
-  let gid = state::glob_next()
-  let start = model::text_begin()
-  state::mput_byte(95)
-  state::mput_byte(103)
-  state::mput_byte(46)
-  state::mput_byte(48 + ((gid / 100) % 10))
-  state::mput_byte(48 + ((gid % 100) / 10))
-  state::mput_byte(48 + (gid % 10))
-  let flag = state::msym_new(start, state::text_len_from(start), model::SYK_VAR, model::TK_INT)
-  model::sy_set(flag, model::SY_GLOBAL, 1)
-  model::sy_set(flag, model::SY_GID, gid)
+  let flag = static_flag()
   var args = -1
   if tok::peek_kind() == tok::K_LP {
     args = expr::parse_args()
@@ -583,6 +573,27 @@ fn static_object(ms: i64, ty: i64) -> i64 {
     ast::set_c(when, skip)
     static_init::add_local_dtor(when)
   }
+  return static_guard_marked(flag, mark, build)
+}
+
+# the global int that says a static local has been initialized
+fn static_flag() -> i64 {
+  let gid = state::glob_next()
+  let start = model::text_begin()
+  state::mput_byte(95)
+  state::mput_byte(103)
+  state::mput_byte(46)
+  state::mput_byte(48 + ((gid / 100) % 10))
+  state::mput_byte(48 + ((gid % 100) / 10))
+  state::mput_byte(48 + (gid % 10))
+  let flag = state::msym_new(start, state::text_len_from(start), model::SYK_VAR, model::TK_INT)
+  model::sy_set(flag, model::SY_GLOBAL, 1)
+  model::sy_set(flag, model::SY_GID, gid)
+  return flag
+}
+
+# `if (flag == 0) mark, build;`
+fn static_guard_marked(flag: i64, mark: i64, build: i64) -> i64 {
   let st = stmt_new(model::NK_IF)
   let unset = ast::bin(model::NK_EQ, model::TK_INT, expr::var_node(flag, model::TK_INT),
       expr::mk_int(0, model::TK_INT))
@@ -591,6 +602,30 @@ fn static_object(ms: i64, ty: i64) -> i64 {
   ast::set_c(st, -1)
   ast::set_next(st, -1)
   return st
+}
+
+fn static_guard(flag: i64, build: i64) -> i64 {
+  let mark = ast::bin(model::NK_ASSIGN, model::TK_INT, expr::var_node(flag, model::TK_INT),
+      expr::mk_int(1, model::TK_INT))
+  return static_guard_marked(flag, mark, build)
+}
+
+# 1 when the declarator of a static local of type ty is followed by a braced list that fills it as data
+fn static_list_here(ty: i64) -> i64 {
+  var k = tok::peek_kind()
+  if k == tok::K_ASSIGN {
+    k = tok::tk_get(tok::st_get(tok::S_POS) + 1)
+  }
+  if k != tok::K_LBRACE {
+    return 0
+  }
+  if state::is_array(ty) == 1 {
+    return 1
+  }
+  if state::is_struct(ty) == 1 && ops::class_needs_ctor(ty) == 0 {
+    return 1
+  }
+  return 0
 }
 
 # `T x = value;` for a class T and a value of any type
@@ -656,7 +691,21 @@ fn parse_static_local(base: i64) -> i64 {
     let mo = state::mcopy_tok(noff, nlen)
     let si = state::sym_add(mo, nlen, ms, ty)
     state::syset(si, state::S_SCOPE, state::depth())
-    if state::is_struct(ty) == 1 {
+    if static_list_here(ty) == 1 {
+      # `static T a[] = {...}`: the values are stored the first time control passes here
+      if static_init::run_mode() != 1 {
+        state::fail()
+      }
+      if tok::peek_kind() == tok::K_ASSIGN {
+        tok::advance()
+      }
+      let list = decl::parse_initlist(ty)
+      let full = ast::ty(list)
+      model::sy_set(ms, model::SY_TY, full)
+      state::syset(si, state::S_TY, full)
+      let fill = ast::bin(model::NK_ASSIGN, full, expr::var_node(ms, full), list)
+      runs = ops::stmt_join(runs, static_guard(static_flag(), fill))
+    } else if state::is_struct(ty) == 1 {
       # built the first time control passes here, destroyed when the program ends
       if static_init::run_mode() != 1 {
         state::fail()
@@ -664,9 +713,14 @@ fn parse_static_local(base: i64) -> i64 {
       runs = ops::stmt_join(runs, static_object(ms, ty))
     } else if tok::peek_kind() == tok::K_ASSIGN {
       tok::advance()
-      # a value only known at run time would need a guard: refused
-      if state::keep_initializer(ms, ty, expr::parse_assign()) == 0 {
-        state::fail()
+      let e = expr::parse_assign()
+      if state::keep_initializer(ms, ty, e) == 0 {
+        # a value only known at run time is stored the first time control passes here
+        if static_init::run_mode() != 1 || state::is_array(ty) == 1 || state::is_ref(ty) == 1 {
+          state::fail()
+        }
+        let set = ast::bin(model::NK_ASSIGN, ty, expr::var_node(ms, ty), expr::cast_to(expr::decay(expr::mat(e)), ty))
+        runs = ops::stmt_join(runs, static_guard(static_flag(), set))
       }
     }
     if tok::peek_kind() == tok::K_COMMA {
@@ -976,6 +1030,25 @@ fn parse_return() -> i64 {
     }
     state::fn_retype(cur, rty)
     state::s(state::W_RETTY, rty)
+  }
+  # `auto &` and `auto *` deduce from the value too
+  if cur >= 0 && state::fn_is_auto(cur) == 1 && e >= 0 && state::is_void(rty) == 0 {
+    var deduced = -1
+    if state::is_ref(rty) == 1 {
+      if state::is_void(model::ty_base(rty)) == 1 {
+        deduced = state::ty_ref(ast::ty(e))
+      }
+    } else if model::ty_kind(rty) == model::TK_PTR {
+      if state::is_void(model::ty_base(rty)) == 1 {
+        e = expr::mat(e)
+        deduced = ast::ty(expr::decay(e))
+      }
+    }
+    if deduced >= 0 {
+      rty = deduced
+      state::fn_retype(cur, rty)
+      state::s(state::W_RETTY, rty)
+    }
   }
   var direct_ret = 0
   if in_place == 1 {
