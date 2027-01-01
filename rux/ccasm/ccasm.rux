@@ -339,6 +339,14 @@ data dirs {
   DIRS = ".byte@.word@.short@.value@.2byte@.long@.int@.4byte@.quad@.8byte@.align@.balign@.p2align@.text@.data@.section@.globl@.global@.rodata@.bss@.zero@.type@.size@.weak@.hidden@.comm@.lcomm"
 }
 
+# instructions inline assembly may use beyond what ccemit writes: name:bytes in hex (no operands), then the
+# two-operand ones, name:prefix (f3 or 00) and the second opcode byte
+data xnull {
+  XNULL = "syscall:0f05@cpuid:0fa2@rdtsc:0f31@rdtscp:0f01f9@pause:f390@mfence:0faef0@lfence:0faee8@sfence:0faef8@xgetbv:0f01d0@ud2:0f0b@int3:cc@hlt:f4@pushfq:9c@popfq:9d@lock:f0@rep:f3@stosb:aa@stosq:48ab@movsb:a4@movsq:48a5@clc:f8@stc:f9@cld:fc@std:fd@"
+}
+data xtwo {
+  XTWO = "popcnt:f3b8@tzcnt:f3bc@lzcnt:f3bd@bsf:00bc@bsr:00bd@mul:04f7@adc:0211@sbb:0219@xadd:01c1@cmpxchg:01b1@xchg:0287@bswap:03c8@"
+}
 data hexd {
   HEXD = "0123456789abcdef"
 }
@@ -3384,10 +3392,185 @@ fn indirect_form(id: i64, s: i64, e: i64) -> i64 {
 }
 
 # an instruction line: the mnemonic inp[p, q) and its operands inp[a, e)
+fn hex_of(c: i64) -> i64 {
+  if c >= 97 {
+    return c - 87
+  }
+  return c - 48
+}
+
+fn xnull_at(i: i64) -> i64 {
+  if 0 <= i && i < "XNULL.len" {
+    return i64(xnull[i])
+  }
+  return 0
+}
+
+fn xtwo_at(i: i64) -> i64 {
+  if 0 <= i && i < "XTWO.len" {
+    return i64(xtwo[i])
+  }
+  return 0
+}
+
+# the offset after "name:" of the table entry naming inp[p, q), or -1
+fn xfind(two: i64, p: i64, q: i64) -> i64 {
+  var i = 0
+  var n = "XNULL.len"
+  if two == 1 {
+    n = "XTWO.len"
+  }
+  while i < n {
+    var j = 0
+    var same = 1
+    var c = xnull_at(i)
+    if two == 1 {
+      c = xtwo_at(i)
+    }
+    while c != 58 && i + j < n {
+      if p + j >= q || byte_at(p + j) != c {
+        same = 0
+      }
+      j += 1
+      c = xnull_at(i + j)
+      if two == 1 {
+        c = xtwo_at(i + j)
+      }
+    }
+    if same == 1 && p + j == q {
+      return i + j + 1
+    }
+    i += j
+    var d = 0
+    while d != 64 && i < n {
+      d = xnull_at(i)
+      if two == 1 {
+        d = xtwo_at(i)
+      }
+      i += 1
+    }
+  }
+  return -1
+}
+
+# a two-operand instruction of xtwo with the code kind kd (f3, 00, 01, 02, 03) and second opcode byte op
+fn xtwo_form(kd: i64, op: i64, suf: i64, n: i64) -> i64 {
+  if kd == 3 {
+    if n != 1 || op_get(0, F_KIND) != K_REG {
+      fail(2, M_BADARGS)
+    }
+    let sz = op_get(0, F_SIZE)
+    rex_emit(w64(sz), 0, 0, 0)
+    out1(15)
+    out1(200 + (op_get(0, F_REG) & 7))
+    return 0
+  }
+  if kd == 4 {
+    if n != 1 || (op_get(0, F_KIND) != K_REG && op_get(0, F_KIND) != K_MEM) {
+      fail(2, M_BADARGS)
+    }
+    let sz = op_size(suf, 0, 1, 2)
+    if sz == 16 {
+      out1(102)
+    }
+    rex_emit(w64(sz), 0, 0, 0)
+    if sz == 8 {
+      out1(op - 1)
+    } else {
+      out1(op)
+    }
+    modrm_emit(4, 0)
+    return 0
+  }
+  if n != 2 {
+    fail(2, M_BADARGS)
+  }
+  # popcnt, tzcnt, lzcnt, bsf, bsr: the destination register is the second operand; xadd, cmpxchg, xchg: the
+  # source register is the first
+  var ro = 1
+  var mo = 0
+  if kd == 1 || kd == 2 {
+    ro = 0
+    mo = 1
+    if op_get(ro, F_KIND) != K_REG {
+      ro = 1
+      mo = 0
+    }
+  }
+  if op_get(ro, F_KIND) != K_REG || (op_get(mo, F_KIND) != K_REG && op_get(mo, F_KIND) != K_MEM) {
+    fail(2, M_BADARGS)
+  }
+  let sz = op_size(suf, 0, 2, 2)
+  var byte = 0
+  if sz == 8 {
+    byte = 1
+  }
+  if sz == 16 {
+    out1(102)
+  }
+  if kd == 243 {
+    out1(243)
+  }
+  rex_emit(w64(sz), op_get(ro, F_REG), ro, mo)
+  if kd == 2 {
+    out1(op - byte)
+  } else {
+    out1(15)
+    out1(op - byte)
+  }
+  modrm_emit(op_get(ro, F_REG), mo)
+  return 0
+}
+
+# 1 when inp[p, q) is one of the extra instructions, which is then assembled
+fn ext_insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
+  let at = xfind(0, p, q)
+  if at >= 0 {
+    if trim_lo(a, e) < e {
+      fail(3, M_INSN)
+    }
+    var i = at
+    while xnull_at(i) != 64 && i < "XNULL.len" {
+      out1(hex_of(xnull_at(i)) * 16 + hex_of(xnull_at(i + 1)))
+      i += 2
+    }
+    return 1
+  }
+  var t = xfind(1, p, q)
+  var suf = 0
+  if t < 0 && q - p > 3 {
+    let c = byte_at(q - 1)
+    if c == 113 {
+      suf = 64
+    } else if c == 108 {
+      suf = 32
+    } else if c == 119 {
+      suf = 16
+    } else if c == 98 {
+      suf = 8
+    }
+    if suf != 0 {
+      t = xfind(1, p, q - 1)
+    }
+  }
+  if t < 0 {
+    return 0
+  }
+  let kd = hex_of(xtwo_at(t)) * 16 + hex_of(xtwo_at(t + 1))
+  let op = hex_of(xtwo_at(t + 2)) * 16 + hex_of(xtwo_at(t + 3))
+  let n = ops_parse(a, e)
+  xtwo_form(kd, op, suf, n)
+  return 1
+}
+
 fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
   if q - p == 3 && byte_at(p) == 114 && byte_at(p + 1) == 101 && byte_at(p + 2) == 112 {
     let a0 = trim_lo(a, e)
     let b0 = trim_hi(a0, e)
+    if b0 == a0 {
+      out1(243)
+      return 0
+    }
     if b0 - a0 == 5 && byte_at(a0) == 109 && byte_at(a0 + 1) == 111 && byte_at(a0 + 2) == 118 && byte_at(a0 + 3) == 115 && byte_at(a0 + 4) == 98 {
       out1(243)
       out1(164)
@@ -3414,6 +3597,9 @@ fn insn(p: i64, q: i64, a: i64, e: i64) -> i64 {
     return movx_form(nx)
   }
   if mn_lookup(p, q) == 0 {
+    if ext_insn(p, q, a, e) == 1 {
+      return 0
+    }
     fail(3, M_INSN)
   }
   let id = gl[G_ID]

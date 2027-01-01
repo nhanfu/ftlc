@@ -1,0 +1,690 @@
+# rux/ccast/asmgen.rux: the module ccast.asmgen. GNU inline assembly: every distinct asm statement becomes a function
+# __rux_asm_<hash>(long *slots) in assembly text. The front end (ccast.expr) stores the operands in the slots, calls it
+# and reads the outputs back, so the optimizer sees an ordinary call. The function loads the inputs into the registers
+# the constraints ask for, runs the template and stores the outputs. meta prints the text (flush); the driver appends
+# it to the unit's assembly.
+
+use ccast.tok
+
+# one arena for everything (the program that lowers has few arena slots left):
+# OPS: per operand 10 words: 0 constraint offset, 1 length, 2 name offset, 3 name length, 4 size in bytes, 5 kind
+#   (0 output, 1 in and out, 2 input), 6 register, 7 constant value, 8 class, 9 the operand a digit constraint names
+# GS: 0 operands, 1 template offset, 2 length, 3 basic (no operands or colons), 4 registers used, 5 text length,
+#   6 hashes emitted, 7 the text was too long, 16.. digits of a number
+# HS: the hashes of the functions written; EX: words ccast.expr keeps (kept / keep); TX: the text
+arena am: i64 len 270336
+const OPS = 0
+const GS = 512
+const HS = 1024
+const EX = 2048
+const TX = 4096
+
+fn gs(i: i64) -> i64 {
+  return am[GS + (i & 63)]
+}
+
+fn gset(i: i64, v: i64) -> i64 {
+  am[GS + (i & 63)] = v
+  return 0
+}
+
+fn kept(i: i64) -> i64 {
+  return am[EX + (i & 511)]
+}
+
+fn keep(i: i64, v: i64) -> i64 {
+  am[EX + (i & 511)] = v
+  return 0
+}
+
+const CL_REG = 0
+const CL_MEM = 1
+const CL_IMM = 2
+const CL_MATCH = 3
+
+data afr {
+  HEAD = "  pushq %rbx@  pushq %r12@  pushq %r13@  pushq %r14@  pushq %r15@  pushq %rdi@"
+  TAIL = "  popq %rdi@  popq %r15@  popq %r14@  popq %r13@  popq %r12@  popq %rbx@  ret@"
+  RN8 = "raxrcxrdxrbxrsprbprsirdi"
+  RN4 = "eaxecxedxebxespebpesiedi"
+  RN2 = "axcxdxbxspbpsidi"
+  RN1 = "alcldlblspbpsidi"
+  MARK = "# rux-asm@"
+  TEXT = "  .text@"
+  MOVQ = "  movq "
+  PUSHQ = "  pushq "
+  POPRCX = "  popq %rcx@  movq %rcx, "
+  BASE = "(%rdi), "
+  RSPAX = "(%rsp), %rax@"
+  AXEND = "(%rax)@"
+  FN = "__rux_asm_"
+}
+
+fn ag(i: i64, f: i64) -> i64 {
+  return am[OPS + (((i & 31) * 10 + (f & 15)) & 511)]
+}
+
+fn as_(i: i64, f: i64, v: i64) -> i64 {
+  am[OPS + (((i & 31) * 10 + (f & 15)) & 511)] = v
+  return 0
+}
+
+fn aput(c: i64) -> i64 {
+  let n = gs(5)
+  if n < 0 || n >= 262144 {
+    gset(7, 1)
+    return 0
+  }
+  am[TX + n] = c & 255
+  gset(5, n + 1)
+  return 0
+}
+
+# the fragment bytes [off, off + len) of afr, '@' standing for a new line
+fn frag_at(i: i64) -> i64 {
+  if 0 <= i && i < "FN.off" + "FN.len" {
+    return i64(afr[i])
+  }
+  return 0
+}
+
+fn put_frag(off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < len && i < 512 {
+    let c = frag_at(off + i)
+    if c == 64 {
+      aput(10)
+    } else {
+      aput(c)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+fn put_num(v0: i64) -> i64 {
+  var v = v0
+  if v < 0 {
+    aput(45)
+    v = 0 - v
+  }
+  # the digits from the last, then written in order
+  var n = 0
+  var more = 1
+  while more == 1 && n < 20 {
+    gset(16 + (n & 31), v % 10)
+    v = v / 10
+    n = n + 1
+    if v <= 0 || n >= 20 {
+      more = 0
+    }
+  }
+  if v > 0 {
+    tok::fail(3)
+  }
+  while n > 0 {
+    n = n - 1
+    aput(48 + gs(16 + (n & 31)))
+  }
+  return 0
+}
+
+# the name of register r (x86 numbering) in width w bytes, with its %
+fn put_reg(r: i64, w: i64) -> i64 {
+  aput(37)
+  if r >= 8 {
+    aput(114)
+    put_num(r)
+    if w == 4 {
+      aput(100)
+    } else if w == 2 {
+      aput(119)
+    } else if w == 1 {
+      aput(98)
+    }
+    return 0
+  }
+  if w == 8 {
+    put_frag("RN8.off" + r * 3, 3)
+  } else if w == 4 {
+    put_frag("RN4.off" + r * 3, 3)
+  } else if w == 2 {
+    put_frag("RN2.off" + r * 2, 2)
+  } else if r < 4 {
+    put_frag("RN1.off" + r * 2, 2)
+  } else {
+    put_frag("RN1.off" + r * 2, 2)
+    aput(108)
+  }
+  return 0
+}
+
+# start a statement with the template at off; basic: no colon follows it, so % is an ordinary character
+fn begin(off: i64, len: i64, basic: i64) -> i64 {
+  gset(0, 0)
+  gset(1, off)
+  gset(2, len)
+  gset(3, basic)
+  # the stack pointer and the frame pointer are never given to an operand
+  gset(4, 48)
+  return 0
+}
+
+fn has_letter(off: i64, len: i64, c: i64) -> i64 {
+  var i = 0
+  while i < len && i < 32 {
+    if tok::src_get(off + i) == c {
+      return 1
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# the register a constraint letter names, or -1
+fn fixed_reg(off: i64, len: i64) -> i64 {
+  if has_letter(off, len, 97) == 1 {
+    return 0
+  }
+  if has_letter(off, len, 98) == 1 {
+    return 3
+  }
+  if has_letter(off, len, 99) == 1 {
+    return 1
+  }
+  if has_letter(off, len, 100) == 1 {
+    return 2
+  }
+  if has_letter(off, len, 83) == 1 {
+    return 6
+  }
+  if has_letter(off, len, 68) == 1 {
+    return 7
+  }
+  return -1
+}
+
+# add an operand with the constraint at off; flags = kind (0 output, 1 in and out, 2 input) + 4 * (it is a constant) +
+# 8 * size. Returns its class: 0 register, 1 memory (pass the address), 2 immediate, 3 as another operand
+fn add(off: i64, len: i64, flags: i64) -> i64 {
+  let i = gs(0)
+  if i < 0 || i >= 30 {
+    tok::fail(3)
+  }
+  gset(0, i + 1)
+  as_(i, 0, off)
+  as_(i, 1, len)
+  as_(i, 2, 0)
+  as_(i, 3, 0)
+  as_(i, 4, flags / 8)
+  as_(i, 5, flags % 4)
+  as_(i, 6, -1)
+  as_(i, 7, 0)
+  as_(i, 9, -1)
+  # floating point registers, flag outputs and register pairs are not supported
+  if has_letter(off, len, 120) + has_letter(off, len, 116) + has_letter(off, len, 117) + has_letter(off, len, 102) + has_letter(off, len, 121) + has_letter(off, len, 118) + has_letter(off, len, 64) + has_letter(off, len, 65) > 0 {
+    tok::fail(3)
+  }
+  let imm = has_letter(off, len, 105) + has_letter(off, len, 110) + has_letter(off, len, 101) + has_letter(off, len, 90) + has_letter(off, len, 73) + has_letter(off, len, 78) + has_letter(off, len, 74)
+  let reg = has_letter(off, len, 114) + has_letter(off, len, 113) + has_letter(off, len, 103) + has_letter(off, len, 81) + has_letter(off, len, 82) + has_letter(off, len, 108)
+  let mem = has_letter(off, len, 109) + has_letter(off, len, 111) + has_letter(off, len, 86)
+  var cls = CL_REG
+  var k = 0
+  while k < len && k < 32 {
+    let c = tok::src_get(off + k)
+    if c >= 48 && c <= 57 {
+      as_(i, 9, c - 48)
+      cls = CL_MATCH
+    }
+    k = wrapping_add(k, 1)
+  }
+  if cls == CL_MATCH {
+    as_(i, 8, cls)
+    return cls
+  }
+  let fx = fixed_reg(off, len)
+  if fx >= 0 {
+    as_(i, 6, fx)
+    gset(4, gs(4) | (1 << (fx & 15)))
+  } else if (flags / 4) % 2 == 1 && imm + has_letter(off, len, 103) > 0 {
+    cls = CL_IMM
+  } else if reg == 0 && mem > 0 {
+    cls = CL_MEM
+  } else if reg == 0 {
+    tok::fail(3)
+  }
+  as_(i, 8, cls)
+  return cls
+}
+
+# operand i is held by a register variable: it goes in that register
+fn pin(i: i64, off: i64, len: i64) -> i64 {
+  var r = -1
+  if len >= 2 && len <= 3 {
+    let c0 = tok::src_get(off)
+    let c1 = tok::src_get(off + 1)
+    let c2 = tok::src_get(off + 2)
+    if c0 == 114 && c1 >= 48 && c1 <= 57 {
+      r = c1 - 48
+      if len == 3 {
+        r = r * 10 + c2 - 48
+      }
+    } else if c0 == 114 && len == 3 {
+      if c1 == 97 && c2 == 120 {
+        r = 0
+      } else if c1 == 99 && c2 == 120 {
+        r = 1
+      } else if c1 == 100 && c2 == 120 {
+        r = 2
+      } else if c1 == 98 && c2 == 120 {
+        r = 3
+      } else if c1 == 115 && c2 == 105 {
+        r = 6
+      } else if c1 == 100 && c2 == 105 {
+        r = 7
+      }
+    }
+  }
+  if r < 0 || r > 15 || ag(i, 8) != CL_REG {
+    tok::fail(3)
+  }
+  as_(i, 6, r)
+  gset(4, gs(4) | (1 << (r & 15)))
+  return 0
+}
+
+fn set_name(i: i64, off: i64, len: i64) -> i64 {
+  as_(i, 2, off)
+  as_(i, 3, len)
+  return 0
+}
+
+fn set_value(i: i64, v: i64) -> i64 {
+  as_(i, 7, v)
+  return 0
+}
+
+fn count() -> i64 {
+  return gs(0)
+}
+
+# a clobbered register is not given to an operand
+fn clobber(off: i64, len: i64) -> i64 {
+  var s = off
+  var n = len
+  if n > 0 && tok::src_get(s) == 37 {
+    s = s + 1
+    n = n - 1
+  }
+  if n < 2 || n > 4 {
+    return 0
+  }
+  let c0 = tok::src_get(s)
+  var r = -1
+  if c0 == 114 && tok::src_get(s + 1) >= 48 && tok::src_get(s + 1) <= 57 {
+    r = tok::src_get(s + 1) - 48
+    if n > 2 && tok::src_get(s + 2) >= 48 && tok::src_get(s + 2) <= 57 {
+      r = r * 10 + tok::src_get(s + 2) - 48
+    }
+  } else {
+    # the last two letters name a low register: ax, bx, cx, dx, si, di, bp (also al, bl, cl, dl)
+    var a = c0
+    var b = tok::src_get(s + 1)
+    if n == 3 && (c0 == 114 || c0 == 101) {
+      a = tok::src_get(s + 1)
+      b = tok::src_get(s + 2)
+    }
+    if b == 120 || b == 108 || b == 104 {
+      if a == 97 {
+        r = 0
+      } else if a == 99 && b != 99 {
+        r = 1
+      } else if a == 100 {
+        r = 2
+      } else if a == 98 {
+        r = 3
+      }
+    } else if b == 105 && a == 115 {
+      r = 6
+    } else if b == 105 && a == 100 {
+      r = 7
+    } else if b == 112 && a == 98 {
+      # the frame pointer holds the caller's frame
+      tok::fail(3)
+    }
+  }
+  if r >= 0 && r < 16 {
+    gset(4, gs(4) | (1 << (r & 15)))
+  }
+  return 0
+}
+
+fn pool_reg(k: i64) -> i64 {
+  if k < 3 {
+    return k
+  }
+  if k < 5 {
+    return k + 3
+  }
+  if k < 9 {
+    return k + 3
+  }
+  if k == 9 {
+    return 3
+  }
+  return k + 2
+}
+
+fn assign_regs() -> i64 {
+  var i = 0
+  while i < gs(0) {
+    let cls = ag(i, 8)
+    if ag(i, 6) < 0 && (cls == CL_REG || cls == CL_MEM) {
+      var k = 0
+      var got = -1
+      while k < 14 && got < 0 {
+        let r = pool_reg(k)
+        if (gs(4) >> (r & 15)) & 1 == 0 {
+          got = r
+        }
+        k = wrapping_add(k, 1)
+      }
+      if got < 0 {
+        tok::fail(3)
+      }
+      as_(i, 6, got)
+      gset(4, gs(4) | (1 << (got & 15)))
+    }
+    i = wrapping_add(i, 1)
+  }
+  i = 0
+  while i < gs(0) {
+    if ag(i, 8) == CL_MATCH {
+      let m = ag(i, 9)
+      if m >= i {
+        tok::fail(3)
+      }
+      as_(i, 6, ag(m, 6))
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+fn mix(h: i64, v: i64) -> i64 {
+  return (wrapping_add(wrapping_mul(h, 131), v)) & 1099511627775
+}
+
+fn mix_src(h0: i64, off: i64, len: i64) -> i64 {
+  var h = mix(h0, len)
+  var i = 0
+  while i < len && i < 8192 {
+    h = mix(h, tok::src_get(off + i))
+    i = wrapping_add(i, 1)
+  }
+  return h
+}
+
+fn name_of(off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < gs(0) {
+    if ag(i, 3) == len {
+      var j = 0
+      var same = 1
+      while j < len && j < 64 {
+        if tok::src_get(ag(i, 2) + j) != tok::src_get(off + j) {
+          same = 0
+        }
+        j = wrapping_add(j, 1)
+      }
+      if same == 1 {
+        return i
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  tok::fail(3)
+  return 0
+}
+
+# the operand i in the width the modifier w asks for (0: the operand's size)
+fn put_operand(i: i64, w: i64) -> i64 {
+  if i < 0 || i >= gs(0) {
+    tok::fail(3)
+  }
+  let cls = ag(i, 8)
+  if cls == CL_IMM {
+    aput(36)
+    put_num(ag(i, 7))
+    return 0
+  }
+  if cls == CL_MEM {
+    aput(40)
+    put_reg(ag(i, 6), 8)
+    aput(41)
+    return 0
+  }
+  var wd = w
+  if wd == 0 {
+    wd = ag(i, 4)
+  }
+  put_reg(ag(i, 6), wd)
+  return 0
+}
+
+fn text_at(i: i64) -> i64 {
+  if 0 <= i && i < 262144 {
+    return am[TX + i]
+  }
+  return 0
+}
+
+# 1 when the line being written ends with the prefix `lock`
+fn after_lock() -> i64 {
+  let n = gs(5)
+  let b = text_at(n - 5)
+  return i64(text_at(n - 4) == 108 && text_at(n - 3) == 111 && text_at(n - 2) == 99 && text_at(n - 1) == 107 && (b == 32 || b == 10 || b == 9))
+}
+
+fn put_template() -> i64 {
+  let off = gs(1)
+  let len = gs(2)
+  var i = 0
+  aput(32)
+  aput(32)
+  while i < len && i < 8192 {
+    let c = tok::src_get(off + i)
+    i = i + 1
+    if c == 59 || c == 10 {
+      aput(10)
+      aput(32)
+      aput(32)
+    } else if (c == 32 || c == 9) && after_lock() == 1 {
+      # the assembler takes a prefix on a line of its own
+      aput(10)
+      aput(32)
+      aput(32)
+    } else if c != 37 || gs(3) == 1 {
+      aput(c)
+    } else {
+      var d = tok::src_get(off + i)
+      if d == 37 {
+        aput(37)
+        i = i + 1
+      } else if d == 61 {
+        put_num(gs(6))
+        i = i + 1
+      } else {
+        var w = 0
+        if d == 107 {
+          w = 4
+        } else if d == 113 {
+          w = 8
+        } else if d == 119 {
+          w = 2
+        } else if d == 98 {
+          w = 1
+        }
+        if w != 0 {
+          i = i + 1
+          d = tok::src_get(off + i)
+        }
+        if d >= 48 && d <= 57 {
+          var n = d - 48
+          i = i + 1
+          let e = tok::src_get(off + i)
+          if e >= 48 && e <= 57 {
+            n = n * 10 + e - 48
+            i = i + 1
+          }
+          put_operand(n, w)
+        } else if d == 91 {
+          i = i + 1
+          let s = off + i
+          var n = 0
+          while i < len && tok::src_get(off + i) != 93 {
+            i = i + 1
+            n = n + 1
+          }
+          i = i + 1
+          put_operand(name_of(s, n), w)
+        } else {
+          tok::fail(3)
+        }
+      }
+    }
+  }
+  aput(10)
+  return 0
+}
+
+fn put_name(h: i64) -> i64 {
+  put_frag("FN.off", "FN.len")
+  var i = 36
+  while i >= 0 {
+    var d = (h >> (i & 63)) & 15
+    if d < 10 {
+      aput(48 + d)
+    } else {
+      aput(87 + d)
+    }
+    i = i - 4
+  }
+  return 0
+}
+
+fn put_body() -> i64 {
+  put_frag("HEAD.off", "HEAD.len")
+  # the inputs; %rdi, the slot pointer, is loaded last
+  var pass = 0
+  while pass < 2 {
+    var i = 0
+    while i < gs(0) {
+      let cls = ag(i, 8)
+      let kind = ag(i, 5)
+      let r = ag(i, 6)
+      if cls != CL_IMM && (kind != 0 || cls == CL_MEM) && i64(r == 7) == pass {
+        put_frag("MOVQ.off", "MOVQ.len")
+        put_num(i * 8)
+        put_frag("BASE.off", "BASE.len")
+        put_reg(r, 8)
+        aput(10)
+      }
+      i = wrapping_add(i, 1)
+    }
+    pass = wrapping_add(pass, 1)
+  }
+  put_template()
+  var n = 0
+  var i = 0
+  while i < gs(0) {
+    if ag(i, 5) != 2 && ag(i, 8) != CL_MEM && ag(i, 8) != CL_IMM {
+      put_frag("PUSHQ.off", "PUSHQ.len")
+      put_reg(ag(i, 6), 8)
+      aput(10)
+      n = n + 1
+    }
+    i = wrapping_add(i, 1)
+  }
+  if n > 0 {
+    put_frag("MOVQ.off", "MOVQ.len")
+    put_num(n * 8)
+    put_frag("RSPAX.off", "RSPAX.len")
+    var j = gs(0) - 1
+    while j >= 0 {
+      if ag(j, 5) != 2 && ag(j, 8) != CL_MEM && ag(j, 8) != CL_IMM {
+        put_frag("POPRCX.off", "POPRCX.len")
+        put_num(j * 8)
+        put_frag("AXEND.off", "AXEND.len")
+      }
+      j = j - 1
+    }
+  }
+  put_frag("TAIL.off", "TAIL.len")
+  return 0
+}
+
+# the hash that names the function of this statement; its text is written the first time
+fn finish() -> i64 {
+  var h = mix_src(7, gs(1), gs(2))
+  h = mix(h, gs(3))
+  var i = 0
+  while i < gs(0) {
+    h = mix_src(h, ag(i, 0), ag(i, 1))
+    h = mix_src(h, ag(i, 2), ag(i, 3))
+    h = mix(h, ag(i, 4) * 16 + ag(i, 5))
+    h = mix(h, ag(i, 7))
+    i = wrapping_add(i, 1)
+  }
+  assign_regs()
+  i = 0
+  while i < gs(0) {
+    h = mix(h, ag(i, 6))
+    i = wrapping_add(i, 1)
+  }
+  var k = 0
+  while k < gs(6) && k < 1024 {
+    if am[HS + (k & 1023)] == h {
+      return h
+    }
+    k = wrapping_add(k, 1)
+  }
+  if gs(6) >= 1024 || gs(6) < 0 {
+    tok::fail(3)
+  }
+  am[HS + (gs(6) & 1023)] = h
+  gset(6, gs(6) + 1)
+  if gs(5) == 0 {
+    put_frag("MARK.off", "MARK.len")
+  }
+  put_frag("TEXT.off", "TEXT.len")
+  put_name(h)
+  aput(58)
+  aput(10)
+  put_body()
+  if gs(7) != 0 {
+    tok::fail(3)
+  }
+  return h
+}
+
+# write the text of the functions to standard error, where meta's caller collects it
+arena aby: u8 len 4096
+
+fn flush() -> i64 {
+  let n = gs(5)
+  var i = 0
+  var m = 0
+  while i < n && i < 262144 {
+    aby[m & 4095] = u8(text_at(i) & 255)
+    m = m + 1
+    i = i + 1
+    if m >= 4096 || i == n {
+      if m >= 0 && m <= 4096 {
+        let w = sys_write(2, aby, 0, m)
+      }
+      m = 0
+    }
+  }
+  return 0
+}
