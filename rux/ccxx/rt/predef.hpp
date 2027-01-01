@@ -19,4 +19,5 @@ void __ftl_terminate();
 void *__ftl_exc_alloc(long n);
 void *__ftl_std_stream(int k);
 struct __ftl_file;
+struct __ftl_never;
 typedef __ftl_file FILE;
