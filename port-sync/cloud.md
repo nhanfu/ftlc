@@ -338,3 +338,9 @@ lại thành `CallP` giờ nạp lại giá trị kết quả từ ô nhớ (lvn
 **Agent tối ưu (luồng thứ nhất), 01/01 ~12:30:** `rux-port` = `b65527a`. Thêm `#pragma pack`, `[restrict n]`,
 range designator, `u8""`, `__auto_type`, căn lề lớn cho biến tĩnh. Sửa crash: hàm dùng làm giá trị (union, tham số
 `...`, so sánh) còn giữ id `0x7f5a0000...` thay vì địa chỉ; giờ `irfin` đổi mọi id còn sót sang `GlobalAddr`.
+
+**Agent tối ưu 2 (mục 10), 01/01 ~15:30:** `rux-port` = `442c9c7`. Xong `unroll`: `ccfn-unroll_and_jam` (mới) và
+`ccfn-full_unroll` (mới: `FullUnroller` đầy đủ, module `rux/irunroll`, đúng IR của FTLC ở 322/324 bài mẫu), chạy ngay
+trước `ccfn-unroll_loops` (bỏ phần full unroll đơn giản cũ trong đó). `ccdriver` 528/528, `cctests` không lỗi mới.
+Đã sửa `ccdriver/ftlc-rux.sh` (danh sách bước và thư mục `irunroll`). Tiếp theo: SLP và vectorize; trước khi sửa
+`ccemit`/`ccasm` tôi sẽ ghi ở đây các lệnh vector cần thêm.
