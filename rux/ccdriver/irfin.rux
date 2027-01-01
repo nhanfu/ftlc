@@ -75,6 +75,9 @@ arena fkhl: i64 slot 32 len 8192
 arena dfn: i64 slot 33 len 16384
 # by value id: the function's number * 65536 + the global of its GlobalAddr, plus one
 arena gadef: i64 slot 34 len 262144
+# one output line being rewritten, and the function ids found in it (position, length, global)
+arena ln: u8 slot 35 len 8192
+arena subn: i64 slot 36 len 128
 
 data dF {
   K_GBL = "; global "
@@ -1710,6 +1713,121 @@ fn emit_line(i: i64) -> i64 {
   return 0
 }
 
+# 1 when the line [s, e) of the output has the text at lo
+fn out_has(s: i64, e: i64, lo: i64) -> i64 {
+  # lo names one of the words below: 1 " Phi ", 2 " Select ", 3 "  Switch", 4 "  CondBr", 5 "= Const "
+  var p = s
+  while p < e {
+    let c = i64(outp[p & OUT_MASK])
+    let d = i64(outp[(p + 1) & OUT_MASK])
+    let f = i64(outp[(p + 2) & OUT_MASK])
+    if lo == 1 && c == 80 && d == 104 && f == 105 {
+      return 1
+    }
+    if lo == 2 && c == 83 && d == 101 && f == 108 {
+      return 1
+    }
+    if lo == 3 && c == 83 && d == 119 && f == 105 {
+      return 1
+    }
+    if lo == 4 && c == 67 && d == 111 && f == 110 && i64(outp[(p + 3) & OUT_MASK]) == 100 {
+      return 1
+    }
+    if lo == 5 && c == 67 && d == 111 && f == 110 && i64(outp[(p + 3) & OUT_MASK]) == 115 {
+      return 1
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+# FTLC's lowering names a function used as a value by its id. The handlers above turn some of these into the function's
+# address; this takes the ones left in the last line written (a union or variadic argument, an integer slot, a
+# compare), so that no id reaches memory or another function.
+fn fid_uses(o0: i64) -> i64 {
+  let o1 = sget(S_OUT)
+  let e = o1 - 1
+  if e <= o0 || i64(outp[e & OUT_MASK]) != 10 {
+    return 0
+  }
+  var s = e
+  while s > o0 && i64(outp[(s - 1) & OUT_MASK]) != 10 {
+    s = s - 1
+  }
+  if e - s < 4 || e - s > 8000 || i64(outp[s & OUT_MASK]) != 32 || out_has(s, e, 1) == 1 ||
+     out_has(s, e, 2) == 1 || out_has(s, e, 3) == 1 || out_has(s, e, 4) == 1 {
+    return 0
+  }
+  var n = 0
+  var p = s + 2
+  while p < e {
+    let c = i64(outp[p & OUT_MASK])
+    let before = i64(outp[(p - 1) & OUT_MASK])
+    if is_dig(c) == 1 && before == 32 {
+      var q = p
+      var v = 0
+      while q < e && is_dig(i64(outp[q & OUT_MASK])) == 1 {
+        if v < 10000000000 {
+          v = v * 10 + i64(outp[q & OUT_MASK]) - 48
+        }
+        q = q + 1
+      }
+      if (q == e || i64(outp[q & OUT_MASK]) == 44) && fgid_present(v) == 1 && n < 32 {
+        subn[(3 * n) & 127] = p - s
+        subn[(3 * n + 1) & 127] = q - p
+        subn[(3 * n + 2) & 127] = fgid_of(v)
+        n = n + 1
+      }
+      p = q
+    } else {
+      p = p + 1
+    }
+  }
+  if n == 0 {
+    return 0
+  }
+  let len = e - s
+  var k = 0
+  while k < len {
+    ln[k & 8191] = outp[(s + k) & OUT_MASK]
+    k = k + 1
+  }
+  sset(S_OUT, s)
+  if n == 1 && out_has(s, e, 5) == 1 {
+    # "%x:i64 = Const id" is the address itself
+    var a = 0
+    while a + 1 < len && (i64(i64(ln[a & 8191]) != 32) | i64(i64(ln[(a + 1) & 8191]) != 61)) == 1 {
+      oput(i64(ln[a & 8191]))
+      a = a + 1
+    }
+    olit("S_EQ.off", "S_EQ.len")
+    olit("S_GA.off", "S_GA.len")
+    onum(subn[2])
+    oput(10)
+    return 0
+  }
+  var j = 0
+  while j < n {
+    subn[(3 * j + 2) & 127] = emit_ga(subn[(3 * j + 2) & 127])
+    j = j + 1
+  }
+  j = 0
+  k = 0
+  while k < len {
+    if j < n && k == subn[(3 * j) & 127] {
+      oput(37)
+      onum(subn[(3 * j + 2) & 127])
+      k = k + subn[(3 * j + 1) & 127]
+      j = j + 1
+    } else {
+      oput(i64(ln[k & 8191]))
+      k = k + 1
+    }
+  }
+  oput(10)
+  return 0
+}
+
 fn normalize() -> i64 {
   split_lines()
   scan_maxid()
@@ -1722,7 +1840,12 @@ fn normalize() -> i64 {
   let nl = sget(S_NLINE)
   var i = 0
   while i < nl {
+    let o0 = sget(S_OUT)
     emit_line(i)
+    # a compare marked in ist2 keeps the id: its other side is still one
+    if i64(ist2[i & (N_LINE - 1)]) == 0 {
+      fid_uses(o0)
+    }
     i = i + 1
   }
   return 0
@@ -2377,7 +2500,11 @@ entry fn main() -> i64 {
   let nl = sget(S_NLINE)
   var li = 0
   while li < nl {
+    let o0 = sget(S_OUT)
     emit_line(li)
+    if i64(ist2[li & (N_LINE - 1)]) == 0 {
+      fid_uses(o0)
+    }
     li = li + 1
   }
   let o = sget(S_OUT)
