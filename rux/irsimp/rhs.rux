@@ -1,0 +1,324 @@
+# rux/ccfn-simplify/rhs.rux: x op x, cancellations, and the rules with a constant on the right.
+
+use irlib.ir
+use irfn.fir
+use irfn.facts
+use irfn.know
+use irsimp.state
+use irsimp.ints
+
+fn const_rhs(i: i64) -> i64 {
+  if same_operands(i) == 1 {
+    return 1
+  }
+  reshape(i)
+  if has_rhs(i) == 0 {
+    return 0
+  }
+  let t = fir::ty(i)
+  var o = fir::op(i)
+  var c = fir::imm(fir::arg(i, 1))
+  var x = fir::arg(i, 0)
+  if (o == fir::SREM || o == fir::SDIV) && c > 0 {
+    if know::known_non_negative(x) == 1 {
+      var n = fir::UREM
+      if o == fir::SDIV {
+        n = fir::UDIV
+      }
+      fir::set_op(i, n)
+      state::touch()
+      o = n
+    }
+  }
+  let int_t = facts::is_int_ty(t)
+  var top = 31
+  if t == fir::I64 {
+    top = 63
+  }
+  if o == fir::SAR && int_t == 1 && fir::ty(x) == t && c == top {
+    if know::known_non_negative(x) == 1 {
+      return state::to_const(i, 0)
+    }
+  }
+  if (o == fir::SDIV || o == fir::SREM) && fir::is_const(fir::arg(i, 0)) == 0 {
+    var sc = c
+    var smin = facts::int_min(fir::I64)
+    if t == fir::I32 {
+      sc = facts::s32(c)
+      smin = facts::int_min(fir::I32)
+    }
+    if (sc == 0 - 1 || sc == 1) && o == fir::SREM {
+      return state::to_const(i, 0)
+    }
+    if sc == 0 - 1 {
+      return state::to1(i, fir::NEG, x)
+    }
+    if sc < 0 - 1 && sc != smin {
+      let pc = state::k(t, 0 - sc)
+      if o == fir::SREM {
+        fir::set_arg(i, 1, pc)
+        return state::touch()
+      }
+      let q = state::before2(i, state::ot(fir::SDIV, t), x, pc)
+      return state::to1(i, fir::NEG, q)
+    }
+  }
+  if identities(i) == 1 {
+    return 1
+  }
+  return shifts_and_muls(i)
+}
+
+fn has_rhs(i: i64) -> i64 {
+  let t = fir::ty(i)
+  return i64(fir::nargs(i) == 2 && fir::is_const(fir::arg(i, 1)) == 1 && (t == fir::I8 || t == fir::I16 || t == fir::I32 || t == fir::I64))
+}
+
+fn same_operands(i: i64) -> i64 {
+  let t = fir::ty(i)
+  let o = fir::op(i)
+  let int_t = facts::is_int_ty(t)
+  if fir::nargs(i) == 2 && same_value(fir::arg(i, 0), fir::arg(i, 1)) == 1 && int_t == 1 && (o == fir::SUB || o == fir::XOR || o == fir::AND || o == fir::OR) {
+    if o == fir::AND || o == fir::OR {
+      return state::repl(i, fir::arg(i, 0))
+    }
+    return state::repl(i, state::k(t, 0))
+  }
+  if (o == fir::XOR || o == fir::SUB) && int_t == 1 {
+    var v = 0
+    var s = 0
+    var sides = 1
+    if o == fir::XOR {
+      sides = 2
+    }
+    var want = fir::ADD
+    if o == fir::XOR {
+      want = fir::XOR
+    }
+    while s < sides && v == 0 {
+      let a = fir::arg(i, s)
+      let c = fir::arg(i, 1 - s)
+      if fir::op(a) == want && fir::ty(a) == t {
+        if fir::arg(a, 0) == c {
+          v = fir::arg(a, 1)
+        } else if fir::arg(a, 1) == c {
+          v = fir::arg(a, 0)
+        }
+      }
+      s += 1
+    }
+    if v != 0 {
+      return state::repl(i, v)
+    }
+  }
+  if o == fir::SUB && int_t == 1 {
+    var x = fir::arg(i, 0)
+    var y = fir::arg(i, 1)
+    var c1 = 0
+    var c2 = 0
+    if fir::op(x) == fir::ADD && fir::is_const(fir::arg(x, 1)) == 1 && fir::is_const(fir::arg(x, 0)) == 0 {
+      c1 = fir::imm(fir::arg(x, 1))
+      x = fir::arg(x, 0)
+    }
+    if fir::op(y) == fir::ADD && fir::is_const(fir::arg(y, 1)) == 1 && fir::is_const(fir::arg(y, 0)) == 0 {
+      c2 = fir::imm(fir::arg(y, 1))
+      y = fir::arg(y, 0)
+    }
+    if x == y && fir::is_const(x) == 0 && (c1 != 0 || c2 != 0) {
+      var d = wrapping_sub(c1, c2)
+      if t == fir::I32 {
+        d = facts::s32(d)
+      }
+      return state::repl(i, state::k(t, d))
+    }
+  }
+  return 0
+}
+
+fn same_value(a: i64, b: i64) -> i64 {
+  if a == b {
+    return 1
+  }
+  return i64(fir::is_const(a) == 1 && fir::is_const(b) == 1 && fir::ty(a) == fir::ty(b) && fir::imm(a) == fir::imm(b))
+}
+
+# clz on a widened value, 63 - clz, and constants moved out of i64 shifts and adds
+fn reshape(i: i64) -> i64 {
+  let t = fir::ty(i)
+  var o = fir::op(i)
+  var a = fir::arg(i, 0)
+  var b = fir::arg(i, 1)
+  if o == fir::ADD && t == fir::I32 && fir::is_c(b, 0 - 32) == 1 && fir::op(a) == fir::TRUNC {
+    let clz = fir::arg(a, 0)
+    if fir::op(clz) == fir::CLZ && fir::ty(clz) == fir::I64 && fir::op(fir::arg(clz, 0)) == fir::ZEXT && fir::ty(fir::arg(fir::arg(clz, 0), 0)) == fir::I32 {
+      fir::set_op(i, fir::CLZ)
+      fir::set(i, fir::F_IMM, fir::imm(clz))
+      fir::set_args1(i, fir::arg(fir::arg(clz, 0), 0))
+      return state::touch()
+    }
+  }
+  if o == fir::SUB && t == fir::I32 && fir::is_const(a) == 1 && fir::is_const(b) == 0 {
+    var z = b
+    if fir::op(b) == fir::TRUNC {
+      z = fir::arg(b, 0)
+    }
+    var top = 31
+    if fir::ty(z) == fir::I64 {
+      top = 63
+    }
+    if fir::op(z) == fir::CLZ && fir::imm(z) != 1 && fir::imm(a) == top && (b == z || fir::ty(z) == fir::I64) {
+      fir::set_op(i, fir::XOR)
+      fir::set_args2(i, b, a)
+      state::touch()
+    }
+  }
+  o = fir::op(i)
+  a = fir::arg(i, 0)
+  b = fir::arg(i, 1)
+  if t == fir::I64 && o == fir::SHL && fir::is_const(b) == 1 && fir::op(a) == fir::ADD && fir::is_const(fir::arg(a, 1)) == 1 && fir::is_const(fir::arg(a, 0)) == 0 && fir::imm(b) >= 0 && fir::imm(b) < 8 {
+    if ints::iv_increment(a) == 0 {
+      let sh = state::before2(i, state::ot(fir::SHL, fir::I64), fir::arg(a, 0), b)
+      state::to2(i, fir::ADD, sh, state::k(fir::I64, fir::imm(fir::arg(a, 1)) << (fir::imm(b) & 63)))
+    }
+  }
+  o = fir::op(i)
+  a = fir::arg(i, 0)
+  b = fir::arg(i, 1)
+  if t == fir::I64 && o == fir::ADD && fir::is_const(b) == 0 && fir::op(b) == fir::ADD && fir::is_const(fir::arg(b, 1)) == 1 && fir::is_const(fir::arg(b, 0)) == 0 {
+    if ints::iv_increment(b) == 0 {
+      let inner = state::before2(i, state::ot(fir::ADD, fir::I64), a, fir::arg(b, 0))
+      fir::set_args2(i, inner, fir::arg(b, 1))
+      fir::set(i, fir::F_NSW, 0)
+      state::touch()
+    }
+  }
+  return 0
+}
+
+fn identities(i: i64) -> i64 {
+  let t = fir::ty(i)
+  let o = fir::op(i)
+  let c = fir::imm(fir::arg(i, 1))
+  let x = fir::arg(i, 0)
+  let all_ones = i64((t == fir::I64 && c == 0 - 1) || (t == fir::I32 && facts::u32of(c) == 4294967295))
+  if c == 0 && (o == fir::ADD || o == fir::SUB || o == fir::OR || o == fir::XOR || o == fir::SHL || o == fir::SHR || o == fir::SAR || o == fir::ROTL) {
+    return state::repl(i, x)
+  }
+  if c == 1 && (o == fir::MUL || o == fir::SDIV || o == fir::UDIV) {
+    return state::repl(i, x)
+  }
+  if c == 1 && o == fir::AND {
+    if know::is_boolean(x) == 1 {
+      return state::repl(i, x)
+    }
+  }
+  if o == fir::AND && all_ones == 1 {
+    return state::repl(i, x)
+  }
+  if c == 0 && (o == fir::MUL || o == fir::AND || o == fir::MULHU || o == fir::MULHS) {
+    return state::repl(i, state::k(t, 0))
+  }
+  if o == fir::OR && all_ones == 1 {
+    return state::repl(i, fir::arg(i, 1))
+  }
+  var minus = 0
+  if t == fir::I64 {
+    minus = i64(c == 0 - 1)
+  } else if t == fir::I32 {
+    minus = i64(facts::s32(c) == 0 - 1)
+  }
+  if o == fir::XOR && minus == 1 {
+    return state::to1(i, fir::NOT, x)
+  }
+  return 0
+}
+
+fn shifts_and_muls(i: i64) -> i64 {
+  let t = fir::ty(i)
+  var o = fir::op(i)
+  var c = fir::imm(fir::arg(i, 1))
+  var x = fir::arg(i, 0)
+  var w = 32
+  if t == fir::I64 {
+    w = 64
+  }
+  var xb = fir::arg(x, 1)
+  var xc = fir::is_const(xb)
+  if o == fir::SHL && c > 0 && c < w && fir::op(x) == fir::MUL && fir::ty(x) == t && xc == 1 && facts::is_pow2(fir::imm(xb)) == 0 {
+    if state::single_use(x) == 1 {
+      let m = fir::imm(xb) << (c & 63)
+      fir::set_op(i, fir::MUL)
+      fir::set_args2(i, fir::arg(x, 0), state::k(t, m))
+      state::bump_uses(fir::arg(x, 0), 1)
+      state::bump_uses(x, 0 - 1)
+      return state::touch()
+    }
+  }
+  if o == fir::SHL && t == fir::I64 && c >= 32 && c < 64 && fir::op(x) == fir::SEXT && fir::ty(fir::arg(x, 0)) == fir::I32 {
+    if state::single_use(x) == 1 {
+      let z = state::before1(i, state::ot(fir::ZEXT, fir::I64), fir::arg(x, 0))
+      state::bump_uses(fir::arg(x, 0), 1)
+      state::bump_uses(x, 0 - 1)
+      fir::set_args2(i, z, fir::arg(i, 1))
+      return state::touch()
+    }
+  }
+  if o == fir::MUL && fir::op(x) == fir::SHL && fir::ty(x) == t && xc == 1 && fir::imm(xb) > 0 && fir::imm(xb) < w && facts::is_pow2(c) == 0 {
+    if state::single_use(x) == 1 {
+      let m = c << (fir::imm(xb) & 63)
+      fir::set_args2(i, fir::arg(x, 0), state::k(t, m))
+      fir::set(i, fir::F_NSW, 0)
+      state::bump_uses(fir::arg(x, 0), 1)
+      state::bump_uses(x, 0 - 1)
+      return state::touch()
+    }
+  }
+  if o == fir::ADD && facts::is_int_ty(t) == 1 && ints::mul_of_add_const(x) == 1 && fir::ty(x) == t {
+    if ints::iv_increment(fir::arg(x, 0)) == 0 {
+      if state::single_use(x) == 1 {
+        var y = fir::arg(fir::arg(x, 0), 0)
+        let n = fir::imm(xb)
+        var m = n
+        if fir::op(y) == fir::MUL && fir::is_const(fir::arg(y, 1)) == 1 {
+          m = wrapping_mul(m, fir::imm(fir::arg(y, 1)))
+          y = fir::arg(y, 0)
+        }
+        let a = wrapping_add(wrapping_mul(fir::imm(fir::arg(fir::arg(x, 0), 1)), n), c)
+        let mul = state::before2(i, state::ot(fir::MUL, t), y, state::k(t, m))
+        fir::set_args2(i, mul, state::k(t, a))
+        fir::set(i, fir::F_NSW, 0)
+        return state::touch()
+      }
+    }
+  }
+  if (o == fir::MUL || o == fir::SHL) && fir::op(x) == fir::SAR && fir::nsw(x) == 1 && fir::ty(x) == t && xc == 1 {
+    let s2 = fir::imm(xb)
+    if s2 > 0 && s2 < 32 && o == fir::MUL && c != 0 && (c & facts::low_mask(s2)) == 0 {
+      fir::set(i, fir::F_NSW, 0)
+      fir::set_args2(i, fir::arg(x, 0), state::k(t, facts::asr(c, s2)))
+      state::touch()
+    } else if s2 > 0 && o == fir::SHL && c >= s2 && c < w {
+      if c == s2 {
+        return state::repl(i, fir::arg(x, 0))
+      }
+      fir::set_args2(i, fir::arg(x, 0), state::k(t, c - s2))
+      state::touch()
+    }
+    c = fir::imm(fir::arg(i, 1))
+    x = fir::arg(i, 0)
+    xb = fir::arg(x, 1)
+    xc = fir::is_const(xb)
+    o = fir::op(i)
+  }
+  if o == fir::SHL && facts::is_int_ty(t) == 1 && (fir::op(x) == fir::SHR || fir::op(x) == fir::SAR) && fir::ty(x) == t && fir::is_c(xb, c) == 1 && c > 0 && c < w {
+    if state::single_use(x) == 1 {
+      fir::set_op(i, fir::AND)
+      let m = (0 - 1) << (c & 63)
+      fir::set_args2(i, fir::arg(x, 0), state::k(t, m))
+      state::bump_uses(fir::arg(i, 0), 1)
+      state::bump_uses(x, 0 - 1)
+      return state::touch()
+    }
+  }
+  return 0
+}

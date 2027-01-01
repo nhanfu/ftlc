@@ -1,0 +1,943 @@
+# rux/irfn/fir.rux: one function of the IR as a graph a pass can edit freely (FTLC's Function/Inst view).
+#
+#   use irfn.fir          (ruxc --lib=<worktree>/rux)
+#
+# fir::load(fi) reads function fi of irlib.ir into nodes, fir::store(fi) writes it back. A node is an instruction or a
+# constant; a value is a node number. Blocks keep their positions and edges (a pass that changes edges uses irlib.edit).
+# FTLC's IRBuilder, Replacer, become_const and use counts map to new_node/insert_before, replaced/resolve,
+# become_const and count_uses. Node 0 is "none".
+#
+# A pass that uses this module declares its own arrays from slot 0; the module's are given from the top down.
+
+use irlib.ir
+use irlib.values
+
+# node fields (stride 16)
+const F_OP = 0
+const F_TY = 1
+const F_IMM = 2
+const F_II = 3
+const F_ID = 4
+const F_BLK = 5
+const F_NEXT = 6
+const F_PREV = 7
+const F_AB = 8
+const F_AN = 9
+const F_NOFF = 10
+const F_NLEN = 11
+const F_DEAD = 12
+const F_REPL = 13
+const F_USES = 14
+const F_NSW = 15
+
+# 65536 nodes
+arena node: i64 len 1048576
+# operands (node numbers) and, for phis, the predecessor block id of each
+arena pool: i64 len 262144
+arena pred: i64 len 262144
+# first and last node of each block
+arena bhead: i64 len 32768
+arena btail: i64 len 32768
+# value id -> node
+arena idnode: i64 len 262144
+arena st: i64 len 8
+
+const ST_NNODE = 0
+const ST_NARG = 1
+const ST_NBLK = 2
+const ST_NEXTID = 3
+const ST_FI = 4
+# 1 when the input carries its constants as typed instructions (the full format)
+const ST_TYPED = 5
+
+const NODES = 65535
+const POOL = 262143
+
+# ---- ops (FTLC's enum order)
+const CONST = 0
+const FCONST = 1
+const ARG = 2
+const ALLOCA = 3
+const GLOBALADDR = 4
+const STRADDR = 5
+const LOAD = 6
+const STORE = 7
+const COPY = 8
+const ADD = 9
+const SUB = 10
+const MUL = 11
+const SDIV = 12
+const UDIV = 13
+const SREM = 14
+const UREM = 15
+const AND = 16
+const OR = 17
+const XOR = 18
+const SHL = 19
+const SAR = 20
+const SHR = 21
+const MULHS = 22
+const MULHU = 23
+const ROTL = 24
+const BSWAP = 25
+const CLZ = 26
+const CTZ = 27
+const POPCNT = 28
+const NEG = 29
+const NOT = 30
+const EQ = 31
+const NE = 32
+const SLT = 33
+const SLE = 34
+const SGT = 35
+const SGE = 36
+const ULT = 37
+const ULE = 38
+const UGT = 39
+const UGE = 40
+const FADD = 41
+const FSUB = 42
+const FMUL = 43
+const FDIV = 44
+const FNEG = 45
+const FSQRT = 46
+const FFMA = 47
+const FMIN = 48
+const FMAX = 49
+const FROUND = 50
+const FABS = 51
+const FCOPYSIGN = 52
+const FEQ = 53
+const FNE = 54
+const FLT = 55
+const FLE = 56
+const FGT = 57
+const FGE = 58
+const SEXT = 59
+const ZEXT = 60
+const TRUNC = 61
+const SEXT8 = 62
+const ZEXT8 = 63
+const SEXT16 = 64
+const ZEXT16 = 65
+const SITOF = 66
+const UITOF = 67
+const FTOSI = 68
+const FROUND32 = 69
+const FEXT = 70
+const FTRUNC = 71
+const BITCAST = 72
+const SELECT = 73
+const CALL = 74
+const SYSCALL = 75
+const PHI = 76
+const MEMCOPY = 77
+const SPLAT = 78
+const VOP = 82
+const VTOINT = 83
+const VMEM = 84
+const VCONST = 85
+const GOP = 86
+const OVF = 87
+const CALLHI = 88
+const BR = 89
+const CONDBR = 90
+const SWITCH = 91
+const RET = 92
+const UNREACHABLE = 93
+# a null operand
+const NULLV = 100
+
+const I8 = 1
+const I16 = 2
+const I32 = 3
+const I64 = 4
+const F64 = 5
+const V2F64 = 6
+const F32 = 7
+
+# ---- accessors
+
+fn get(n: i64, f: i64) -> i64 {
+  return node[(n & NODES) * 16 + (f & 15)]
+}
+
+fn set(n: i64, f: i64, v: i64) -> i64 {
+  node[(n & NODES) * 16 + (f & 15)] = v
+  return 0
+}
+
+fn op(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_OP]
+}
+
+fn ty(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_TY]
+}
+
+fn imm(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_IMM]
+}
+
+fn nargs(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_AN]
+}
+
+fn arg(n: i64, k: i64) -> i64 {
+  if k < 0 || k >= node[(n & NODES) * 16 + F_AN] {
+    return 0
+  }
+  return pool[(node[(n & NODES) * 16 + F_AB] + k) & POOL]
+}
+
+fn phi_pred(n: i64, k: i64) -> i64 {
+  return pred[(node[(n & NODES) * 16 + F_AB] + k) & POOL]
+}
+
+fn set_pred(n: i64, k: i64, b: i64) -> i64 {
+  pred[(node[(n & NODES) * 16 + F_AB] + k) & POOL] = b
+  return 0
+}
+
+fn set_arg(n: i64, k: i64, v: i64) -> i64 {
+  if k < 0 || k >= node[(n & NODES) * 16 + F_AN] {
+    ir::fail(4)
+  }
+  pool[(node[(n & NODES) * 16 + F_AB] + k) & POOL] = v
+  return 0
+}
+
+fn is_const(n: i64) -> i64 {
+  return i64(node[(n & NODES) * 16 + F_OP] == CONST)
+}
+
+# 1 when n is the integer constant k
+fn is_c(n: i64, k: i64) -> i64 {
+  let at = (n & NODES) * 16
+  return i64(node[at + F_OP] == CONST && node[at + F_IMM] == k)
+}
+
+fn dead(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_DEAD]
+}
+
+fn next(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_NEXT]
+}
+
+fn prev(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_PREV]
+}
+
+fn nblocks() -> i64 {
+  return st[ST_NBLK]
+}
+
+fn head(b: i64) -> i64 {
+  return bhead[b & 32767]
+}
+
+fn tail(b: i64) -> i64 {
+  return btail[b & 32767]
+}
+
+fn nnodes() -> i64 {
+  return st[ST_NNODE]
+}
+
+# in the plain format a number operand has no type: its reader takes it from the instruction that uses it
+fn typed() -> i64 {
+  return st[ST_TYPED]
+}
+
+fn cur_fn() -> i64 {
+  return st[ST_FI]
+}
+
+# ---- making nodes
+
+fn alloc_args(n: i64) -> i64 {
+  let at = st[ST_NARG]
+  if n < 0 || at + n >= POOL {
+    ir::fail(4)
+  }
+  st[ST_NARG] = at + n
+  return at
+}
+
+# a node with operation o and type t, no operands, in no block
+fn new_node(o: i64, t: i64) -> i64 {
+  let n = st[ST_NNODE]
+  if n >= NODES {
+    ir::fail(4)
+  }
+  st[ST_NNODE] = n + 1
+  var f = 0
+  while f < 16 {
+    node[(n & NODES) * 16 + (f & 15)] = 0
+    f += 1
+  }
+  set(n, F_OP, o)
+  set(n, F_TY, t)
+  set(n, F_II, 0 - 1)
+  var id = 0 - 1
+  if t >= 0 {
+    id = st[ST_NEXTID]
+    st[ST_NEXTID] = id + 1
+  }
+  set(n, F_ID, id)
+  set(n, F_BLK, 0 - 1)
+  set(n, F_NLEN, 0 - 1)
+  return n
+}
+
+fn wrap_to(t: i64, v: i64) -> i64 {
+  if t == I32 {
+    return (v << 32) >> 32 | high_ones(v, 32)
+  }
+  if t == I16 {
+    return (v & 65535) | high_ones(v, 16)
+  }
+  if t == I8 {
+    return (v & 255) | high_ones(v, 8)
+  }
+  return v
+}
+
+# the bits above width w when bit w-1 of v is set
+fn high_ones(v: i64, w: i64) -> i64 {
+  if (v >> ((w - 1) & 63)) & 1 == 1 {
+    return wrapping_sub(0, 1) << (w & 63)
+  }
+  return 0
+}
+
+# a new integer constant of type t (FTLC's IRBuilder::constant: i32 values are kept sign extended)
+fn konst(t: i64, v: i64) -> i64 {
+  let n = new_node(CONST, t)
+  var x = v
+  if t == I32 {
+    x = (v & 4294967295) | high_ones(v, 32)
+  }
+  set(n, F_IMM, x)
+  return n
+}
+
+fn new1(o: i64, t: i64, a: i64) -> i64 {
+  let n = new_node(o, t)
+  let at = alloc_args(1)
+  set(n, F_AB, at)
+  set(n, F_AN, 1)
+  pool[at & POOL] = a
+  return n
+}
+
+fn new2(o: i64, t: i64, a: i64, b: i64) -> i64 {
+  let n = new_node(o, t)
+  let at = alloc_args(2)
+  set(n, F_AB, at)
+  set(n, F_AN, 2)
+  pool[at & POOL] = a
+  pool[(at + 1) & POOL] = b
+  return n
+}
+
+fn set_args1(n: i64, a: i64) -> i64 {
+  if nargs(n) < 1 {
+    set(n, F_AB, alloc_args(1))
+  }
+  set(n, F_AN, 1)
+  set_arg(n, 0, a)
+  return 0
+}
+
+fn set_args2(n: i64, a: i64, b: i64) -> i64 {
+  if nargs(n) < 2 {
+    set(n, F_AB, alloc_args(2))
+  }
+  set(n, F_AN, 2)
+  set_arg(n, 0, a)
+  set_arg(n, 1, b)
+  return 0
+}
+
+fn set_args3(n: i64, a: i64, b: i64, c: i64) -> i64 {
+  if nargs(n) < 3 {
+    set(n, F_AB, alloc_args(3))
+  }
+  set(n, F_AN, 3)
+  set_arg(n, 0, a)
+  set_arg(n, 1, b)
+  set_arg(n, 2, c)
+  return 0
+}
+
+fn swap_args(n: i64, i: i64, j: i64) -> i64 {
+  let a = arg(n, i)
+  let b = arg(n, j)
+  set_arg(n, i, b)
+  set_arg(n, j, a)
+  return 0
+}
+
+# set_op: the new operation (FTLC's set_op drops flags; the plain IR carries none)
+fn set_op(n: i64, o: i64) -> i64 {
+  set(n, F_OP, o)
+  set(n, F_NSW, 0)
+  return 0
+}
+
+fn nsw(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_NSW]
+}
+
+# set_op that keeps the no-signed-wrap flag (FTLC's set_op(o, true))
+fn set_op_keep(n: i64, o: i64) -> i64 {
+  set(n, F_OP, o)
+  return 0
+}
+
+# 1 when instruction ii carries the full format's key nsw=1
+fn has_nsw_key(ii: i64) -> i64 {
+  let kb = ir::inst_get(ii, ir::IN_KEY_BEGIN)
+  var k = 0
+  while k < ir::inst_get(ii, ir::IN_NKEYS) {
+    let ki = kb + k
+    let off = ir::key_get(ki, ir::KY_KOFF)
+    if ir::key_get(ki, ir::KY_KLEN) == 3 && ir::inb(off) == 110 && ir::inb(off + 1) == 115 && ir::inb(off + 2) == 119 {
+      return 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+# 1 when the function carries the full format's key is_runtime=1
+fn is_runtime() -> i64 {
+  let fi = st[ST_FI]
+  let kb = ir::fn_get(fi, ir::FN_KEY_BEGIN)
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NKEYS) {
+    let ki = kb + k
+    let off = ir::key_get(ki, ir::KY_KOFF)
+    if ir::key_get(ki, ir::KY_KLEN) == 10 && ir::inb(off) == 105 && ir::inb(off + 3) == 114 && ir::inb(off + 9) == 101 {
+      return 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn become_const(n: i64, v: i64) -> i64 {
+  set(n, F_OP, CONST)
+  set(n, F_IMM, v)
+  set(n, F_AN, 0)
+  set(n, F_NLEN, 0 - 1)
+  return 0
+}
+
+# ---- block lists
+
+fn append(b: i64, n: i64) -> i64 {
+  let t = btail[b & 32767]
+  set(n, F_BLK, b)
+  set(n, F_PREV, t)
+  set(n, F_NEXT, 0)
+  if t == 0 {
+    bhead[b & 32767] = n
+  } else {
+    set(t, F_NEXT, n)
+  }
+  btail[b & 32767] = n
+  return n
+}
+
+# link node n before node pos, in pos's block; returns n
+fn insert_before(pos: i64, n: i64) -> i64 {
+  let b = get(pos, F_BLK)
+  let p = get(pos, F_PREV)
+  set(n, F_BLK, b)
+  set(n, F_PREV, p)
+  set(n, F_NEXT, pos)
+  set(pos, F_PREV, n)
+  if p == 0 {
+    bhead[b & 32767] = n
+  } else {
+    set(p, F_NEXT, n)
+  }
+  return n
+}
+
+# link node n at the start of block b
+fn insert_head(b: i64, n: i64) -> i64 {
+  let h = bhead[b & 32767]
+  if h == 0 {
+    return append(b, n)
+  }
+  return insert_before(h, n)
+}
+
+# ---- FTLC's Replacer
+
+fn resolve(v: i64) -> i64 {
+  var x = v
+  var steps = 0
+  while steps < 65536 {
+    let r = node[(x & NODES) * 16 + F_REPL]
+    break if r == 0
+    x = r
+    steps += 1
+  }
+  return x
+}
+
+fn resolve_ops(n: i64) -> i64 {
+  let ab = node[(n & NODES) * 16 + F_AB]
+  var k = 0
+  while k < node[(n & NODES) * 16 + F_AN] {
+    let a = pool[(ab + k) & POOL]
+    if node[(a & NODES) * 16 + F_REPL] != 0 {
+      pool[(ab + k) & POOL] = resolve(a)
+    }
+    k += 1
+  }
+  return 0
+}
+
+# uses of n are to read v instead, and n goes away
+fn replaced(n: i64, v: i64) -> i64 {
+  if n != v {
+    set(n, F_REPL, v)
+  }
+  set(n, F_DEAD, 1)
+  return 1
+}
+
+# ---- use counts (operand uses by live instructions of the blocks)
+
+fn count_uses() -> i64 {
+  var n = 1
+  while n < st[ST_NNODE] {
+    set(n, F_USES, 0)
+    n += 1
+  }
+  var b = 0
+  while b < st[ST_NBLK] {
+    var i = bhead[b & 32767]
+    while i != 0 {
+      if dead(i) == 0 && op(i) != CONST && op(i) != FCONST {
+        var k = 0
+        while k < nargs(i) {
+          let a = resolve(arg(i, k))
+          set(a, F_USES, get(a, F_USES) + 1)
+          k += 1
+        }
+      }
+      i = next(i)
+    }
+    b += 1
+  }
+  return 0
+}
+
+fn uses(n: i64) -> i64 {
+  return node[(n & NODES) * 16 + F_USES]
+}
+
+fn add_uses(n: i64, d: i64) -> i64 {
+  set(n, F_USES, uses(n) + d)
+  return 0
+}
+
+# ---- reading
+
+# the text of a number operand as i64 (wrapping), 1 in found[0] when it is an integer
+arena nv: i64 len 4
+
+fn parse_int(off: i64, len: i64) -> i64 {
+  var i = 0
+  var neg = 0
+  var v = 0
+  nv[0] = i64(len > 0)
+  if len > 0 && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+    if len == 1 {
+      nv[0] = 0
+    }
+  }
+  while i < len {
+    let c = ir::inb(off + i)
+    if c < 48 || c > 57 {
+      nv[0] = 0
+      return 0
+    }
+    v = wrapping_add(wrapping_mul(v, 10), c - 48)
+    i += 1
+  }
+  if neg == 1 {
+    v = wrapping_sub(0, v)
+  }
+  return v
+}
+
+# a node for something the input already has: it takes no new value id
+fn read_node(o: i64, t: i64) -> i64 {
+  let n = new_node(o, t)
+  st[ST_NEXTID] = st[ST_NEXTID] - 1
+  set(n, F_ID, 0 - 1)
+  return n
+}
+
+# the node of number operand oi of an instruction whose context type for it is t (0: pick by size)
+fn number(oi: i64, t: i64) -> i64 {
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let len = ir::op_get(oi, ir::OP_LEN)
+  var ct = t
+  var isint = 0
+  var v = 0
+  if ct != F64 && ct != F32 {
+    v = parse_int(off, len)
+    isint = nv[0]
+  }
+  if isint == 0 {
+    if ct != F32 {
+      ct = F64
+    }
+    let n = read_node(FCONST, ct)
+    set(n, F_NOFF, off)
+    set(n, F_NLEN, len)
+    return n
+  }
+  if ct == 0 {
+    ct = I32
+    if v > 2147483647 || v < 0 - 2147483648 {
+      ct = I64
+    }
+  }
+  let n = read_node(CONST, ct)
+  set(n, F_IMM, v)
+  set(n, F_NOFF, off)
+  set(n, F_NLEN, len)
+  return n
+}
+
+fn is_cmp_op(o: i64) -> i64 {
+  return i64((o >= EQ && o <= UGE) || (o >= FEQ && o <= FGE))
+}
+
+# the type of a constant operand k of node n; other is the type of the sibling operand when known (0 not)
+fn const_type(n: i64, k: i64, other: i64) -> i64 {
+  let o = op(n)
+  if (o >= ADD && o <= POPCNT) || o == NEG || o == NOT || o == PHI {
+    return ty(n)
+  }
+  if o >= EQ && o <= UGE {
+    return other
+  }
+  if (o >= FADD && o <= FCOPYSIGN) || (o >= FEQ && o <= FGE) {
+    if other == F32 || ty(n) == F32 {
+      return F32
+    }
+    return F64
+  }
+  if o == SELECT {
+    if k == 0 {
+      return I32
+    }
+    return ty(n)
+  }
+  if o == STORE {
+    if k == 0 {
+      return I64
+    }
+    let m = ir::inst_get(get(n, F_II), ir::IN_MEM_TY)
+    if m == I64 || m == F64 || m == F32 {
+      return m
+    }
+    return I32
+  }
+  if o == LOAD {
+    return I64
+  }
+  if o == FTRUNC || o == FTOSI || o == FROUND32 || o == FROUND || o == FSQRT || o == BITCAST {
+    if o == FTRUNC || o == FROUND32 {
+      return F64
+    }
+    if o == FSQRT || o == FROUND {
+      return ty(n)
+    }
+    return 0
+  }
+  if o == FEXT {
+    return F32
+  }
+  if o == SITOF || o == UITOF {
+    return 0
+  }
+  if o == SEXT || o == ZEXT {
+    return I32
+  }
+  if o == TRUNC {
+    return I64
+  }
+  if o == CONDBR {
+    return I32
+  }
+  if o == RET {
+    return ir::fn_get(st[ST_FI], ir::FN_RET_TY)
+  }
+  return 0
+}
+
+# read function fi. Returns the number of nodes.
+fn load(fi: i64) -> i64 {
+  st[ST_FI] = fi
+  st[ST_NNODE] = 1
+  st[ST_NARG] = 0
+  st[ST_TYPED] = 0
+  var f = 0
+  while f < 16 {
+    node[f & 15] = 0
+    f += 1
+  }
+  # node 0 stands for "none": no operation, so no pattern matches it
+  node[F_OP] = 0 - 1
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  st[ST_NBLK] = nb
+  var nextid = ir::fn_get(fi, ir::FN_NEXT_ID)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let x = ir::inst_get(ir::blk_inst(bi, j), ir::IN_ID)
+      if x >= nextid {
+        nextid = x + 1
+      }
+      j += 1
+    }
+    k += 1
+  }
+  if nextid >= 262144 {
+    ir::fail(4)
+  }
+  var z = 0
+  while z < nextid {
+    idnode[z & 262143] = 0
+    z += 1
+  }
+  st[ST_NEXTID] = nextid
+  k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    bhead[k & 32767] = 0
+    btail[k & 32767] = 0
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let n = new_node(ir::inst_get(ii, ir::IN_OP), ir::inst_get(ii, ir::IN_TY))
+        # the node takes the instruction's id, not a new one
+        if ir::inst_get(ii, ir::IN_TY) >= 0 {
+          st[ST_NEXTID] = st[ST_NEXTID] - 1
+        }
+        let id = ir::inst_get(ii, ir::IN_ID)
+        set(n, F_ID, id)
+        set(n, F_II, ii)
+        set(n, F_IMM, ir::inst_get(ii, ir::IN_IMM))
+        set(n, F_NSW, has_nsw_key(ii))
+        if op(n) == CONST || op(n) == FCONST {
+          st[ST_TYPED] = 1
+          let off = ir::inst_get(ii, ir::IN_CVAL_OFF)
+          let len = ir::inst_get(ii, ir::IN_CVAL_LEN)
+          set(n, F_NOFF, off)
+          set(n, F_NLEN, len)
+          if op(n) == CONST {
+            set(n, F_IMM, parse_int(off, len))
+          }
+        }
+        if ir::inst_get(ii, ir::IN_TY) >= 0 && id >= 0 {
+          idnode[id & 262143] = n
+        }
+        append(k, n)
+      }
+      j += 1
+    }
+    k += 1
+  }
+  k = 0
+  while k < nb {
+    var i = bhead[k & 32767]
+    while i != 0 {
+      read_ops(i)
+      i = next(i)
+    }
+    k += 1
+  }
+  return st[ST_NNODE]
+}
+
+fn read_ops(i: i64) -> i64 {
+  let ii = get(i, F_II)
+  let n = ir::inst_get(ii, ir::IN_NOPS)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let at = alloc_args(n)
+  set(i, F_AB, at)
+  set(i, F_AN, n)
+  var other = 0
+  var k = 0
+  while k < n {
+    let oi = ob + k
+    pred[(at + k) & POOL] = ir::op_get(oi, ir::OP_PRED)
+    if ir::op_get(oi, ir::OP_KIND) == ir::K_NUM && ir::op_get(oi, ir::OP_CST) == 1 && idnode[ir::op_get(oi, ir::OP_VAL) & 262143] != 0 {
+      pool[(at + k) & POOL] = idnode[ir::op_get(oi, ir::OP_VAL) & 262143]
+    } else if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+      let id = ir::op_get(oi, ir::OP_VAL)
+      var d = idnode[id & 262143]
+      if d == 0 {
+        d = new_node(ARG, I64)
+        st[ST_NEXTID] = st[ST_NEXTID] - 1
+        set(d, F_ID, id)
+        idnode[id & 262143] = d
+      }
+      pool[(at + k) & POOL] = d
+      if other == 0 {
+        other = ty(d)
+      }
+    } else {
+      pool[(at + k) & POOL] = 0
+    }
+    k += 1
+  }
+  k = 0
+  while k < n {
+    let oi = ob + k
+    let kind = ir::op_get(oi, ir::OP_KIND)
+    if kind == ir::K_NUM && ir::op_get(oi, ir::OP_CST) == 1 && pool[(at + k) & POOL] != 0 {
+      other = other
+    } else if kind == ir::K_NUM {
+      pool[(at + k) & POOL] = number(oi, const_type(i, k, other))
+    } else if kind == ir::K_NULL {
+      pool[(at + k) & POOL] = read_node(NULLV, I64)
+    }
+    k += 1
+  }
+  return 0
+}
+
+# ---- writing back
+
+fn put_operand(ii: i64, v: i64) -> i64 {
+  let o = op(v)
+  if o == CONST {
+    var off = get(v, F_NOFF)
+    var len = get(v, F_NLEN)
+    if len < 0 {
+      off = values::num_text(imm(v))
+      len = ir::text_len(off)
+    }
+    return ir::op_add_num(ii, off, len)
+  }
+  if o == FCONST {
+    return ir::op_add_num(ii, get(v, F_NOFF), get(v, F_NLEN))
+  }
+  if o == NULLV {
+    let at = ir::op_add_ref(ii, 0)
+    ir::op_set(at, ir::OP_KIND, ir::K_NULL)
+    return at
+  }
+  return ir::op_add_ref(ii, get(v, F_ID))
+}
+
+fn has_imm_op(o: i64) -> i64 {
+  return i64(o == CLZ || o == CTZ || o == ALLOCA || o == ARG || o == GLOBALADDR || o == STRADDR)
+}
+
+# write the nodes back into the function's blocks; dead nodes and constants are dropped
+fn store(fi: i64) -> i64 {
+  var k = 0
+  while k < st[ST_NBLK] {
+    ed_begin()
+    var i = bhead[k & 32767]
+    while i != 0 {
+      let o = op(i)
+      if dead(i) == 0 && o != CONST && o != FCONST {
+        resolve_ops(i)
+        emit(fi, i)
+      }
+      i = next(i)
+    }
+    ed_end(fi, k)
+    k += 1
+  }
+  ir::fn_set(fi, ir::FN_NEXT_ID, st[ST_NEXTID])
+  return 0
+}
+
+arena ed: i64 len 4
+
+fn ed_begin() -> i64 {
+  ed[0] = ir::gl_get(ir::G_NINST)
+  return 0
+}
+
+fn ed_slot() -> i64 {
+  let ii = ir::gl_get(ir::G_NINST)
+  if ii < 0 || 131072 <= ii {
+    ir::fail(4)
+  }
+  ir::gl_set(ir::G_NINST, ii + 1)
+  return ii
+}
+
+fn emit(fi: i64, i: i64) -> i64 {
+  let src = get(i, F_II)
+  let ii = ed_slot()
+  var f = 0
+  while f < 32 {
+    if src >= 0 {
+      ir::inst_set(ii, f, ir::inst_get(src, f))
+    } else {
+      ir::inst_set(ii, f, 0)
+    }
+    f += 1
+  }
+  if src < 0 {
+    ir::inst_set(ii, ir::IN_CALLEE_ATTRS, 0 - 1)
+    ir::inst_set(ii, ir::IN_CALLEE_RET, 0 - 1)
+    ir::inst_set(ii, ir::IN_TABLE, 0 - 1)
+  }
+  ir::inst_set(ii, ir::IN_ID, get(i, F_ID))
+  ir::inst_set(ii, ir::IN_TY, ty(i))
+  ir::inst_set(ii, ir::IN_OP, op(i))
+  if has_imm_op(op(i)) == 1 {
+    ir::inst_set(ii, ir::IN_IMM, imm(i))
+    ir::inst_set(ii, ir::IN_HAS_IMM, 1)
+  }
+  ir::inst_set(ii, ir::IN_OP_BEGIN, ir::gl_get(ir::G_NOPS))
+  ir::inst_set(ii, ir::IN_NOPS, 0)
+  var k = 0
+  while k < nargs(i) {
+    let at = put_operand(ii, arg(i, k))
+    ir::op_set(at, ir::OP_PRED, phi_pred(i, k))
+    k += 1
+  }
+  set(i, F_II, ii)
+  return 0
+}
+
+fn ed_end(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let first = ed[0]
+  let n = ir::gl_get(ir::G_NINST) - first
+  var j = 0
+  while j < n {
+    ir::inst_set(first + j, ir::IN_BLK, bi)
+    ir::inst_set(first + j, ir::IN_POS, j)
+    j += 1
+  }
+  ir::blk_set(bi, ir::BK_INST_BEGIN, first)
+  ir::blk_set(bi, ir::BK_NINSTS, n)
+  return 0
+}

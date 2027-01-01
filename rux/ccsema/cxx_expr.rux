@@ -136,7 +136,12 @@ fn cast_to(e: i64, t: i64) -> i64 {
   }
   let k = ast::kind(e)
   if state::is_struct(from) == 1 && state::is_struct(t) != 1 && state::is_void(t) != 1 && state::is_ref(t) != 1 {
-    let fd = state::conversion_fn(from, t, 0)
+    var fd = state::conversion_fn(from, t, 0)
+    if fd < 0 {
+      # `operator bool` converts to every arithmetic type
+      let aoff = over::bool_alias()
+      fd = over::pick_member_model(from, aoff, state::text_len_from(aoff), -1)
+    }
     if fd >= 0 {
       let v = mat(e)
       return cast_to(call_method_fd(fd, -1, addr_of(v)), t)
@@ -1089,6 +1094,58 @@ fn member_object(m: i64, ft: i64, given: i64) -> i64 {
   return mk_assign(ft, m, e)
 }
 
+# the elements of the array member m of type ft: mode 0 none given, 1 from braces of its own (past the
+# `{`), 2 from the enclosing list, its braces left out
+fn array_fill(m: i64, ft: i64, mode: i64) -> i64 {
+  let et = model::ty_base(ft)
+  let count = model::ty_count_of(ft)
+  if count < 0 || count > 64 || state::is_array(et) == 1 {
+    state::fail()
+  }
+  var chain = -1
+  var more = i64(mode != 0)
+  var k = 0
+  while k < count {
+    if more == 1 && tok::peek_kind() == tok::K_RBRACE {
+      more = 0
+    }
+    let el = deref(ptr_offset(model::NK_ADD, decay(m), mk_int(k, model::TK_INT)))
+    if state::is_struct(et) == 1 {
+      if state::has_ctor(et) == 1 || state::cls_is_poly(et) == 1 {
+        chain = chain_add(chain, member_object(el, et, more))
+      } else if more == 1 {
+        if tok::peek_kind() != tok::K_LBRACE {
+          state::fail()
+        }
+        tok::advance()
+        chain = chain_add(chain, aggregate_fill(el, et, 1))
+      } else {
+        chain = chain_add(chain, aggregate_fill(el, et, 0))
+      }
+    } else {
+      var v = mk_int(0, model::TK_INT)
+      if more == 1 {
+        v = mat(parse_assign())
+      }
+      chain = chain_add(chain, mk_assign(et, el, cast_to(decay(v), et)))
+    }
+    k = wrapping_add(k, 1)
+    # the comma after the last value of an elided list belongs to the enclosing one
+    if more == 1 && tok::peek_kind() == tok::K_COMMA {
+      if mode == 1 || k < count {
+        tok::advance()
+      }
+    }
+  }
+  if mode == 1 {
+    if tok::peek_kind() != tok::K_RBRACE {
+      state::fail()
+    }
+    tok::advance()
+  }
+  return chain
+}
+
 # the members of the aggregate obj of class cls from the braced list here (braced 1, the cursor past
 # its `{`), or zeros and default construction (braced 0); returns the expression that does it
 fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
@@ -1105,9 +1162,16 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
       more = 0
     }
     if state::is_array(ft) == 1 {
-      state::fail()
-    }
-    if state::is_struct(ft) == 1 {
+      var mode = 0
+      if more == 1 {
+        mode = 2
+        if tok::peek_kind() == tok::K_LBRACE {
+          tok::advance()
+          mode = 1
+        }
+      }
+      chain = chain_add(chain, array_fill(member_raw(obj, cls, i), ft, mode))
+    } else if state::is_struct(ft) == 1 {
       if state::has_ctor(ft) == 1 || state::cls_is_poly(ft) == 1 {
         chain = chain_add(chain, member_object(member_raw(obj, cls, i), ft, more))
       } else if more == 1 {
@@ -2185,9 +2249,16 @@ fn converted(p: i64, pt: i64) -> i64 {
 # the constructor call that converts value p to class cls
 fn constructed(cls: i64, p: i64) -> i64 {
   ast::set_next(p, -1)
-  let fd = conversion_ctor(cls, p)
+  var fd = conversion_ctor(cls, p)
   if fd < 0 {
     state::fail()
+  }
+  # overload resolution among those that take p as it is: `T&&` ahead of `const T&` for a temporary
+  let best = pick_ctor(cls, p)
+  if best >= 0 {
+    if (state::fng(best, state::F_AUX) / 128) % 2 == 0 {
+      fd = best
+    }
   }
   let n = ast::new(model::NK_CALL, cls)
   ast::set_fn(n, fd)
@@ -2320,6 +2391,14 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
     let saved = tok::st_get(tok::S_POS)
     tok::st_set(tok::S_POS, at - 1)
     let pt = state::fn_param_ty(fd, hidden + k)
+    # the names a default may use are those where the function is declared: its class's and namespace's
+    let outer = state::g(state::W_CURCLS)
+    let outerns = state::g(state::W_CURNS)
+    state::s(state::W_CURNS, state::fng(fd, state::F_NS))
+    if state::fng(fd, state::F_CLS) >= 0 {
+      state::s(state::W_CURCLS, state::fng(fd, state::F_CLS))
+      state::s(state::W_CURNS, state::class_ns(state::fng(fd, state::F_CLS)))
+    }
     var e = -1
     if tok::peek_kind() == tok::K_LBRACE {
       e = brace_arg(brace_marker(), pt)
@@ -2329,6 +2408,8 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
     } else {
       e = mat(parse_assign())
     }
+    state::s(state::W_CURCLS, outer)
+    state::s(state::W_CURNS, outerns)
     tok::st_set(tok::S_POS, saved)
     if state::is_ref(pt) == 1 {
       e = bind_ref(e, pt)
@@ -2376,7 +2457,18 @@ fn is_emplace_name(off: i64, n: i64) -> i64 {
   return 1
 }
 
-# 1 when the function name at off..off+n is `__emplace_slot` (done 0) or `__emplace_done` (done 1)
+# `emplace` of the container adapters, which put the element where `__adapter_slot` says
+fn is_adapter_emplace(off: i64, n: i64) -> i64 {
+  if n != 7 {
+    return 0
+  }
+  return i64(tok::src_get(off) == 101 && tok::src_get(off + 1) == 109 && tok::src_get(off + 2) == 112
+      && tok::src_get(off + 3) == 108 && tok::src_get(off + 4) == 97 && tok::src_get(off + 5) == 99
+      && tok::src_get(off + 6) == 101)
+}
+
+# 1 when the function name at off..off+n is `__emplace_slot` (done 0) or `__emplace_done` (done 1); 2 and 3
+# for `__adapter_slot` and `__adapter_done`
 fn is_slot_name(off: i64, n: i64, done: i64) -> i64 {
   if n != "SLOT.len" {
     return 0
@@ -2386,6 +2478,10 @@ fn is_slot_name(off: i64, n: i64, done: i64) -> i64 {
     var want = i64(ilw["SLOT.off" + i])
     if done == 1 {
       want = i64(ilw["DONE.off" + i])
+    } else if done == 2 {
+      want = i64(ilw["ASLOT.off" + i])
+    } else if done == 3 {
+      want = i64(ilw["ADONE.off" + i])
     }
     if i64(model::src_at(off + i)) != want {
       return 0
@@ -2411,7 +2507,7 @@ fn slot_method(cls: i64, done: i64) -> i64 {
 # `v.emplace_back(args)` on a class with the two slot methods: the element is constructed where the
 # first says, then the second takes it in
 fn emplace_call(base: i64, cls: i64, slot: i64) -> i64 {
-  let done = slot_method(cls, 1)
+  let done = slot_method(cls, 1 + 2 * i64(slot == slot_method(cls, 2)))
   if done < 0 {
     state::fail()
   }
@@ -2485,8 +2581,8 @@ fn member_access(e0: i64, k: i64) -> i64 {
     base = deref(ast::un(model::NK_ADDROF, state::ty_ptr(qualified), base))
     cls = qualified
   }
-  if tok::peek_kind() == tok::K_LP && is_emplace_name(noff, nlen) == 1 {
-    let slot = slot_method(cls, 0)
+  if tok::peek_kind() == tok::K_LP && i64(is_emplace_name(noff, nlen) == 1 || is_adapter_emplace(noff, nlen) == 1) == 1 {
+    let slot = slot_method(cls, 2 * is_adapter_emplace(noff, nlen))
     if slot >= 0 {
       return emplace_call(base, cls, slot)
     }
@@ -2494,8 +2590,12 @@ fn member_access(e0: i64, k: i64) -> i64 {
   var fpf = -1
   if tok::peek_kind() == tok::K_LP {
     fpf = field_find_tok(cls, noff, nlen)
-    if fpf >= 0 && state::is_fnptr(model::ty_field_type(cls, fpf)) == 0 {
-      fpf = -1
+    # a field that is a function pointer or an object with `operator()` is what gets called
+    if fpf >= 0 {
+      let ft = model::ty_field_type(cls, fpf)
+      if state::is_fnptr(ft) == 0 && state::is_struct(ft) == 0 {
+        fpf = -1
+      }
     }
   }
   if fpf >= 0 {
@@ -2642,6 +2742,15 @@ fn parse_qname(global: i64) -> i64 {
 
 # `T(args)` with the cursor on the parenthesis
 fn ctor_expression(cls: i64) -> i64 {
+  # `T()` of a class with no constructor of its own is `T{}`
+  let at = tok::st_get(tok::S_POS)
+  if state::has_user_ctor(cls) == 0 && state::base_of(cls) < 0 && state::cls_is_poly(cls) == 0 {
+    if tok::tk_get(at) == tok::K_LP && tok::tk_get(at + 1) == tok::K_RP {
+      tok::tk_set(at, tok::K_LBRACE)
+      tok::tk_set(at + 1, tok::K_RBRACE)
+      return brace_value(cls)
+    }
+  }
   let args = parse_args()
   let fd = pick_ctor(cls, args)
   if fd < 0 {
@@ -3493,6 +3602,8 @@ fn postfix(e0: i64) -> i64 {
 data ilw {
   ILIST = "initializer_list__"
   SLOT = "__emplace_slot"
+  ASLOT = "__adapter_slot"
+  ADONE = "__adapter_done"
   DONE = "__emplace_done"
   EMPLACE = "emplace_back"
 }
@@ -3598,7 +3709,10 @@ fn convert_cast(e0: i64, t: i64) -> i64 {
   }
   if converts == 1 {
     if state::conversion_fn(ast::ty(e), t, 0) < 0 {
-      state::fail()
+      let aoff = over::bool_alias()
+      if over::pick_member_model(ast::ty(e), aoff, state::text_len_from(aoff), -1) < 0 {
+        state::fail()
+      }
     }
   }
   return cast_to(decay(e), t)

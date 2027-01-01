@@ -1,0 +1,692 @@
+# rux/ccfn-simplify/divide.rux: lower_div of FTLC's simplify: tests of a remainder, and division by a constant.
+
+use irlib.ir
+use irlib.cfg
+use irfn.fir
+use irfn.facts
+use irfn.know
+use irsimp.state
+use irsimp.compares
+
+# per node: the number of remainder tests of it
+arena tests: i64 len 65536
+# (remainder, multiply) pairs
+arena muls: i64 len 512
+# [0] muls count, [1] any test, [2] dominators computed, [3] unsigned-magic: magic, [4] shift, [5] add, [6] pre
+arena dv: i64 len 16
+# quotients already made: x, q, block, c, signed, type (stride 8)
+arena quot: i64 len 32768
+# (value, upper bound) of divisions that were lowered
+arena lowmax: i64 len 8192
+
+fn remainder_tests() -> i64 {
+  var has = 0
+  var k = 0
+  let n = fir::nnodes()
+  while k < n {
+    tests[k & 65535] = 0
+    if fir::op(k) == fir::SREM || fir::op(k) == fir::UREM {
+      has = 1
+    }
+    k += 1
+  }
+  dv[0] = 0
+  dv[1] = 0
+  dv[2] = 0
+  if has == 0 {
+    return 0
+  }
+  rem_pass(0)
+  if dv[1] == 1 {
+    rem_pass(1)
+  }
+  return 0
+}
+
+fn rem_pass(pass: i64) -> i64 {
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      if (fir::op(i) == fir::EQ || fir::op(i) == fir::NE) && fir::dead(i) == 0 {
+        rem_test(i, pass)
+      }
+      i = fir::next(i)
+    }
+    b += 1
+  }
+  return 0
+}
+
+fn rem_test(i: i64, pass: i64) -> i64 {
+  if pass == 0 {
+    let x = compares::decided_arm(i)
+    if x != 0 {
+      state::need_uses()
+      if state::single_use(fir::arg(i, 0)) == 0 {
+        state::bump_uses(x, 1)
+      }
+      fir::set_arg(i, 0, x)
+      state::touch()
+    }
+  }
+  let op0 = fir::arg(i, 0)
+  var r = op0
+  if fir::op(op0) == fir::TRUNC {
+    r = fir::arg(op0, 0)
+  }
+  let ro = fir::op(r)
+  let t = fir::ty(r)
+  if (ro != fir::SREM && ro != fir::UREM) || fir::is_const(fir::arg(r, 1)) == 0 || fir::is_const(fir::arg(i, 1)) == 0 || facts::is_int_ty(t) == 0 || (r != op0 && fir::ty(op0) != fir::I32) {
+    return 0
+  }
+  let w = facts::width_of(t)
+  var wmask = 4294967295
+  if w == 64 {
+    wmask = 0 - 1
+  }
+  let smax = wmask >> 1
+  let sgn = i64(ro == fir::SREM)
+  var c = fir::imm(fir::arg(i, 1))
+  let dval = fir::imm(fir::arg(r, 1))
+  if r != op0 {
+    if sgn == 1 {
+      c = facts::s32(c)
+    } else {
+      c = facts::u32of(c)
+    }
+  }
+  var d = dval
+  if sgn == 1 && dval < 0 {
+    d = wrapping_sub(0, dval)
+  }
+  d = d & wmask
+  var ac = c
+  if sgn == 1 && c < 0 {
+    ac = wrapping_sub(0, c)
+  }
+  ac = ac & wmask
+  if facts::ult(d, 2) == 1 || (sgn == 1 && facts::ult(wrapping_add(smax, 1), d) == 1) || facts::ule(d, ac) == 1 || (r != op0 && facts::ult(2147483648, d) == 1) {
+    return 0
+  }
+  if pass == 0 {
+    var n = tests[op0 & 65535] + 1
+    if n > 9 {
+      n = 9
+    }
+    tests[op0 & 65535] = n
+    dv[1] = 1
+    return 0
+  }
+  let pow2 = i64((d & wrapping_sub(d, 1)) == 0)
+  if sgn == 1 && c != 0 && pow2 == 1 {
+    state::need_uses()
+    if state::nuses(op0) != tests[op0 & 65535] {
+      return 0
+    }
+  }
+  if pow2 == 1 {
+    let m = d - 1
+    var keep = m
+    if sgn == 1 && c != 0 {
+      keep = wrapping_add(smax, 1) | m
+    }
+    var want = c
+    if c < 0 {
+      want = wrapping_add(smax, 1) | (c & m)
+    }
+    let a = state::before2(i, state::ot(fir::AND, t), fir::arg(r, 0), state::k(t, keep & wmask))
+    fir::set_args2(i, a, state::k(t, want & wmask))
+    return state::touch()
+  }
+  state::need_uses()
+  if (r != op0 && state::single_use(r) == 0) || state::nuses(op0) != tests[op0 & 65535] || tests[op0 & 65535] > 3 {
+    return 0
+  }
+  let sh = facts::ctz64(d)
+  let d0 = d >> (sh & 63)
+  var inv = d0
+  var it = 0
+  while it < 5 {
+    inv = wrapping_mul(inv, wrapping_sub(2, wrapping_mul(d0, inv)))
+    it += 1
+  }
+  let neg = i64(sgn == 1 && c < 0)
+  var bias = wrapping_mul(c, inv)
+  if neg == 0 {
+    bias = wrapping_sub(0, bias)
+  }
+  var top = wmask
+  if sgn == 1 {
+    top = smax
+  }
+  var limit = facts::udiv(wrapping_sub(wrapping_add(top, neg), ac), d)
+  if sgn == 1 && c == 0 {
+    let a = facts::udiv(smax, d0) & (facts::low_mask(sh) ^ (0 - 1))
+    bias = a
+    limit = wrapping_mul(2, a) >> (sh & 63)
+  }
+  var xm = 0
+  var q = 0
+  while q < dv[0] {
+    if muls[(q * 2) & 511] == r {
+      xm = muls[(q * 2 + 1) & 511]
+    }
+    q += 1
+  }
+  if xm == 0 {
+    xm = state::before2(r, state::ot(fir::MUL, t), fir::arg(r, 0), state::k(t, inv & wmask))
+    let m = dv[0]
+    if m < 255 {
+      muls[(m * 2) & 511] = r
+      muls[(m * 2 + 1) & 511] = xm
+      dv[0] = m + 1
+    }
+  }
+  var tn = xm
+  if neg == 1 {
+    tn = state::before2(i, state::ot(fir::SUB, t), state::k(t, bias & wmask), xm)
+  } else if (bias & wmask) != 0 {
+    tn = state::before2(i, state::ot(fir::ADD, t), xm, state::k(t, bias & wmask))
+  }
+  if sh != 0 {
+    tn = state::before2(i, state::ot(fir::ROTL, t), tn, state::k(t, w - sh))
+  }
+  var o = fir::UGT
+  if fir::op(i) == fir::EQ {
+    o = fir::ULE
+  }
+  state::to2(i, o, tn, state::k(t, limit & wmask))
+  state::bump_uses(op0, 0 - 1)
+  tests[op0 & 65535] = tests[op0 & 65535] - 1
+  return 1
+}
+
+# ---- quotients
+
+fn remember(x: i64, c: i64, q: i64, i: i64) -> i64 {
+  let n = state::nq()
+  if n >= 4000 {
+    return 0
+  }
+  let at = (n * 8) & 32767
+  quot[at] = x
+  quot[(at + 1) & 32767] = q
+  quot[(at + 2) & 32767] = fir::get(i, fir::F_BLK)
+  quot[(at + 3) & 32767] = c
+  quot[(at + 5) & 32767] = fir::ty(i)
+  state::set_nq(n + 1)
+  return at
+}
+
+fn set_signed(at: i64, sgn: i64) -> i64 {
+  quot[(at + 4) & 32767] = sgn
+  return 0
+}
+
+fn find_quotient(x: i64, c: i64, i: i64) -> i64 {
+  return find_of(x, c, i, i64(fir::op(i) == fir::SDIV || fir::op(i) == fir::SREM))
+}
+
+fn find_of(x: i64, c: i64, i: i64, sgn: i64) -> i64 {
+  let b = fir::get(i, fir::F_BLK)
+  var k = 0
+  while k < state::nq() {
+    let at = (k * 8) & 32767
+    let q = quot[(at + 1) & 32767]
+    if quot[at] == x && quot[(at + 3) & 32767] == c && quot[(at + 5) & 32767] == fir::ty(i) && quot[(at + 4) & 32767] == sgn && fir::dead(q) == 0 {
+      let qb = quot[(at + 2) & 32767]
+      if qb == b || dominates(qb, b) == 1 {
+        return q
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn dominates(a: i64, b: i64) -> i64 {
+  if dv[2] == 0 {
+    cfg::dominators(fir::cur_fn())
+    dv[2] = 1
+  }
+  return cfg::dominates(a, b)
+}
+
+fn umax_of(v: i64) -> i64 {
+  var k = 0
+  while k < state::nlow() {
+    if lowmax[(k * 2) & 8191] == v && fir::dead(v) == 0 {
+      return lowmax[(k * 2 + 1) & 8191]
+    }
+    k += 1
+  }
+  return know::known_umax(v)
+}
+
+# i = q + 0, or x - q * c for a remainder
+fn from_quotient(i: i64, q: i64, c: i64) -> i64 {
+  let o = fir::op(i)
+  let t = fir::ty(i)
+  if o == fir::SDIV || o == fir::UDIV {
+    return state::to2(i, fir::ADD, q, state::k(t, 0))
+  }
+  let x = fir::arg(i, 0)
+  let m = state::before2(i, state::ot(fir::MUL, t), q, state::k(t, c))
+  return state::to2(i, fir::SUB, x, m)
+}
+
+# a block with one predecessor whose branch shows x is a multiple of 2^bits
+fn multiple_of_pow2(x: i64, bits: i64, b0: i64) -> i64 {
+  var b = b0
+  let low = facts::low_mask(bits)
+  var steps = 0
+  while steps < 8 && know::npreds(b) == 1 {
+    let p = know::pred_at(b, 0)
+    let t = fir::tail(p)
+    if t != 0 && fir::op(t) == fir::CONDBR && know::target(t, 0) != know::target(t, 1) {
+      let c = fir::resolve(fir::arg(t, 0))
+      let on_true = i64(know::target(t, 0) == b)
+      if (fir::op(c) == fir::EQ && on_true == 1) || (fir::op(c) == fir::NE && on_true == 0) {
+        let m = fir::arg(c, 0)
+        if fir::is_c(fir::arg(c, 1), 0) == 1 && fir::nargs(m) == 2 && fir::arg(m, 0) == x && fir::is_const(fir::arg(m, 1)) == 1 {
+          let k = fir::imm(fir::arg(m, 1))
+          if fir::op(m) == fir::AND && (k & low) == low {
+            return 1
+          }
+          if (fir::op(m) == fir::SREM || fir::op(m) == fir::UREM) && facts::is_pow2(k) == 1 && (k & low) == 0 {
+            return 1
+          }
+        }
+      }
+    }
+    b = p
+    steps += 1
+  }
+  return 0
+}
+
+fn signed_magic(d: i64, bits: i64) -> i64 {
+  let two = 1 << ((bits - 1) & 63)
+  let ad = d
+  let anc = wrapping_sub(wrapping_sub(two, 1), facts::urem(two, ad))
+  var p = bits - 1
+  var q1 = facts::udiv(two, anc)
+  var r1 = wrapping_sub(two, wrapping_mul(q1, anc))
+  var q2 = facts::udiv(two, ad)
+  var r2 = wrapping_sub(two, wrapping_mul(q2, ad))
+  var delta = 0
+  var go = 1
+  while go == 1 {
+    p += 1
+    q1 = wrapping_mul(q1, 2)
+    r1 = wrapping_mul(r1, 2)
+    if facts::ule(anc, r1) == 1 {
+      q1 = wrapping_add(q1, 1)
+      r1 = wrapping_sub(r1, anc)
+    }
+    q2 = wrapping_mul(q2, 2)
+    r2 = wrapping_mul(r2, 2)
+    if facts::ule(ad, r2) == 1 {
+      q2 = wrapping_add(q2, 1)
+      r2 = wrapping_sub(r2, ad)
+    }
+    delta = wrapping_sub(ad, r2)
+    go = i64(facts::ult(q1, delta) == 1 || (q1 == delta && r1 == 0))
+    if p > 200 {
+      go = 0
+    }
+  }
+  var m = wrapping_add(q2, 1)
+  if bits == 32 && m >= 2147483648 {
+    m -= 4294967296
+  }
+  dv[4] = p - bits
+  return m
+}
+
+# dv[3] magic and dv[4] shift for a 32-bit unsigned division by d
+fn unsigned_magic32(d: i64) -> i64 {
+  var sh = 32
+  while sh < 64 {
+    let two = 1 << (sh & 63)
+    let mm = facts::udiv(wrapping_sub(wrapping_add(two, d), 1), d)
+    if facts::ule(4294967296, mm) == 1 {
+      return 0
+    }
+    if facts::ule(wrapping_sub(wrapping_mul(mm, d), two), 1 << ((sh - 32) & 63)) == 1 {
+      dv[3] = mm
+      dv[4] = sh
+      return 1
+    }
+    sh += 1
+  }
+  return 0
+}
+
+# dv[3] magic, dv[4] shift, dv[5] add variant, dv[6] pre-shift for a 64-bit division by d of a value of bits bits
+fn unsigned_magic64(d: i64, bits: i64) -> i64 {
+  dv[6] = 0
+  if magic64_search(d, bits) == 1 {
+    return 1
+  }
+  if bits == 64 && (d & 1) == 0 {
+    let z = facts::ctz64(d)
+    let d2 = d >> (z & 63)
+    if magic64_search(d2, 64 - z) == 0 {
+      magic64_add(d2)
+    }
+    if dv[5] == 0 {
+      dv[6] = z
+      return 1
+    }
+  }
+  return magic64_add(d)
+}
+
+fn magic64_search(d: i64, bits: i64) -> i64 {
+  var q = facts::udiv(0 - 1, d)
+  var r = wrapping_add(facts::urem(0 - 1, d), 1)
+  var qover = 0
+  if r == d {
+    q = wrapping_add(q, 1)
+    qover = i64(q == 0)
+    r = 0
+  }
+  var sh = 0
+  while sh < 64 {
+    if sh != 0 {
+      if q < 0 {
+        qover = 1
+      }
+      q = wrapping_mul(q, 2)
+      if facts::ule(wrapping_sub(d, r), r) == 1 {
+        r = wrapping_sub(r, wrapping_sub(d, r))
+        q = wrapping_add(q, 1)
+      } else {
+        r = wrapping_add(r, r)
+      }
+    }
+    var mm = q
+    var over = qover
+    if r != 0 {
+      mm = wrapping_add(q, 1)
+      if mm == 0 {
+        over = 1
+      }
+    }
+    if over == 1 {
+      return 0
+    }
+    var err = 0
+    if r != 0 {
+      err = wrapping_sub(d, r)
+    }
+    let lim = sh + 64 - bits
+    if lim >= 64 || facts::ule(err, 1 << (lim & 63)) == 1 {
+      dv[3] = mm
+      dv[4] = sh
+      dv[5] = 0
+      return 1
+    }
+    sh += 1
+  }
+  return 0
+}
+
+fn magic64_add(d: i64) -> i64 {
+  let l = 64 - facts::clz64(wrapping_sub(d, 1))
+  # ((2^64) * (2^l - d)) / d + 1
+  var rem = wrapping_sub(0, d)
+  if l < 64 {
+    rem = wrapping_sub(1 << (l & 63), d)
+  }
+  var q = 0
+  var i = 0
+  while i < 64 {
+    let carry = (rem >> 63) & 1
+    rem = rem << 1
+    q = q << 1
+    if carry == 1 || facts::ult(rem, d) == 0 {
+      rem = wrapping_sub(rem, d)
+      q = q | 1
+    }
+    i += 1
+  }
+  dv[3] = wrapping_add(q, 1)
+  dv[4] = l - 1
+  dv[5] = 1
+  return 1
+}
+
+fn pow2_unsigned(t: i64, c: i64) -> i64 {
+  return i64(facts::is_pow2(c) == 1 || (t == fir::I32 && c == facts::int_min(fir::I32)) || (t == fir::I64 && c == facts::int_min(fir::I64)))
+}
+
+# the division rules of the constant-operand block; returns 1 for FTLC's continue
+fn by_const(i: i64) -> i64 {
+  let t = fir::ty(i)
+  if fir::nargs(i) != 2 || fir::is_const(fir::arg(i, 1)) == 0 || (t != fir::I8 && t != fir::I16 && t != fir::I32 && t != fir::I64) {
+    return 0
+  }
+  let o = fir::op(i)
+  let c = fir::imm(fir::arg(i, 1))
+  let x = fir::arg(i, 0)
+  let sd = i64(o == fir::SDIV || o == fir::SREM)
+  let ud = i64(o == fir::UDIV || o == fir::UREM)
+  let p2u = pow2_unsigned(t, c)
+  var w = 32
+  if t == fir::I64 {
+    w = 64
+  }
+  if o == fir::MUL && p2u == 1 {
+    if facts::is_pow2(c) == 1 {
+      fir::set_op_keep(i, fir::SHL)
+    } else {
+      fir::set_op(i, fir::SHL)
+    }
+    fir::set_arg(i, 1, state::k(t, facts::ctz64(c)))
+    state::touch()
+    return 0
+  }
+  if o == fir::UDIV && p2u == 1 {
+    fir::set_op(i, fir::SHR)
+    fir::set_arg(i, 1, state::k(t, facts::ctz64(c)))
+    state::touch()
+    return 0
+  }
+  if sd == 1 && facts::is_pow2(c) == 1 && c > 1 {
+    var exact = i64((o == fir::SDIV && fir::nsw(i) == 1) || (know::known_zero_bits(x) & (c - 1)) == c - 1)
+    if exact == 0 {
+      exact = multiple_of_pow2(x, facts::ctz64(c), fir::get(i, fir::F_BLK))
+    }
+    if exact == 1 {
+      if o == fir::SDIV {
+        fir::set_op(i, fir::SAR)
+        fir::set(i, fir::F_NSW, 1)
+        fir::set_arg(i, 1, state::k(t, facts::ctz64(c)))
+        return state::touch()
+      }
+      return state::repl(i, state::k(t, 0))
+    }
+    let sh = facts::ctz64(c)
+    var adj = find_of(x, wrapping_sub(0, c), i, 1)
+    if adj == 0 {
+      var sign = x
+      if sh != 1 {
+        sign = state::before2(i, state::ot(fir::SAR, t), x, state::k(t, w - 1))
+      }
+      let bias = state::before2(i, state::ot(fir::SHR, t), sign, state::k(t, w - sh))
+      adj = state::before2(i, state::ot(fir::ADD, t), x, bias)
+      set_signed(remember(x, wrapping_sub(0, c), adj, i), 1)
+    }
+    if o == fir::SDIV {
+      state::to2(i, fir::SAR, adj, state::k(t, sh))
+    } else {
+      let rounded = state::before2(i, state::ot(fir::AND, t), adj, state::k(t, wrapping_sub(0, c)))
+      state::to2(i, fir::SUB, x, rounded)
+    }
+    return 0
+  }
+  if (sd == 1 || ud == 1) && state::nq() != 0 {
+    let q0 = find_quotient(x, c, i)
+    if q0 != 0 {
+      from_quotient(i, q0, c)
+      return 0
+    }
+  }
+  if sd == 1 && t == fir::I32 && c >= 3 && c <= 2147483647 {
+    let m = signed_magic(facts::s32(c), 32)
+    let sh = dv[4]
+    let wide = state::before1(i, state::ot(fir::SEXT, fir::I64), x)
+    let prod = state::before2(i, state::ot(fir::MUL, fir::I64), wide, state::k(fir::I64, m))
+    let sar = state::before2(i, state::ot(fir::SAR, fir::I64), prod, state::k(fir::I64, 32))
+    var hi = state::before1(i, state::ot(fir::TRUNC, fir::I32), sar)
+    if m < 0 {
+      hi = state::before2(i, state::ot(fir::ADD, fir::I32), hi, x)
+    }
+    if sh != 0 {
+      hi = state::before2(i, state::ot(fir::SAR, fir::I32), hi, state::k(fir::I32, sh))
+    }
+    let sign = state::before2(i, state::ot(fir::SHR, fir::I32), x, state::k(fir::I32, 31))
+    let q = state::before2(i, state::ot(fir::ADD, fir::I32), hi, sign)
+    set_signed(remember(x, c, q, i), 1)
+    from_quotient(i, q, c)
+    return 0
+  }
+  if o == fir::SDIV && fir::nsw(i) == 1 && c >= 3 {
+    let sh = facts::ctz64(c)
+    let d = c >> (sh & 63)
+    var inv = d
+    var it = 0
+    while it < 5 {
+      inv = wrapping_mul(inv, wrapping_sub(2, wrapping_mul(d, inv)))
+      it += 1
+    }
+    var q = x
+    if sh != 0 {
+      q = state::before2(i, state::ot(fir::SAR, t), x, state::k(t, sh))
+      fir::set(q, fir::F_NSW, 1)
+    }
+    fir::set_op(i, fir::MUL)
+    fir::set_args2(i, q, state::k(t, inv))
+    state::touch()
+    return 0
+  }
+  if sd == 1 && t == fir::I64 && c >= 3 {
+    let m = signed_magic(c, 64)
+    let sh = dv[4]
+    var hi = state::before2(i, state::ot(fir::MULHS, fir::I64), x, state::k(fir::I64, m))
+    if m < 0 {
+      hi = state::before2(i, state::ot(fir::ADD, fir::I64), hi, x)
+    }
+    if sh != 0 {
+      hi = state::before2(i, state::ot(fir::SAR, fir::I64), hi, state::k(fir::I64, sh))
+    }
+    let sign = state::before2(i, state::ot(fir::SHR, fir::I64), x, state::k(fir::I64, 63))
+    let q = state::before2(i, state::ot(fir::ADD, fir::I64), hi, sign)
+    set_signed(remember(x, c, q, i), 1)
+    from_quotient(i, q, c)
+    return 0
+  }
+  if ud == 1 && p2u == 0 && c != 0 {
+    return unsigned_by(i, x, c)
+  }
+  if o == fir::UREM && p2u == 1 {
+    fir::set_op(i, fir::AND)
+    fir::set_arg(i, 1, state::k(t, wrapping_sub(c, 1)))
+    state::touch()
+    return 0
+  }
+  if o == fir::MULHU && t == fir::I64 && p2u == 1 && c != 1 {
+    fir::set_op(i, fir::SHR)
+    fir::set_arg(i, 1, state::k(fir::I64, 64 - facts::ctz64(c)))
+    state::touch()
+    return 0
+  }
+  if o == fir::SHR && c > 0 && c < w && fir::ty(x) == t && fir::nargs(x) == 2 && fir::is_const(fir::arg(x, 1)) == 1 {
+    let k = fir::imm(fir::arg(x, 1))
+    if (fir::op(x) == fir::SHL && k == c) || (fir::op(x) == fir::MUL && k == 1 << (c & 63)) {
+      fir::set_op(i, fir::AND)
+      fir::set_args2(i, fir::arg(x, 0), state::k(t, facts::low_mask(64 - (64 - w) - c)))
+      state::touch()
+    }
+  }
+  return 0
+}
+
+fn unsigned_by(i: i64, x: i64, c: i64) -> i64 {
+  let t = fir::ty(i)
+  let o = fir::op(i)
+  var d = c
+  if t != fir::I64 {
+    d = facts::u32of(c)
+  }
+  if t == fir::I64 {
+    let n = state::nlow()
+    if n < 4000 {
+      var bound = wrapping_sub(d, 1)
+      if o != fir::UREM {
+        bound = facts::udiv(umax_of(x), d)
+      }
+      lowmax[(n * 2) & 8191] = i
+      lowmax[(n * 2 + 1) & 8191] = bound
+      state::set_nlow(n + 1)
+    }
+  }
+  var fits = i64(t == fir::I32)
+  if fits == 0 && t == fir::I64 && facts::ule(d, 4294967295) == 1 {
+    fits = facts::ule(umax_of(x), 4294967295)
+    if fits == 0 && fir::op(x) == fir::LOAD {
+      fits = i64(facts::load_signed(x) == 0 && facts::load_mem(x) == fir::I32)
+    }
+  }
+  if fits == 1 && unsigned_magic32(facts::u32of(d)) == 1 {
+    let m32 = dv[3]
+    let p32 = dv[4]
+    var n = x
+    if t == fir::I32 {
+      n = state::before1(i, state::ot(fir::ZEXT, fir::I64), x)
+    }
+    let prod = state::before2(i, state::ot(fir::MUL, fir::I64), n, state::k(fir::I64, m32))
+    var q = state::before2(i, state::ot(fir::SHR, fir::I64), prod, state::k(fir::I64, p32))
+    if t == fir::I32 {
+      q = state::before1(i, state::ot(fir::TRUNC, fir::I32), q)
+    }
+    set_signed(remember(x, c, q, i), 0)
+    from_quotient(i, q, c)
+    return 1
+  }
+  var bits = 32
+  if t == fir::I64 {
+    bits = 64
+  }
+  unsigned_magic64(d, bits)
+  let m = dv[3]
+  let sh = dv[4]
+  let add = dv[5]
+  let pre = dv[6]
+  var n = x
+  if t != fir::I64 {
+    n = state::before1(i, state::ot(fir::ZEXT, fir::I64), x)
+  }
+  if pre != 0 {
+    n = state::before2(i, state::ot(fir::SHR, fir::I64), n, state::k(fir::I64, pre))
+  }
+  let hi = state::before2(i, state::ot(fir::MULHU, fir::I64), n, state::k(fir::I64, m))
+  var q = hi
+  if add == 1 {
+    let diff = state::before2(i, state::ot(fir::SUB, fir::I64), n, hi)
+    let half = state::before2(i, state::ot(fir::SHR, fir::I64), diff, state::k(fir::I64, 1))
+    q = state::before2(i, state::ot(fir::ADD, fir::I64), hi, half)
+  }
+  if sh != 0 {
+    q = state::before2(i, state::ot(fir::SHR, fir::I64), q, state::k(fir::I64, sh))
+  }
+  if t == fir::I32 {
+    q = state::before1(i, state::ot(fir::TRUNC, fir::I32), q)
+  }
+  set_signed(remember(x, c, q, i), 0)
+  from_quotient(i, q, c)
+  return 0
+}

@@ -5,7 +5,8 @@
 use ccast.tok
 use ccsema.cxx_tmpl as tmpl
 
-# lc[0] the generated names so far, lc[1] the local classes of the declaration at hand
+# lc[0] the generated names so far, lc[1] the local classes of the declaration at hand, lc[2] the template
+# parameters of that declaration and lc[3..] the tokens naming them
 arena lc: i64 len 8
 # for each local class: the tokens of its definition (from, to), its name and length
 arena lr: i64 len 256
@@ -136,6 +137,64 @@ fn find_locals(s: i64, e: i64) -> i64 {
   return lc[1]
 }
 
+# `<T, U>`: the parameters of the function template around a local class, passed on to it
+fn template_args() -> i64 {
+  let n = lc[2]
+  if n < 1 || n > 5 {
+    return 0
+  }
+  emit_plain(tok::K_LT, 0, 1)
+  var k = 0
+  while k < n {
+    if k > 0 {
+      emit_plain(tok::K_COMMA, 0, 1)
+    }
+    copy(lc[(3 + k) & 7])
+    k = wrapping_add(k, 1)
+  }
+  emit_plain(tok::K_GT, 0, 1)
+  return 0
+}
+
+# reads `template <...>` at i: the index after its `>`, with the parameter names noted; -1 when the list
+# is empty or this rewrite does not take it (a pack, more than five parameters)
+fn template_header(i: i64) -> i64 {
+  lc[2] = 0
+  if tok::tk_get(i + 1) != tok::K_LT {
+    return -1
+  }
+  var j = i + 2
+  var depth = 1
+  var n = 0
+  var named = 0
+  while depth > 0 {
+    let k = tok::tk_get(j)
+    if k == tok::K_EOF || k == tok::K_SEMI || k == tok::K_LBRACE || k == tok::K_ELLIPSIS {
+      return -1
+    }
+    if depth == 1 && named == 0 && (k == tok::K_COMMA || k == tok::K_GT || k == tok::K_SHR || k == tok::K_ASSIGN) {
+      if tok::tk_get(j - 1) != tok::K_ID || n >= 5 {
+        return -1
+      }
+      lc[(3 + n) & 7] = j - 1
+      n = wrapping_add(n, 1)
+      named = 1
+    }
+    if k == tok::K_LT || k == tok::K_LP {
+      depth = wrapping_add(depth, 1)
+    } else if k == tok::K_GT || k == tok::K_RP {
+      depth = wrapping_sub(depth, 1)
+    } else if k == tok::K_SHR {
+      depth = wrapping_sub(depth, 2)
+    } else if k == tok::K_COMMA && depth == 1 {
+      named = 0
+    }
+    j = wrapping_add(j, 1)
+  }
+  lc[2] = n
+  return j
+}
+
 # token i with the names of the local classes replaced by their new ones
 fn copy_renamed(i: i64) -> i64 {
   if tok::tk_get(i) == tok::K_ID {
@@ -145,7 +204,8 @@ fn copy_renamed(i: i64) -> i64 {
       while n < lc[1] {
         let old = lg(n, L_OLD)
         if old >= 0 && tmpl::same_id(i, old) == 1 {
-          return emit_name(lg(n, L_NEW))
+          emit_name(lg(n, L_NEW))
+          return template_args()
         }
         n = wrapping_add(n, 1)
       }
@@ -182,6 +242,47 @@ fn hoist(s: i64, e: i64) -> i64 {
         i = wrapping_add(i, 1)
       } else {
         emit_name(lg(n, L_NEW))
+      }
+      n = wrapping_add(n, 1)
+    } else {
+      copy_renamed(i)
+      i = wrapping_add(i, 1)
+    }
+  }
+  return 0
+}
+
+# the function template s..e, whose list ends before h, with its local classes in front of it as class
+# templates of the same parameters
+fn hoist_template(s: i64, h: i64, e: i64) -> i64 {
+  var n = 0
+  while n < lc[1] {
+    let from = lg(n, L_FROM)
+    let to = lg(n, L_TO)
+    copy_range(s, h)
+    copy(from)
+    emit_name(lg(n, L_NEW))
+    var i = from + 1
+    if lg(n, L_OLD) >= 0 {
+      i = from + 2
+    }
+    while i < to {
+      copy_renamed(i)
+      i = wrapping_add(i, 1)
+    }
+    emit_plain(tok::K_SEMI, 0, 1)
+    n = wrapping_add(n, 1)
+  }
+  var i = s
+  n = 0
+  while i < e {
+    if n < lc[1] && i == lg(n, L_FROM) {
+      i = lg(n, L_TO)
+      if tok::tk_get(i) == tok::K_SEMI {
+        i = wrapping_add(i, 1)
+      } else {
+        emit_name(lg(n, L_NEW))
+        template_args()
       }
       n = wrapping_add(n, 1)
     } else {
@@ -269,8 +370,22 @@ fn walk(s: i64, e: i64) -> i64 {
     }
     if next < 0 {
       next = tmpl::decl_end(i)
+      lc[2] = 0
       if tmpl::is_template_word(i) == 1 {
-        copy_range(i, next)
+        let h = template_header(i)
+        var hoisted = 0
+        if h > 0 {
+          if is_class_key(h) != 1 {
+            if find_locals(i, next) > 0 {
+              hoist_template(i, h, next)
+              hoisted = 1
+            }
+          }
+        }
+        if hoisted == 0 {
+          copy_range(i, next)
+        }
+        lc[2] = 0
       } else if is_class_key(i) == 1 && class_brace(i) >= 0 && tok::tk_get(i + 1) == tok::K_ID {
         let b = class_brace(i)
         let after = tmpl::matching(b, tok::K_LBRACE, tok::K_RBRACE)
