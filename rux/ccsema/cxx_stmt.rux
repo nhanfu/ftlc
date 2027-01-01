@@ -2292,8 +2292,20 @@ fn lift_lambdas() -> i64 {
 }
 
 # 1 when the identifier token p names the capture or parameter token q
+# 1 when the tokens p and q are spelled the same
 fn same_spelling(p: i64, q: i64) -> i64 {
-  return state::name_tok_eq(tok::tv_get(p), tok::tl_get(p), tok::tv_get(q), tok::tl_get(q))
+  let n = tok::tl_get(p)
+  if n != tok::tl_get(q) {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if tok::src_get(tok::tv_get(p) + k) != tok::src_get(tok::tv_get(q) + k) {
+      return 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 1
 }
 
 # 1 when the name token p appears in the tokens s..e
@@ -2385,19 +2397,7 @@ fn find_captures(i: i64, s: i64, b: i64, be: i64) -> i64 {
 }
 
 fn lambda_number(i: i64) -> i64 {
-  # the lambdas of the source and those of instances are counted apart
-  let own = tok::tv_get(state::lam(i, state::LA_POS))
-  var n = 0
-  var j = 0
-  while j < i {
-    if tok::tv_get(state::lam(j, state::LA_POS)) == own {
-      n = wrapping_add(n, 1)
-    }
-    j = wrapping_add(j, 1)
-  }
-  if own == 1 {
-    n = n + 50
-  }
+  let n = state::lambda_ordinal(i)
   let o = model::text_begin()
   state::mput_byte(95)
   state::mput_byte(95)
@@ -2549,12 +2549,38 @@ fn lambda_params(fd: i64, hidden: i64) -> i64 {
       state::syset(si, state::S_KIND, state::SK_PARAM)
       state::syset(si, state::S_SCOPE, state::depth())
     }
-    if state::is_struct(state::parg(r, state::P_TY)) == 1 && state::cls_has_dtor(state::parg(r, state::P_TY)) == 1 {
-      state::fail()
+    # a class object passed by value dies with the function
+    let vt = state::parg(r, state::P_TY)
+    if state::is_struct(vt) == 1 && state::cls_has_dtor(vt) == 1 {
+      state::live_push(state::parg(r, state::P_MSYM), vt, vt, state::depth())
     }
     k = wrapping_add(k, 1)
   }
   return 0
+}
+
+# destroy the by-value parameters (the live entries from `low` on) where control runs off the end of the body
+fn destroy_lambda_params(low: i64, body: i64) -> i64 {
+  var i = state::live_count() - 1
+  if i < low {
+    return body
+  }
+  let wrap = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(wrap, body)
+  var last = body
+  ast::set_next(last, -1)
+  while i >= low {
+    let st = destroy_stmt(state::live_get(i, state::L_CLS),
+        expr::var_node(state::live_get(i, state::L_SYM), state::live_get(i, state::L_TY)))
+    if st >= 0 {
+      ast::set_next(last, st)
+      last = st
+      ast::set_next(last, -1)
+    }
+    i = wrapping_sub(i, 1)
+  }
+  state::live_truncate(low)
+  return wrap
 }
 
 # the declarations that bind the captured names inside the closure's operator(); returns a chain, last in W_SH5
@@ -2642,7 +2668,8 @@ fn lambda_parse(pos: i64) -> i64 {
     return generic_lambda(i, after_caps, body_at, end)
   }
   var cls = -1
-  if state::lam(i, state::LA_NCAP) > 0 || state::lam(i, state::LA_THIS) == 1 {
+  if state::lam(i, state::LA_NCAP) > 0 || state::lam(i, state::LA_THIS) == 1
+      || takes_class_value(after_caps) == 1 {
     cls = closure_class(i)
   }
   state::lam_set(i, state::LA_CLS, cls)
@@ -2663,6 +2690,39 @@ fn has_auto_parameter(p: i64) -> i64 {
     j = wrapping_add(j, 1)
   }
   return 0
+}
+
+# 1 when a parameter list at token p has a class passed by value: such a lambda cannot be a function pointer
+fn takes_class_value(p: i64) -> i64 {
+  if tok::tk_get(p) != tok::K_LP {
+    return 0
+  }
+  let back = tok::st_get(tok::S_POS)
+  tok::st_set(tok::S_POS, p)
+  typ::params_parse(0, -1)
+  var found = 0
+  var k = 0
+  while k < typ::tparams_n() {
+    if state::is_struct(typ::tpg(k, typ::TP_TY)) == 1 {
+      found = 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  typ::params_clear()
+  # ... or returned
+  while tok::peek_kind() != tok::K_LBRACE && tok::peek_kind() != tok::K_EOF {
+    if tok::peek_kind() == tok::K_ARROW {
+      tok::advance()
+      let base = typ::spec_parse()
+      if state::is_struct(typ::declarator(base, 1)) == 1 {
+        found = 1
+      }
+      break
+    }
+    tok::advance()
+  }
+  tok::st_set(tok::S_POS, back)
+  return found
 }
 
 # the closure class of a generic lambda, with operator() for each set of argument types that calls asked for
@@ -2751,8 +2811,10 @@ fn lambda_instance(i: i64, after_caps: i64, body_at: i64, cls: i64) -> i64 {
     state::s(state::W_CURCLS, -1)
   }
   let last = state::g(state::W_SH5)
+  let low = state::live_count()
   lambda_params(fd, hidden)
   var body = parse_block()
+  body = destroy_lambda_params(low, body)
   if head >= 0 {
     ast::set_next(last, body)
     let wrap = ast::new(model::NK_BLOCK, model::TK_VOID)
