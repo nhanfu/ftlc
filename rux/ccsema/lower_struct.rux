@@ -166,6 +166,80 @@ fn bit_room(pt: i64, fi: i64, ft: i64) -> i64 {
   return n
 }
 
+# A bit-field whose unit would reach past the end of its struct (a packed one) is read and written byte by byte.
+# v is the 64-bit value holding the field in its low bw bits: the result as the field's type ft.
+fn bit_value(v: i64, ft: i64, bw: i64) -> i64 {
+  var x = v
+  if bw < 64 {
+    x = lower_types::binary(OP_SHL, ir::TY_I64, x, lower_ctx::h_num(64 - bw))
+    if lower_types::unsigned_b(ft) {
+      x = lower_types::binary(OP_SHR, ir::TY_I64, x, lower_ctx::h_num(64 - bw))
+    } else {
+      x = lower_types::binary(OP_SAR, ir::TY_I64, x, lower_ctx::h_num(64 - bw))
+    }
+  }
+  return lower_types::emit_convert(x, model::TK_ULONG, ft)
+}
+
+fn byte_load(addr: i64, k: i64) -> i64 {
+  let b = part_load(lower_init::offset_h(addr, k), model::TK_UCHAR, 0)
+  return lower_types::emit_convert(b, model::TK_UCHAR, model::TK_ULONG)
+}
+
+# meta: pack_meta of the field's width and bit offset in the byte at addr
+fn bit_load_bytes(addr: i64, ft: i64, meta: i64) -> i64 {
+  let bw = meta_width(meta)
+  let bo = meta_bitoff(meta)
+  var acc = byte_load(addr, 0)
+  var k = 1
+  while k < (bo + bw + 7) / 8 {
+    let b = byte_load(addr, k)
+    let sh = lower_types::binary(OP_SHL, ir::TY_I64, b, lower_ctx::h_num(8 * k))
+    acc = lower_types::binary(OP_OR, ir::TY_I64, acc, sh)
+    k += 1
+  }
+  if bo > 0 {
+    acc = lower_types::binary(OP_SHR, ir::TY_I64, acc, lower_ctx::h_num(bo))
+  }
+  return bit_value(acc, ft, bw)
+}
+
+fn bit_store_bytes(addr: i64, ft: i64, meta: i64, h: i64) -> i64 {
+  let bw = meta_width(meta)
+  let bo = meta_bitoff(meta)
+  let v = lower_types::emit_convert(h, ft, model::TK_ULONG)
+  var k = 0
+  while k < (bo + bw + 7) / 8 {
+    var lo = 8 * k
+    if lo < bo {
+      lo = bo
+    }
+    var hi = 8 * k + 8
+    if hi > bo + bw {
+      hi = bo + bw
+    }
+    # the field bits [lo - bo, hi - bo) go to bits [lo - 8k, hi - 8k) of byte k
+    let mask = (((1 << ((hi - lo) & 15)) - 1) << ((lo - 8 * k) & 7)) & 255
+    var part = v
+    if lo - bo > 0 {
+      part = lower_types::binary(OP_SHR, ir::TY_I64, part, lower_ctx::h_num(lo - bo))
+    }
+    if lo - 8 * k > 0 {
+      part = lower_types::binary(OP_SHL, ir::TY_I64, part, lower_ctx::h_num(lo - 8 * k))
+    }
+    part = lower_types::binary(OP_AND, ir::TY_I64, part, lower_ctx::h_num(mask))
+    if mask != 255 {
+      let old = byte_load(addr, k)
+      let keep = lower_types::binary(OP_AND, ir::TY_I64, old, lower_ctx::h_num(255 - mask))
+      part = lower_types::binary(OP_OR, ir::TY_I64, keep, part)
+    }
+    let nb = lower_types::emit_convert(part, model::TK_ULONG, model::TK_UCHAR)
+    part_store(lower_init::offset_h(addr, k), model::TK_UCHAR, 0, nb)
+    k += 1
+  }
+  return bit_value(v, ft, bw)
+}
+
 # FTLC's bit_part: a bit-field that is exactly an aligned 8 or 16 bit piece (no read-modify-write needed), or -1
 fn bit_part_type(ft: i64, bw: i64, bo: i64, room: i64) -> i64 {
   let ub = lower_types::bits(ft) / 8
@@ -281,10 +355,14 @@ fn load_member(addr: i64, pt: i64, fs: i64) -> i64 {
       tb = lower_types::tbaa(ft)
     }
     let bo = model::ty_field_bitoff(pt, fi)
-    let part = bit_part_type(ft, bw, bo, bit_room(pt, fi, ft))
+    let room = bit_room(pt, fi, ft)
+    let part = bit_part_type(ft, bw, bo, room)
     if part >= 0 {
       let a = lower_init::offset_h(addr, bo / 8)
       return part_load(a, part, tb)
+    }
+    if room < lower_types::bits(ft) / 8 || bo + bw > lower_types::bits(ft) {
+      return bit_load_bytes(addr, ft, pack_meta(bw, bo, 0))
     }
     return bit_load_core(addr, ft, pack_meta(bw, bo, tb))
   }
@@ -309,11 +387,15 @@ fn store_member(addr: i64, pt: i64, fs: i64, h: i64) -> i64 {
       tb = lower_types::tbaa(ft)
     }
     let bo = model::ty_field_bitoff(pt, fi)
-    let part = bit_part_type(ft, bw, bo, bit_room(pt, fi, ft))
+    let room = bit_room(pt, fi, ft)
+    let part = bit_part_type(ft, bw, bo, room)
     if part >= 0 {
       let nv = lower_types::emit_convert(h, ft, part)
       let a = lower_init::offset_h(addr, bo / 8)
       return part_store(a, part, tb, nv)
+    }
+    if room < lower_types::bits(ft) / 8 || bo + bw > lower_types::bits(ft) {
+      return bit_store_bytes(addr, ft, pack_meta(bw, bo, 0), h)
     }
     return bit_store_core(addr, ft, pack_meta(bw, bo, tb), h)
   }
@@ -329,11 +411,15 @@ fn init_field_store(addr: i64, pt: i64, fi: i64, h: i64) -> i64 {
   let ft = model::ty_field_type(pt, fi)
   let bw = model::ty_field_bitwidth(pt, fi)
   let bo = model::ty_field_bitoff(pt, fi)
-  let part = bit_part_type(ft, bw, bo, bit_room(pt, fi, ft))
+  let room = bit_room(pt, fi, ft)
+  let part = bit_part_type(ft, bw, bo, room)
   if part >= 0 {
     let nv = lower_types::emit_convert(h, ft, part)
     let a = lower_init::offset_h(addr, bo / 8)
     return part_store(a, part, 0, nv)
+  }
+  if room < lower_types::bits(ft) / 8 || bo + bw > lower_types::bits(ft) {
+    return bit_store_bytes(addr, ft, pack_meta(bw, bo, 0), h)
   }
   return bit_store_core(addr, ft, pack_meta(bw, bo, 0), h)
 }
