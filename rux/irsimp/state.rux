@@ -1,0 +1,204 @@
+# rux/ccfn-simplify/state.rux: the state of one run of simplify over a function, and small builders.
+
+use irlib.ir
+use irfn.fir
+use irfn.facts
+
+# [0] changed, [1] use counts taken (number of nodes counted), [2] value use counts taken (the same)
+arena gs: i64 len 16
+const S_CHANGED = 0
+const S_COUNTED = 1
+const S_VCOUNTED = 2
+const S_NQ = 3
+const S_NLOW = 4
+
+# uses by instructions other than CondBr
+arena vuses: i64 len 65536
+
+fn touch() -> i64 {
+  gs[S_CHANGED] = 1
+  return 1
+}
+
+fn reset() -> i64 {
+  gs[S_CHANGED] = 0
+  gs[S_COUNTED] = 0
+  gs[S_VCOUNTED] = 0
+  gs[S_NQ] = 0
+  gs[S_NLOW] = 0
+  return 0
+}
+
+fn nq() -> i64 {
+  return gs[S_NQ]
+}
+
+fn set_nq(n: i64) -> i64 {
+  gs[S_NQ] = n
+  return 0
+}
+
+fn nlow() -> i64 {
+  return gs[S_NLOW]
+}
+
+fn set_nlow(n: i64) -> i64 {
+  gs[S_NLOW] = n
+  return 0
+}
+
+fn changed() -> i64 {
+  return gs[S_CHANGED]
+}
+
+# ---- use counts (FTLC counts once, on first need; later nodes have no count)
+
+fn counted() -> i64 {
+  return gs[S_COUNTED]
+}
+
+fn need_uses() -> i64 {
+  if gs[S_COUNTED] == 0 {
+    fir::count_uses()
+    gs[S_COUNTED] = fir::nnodes()
+  }
+  return 0
+}
+
+# the counted uses of v, or 0 when v was made after the count (or nothing was counted)
+fn nuses(v: i64) -> i64 {
+  if v >= gs[S_COUNTED] {
+    return 0
+  }
+  return fir::uses(v)
+}
+
+fn single_use(v: i64) -> i64 {
+  need_uses()
+  return i64(v < gs[S_COUNTED] && fir::uses(v) == 1)
+}
+
+fn bump_uses(v: i64, d: i64) -> i64 {
+  if v < gs[S_COUNTED] {
+    fir::add_uses(v, d)
+  }
+  return 0
+}
+
+# FTLC gives a node it builds while rewriting a use count of 1
+fn made_single(v: i64) -> i64 {
+  if gs[S_COUNTED] != 0 {
+    var k = gs[S_COUNTED]
+    while k < v {
+      fir::set(k, fir::F_USES, 0)
+      k += 1
+    }
+    gs[S_COUNTED] = v + 1
+    fir::set(v, fir::F_USES, 1)
+  }
+  return 0
+}
+
+fn need_value_uses() -> i64 {
+  if gs[S_VCOUNTED] != 0 {
+    return 0
+  }
+  let n = fir::nnodes()
+  var k = 0
+  while k < n {
+    vuses[k & 65535] = 0
+    k += 1
+  }
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      let o = fir::op(i)
+      if fir::dead(i) == 0 && o != fir::CONDBR && o != fir::CONST && o != fir::FCONST {
+        var m = 0
+        while m < fir::nargs(i) {
+          let a = fir::resolve(fir::arg(i, m))
+          vuses[a & 65535] = vuses[a & 65535] + 1
+          m += 1
+        }
+      }
+      i = fir::next(i)
+    }
+    b += 1
+  }
+  gs[S_VCOUNTED] = n
+  return 0
+}
+
+fn value_uses(v: i64) -> i64 {
+  if v >= gs[S_VCOUNTED] {
+    return 0
+  }
+  return vuses[v & 65535]
+}
+
+# ---- builders: a new instruction before pos (FTLC's builder at the cursor)
+
+fn k(t: i64, v: i64) -> i64 {
+  return fir::konst(t, v)
+}
+
+fn before1(pos: i64, ot: i64, a: i64) -> i64 {
+  return fir::insert_before(pos, fir::new1(ot >> 4, (ot & 15) - 1, a))
+}
+
+fn before2(pos: i64, ot: i64, a: i64, b: i64) -> i64 {
+  return fir::insert_before(pos, fir::new2(ot >> 4, (ot & 15) - 1, a, b))
+}
+
+# operation and type in one argument (Rux takes 4 parameters)
+fn ot(o: i64, t: i64) -> i64 {
+  return o * 16 + t + 1
+}
+
+# FTLC's replaced(rep, i, v)
+fn repl(i: i64, v: i64) -> i64 {
+  # a float value must not turn into a bare number where the type would be lost
+  if fir::op(v) == fir::FCONST && fir::typed() == 0 {
+    return 1
+  }
+  fir::replaced(i, v)
+  gs[S_CHANGED] = 1
+  return 1
+}
+
+# set_op that keeps nsw
+fn keep(i: i64, o: i64) -> i64 {
+  fir::set_op_keep(i, o)
+  gs[S_CHANGED] = 1
+  return 1
+}
+
+# i becomes operation o with one or two operands
+fn to1(i: i64, o: i64, a: i64) -> i64 {
+  fir::set_op(i, o)
+  fir::set_args1(i, a)
+  gs[S_CHANGED] = 1
+  return 1
+}
+
+fn to2(i: i64, o: i64, a: i64, b: i64) -> i64 {
+  fir::set_op(i, o)
+  fir::set_args2(i, a, b)
+  gs[S_CHANGED] = 1
+  return 1
+}
+
+fn to_const(i: i64, v: i64) -> i64 {
+  fir::become_const(i, v)
+  gs[S_CHANGED] = 1
+  return 1
+}
+
+fn op_of(i: i64, k: i64) -> i64 {
+  return fir::op(fir::arg(i, k))
+}
+
+fn is_commutative(o: i64) -> i64 {
+  return i64(o == fir::ADD || o == fir::MUL || o == fir::AND || o == fir::OR || o == fir::XOR || o == fir::EQ || o == fir::NE || o == fir::MULHU || o == fir::MULHS || o == fir::FADD || o == fir::FMUL)
+}

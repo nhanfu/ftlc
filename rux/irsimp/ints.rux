@@ -1,0 +1,285 @@
+# rux/ccfn-simplify/ints.rux: the integer rules of simplify: sub/add reshaping, masks, bit fields, or/and forms,
+# popcount, byte swap, and the rules with a constant on the right.
+
+use irlib.ir
+use irfn.fir
+use irfn.facts
+use irfn.know
+use irsimp.state
+use irsimp.peel
+use irsimp.compares
+use irsimp.bits
+
+fn mul_of_add_const(x: i64) -> i64 {
+  if fir::op(x) != fir::MUL || fir::is_const(fir::arg(x, 1)) == 0 {
+    return 0
+  }
+  let a = fir::arg(x, 0)
+  return i64(fir::op(a) == fir::ADD && fir::is_const(fir::arg(a, 1)) == 1 && fir::is_const(fir::arg(a, 0)) == 0)
+}
+
+# q is an add that a phi with this one use feeds back
+fn iv_increment(q: i64) -> i64 {
+  let y = fir::arg(q, 0)
+  if fir::op(y) != fir::PHI {
+    return 0
+  }
+  if state::single_use(y) == 0 {
+    return 0
+  }
+  var k = 0
+  while k < fir::nargs(y) {
+    if fir::arg(y, k) == q {
+      return 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn is_zero_sub(v: i64) -> i64 {
+  return i64(fir::op(v) == fir::SUB && fir::is_c(fir::arg(v, 0), 0) == 1)
+}
+
+fn subtractions(i: i64) -> i64 {
+  let t = fir::ty(i)
+  if fir::op(i) != fir::SUB {
+    return 0
+  }
+  let wide_int = facts::is_int_ty(t)
+  var a = fir::arg(i, 0)
+  var b = fir::arg(i, 1)
+  if wide_int == 1 && fir::is_const(b) == 1 && fir::is_const(a) == 0 && fir::imm(b) != 0 {
+    let c = fir::imm(b)
+    var smin = facts::int_min(fir::I64)
+    if t == fir::I32 {
+      smin = facts::int_min(fir::I32)
+    }
+    if c == smin {
+      fir::set_op(i, fir::ADD)
+    } else {
+      fir::set_op_keep(i, fir::ADD)
+    }
+    fir::set_arg(i, 1, state::k(t, wrapping_sub(0, c)))
+    state::touch()
+  }
+  b = fir::arg(i, 1)
+  if fir::op(i) == fir::SUB && wide_int == 1 && fir::op(b) == fir::SUB && fir::is_const(fir::arg(b, 0)) == 1 && fir::is_const(fir::arg(b, 1)) == 0 && fir::is_const(a) == 0 {
+    let c = fir::imm(fir::arg(b, 0))
+    let sum = state::before2(i, state::ot(fir::ADD, t), a, fir::arg(b, 1))
+    state::to2(i, fir::ADD, sum, state::k(t, wrapping_sub(0, c)))
+  }
+  a = fir::arg(i, 0)
+  b = fir::arg(i, 1)
+  if fir::op(i) == fir::SUB && fir::is_const(a) == 1 && fir::op(b) == fir::AND && fir::is_const(fir::arg(b, 1)) == 1 {
+    if (fir::imm(fir::arg(b, 1)) & (fir::imm(a) ^ (0 - 1))) == 0 {
+      fir::set_op(i, fir::XOR)
+      fir::swap_args(i, 0, 1)
+      state::touch()
+    }
+  }
+  a = fir::arg(i, 0)
+  b = fir::arg(i, 1)
+  if fir::op(i) == fir::SUB && wide_int == 1 && fir::is_const(a) == 1 && fir::op(b) == fir::ADD && fir::is_const(fir::arg(b, 1)) == 1 && fir::is_const(fir::arg(b, 0)) == 0 {
+    if state::single_use(b) == 1 {
+      let c = wrapping_sub(fir::imm(a), fir::imm(fir::arg(b, 1)))
+      let y = fir::arg(b, 0)
+      fir::set_args2(i, state::k(t, c), y)
+      fir::set(i, fir::F_NSW, 0)
+      state::touch()
+    }
+  }
+  return 0
+}
+
+fn arith(i: i64) -> i64 {
+  subtractions(i)
+  let t = fir::ty(i)
+  var o = fir::op(i)
+  var a = fir::arg(i, 0)
+  var b = fir::arg(i, 1)
+  let wide_int = facts::is_int_ty(t)
+  if (o == fir::SUB || o == fir::ADD) && wide_int == 1 && fir::ty(b) == t && (fir::op(b) == fir::NEG || is_zero_sub(b) == 1) {
+    let x = a
+    var y = fir::arg(b, 0)
+    if fir::op(b) != fir::NEG {
+      y = fir::arg(b, 1)
+    }
+    var fold = i64(o == fir::SUB && fir::is_const(x) == 1)
+    if fold == 0 && fir::get(b, fir::F_BLK) == fir::get(i, fir::F_BLK) {
+      fold = state::single_use(b)
+    }
+    if fold == 1 {
+      if o == fir::SUB && fir::is_const(x) == 1 {
+        fir::set_args2(i, y, x)
+      } else {
+        fir::set_args2(i, x, y)
+      }
+      var n = fir::ADD
+      if o == fir::ADD {
+        n = fir::SUB
+      }
+      fir::set_op(i, n)
+      state::touch()
+    }
+  }
+  o = fir::op(i)
+  a = fir::arg(i, 0)
+  b = fir::arg(i, 1)
+  if o == fir::ADD && fir::is_const(b) == 1 && fir::op(a) == fir::ADD && fir::is_const(fir::arg(a, 1)) == 1 && fir::is_const(fir::arg(a, 0)) == 0 {
+    let sum = wrapping_add(fir::imm(fir::arg(a, 1)), fir::imm(b))
+    var fits = i64(sum == facts::s32(sum))
+    if t != fir::I32 {
+      let p = fir::imm(fir::arg(a, 1))
+      fits = i64(((p ^ sum) & (fir::imm(b) ^ sum)) >= 0)
+    }
+    if fir::nsw(i) == 0 || fir::nsw(a) == 0 || fits == 0 || facts::is_int_ty(t) == 0 {
+      fir::set(i, fir::F_NSW, 0)
+    }
+    fir::set_args2(i, fir::arg(a, 0), state::k(t, sum))
+    state::touch()
+  }
+  a = fir::arg(i, 0)
+  b = fir::arg(i, 1)
+  if (o == fir::AND || o == fir::OR) && fir::is_const(b) == 1 && fir::nargs(a) == 2 && fir::is_const(fir::arg(a, 1)) == 1 {
+    if o == fir::AND && fir::op(a) == fir::OR {
+      state::need_uses()
+    }
+    if bits::bitfield_chain(i) == 1 {
+      state::touch()
+    }
+  }
+  o = fir::op(i)
+  var term = 0
+  if o == fir::AND {
+    let e = fir::tail(fir::get(i, fir::F_BLK))
+    if fir::op(e) == fir::CONDBR && fir::resolve(fir::arg(e, 0)) == i {
+      term = e
+    }
+  }
+  if term != 0 || ((o == fir::EQ || o == fir::NE) && fir::op(fir::arg(i, 0)) == fir::AND && fir::is_const(fir::arg(i, 1)) == 1 && fir::imm(fir::arg(i, 1)) == 0) {
+    var s = i
+    if o != fir::AND {
+      s = fir::arg(i, 0)
+    }
+    let m = shifted_test_mask(s)
+    if m != 0 {
+      if state::single_use(s) == 1 {
+        let c = state::k(fir::ty(s), m)
+        let n = state::before2(i, state::ot(fir::AND, fir::ty(s)), fir::arg(fir::arg(s, 0), 0), c)
+        if s == i {
+          fir::set_arg(term, 0, n)
+          state::touch()
+          return 1
+        }
+        fir::set_arg(i, 0, n)
+        state::touch()
+      }
+    }
+  }
+  return 0
+}
+
+fn shifted_test_mask(a: i64) -> i64 {
+  let t = fir::ty(a)
+  let b = fir::arg(a, 1)
+  if fir::op(a) != fir::AND || fir::is_const(b) == 0 || facts::is_int_ty(t) == 0 {
+    return 0
+  }
+  let s = fir::arg(a, 0)
+  if (fir::op(s) != fir::SHR && fir::op(s) != fir::SAR) || fir::ty(s) != t || fir::is_const(fir::arg(s, 1)) == 0 {
+    return 0
+  }
+  let w = facts::width_of(t)
+  let sh = fir::imm(fir::arg(s, 1))
+  if sh <= 0 || sh >= w {
+    return 0
+  }
+  var m = fir::imm(b)
+  let from_x = facts::low_mask(w - sh)
+  if fir::op(s) == fir::SAR && (m & (from_x ^ (0 - 1)) & facts::low_mask(w)) != 0 {
+    return 0
+  }
+  m = (m & from_x) << (sh & 63)
+  if w == 64 && facts::ult(2147483647, m) == 1 {
+    return 0
+  }
+  return m
+}
+
+fn or_of_masks(i: i64) -> i64 {
+  let t = fir::ty(i)
+  var p = fir::arg(i, 0)
+  var q = fir::arg(i, 1)
+  var m = 0
+  var a = 0
+  var e = 0
+  var s = 0
+  while s < 2 && m == 0 {
+    if sign_mask(fir::arg(p, s), t) == 1 {
+      m = fir::arg(p, s)
+      a = fir::arg(p, 1 - s)
+    } else if sign_mask(fir::arg(q, s), t) == 1 {
+      m = fir::arg(q, s)
+      a = fir::arg(q, 1 - s)
+      let sw = p
+      p = q
+      q = sw
+    }
+    s += 1
+  }
+  if m != 0 {
+    s = 0
+    while s < 2 {
+      let x = fir::arg(q, s)
+      if fir::op(x) == fir::NOT && fir::arg(x, 0) == m {
+        e = fir::arg(q, 1 - s)
+      }
+      s += 1
+    }
+  }
+  if m != 0 && e != 0 {
+    let mv = fir::arg(m, 0)
+    let lt = state::before2(i, state::ot(fir::SLT, fir::I32), mv, state::k(fir::ty(m), 0))
+    fir::set_op(i, fir::SELECT)
+    fir::set_args3(i, lt, a, e)
+    return state::touch()
+  }
+  return 0
+}
+
+fn sign_mask(m: i64, t: i64) -> i64 {
+  var top = 31
+  if t == fir::I64 {
+    top = 63
+  }
+  return i64(fir::op(m) == fir::SAR && fir::ty(m) == t && fir::is_const(fir::arg(m, 1)) == 1 && fir::imm(fir::arg(m, 1)) == top)
+}
+
+fn logic(i: i64) -> i64 {
+  let t = fir::ty(i)
+  var o = fir::op(i)
+  let wide_int = facts::is_int_ty(t)
+  if o == fir::OR && wide_int == 1 && bits::may_reassemble(i) == 1 {
+    let r = bits::reassembled(i)
+    if r != 0 {
+      return state::repl(i, r)
+    }
+  }
+  if o == fir::OR && wide_int == 1 && fir::op(fir::arg(i, 0)) == fir::AND && fir::op(fir::arg(i, 1)) == fir::AND {
+    if or_of_masks(i) == 1 {
+      return 1
+    }
+  }
+  if (o == fir::OR || o == fir::AND) && t == fir::I32 {
+    let r = bits::merge_range_tests(i)
+    if r != 0 {
+      return state::repl(i, r)
+    }
+  }
+  o = fir::op(i)
+  if o == fir::ADD && fir::is_c(fir::arg(i, 1), 1) == 1 && fir::op(fir::arg(i, 0)) == fir::NOT {
+    return state::to1(i, fir::NEG, fir::arg(fir::arg(i, 0), 0))
+  }
+  return 0
+}

@@ -1,0 +1,927 @@
+# rux/irfn/know.rux: FTLC's value analyses from simplify.cpp: is_boolean, known_non_negative, known_bound,
+# known_umax, known_zero_bits and range compares.
+
+use irlib.ir
+use irfn.fir
+use irfn.facts
+
+# ---- block edges (positions)
+
+fn npreds(b: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fir::cur_fn(), b), ir::BK_NPREDS)
+}
+
+fn pred_at(b: i64, j: i64) -> i64 {
+  let bi = ir::fn_block(fir::cur_fn(), b)
+  return ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + j)
+}
+
+# successor s (0 or 1) of a Br or CondBr node t
+fn target(t: i64, s: i64) -> i64 {
+  let ii = fir::get(t, fir::F_II)
+  if s == 0 {
+    return ir::inst_get(ii, ir::IN_TARGET0)
+  }
+  return ir::inst_get(ii, ir::IN_TARGET1)
+}
+
+# ---- constants
+
+# when c compares x with a constant: the constant node, and the operator (x on the left, for the edge taken) in wc[0]
+arena wc: i64 len 4
+
+fn compare_with_const(c: i64, x: i64, taken: i64) -> i64 {
+  if facts::is_int_compare(fir::op(c)) == 0 {
+    return 0
+  }
+  let a = fir::arg(c, 0)
+  let b = fir::arg(c, 1)
+  let left = i64(a == x && fir::is_const(b) == 1)
+  if left == 0 && (b != x || fir::is_const(a) == 0) {
+    return 0
+  }
+  var o = fir::op(c)
+  if left == 0 {
+    o = facts::mirrored(o)
+  }
+  if taken == 0 {
+    o = facts::inverted(o)
+  }
+  wc[0] = o
+  if left == 1 {
+    return b
+  }
+  return a
+}
+
+# ---- is_boolean
+
+fn is_boolean(v: i64) -> i64 {
+  return boolean_at(v, 0)
+}
+
+fn boolean_at(v: i64, depth: i64) -> i64 {
+  let o = fir::op(v)
+  if facts::is_compare(o) == 1 || o == fir::OVF {
+    return 1
+  }
+  if o == fir::CONST {
+    return i64(fir::imm(v) == 0 || fir::imm(v) == 1)
+  }
+  if depth >= 4 {
+    return 0
+  }
+  if o == fir::AND {
+    if boolean_at(fir::arg(v, 0), depth + 1) == 1 {
+      return 1
+    }
+    return boolean_at(fir::arg(v, 1), depth + 1)
+  }
+  if o == fir::OR || o == fir::XOR {
+    if boolean_at(fir::arg(v, 0), depth + 1) == 0 {
+      return 0
+    }
+    return boolean_at(fir::arg(v, 1), depth + 1)
+  }
+  if o == fir::TRUNC || o == fir::ZEXT {
+    return boolean_at(fir::arg(v, 0), depth + 1)
+  }
+  if o == fir::SELECT {
+    if boolean_at(fir::arg(v, 1), depth + 1) == 0 {
+      return 0
+    }
+    return boolean_at(fir::arg(v, 2), depth + 1)
+  }
+  if o == fir::PHI {
+    if fir::nargs(v) > 8 {
+      return 0
+    }
+    var k = 0
+    while k < fir::nargs(v) {
+      let a = fir::arg(v, k)
+      if a != v {
+        if boolean_at(a, depth + 2) == 0 {
+          return 0
+        }
+      }
+      k += 1
+    }
+    return 1
+  }
+  return 0
+}
+
+# ---- known_non_negative and known_bound. The assumed facts are a stack.
+
+# assumed[2k] the value, assumed[2k+1] this_trip
+arena nn: i64 len 512
+# pairs for known_bound: value, k
+arena kb: i64 len 512
+# hidden entries: index, value
+arena hid: i64 len 512
+# [0] nn count, [1] kb count, [2] hid count, [3] work budget
+arena kn: i64 len 8
+
+const LIM = 1099511627776
+
+# 1 when the edge from block from to block to implies v >= k (at_least) or v <= k; code is k*2 + at_least
+fn edge_implies(v: i64, code: i64, from0: i64, to0: i64) -> i64 {
+  let at_least = code & 1
+  let k = facts::asr(code, 1)
+  var from = from0
+  var to = to0
+  var limit = 1
+  if at_least == 1 {
+    limit = 4
+  }
+  var steps = 0
+  while steps < limit {
+    let br = fir::tail(from)
+    if br != 0 && fir::op(br) == fir::CONDBR {
+      if target(br, 0) != target(br, 1) {
+        let c = fir::resolve(fir::arg(br, 0))
+        let m = compare_with_const(c, v, i64(target(br, 0) == to))
+        if m != 0 {
+          let op = wc[0]
+          if fir::ty(fir::arg(c, 0)) == fir::ty(v) && fir::ty(fir::arg(c, 1)) == fir::ty(v) {
+            let mv = facts::signed_imm(m)
+            if at_least == 1 {
+              if (op == fir::SGE || op == fir::EQ) && mv >= k {
+                return 1
+              }
+              if op == fir::SGT && mv >= wrapping_sub(k, 1) {
+                return 1
+              }
+              if (op == fir::ULT || op == fir::ULE) && mv >= 0 && k <= 0 {
+                return 1
+              }
+            } else {
+              if (op == fir::SLE || op == fir::EQ) && mv <= k {
+                return 1
+              }
+              if (op == fir::SLT || op == fir::ULT) && wrapping_sub(mv, 1) <= k && (op == fir::SLT || mv >= 1) {
+                return 1
+              }
+              if op == fir::ULE && mv >= 0 && mv <= k {
+                return 1
+              }
+            }
+          }
+        }
+      }
+    }
+    if npreds(from) != 1 {
+      return 0
+    }
+    to = from
+    from = pred_at(from, 0)
+    steps += 1
+  }
+  return 0
+}
+
+# code = depth*2 + upper
+fn known_bound(v: i64, k: i64, code: i64) -> i64 {
+  let upper = code & 1
+  let depth = code >> 1
+  kn[3] = kn[3] - 1
+  if kn[3] < 0 {
+    return 0
+  }
+  var maxd = 8
+  if upper == 1 {
+    maxd = 6
+  }
+  if depth > maxd || (upper == 0 && (k <= 0 - LIM || k >= LIM)) {
+    return 0
+  }
+  if fir::is_const(v) == 1 {
+    if upper == 1 {
+      return i64(facts::signed_imm(v) <= k)
+    }
+    return i64(facts::signed_imm(v) >= k)
+  }
+  if upper == 0 && k <= 0 {
+    let save = kn[0]
+    let saveh = kn[2]
+    # a fresh list of assumptions: hide the current one
+    var j = 0
+    while j < save {
+      j += 1
+    }
+    let r = non_negative_fresh(v, depth + 1)
+    kn[0] = save
+    kn[2] = saveh
+    if r == 1 {
+      return 1
+    }
+  }
+  if fir::op(v) == fir::ADD {
+    let a0 = fir::arg(v, 0)
+    let a1 = fir::arg(v, 1)
+    if fir::ty(v) == fir::ty(a0) && (fir::is_const(a1) == 1 || (upper == 0 && fir::is_const(a0) == 1)) {
+      var ci = 0
+      if fir::is_const(a1) == 1 {
+        ci = 1
+      }
+      let c = facts::signed_imm(fir::arg(v, ci))
+      var grows = i64(c < 0)
+      if upper == 1 {
+        grows = i64(c > 0)
+      }
+      if (grows == 1 || fir::nsw(v) == 1) && c > 0 - LIM && c < LIM {
+        let kc = wrapping_sub(k, c)
+        if ((k ^ c) & (k ^ kc)) >= 0 {
+          return known_bound(fir::arg(v, 1 - ci), kc, (depth + 1) * 2 + upper)
+        }
+      }
+      return 0
+    }
+  }
+  if fir::op(v) == fir::PHI {
+    var j = 0
+    while j < kn[1] {
+      if kb[(j * 2) & 511] == v {
+        let pk = kb[(j * 2 + 1) & 511]
+        if (upper == 1 && pk <= k) || (upper == 0 && pk >= k) {
+          return 1
+        }
+      }
+      j += 1
+    }
+    let blk = fir::get(v, fir::F_BLK)
+    if npreds(blk) != fir::nargs(v) || kn[1] >= 255 {
+      return 0
+    }
+    let mark = kn[1]
+    kb[(mark * 2) & 511] = v
+    kb[(mark * 2 + 1) & 511] = k
+    kn[1] = mark + 1
+    var q = 0
+    while q < fir::nargs(v) {
+      let a = fir::arg(v, q)
+      let e = k * 2 + 1 - upper
+      var ok = 0
+      if upper == 1 {
+        ok = edge_implies(a, e, pred_at(blk, q), blk)
+        if ok == 0 {
+          ok = known_bound(a, k, (depth + 1) * 2 + 1)
+        }
+      } else {
+        ok = known_bound(a, k, (depth + 1) * 2)
+        if ok == 0 {
+          ok = edge_implies(a, e, pred_at(blk, q), blk)
+        }
+      }
+      if ok == 0 {
+        kn[1] = mark
+        return 0
+      }
+      q += 1
+    }
+    return 1
+  }
+  return 0
+}
+
+# known_non_negative with an empty list of assumptions, at this depth
+fn non_negative_fresh(v: i64, depth: i64) -> i64 {
+  let base = kn[0]
+  # entries below base are made invisible by clearing them for the duration
+  var j = 0
+  while j < base {
+    kb[(256 + j) & 511] = nn[(j * 2) & 511]
+    nn[(j * 2) & 511] = 0
+    j += 1
+  }
+  let r = non_negative_at(v, depth)
+  j = 0
+  while j < base {
+    nn[(j * 2) & 511] = kb[(256 + j) & 511]
+    j += 1
+  }
+  return r
+}
+
+fn known_non_negative(v: i64) -> i64 {
+  kn[0] = 0
+  kn[1] = 0
+  kn[2] = 0
+  kn[3] = 20000
+  return non_negative_at(v, 0)
+}
+
+fn assume(v: i64, trip: i64) -> i64 {
+  let m = kn[0]
+  if m >= 255 {
+    ir::fail(4)
+  }
+  nn[(m * 2) & 511] = v
+  nn[(m * 2 + 1) & 511] = trip
+  kn[0] = m + 1
+  return m
+}
+
+fn non_negative_at(v: i64, depth: i64) -> i64 {
+  kn[3] = kn[3] - 1
+  if depth > 8 || kn[3] < 0 {
+    return 0
+  }
+  var j = 0
+  while j < kn[0] {
+    if nn[(j * 2) & 511] == v {
+      return 1
+    }
+    j += 1
+  }
+  let o = fir::op(v)
+  if facts::is_compare(o) == 1 {
+    return 1
+  }
+  if o == fir::CONST {
+    return i64(fir::imm(v) >= 0)
+  }
+  if o == fir::ZEXT || o == fir::ZEXT8 || o == fir::ZEXT16 {
+    return 1
+  }
+  let a = fir::arg(v, 0)
+  let b = fir::arg(v, 1)
+  if o == fir::LOAD {
+    return i64(facts::mem_size(facts::load_mem(v)) < 4 && facts::load_signed(v) == 0)
+  }
+  if o == fir::SHR {
+    return i64(fir::is_const(b) == 1 && (fir::imm(b) & (facts::width_of(fir::ty(v)) - 1)) >= 1)
+  }
+  if o == fir::AND {
+    if non_negative_at(a, depth + 1) == 1 {
+      return 1
+    }
+    return non_negative_at(b, depth + 1)
+  }
+  if o == fir::UREM && fir::is_const(b) == 1 && fir::imm(b) > 0 {
+    return 1
+  }
+  if o == fir::UREM || o == fir::OR || o == fir::SAR || o == fir::UDIV {
+    if non_negative_at(a, depth + 1) == 0 {
+      return 0
+    }
+    if o == fir::OR {
+      return non_negative_at(b, depth + 1)
+    }
+    return 1
+  }
+  if o == fir::SDIV || o == fir::SREM {
+    if fir::is_const(b) == 0 || fir::imm(b) <= 0 {
+      return 0
+    }
+    return non_negative_at(a, depth + 1)
+  }
+  if o == fir::SHL {
+    if fir::nsw(v) == 0 || fir::is_const(b) == 0 {
+      return 0
+    }
+    return non_negative_at(a, depth + 1)
+  }
+  if o == fir::ADD {
+    if fir::is_const(b) == 1 && facts::signed_imm(b) < 0 && fir::ty(v) == fir::ty(a) {
+      let mark = kn[1]
+      let r = known_bound(a, wrapping_sub(0, facts::signed_imm(b)), (depth + 1) * 2)
+      kn[1] = mark
+      if r == 1 {
+        return 1
+      }
+    }
+    if fir::is_const(b) == 1 && facts::signed_imm(b) > 0 && fir::ty(v) == fir::ty(a) {
+      if non_negative_at(a, depth + 1) == 1 {
+        var top = 2147483647
+        if fir::ty(v) != fir::I32 {
+          top = 9223372036854775807
+        }
+        let mark = kn[1]
+        let r = known_bound(a, top - facts::signed_imm(b), (depth + 1) * 2 + 1)
+        kn[1] = mark
+        if r == 1 {
+          return 1
+        }
+      }
+    }
+    if fir::nsw(v) == 0 || non_negative_at(a, depth + 1) == 0 {
+      return 0
+    }
+    return non_negative_at(b, depth + 1)
+  }
+  if o == fir::MUL {
+    if fir::nsw(v) == 0 || non_negative_at(a, depth + 1) == 0 {
+      return 0
+    }
+    return non_negative_at(b, depth + 1)
+  }
+  if o == fir::SELECT {
+    let c = a
+    let co = fir::op(c)
+    var y = 0
+    var armi = 0
+    if (co == fir::SLT || co == fir::SGE) && fir::is_c(fir::arg(c, 1), 0) == 1 {
+      y = fir::arg(c, 0)
+      armi = 1
+      if co == fir::SLT {
+        armi = 2
+      }
+    } else if (co == fir::SGT || co == fir::SLE) && fir::is_c(fir::arg(c, 1), 0 - 1) == 1 {
+      y = fir::arg(c, 0)
+      armi = 1
+      if co == fir::SLE {
+        armi = 2
+      }
+    }
+    if y == 0 || fir::is_const(y) == 1 {
+      armi = 0
+    }
+    var k = 1
+    while k <= 2 {
+      let mark = kn[0]
+      if k == armi {
+        assume(y, 1)
+      }
+      let ok = non_negative_at(fir::arg(v, k), depth + 1)
+      kn[0] = mark
+      if ok == 0 {
+        return 0
+      }
+      k += 1
+    }
+    return 1
+  }
+  if o == fir::PHI {
+    let hbase = kn[2]
+    var h = 0
+    while h < kn[0] {
+      if nn[(h * 2) & 511] != 0 && nn[(h * 2 + 1) & 511] == 1 {
+        let n = kn[2]
+        if n >= 255 {
+          ir::fail(4)
+        }
+        hid[(n * 2) & 511] = h
+        hid[(n * 2 + 1) & 511] = nn[(h * 2) & 511]
+        kn[2] = n + 1
+        nn[(h * 2) & 511] = 0
+      }
+      h += 1
+    }
+    let mark = assume(v, 0)
+    let blk = fir::get(v, fir::F_BLK)
+    var ok = 1
+    var q = 0
+    while q < fir::nargs(v) && ok == 1 {
+      let x = fir::arg(v, q)
+      ok = non_negative_at(x, depth + 1)
+      if ok == 0 && npreds(blk) == fir::nargs(v) {
+        ok = edge_implies(x, 1, pred_at(blk, q), blk)
+      }
+      q += 1
+    }
+    if ok == 0 {
+      kn[0] = mark
+    }
+    var r = hbase
+    while r < kn[2] {
+      nn[(hid[(r * 2) & 511] * 2) & 511] = hid[(r * 2 + 1) & 511]
+      r += 1
+    }
+    kn[2] = hbase
+    return ok
+  }
+  return 0
+}
+
+fn known_non_zero(v: i64) -> i64 {
+  return non_zero_at(v, 0)
+}
+
+fn non_zero_at(v: i64, depth: i64) -> i64 {
+  if fir::is_const(v) == 1 {
+    return i64(fir::imm(v) != 0)
+  }
+  if fir::op(v) == fir::STRADDR || fir::op(v) == fir::ALLOCA {
+    return 1
+  }
+  if depth > 3 {
+    return 0
+  }
+  if fir::op(v) == fir::OR {
+    if non_zero_at(fir::arg(v, 0), depth + 1) == 1 {
+      return 1
+    }
+    return non_zero_at(fir::arg(v, 1), depth + 1)
+  }
+  return 0
+}
+
+# ---- known_umax
+
+fn known_umax(v: i64) -> i64 {
+  wc[1] = 5000
+  return umax_at(v, 0)
+}
+
+fn umax_at(v: i64, depth: i64) -> i64 {
+  let t = fir::ty(v)
+  let all = facts::all_of(t)
+  wc[1] = wc[1] - 1
+  if depth > 6 || wc[1] < 0 {
+    return all
+  }
+  let o = fir::op(v)
+  if facts::is_compare(o) == 1 {
+    return 1
+  }
+  let a = fir::arg(v, 0)
+  let b = fir::arg(v, 1)
+  let sm = facts::width_of(t) - 1
+  if o == fir::CONST {
+    return fir::imm(v) & all
+  }
+  if o == fir::ZEXT {
+    return umax_at(a, depth + 1) & 4294967295
+  }
+  if o == fir::ZEXT8 {
+    return 255
+  }
+  if o == fir::ZEXT16 {
+    return 65535
+  }
+  if o == fir::TRUNC {
+    return facts::umin(umax_at(a, depth + 1), all)
+  }
+  if o == fir::AND {
+    return facts::umin(umax_at(a, depth + 1), umax_at(b, depth + 1))
+  }
+  if o == fir::SELECT {
+    return facts::umax2(umax_at(b, depth + 1), umax_at(fir::arg(v, 2), depth + 1))
+  }
+  if o == fir::SAR {
+    let x = umax_at(a, depth + 1)
+    if fir::is_const(b) == 1 && facts::ule(x, all >> 1) == 1 {
+      return x >> ((fir::imm(b) & sm) & 63)
+    }
+    return all
+  }
+  if o == fir::LOAD {
+    if facts::load_signed(v) == 1 {
+      return all
+    }
+    if facts::load_mem(v) == fir::I8 {
+      return 255
+    }
+    if facts::load_mem(v) == fir::I16 {
+      return 65535
+    }
+    return all
+  }
+  if o == fir::UDIV {
+    if fir::is_const(b) == 1 && (fir::imm(b) & all) != 0 {
+      return facts::udiv(umax_at(a, depth + 1), fir::imm(b) & all)
+    }
+    return all
+  }
+  if o == fir::UREM {
+    if fir::is_const(b) == 1 && (fir::imm(b) & all) != 0 {
+      return facts::umin(umax_at(a, depth + 1), wrapping_sub(fir::imm(b) & all, 1))
+    }
+    return all
+  }
+  if o == fir::SHR {
+    if fir::is_const(b) == 1 {
+      return umax_at(a, depth + 1) >> ((fir::imm(b) & sm) & 63)
+    }
+    return all
+  }
+  if o == fir::SHL {
+    let m = umax_at(a, depth + 1)
+    var c = 0
+    if fir::is_const(b) == 1 {
+      c = fir::imm(b) & sm
+    }
+    if fir::is_const(b) == 1 && facts::ule(m, all >> (c & 63)) == 1 {
+      return m << (c & 63)
+    }
+    return all
+  }
+  if o == fir::OR {
+    let m = facts::umax2(umax_at(a, depth + 1), umax_at(b, depth + 1))
+    if m == 0 {
+      return 0
+    }
+    return facts::low_mask(64 - facts::clz64(m)) & all
+  }
+  if o == fir::MULHU {
+    if t == fir::I64 && fir::is_const(b) == 1 {
+      return facts::umulh(umax_at(a, depth + 1), fir::imm(b))
+    }
+    return all
+  }
+  if o == fir::POPCNT {
+    let m = umax_at(a, depth + 1)
+    if m == 0 {
+      return 0
+    }
+    return 64 - facts::clz64(m)
+  }
+  return all
+}
+
+fn known_umax_mul(v: i64) -> i64 {
+  return umax_mul_at(v, 0)
+}
+
+fn umax_mul_at(v: i64, depth: i64) -> i64 {
+  let t = fir::ty(v)
+  if depth > 4 || facts::is_int_ty(t) == 0 {
+    return known_umax(v)
+  }
+  let all = facts::all_of(t)
+  let o = fir::op(v)
+  let a = fir::arg(v, 0)
+  let b = fir::arg(v, 1)
+  if o == fir::MUL && fir::is_const(b) == 1 && fir::imm(b) > 0 {
+    let m = umax_mul_at(a, depth + 1)
+    let c = fir::imm(b) & all
+    let r = wrapping_mul(m, c)
+    if facts::umulh(m, c) != 0 || facts::ult(all, r) == 1 {
+      return all
+    }
+    return r
+  }
+  if o == fir::SHR && fir::is_const(b) == 1 {
+    return umax_mul_at(a, depth + 1) >> ((fir::imm(b) & (facts::width_of(t) - 1)) & 63)
+  }
+  if o == fir::TRUNC {
+    return facts::umin(umax_mul_at(a, depth + 1), all)
+  }
+  return known_umax(v)
+}
+
+# ---- known_zero_bits
+
+fn known_zero_bits(v: i64) -> i64 {
+  wc[2] = 5000
+  return zero_at(v, 0)
+}
+
+fn trailing_ones(v: i64) -> i64 {
+  return facts::ctz64(v ^ (0 - 1))
+}
+
+fn zero_at(v: i64, depth: i64) -> i64 {
+  if fir::is_const(v) == 1 {
+    return fir::imm(v) ^ (0 - 1)
+  }
+  if fir::op(v) == fir::ALLOCA {
+    # the alignment of an alloca is not in the plain IR
+    return 0
+  }
+  let t = fir::ty(v)
+  if facts::is_int_ty(t) == 0 {
+    return 0
+  }
+  wc[2] = wc[2] - 1
+  if depth > 4 || fir::nargs(v) != 2 || wc[2] < 0 {
+    return 0
+  }
+  let o = fir::op(v)
+  let w = facts::width_of(t)
+  var high = 0
+  if w == 32 {
+    high = wrapping_sub(0, 4294967296)
+  }
+  let a = fir::arg(v, 0)
+  let b = fir::arg(v, 1)
+  let s = fir::imm(b) & (w - 1)
+  if o == fir::AND {
+    return zero_at(a, depth + 1) | zero_at(b, depth + 1)
+  }
+  if o == fir::OR || o == fir::XOR {
+    return zero_at(a, depth + 1) & zero_at(b, depth + 1)
+  }
+  if o == fir::ADD || o == fir::SUB || o == fir::MUL {
+    let z0 = zero_at(a, depth + 1)
+    let z1 = zero_at(b, depth + 1)
+    let x = trailing_ones(z0)
+    let y = trailing_ones(z1)
+    if o == fir::MUL {
+      return below(x + y, w)
+    }
+    if o == fir::ADD {
+      var m = x
+      if y > x {
+        m = y
+      }
+      return z0 & z1 & below(m, w)
+    }
+    return z0 & below(y, w)
+  }
+  if o == fir::SHL {
+    if fir::is_const(b) == 1 {
+      return (zero_at(a, depth + 1) << (s & 63)) | facts::low_mask(s)
+    }
+    return 0
+  }
+  if o == fir::SHR {
+    if fir::is_const(b) == 1 {
+      return ((zero_at(a, depth + 1) | high) >> (s & 63)) | (facts::low_mask(64 - s) ^ (0 - 1))
+    }
+    return 0
+  }
+  return 0
+}
+
+fn below(n: i64, w: i64) -> i64 {
+  if n >= w {
+    return 0 - 1
+  }
+  return facts::low_mask(n)
+}
+
+# ---- compare of a value known to be at most m with a constant: 1 true, 0 false, -1 unknown. ow is op*2 + wide
+
+fn compare_in_range(ow: i64, m: i64, imm: i64) -> i64 {
+  let wide = ow & 1
+  let op = ow >> 1
+  var all = 4294967295
+  if wide == 1 {
+    all = 0 - 1
+  }
+  let c = imm & all
+  var sc = imm
+  if wide == 0 {
+    sc = facts::s32(c)
+  }
+  let nonneg = facts::ule(m, all >> 1)
+  let sm = m
+  if op == fir::EQ {
+    return pick(facts::ult(m, c), 0, 0 - 1)
+  }
+  if op == fir::NE {
+    return pick(facts::ult(m, c), 1, 0 - 1)
+  }
+  if op == fir::ULT {
+    return pick(facts::ult(m, c), 1, pick(i64(c == 0), 0, 0 - 1))
+  }
+  if op == fir::ULE {
+    return pick(facts::ule(m, c), 1, 0 - 1)
+  }
+  if op == fir::UGT {
+    return pick(facts::ule(m, c), 0, 0 - 1)
+  }
+  if op == fir::UGE {
+    return pick(facts::ult(m, c), 0, pick(i64(c == 0), 1, 0 - 1))
+  }
+  if nonneg == 0 {
+    return 0 - 1
+  }
+  if op == fir::SLT {
+    return pick(i64(sc > sm), 1, pick(i64(sc <= 0), 0, 0 - 1))
+  }
+  if op == fir::SLE {
+    return pick(i64(sc >= sm), 1, pick(i64(sc < 0), 0, 0 - 1))
+  }
+  if op == fir::SGT {
+    return pick(i64(sc >= sm), 0, pick(i64(sc < 0), 1, 0 - 1))
+  }
+  if op == fir::SGE {
+    return pick(i64(sc > sm), 0, pick(i64(sc <= 0), 1, 0 - 1))
+  }
+  return 0 - 1
+}
+
+fn pick(c: i64, a: i64, b: i64) -> i64 {
+  if c != 0 {
+    return a
+  }
+  return b
+}
+
+# ---- implied_by_range: does (x fop fk) == fv decide (x op k)?
+
+# interval of x under (x op k): [iv0, iv1], iv2 = signed order; returns 1 when it is one interval
+arena iv: i64 len 4
+
+fn compare_interval(ow: i64, k: i64) -> i64 {
+  let wide = ow & 1
+  let op = ow >> 1
+  var max = 4294967295
+  if wide == 1 {
+    max = 0 - 1
+  }
+  var v = k & max
+  let sgn = i64(op >= fir::SLT && op <= fir::SGE)
+  if sgn == 1 {
+    if wide == 1 {
+      v = v ^ (1 << 63)
+    } else {
+      v = v ^ (1 << 31)
+    }
+  }
+  iv[2] = sgn
+  if op == fir::EQ {
+    iv[0] = v
+    iv[1] = v
+    return 1
+  }
+  if op == fir::SLT || op == fir::ULT {
+    iv[0] = 0
+    iv[1] = wrapping_sub(v, 1)
+    return i64(v != 0)
+  }
+  if op == fir::SLE || op == fir::ULE {
+    iv[0] = 0
+    iv[1] = v
+    return 1
+  }
+  if op == fir::SGT || op == fir::UGT {
+    iv[0] = wrapping_add(v, 1)
+    iv[1] = max
+    return i64(v != max)
+  }
+  if op == fir::SGE || op == fir::UGE {
+    iv[0] = v
+    iv[1] = max
+    return 1
+  }
+  if op == fir::NE {
+    if v == 0 {
+      iv[0] = 1
+      iv[1] = max
+      return 1
+    }
+    if v == max {
+      iv[0] = 0
+      iv[1] = wrapping_sub(max, 1)
+      return 1
+    }
+  }
+  return 0
+}
+
+# fow = fop*4 + fv*2 + wide, ow = op*2 + wide
+fn implied_by_range(fow: i64, fk: i64, ow: i64, k: i64) -> i64 {
+  let wide = fow & 1
+  let fv = (fow >> 1) & 1
+  var fop = fow >> 2
+  if fv == 0 {
+    fop = facts::inverted(fop)
+  }
+  if compare_interval(fop * 2 + wide, fk) == 0 {
+    return 0 - 1
+  }
+  let fsg = iv[2]
+  let flo = iv[0]
+  let fhi = iv[1]
+  let op = ow >> 1
+  var qop = op
+  if op == fir::NE {
+    qop = fir::EQ
+  }
+  if compare_interval(qop * 2 + wide, k) == 0 {
+    return 0 - 1
+  }
+  let qsg = iv[2]
+  let qlo = iv[0]
+  let qhi = iv[1]
+  var sb = 1 << 31
+  if wide == 1 {
+    sb = 1 << 63
+  }
+  var l = 0
+  var h = 0 - 1
+  var a = flo
+  var b = fhi
+  if facts::ult(b, a) == 1 {
+    return 0 - 1
+  }
+  if fsg != qsg {
+    if (a & sb) != (b & sb) {
+      return 0 - 1
+    }
+    a = a ^ sb
+    b = b ^ sb
+  }
+  l = facts::umax2(l, a)
+  h = facts::umin(h, b)
+  if facts::ult(h, l) == 1 {
+    return 0 - 1
+  }
+  var r = 0 - 1
+  if facts::ule(qlo, l) == 1 && facts::ule(h, qhi) == 1 {
+    r = 1
+  } else if facts::ult(h, qlo) == 1 || facts::ult(qhi, l) == 1 {
+    r = 0
+  }
+  if r < 0 {
+    return 0 - 1
+  }
+  if op == fir::NE {
+    return 1 - r
+  }
+  return r
+}

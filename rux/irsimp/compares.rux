@@ -1,0 +1,1254 @@
+# rux/ccfn-simplify/compares.rux: the rules on compares, selects and or/and of compares.
+
+use irlib.ir
+use irfn.fir
+use irfn.facts
+use irfn.know
+use irsimp.state
+use irsimp.forms
+
+# 1 when i is done with (FTLC's continue)
+fn rules(i: i64) -> i64 {
+  let o = fir::op(i)
+  if o == fir::EQ || o == fir::NE {
+    if equality(i) == 1 {
+      return 1
+    }
+  } else if o == fir::SEXT || o == fir::ZEXT {
+    if extension(i) == 1 {
+      return 1
+    }
+  } else if o == fir::OR || o == fir::ROTL {
+    if or_forms(i) == 1 {
+      return 1
+    }
+  } else if o == fir::UITOF {
+    if know::known_non_negative(fir::arg(i, 0)) == 1 {
+      fir::set_op(i, fir::SITOF)
+      state::touch()
+    }
+  } else if o == fir::SHR || o == fir::SAR || o == fir::AND || o == fir::SUB || o == fir::XOR {
+    if mask_forms(i) == 1 {
+      return 1
+    }
+  }
+  to_zext(i)
+  rotations(i)
+  mirror(i)
+  if (fir::op(i) == fir::OR || fir::op(i) == fir::AND) && fir::ty(i) == fir::I32 {
+    if merged(i) == 1 {
+      return 1
+    }
+  }
+  sle_to_slt(i)
+  if facts::is_int_compare(fir::op(i)) == 1 && fir::is_const(fir::arg(i, 1)) == 1 {
+    if of_quotient(i) == 1 {
+      return 1
+    }
+  }
+  return 0
+}
+
+fn equality(i: i64) -> i64 {
+  let a = fir::arg(i, 0)
+  let b = fir::arg(i, 1)
+  let zero = fir::is_c(b, 0)
+  if zero == 1 && know::known_non_zero(a) == 1 {
+    return state::repl(i, state::k(fir::I32, i64(fir::op(i) == fir::NE)))
+  }
+  if zero == 1 && fir::op(a) == fir::SUB && fir::is_const(fir::arg(a, 0)) == 1 {
+    fir::set_args2(i, fir::arg(a, 1), fir::arg(a, 0))
+    return state::touch()
+  }
+  if zero == 1 && fir::op(a) == fir::XOR && fir::is_const(fir::arg(a, 1)) == 1 {
+    fir::set_args2(i, fir::arg(a, 0), fir::arg(a, 1))
+    return state::touch()
+  }
+  if zero == 1 {
+    var v = a
+    if fir::op(v) == fir::ZEXT && fir::ty(fir::arg(v, 0)) == fir::I32 {
+      fir::set_arg(i, 0, fir::arg(v, 0))
+      fir::set_arg(i, 1, state::k(fir::I32, 0))
+      state::touch()
+      v = fir::arg(i, 0)
+    }
+    if fir::op(i) == fir::NE && fir::ty(v) == fir::I32 && is_bounded(fir::op(v)) == 1 {
+      if facts::ule(know::known_umax(v), 1) == 1 {
+        return state::repl(i, v)
+      }
+    }
+  }
+  let x = fir::arg(i, 0)
+  if fir::op(i) == fir::EQ && fir::is_c(fir::arg(i, 1), 1) == 1 && fir::ty(x) == fir::I32 && is_bounded(fir::op(x)) == 1 {
+    if facts::ule(know::known_umax(x), 1) == 1 {
+      return state::repl(i, x)
+    }
+  }
+  return 0
+}
+
+fn is_bounded(o: i64) -> i64 {
+  if o == fir::ZEXT || o == fir::ZEXT8 || o == fir::ZEXT16 || o == fir::TRUNC || o == fir::AND || o == fir::SHR || o == fir::POPCNT {
+    return 1
+  }
+  if o == fir::VTOINT || o == fir::UDIV || o == fir::UREM || o == fir::LOAD {
+    return 1
+  }
+  return facts::is_int_compare(o)
+}
+
+fn extension(i: i64) -> i64 {
+  let t = fir::ty(i)
+  let o = fir::op(i)
+  let a = fir::arg(i, 0)
+  if o == fir::ZEXT && t == fir::I64 && fir::op(a) == fir::SUB && fir::ty(a) == fir::I32 && fir::is_const(fir::arg(a, 0)) == 1 {
+    let c = facts::u32of(fir::imm(fir::arg(a, 0)))
+    if facts::ule(know::known_umax(fir::arg(a, 1)), c) == 1 {
+      let x = fir::arg(a, 1)
+      let z = state::before1(i, state::ot(fir::ZEXT, fir::I64), x)
+      return state::to2(i, fir::SUB, state::k(fir::I64, c), z)
+    }
+  }
+  if fir::op(a) == fir::TRUNC && fir::ty(fir::arg(a, 0)) == fir::I64 {
+    var need = 32
+    if o == fir::SEXT {
+      need = 33
+    }
+    if facts::clz64(know::known_umax(fir::arg(a, 0))) >= need {
+      return state::repl(i, fir::arg(a, 0))
+    }
+  }
+  if t == fir::I64 && fir::op(a) == fir::SHL && fir::ty(a) == fir::I32 && fir::is_const(fir::arg(a, 1)) == 1 {
+    let c = fir::imm(fir::arg(a, 1)) & 31
+    if c > 0 {
+      if state::single_use(a) == 1 {
+        var top = 4294967295
+        if o == fir::SEXT {
+          top = 2147483647
+        }
+        if facts::ule(know::known_umax_mul(fir::arg(a, 0)), top >> (c & 63)) == 1 {
+          let z = state::before1(i, state::ot(fir::ZEXT, fir::I64), fir::arg(a, 0))
+          return state::to2(i, fir::SHL, z, state::k(fir::I64, c))
+        }
+      }
+    }
+  }
+  return 0
+}
+
+fn or_forms(i: i64) -> i64 {
+  let t = fir::ty(i)
+  let o = fir::op(i)
+  let int_t = facts::is_int_ty(t)
+  if o == fir::OR && int_t == 1 && forms::self_part_candidate(i) == 1 {
+    let v = forms::self_parts(i)
+    if v != 0 {
+      return state::repl(i, v)
+    }
+  }
+  if o == fir::OR && t == fir::I64 && (fir::op(fir::arg(i, 0)) == fir::SHL || fir::op(fir::arg(i, 1)) == fir::SHL) {
+    let v = forms::rejoined_halves(i)
+    if v != 0 {
+      return state::repl(i, v)
+    }
+  }
+  if int_t == 1 {
+    let src = forms::match_bswap(i)
+    if src != 0 {
+      return state::to1(i, fir::BSWAP, src)
+    }
+  }
+  return 0
+}
+
+const POPCNT_ISA = 0
+
+fn mask_forms(i: i64) -> i64 {
+  let t = fir::ty(i)
+  let o = fir::op(i)
+  let int_t = facts::is_int_ty(t)
+  if o == fir::SHR || o == fir::SAR || o == fir::AND {
+    var want = fir::MUL
+    if o == fir::AND {
+      want = fir::ADD
+    }
+    # FTLC makes this a POPCNT only when the target has the instruction (-mpopcnt); the port takes no such flag,
+    # and ccemit refuses the op.
+    if POPCNT_ISA == 1 && int_t == 1 && fir::is_runtime() == 0 && fir::op(fir::arg(i, 0)) == want && fir::is_const(fir::arg(i, 1)) == 1 {
+      let x = forms::match_popcount(i)
+      if x != 0 {
+        return state::to1(i, fir::POPCNT, x)
+      }
+    }
+    if o != fir::AND {
+      return 0
+    }
+  }
+  if int_t == 1 && forms::self_part_candidate(i) == 1 {
+    let v = forms::self_parts(i)
+    if v != 0 {
+      if v == i {
+        state::touch()
+      } else {
+        return state::repl(i, v)
+      }
+    }
+  }
+  return 0
+}
+
+fn to_zext(i: i64) -> i64 {
+  if fir::op(i) != fir::SEXT {
+    return 0
+  }
+  let a = fir::arg(i, 0)
+  var yes = know::is_boolean(a)
+  let ao = fir::op(a)
+  if yes == 0 && (ao == fir::AND || ao == fir::SHR || ao == fir::LOAD || ao == fir::SELECT) {
+    yes = know::known_non_negative(a)
+  }
+  if yes == 1 {
+    fir::set_op(i, fir::ZEXT)
+    state::touch()
+  }
+  return 0
+}
+
+fn core(v0: i64, wbits: i64) -> i64 {
+  var v = v0
+  var steps = 0
+  while steps < 64 {
+    let o = fir::op(v)
+    break if i64((o == fir::AND && fir::is_const(fir::arg(v, 1)) == 1 && fir::imm(fir::arg(v, 1)) == wbits - 1) || o == fir::ZEXT || o == fir::SEXT) == 0
+    v = fir::arg(v, 0)
+    steps += 1
+  }
+  return v
+}
+
+fn rotations(i: i64) -> i64 {
+  let t = fir::ty(i)
+  if fir::op(i) != fir::OR || facts::is_int_ty(t) == 0 {
+    return 0
+  }
+  let wbits = facts::width_of(t)
+  var side = 0
+  while side < 2 {
+    let l = fir::arg(i, side)
+    let r = fir::arg(i, 1 - side)
+    let lo = fir::op(l)
+    let ro = fir::op(r)
+    if lo == fir::SHL && ro == fir::SHR && fir::arg(l, 0) == fir::arg(r, 0) && fir::is_const(fir::arg(l, 1)) == 1 && fir::is_const(fir::arg(r, 1)) == 1 {
+      let x = fir::imm(fir::arg(l, 1))
+      let y = fir::imm(fir::arg(r, 1))
+      if x > 0 && x < wbits && x + y == wbits {
+        state::to2(i, fir::ROTL, fir::arg(l, 0), fir::arg(l, 1))
+        return 0
+      }
+    }
+    if ((lo == fir::SHL && ro == fir::SHR) || (lo == fir::SHR && ro == fir::SHL)) && fir::arg(l, 0) == fir::arg(r, 0) && fir::is_const(fir::arg(l, 1)) == 0 {
+      var n = core(fir::arg(l, 1), wbits)
+      let c = core(fir::arg(r, 1), wbits)
+      var neg = 0
+      if fir::op(c) == fir::NEG && core(fir::arg(c, 0), wbits) == n {
+        neg = 1
+      }
+      if fir::op(c) == fir::SUB && core(fir::arg(c, 1), wbits) == n && fir::is_c(fir::arg(c, 0), wbits) == 1 {
+        neg = 1
+      }
+      if neg == 1 {
+        var cnt = fir::arg(l, 1)
+        if fir::ty(n) == fir::ty(cnt) {
+          cnt = n
+        } else if fir::ty(n) == fir::I32 && fir::ty(cnt) == fir::I64 {
+          cnt = state::before1(i, state::ot(fir::ZEXT, fir::I64), n)
+        }
+        n = cnt
+        if lo == fir::SHR {
+          cnt = state::before1(i, state::ot(fir::NEG, fir::ty(n)), n)
+        }
+        state::to2(i, fir::ROTL, fir::arg(l, 0), cnt)
+        return 0
+      }
+    }
+    side += 1
+  }
+  return 0
+}
+
+fn mirror(i: i64) -> i64 {
+  let o = fir::op(i)
+  if facts::is_int_compare(o) == 1 && fir::is_const(fir::arg(i, 0)) == 1 && fir::is_const(fir::arg(i, 1)) == 0 {
+    fir::set_op(i, facts::mirrored(o))
+    fir::swap_args(i, 0, 1)
+    state::touch()
+  }
+  return 0
+}
+
+fn sle_to_slt(i: i64) -> i64 {
+  if fir::op(i) != fir::SLE || fir::is_const(fir::arg(i, 1)) == 0 || fir::is_const(fir::arg(i, 0)) == 1 {
+    return 0
+  }
+  let x = fir::arg(i, 0)
+  let c = fir::imm(fir::arg(i, 1))
+  var top = 9223372036854775807
+  if fir::ty(x) == fir::I32 {
+    top = 2147483647
+  }
+  if c < top {
+    fir::set_op(i, fir::SLT)
+    fir::set_arg(i, 1, state::k(fir::ty(x), wrapping_add(c, 1)))
+    state::touch()
+  }
+  return 0
+}
+
+# ---- or / and of two compares
+
+# the bound a compare with a constant gives (bd[0]); want_lower in code bit 0, is_or in bit 1
+arena bd: i64 len 4
+
+fn bound(c: i64, code: i64) -> i64 {
+  if fir::is_const(fir::arg(c, 1)) == 0 {
+    return 0
+  }
+  let v = fir::imm(fir::arg(c, 1))
+  var o = fir::op(c)
+  if (code & 2) != 0 {
+    o = facts::inverted(o)
+  }
+  if (code & 1) == 1 {
+    if o == fir::SGE {
+      bd[0] = v
+      return 1
+    }
+    if o == fir::SGT && v != 9223372036854775807 {
+      bd[0] = v + 1
+      return 1
+    }
+    return 0
+  }
+  if o == fir::SLE {
+    bd[0] = v
+    return 1
+  }
+  if o == fir::SLT && v != facts::int_min(fir::I64) {
+    bd[0] = v - 1
+    return 1
+  }
+  return 0
+}
+
+fn range_of_pair(i: i64) -> i64 {
+  var p = fir::arg(i, 0)
+  var q = fir::arg(i, 1)
+  var is_or = 0
+  if fir::op(i) == fir::OR {
+    is_or = 2
+  }
+  var have = bound(p, is_or + 1)
+  if have == 1 {
+    have = bound(q, is_or)
+  }
+  if have == 0 {
+    let s = p
+    p = q
+    q = s
+  }
+  if bound(p, is_or + 1) == 0 {
+    return 0
+  }
+  let lo = bd[0]
+  if bound(q, is_or) == 0 {
+    return 0
+  }
+  let hi = bd[0]
+  if lo > hi || lo <= 0 - 2147483648 || hi >= 2147483647 {
+    return 0
+  }
+  let x = fir::arg(p, 0)
+  let xt = fir::ty(x)
+  var d = x
+  if lo != 0 {
+    let kl = state::k(xt, lo)
+    d = state::before2(i, state::ot(fir::SUB, xt), x, kl)
+  }
+  var o = fir::ULE
+  if is_or == 2 {
+    o = fir::UGT
+  }
+  return state::to2(i, o, d, state::k(xt, hi - lo))
+}
+
+fn merged(i: i64) -> i64 {
+  var p = fir::arg(i, 0)
+  var q = fir::arg(i, 1)
+  if facts::is_int_compare(fir::op(p)) == 1 && facts::is_int_compare(fir::op(q)) == 1 && fir::arg(p, 0) == fir::arg(q, 0) {
+    if facts::is_int_ty(fir::ty(fir::arg(p, 0))) == 1 {
+      range_of_pair(i)
+    }
+  }
+  var o = fir::op(i)
+  p = fir::arg(i, 0)
+  q = fir::arg(i, 1)
+  if (o == fir::OR || o == fir::AND) && facts::is_int_compare(fir::op(p)) == 1 && facts::is_int_compare(fir::op(q)) == 1 && fir::nargs(p) == 2 && fir::nargs(q) == 2 {
+    let r = of_one_value(i)
+    if r != 0 {
+      state::touch()
+    }
+    if r == 2 {
+      return 1
+    }
+  }
+  o = fir::op(i)
+  if (o == fir::OR || o == fir::AND) && facts::is_int_compare(fir::op(fir::arg(i, 0))) == 1 {
+    if compare_pair(i) == 1 {
+      state::touch()
+    }
+  }
+  o = fir::op(i)
+  if o == fir::OR || o == fir::AND {
+    adjacent(i)
+  }
+  return 0
+}
+
+fn adjacent(i: i64) -> i64 {
+  let o = fir::op(i)
+  let p = fir::arg(i, 0)
+  let q = fir::arg(i, 1)
+  var want = fir::NE
+  if o == fir::OR {
+    want = fir::EQ
+  }
+  if fir::op(p) != want || fir::op(q) != want || fir::arg(p, 0) != fir::arg(q, 0) {
+    return 0
+  }
+  if fir::is_const(fir::arg(p, 1)) == 0 || fir::is_const(fir::arg(q, 1)) == 0 || facts::is_int_ty(fir::ty(fir::arg(p, 0))) == 0 {
+    return 0
+  }
+  var a = fir::imm(fir::arg(p, 1))
+  var c = fir::imm(fir::arg(q, 1))
+  if a > c {
+    let s = a
+    a = c
+    c = s
+  }
+  state::need_value_uses()
+  if a != 9223372036854775807 && c == wrapping_add(a, 1) && state::value_uses(p) == 1 && state::value_uses(q) == 1 {
+    let x = fir::arg(p, 0)
+    let xt = fir::ty(x)
+    var d = x
+    if a != 0 {
+      let ka = state::k(xt, a)
+      d = state::before2(i, state::ot(fir::SUB, xt), x, ka)
+    }
+    var n = fir::UGE
+    if o == fir::OR {
+      n = fir::ULT
+    }
+    state::to2(i, n, d, state::k(xt, 2))
+  }
+  return 0
+}
+
+fn pred_index(o: i64) -> i64 {
+  return o - fir::EQ
+}
+
+# which of less / equal / greater each predicate accepts: Eq Ne Slt Sle Sgt Sge Ult Ule Ugt Uge
+fn outcomes(p: i64) -> i64 {
+  if p == 0 {
+    return 2
+  }
+  if p == 1 {
+    return 5
+  }
+  if p == 2 || p == 6 {
+    return 4
+  }
+  if p == 3 || p == 7 {
+    return 6
+  }
+  if p == 4 || p == 8 {
+    return 1
+  }
+  return 3
+}
+
+fn order_of(p: i64) -> i64 {
+  if p < 2 {
+    return 0
+  }
+  if p < 6 {
+    return 1
+  }
+  return 2
+}
+
+fn same_value(a: i64, b: i64) -> i64 {
+  if a == b {
+    return 1
+  }
+  return i64(fir::is_const(a) == 1 && fir::is_const(b) == 1 && fir::ty(a) == fir::ty(b) && fir::imm(a) == fir::imm(b))
+}
+
+# [0] x, [1] op, [2] constant of a compare of a value with a constant
+arena sp: i64 len 4
+
+fn split(c: i64) -> i64 {
+  let left = fir::is_const(fir::arg(c, 0))
+  var x = fir::arg(c, 0)
+  var other = fir::arg(c, 1)
+  var o = fir::op(c)
+  if left == 1 {
+    x = fir::arg(c, 1)
+    other = fir::arg(c, 0)
+    o = facts::mirrored(o)
+  }
+  sp[0] = x
+  sp[1] = o
+  if fir::is_const(other) == 0 || fir::is_const(x) == 1 {
+    return 0
+  }
+  sp[2] = fir::imm(other)
+  return 1
+}
+
+fn replace_compare(i: i64, v0: i64, is_or: i64) -> i64 {
+  var v = v0
+  if v == 0 {
+    v = state::k(fir::I32, is_or)
+  }
+  state::repl(i, v)
+  return 2
+}
+
+# 0 nothing, 1 rewritten, 2 replaced
+fn of_one_value(i: i64) -> i64 {
+  let p = fir::arg(i, 0)
+  let q = fir::arg(i, 1)
+  let is_or = i64(fir::op(i) == fir::OR)
+  var qop = fir::CONST
+  if same_value(fir::arg(p, 0), fir::arg(q, 0)) == 1 && same_value(fir::arg(p, 1), fir::arg(q, 1)) == 1 {
+    qop = fir::op(q)
+  } else if same_value(fir::arg(p, 0), fir::arg(q, 1)) == 1 && same_value(fir::arg(p, 1), fir::arg(q, 0)) == 1 {
+    qop = facts::mirrored(fir::op(q))
+  }
+  if qop != fir::CONST {
+    let a = pred_index(fir::op(p))
+    let b = pred_index(qop)
+    let s = order_of(a) | order_of(b)
+    var m = outcomes(a) & outcomes(b)
+    if is_or == 1 {
+      m = outcomes(a) | outcomes(b)
+    }
+    if s == 3 {
+      return 0
+    }
+    var all = 0
+    if is_or == 1 {
+      all = 7
+    }
+    if m == all {
+      return replace_compare(i, 0, is_or)
+    }
+    var o = 0
+    while o < 10 {
+      if outcomes(o) == m && (order_of(o) == 0 || order_of(o) == s) {
+        fir::set_op(i, fir::EQ + o)
+        fir::set_args2(i, fir::arg(p, 0), fir::arg(p, 1))
+        return 1
+      }
+      o += 1
+    }
+    return 0
+  }
+  if split(p) == 0 {
+    return 0
+  }
+  let x = sp[0]
+  let pop = sp[1]
+  let pk = sp[2]
+  if split(q) == 0 {
+    return 0
+  }
+  if sp[0] != x || facts::is_int_ty(fir::ty(x)) == 0 {
+    return 0
+  }
+  let op2 = sp[1]
+  let qk = sp[2]
+  let wide = i64(fir::ty(x) == fir::I64)
+  var s = 0
+  while s < 2 {
+    var r = 0
+    if s == 1 {
+      r = know::implied_by_range(op2 * 4 + (1 - is_or) * 2 + wide, qk, pop * 2 + wide, pk)
+    } else {
+      r = know::implied_by_range(pop * 4 + (1 - is_or) * 2 + wide, pk, op2 * 2 + wide, qk)
+    }
+    if r == is_or {
+      return replace_compare(i, 0, is_or)
+    }
+    if r >= 0 {
+      if s == 1 {
+        return replace_compare(i, q, is_or)
+      }
+      return replace_compare(i, p, is_or)
+    }
+    s += 1
+  }
+  return 0
+}
+
+# [0] value, [1] low, [2] bit, [3] count of a pair of ranges one bit apart
+arena ob: i64 len 8
+
+fn range_low(d: i64) -> i64 {
+  if fir::nargs(d) != 2 || fir::is_const(fir::arg(d, 1)) == 0 || (fir::op(d) != fir::SUB && fir::op(d) != fir::ADD) || facts::is_int_ty(fir::ty(d)) == 0 {
+    return 0
+  }
+  ob[4] = fir::arg(d, 0)
+  ob[5] = fir::imm(fir::arg(d, 1))
+  if fir::op(d) == fir::ADD {
+    ob[5] = wrapping_sub(0, ob[5])
+  }
+  return 1
+}
+
+fn one_bit_apart(p: i64, q: i64) -> i64 {
+  if fir::op(p) != fir::ULE || fir::op(q) != fir::ULE || fir::is_const(fir::arg(p, 1)) == 0 || fir::is_const(fir::arg(q, 1)) == 0 {
+    return 0
+  }
+  let n = fir::imm(fir::arg(p, 1))
+  if n != fir::imm(fir::arg(q, 1)) {
+    return 0
+  }
+  if range_low(fir::arg(p, 0)) == 0 {
+    return 0
+  }
+  let x1 = ob[4]
+  let l1 = ob[5]
+  if range_low(fir::arg(q, 0)) == 0 {
+    return 0
+  }
+  let x2 = ob[4]
+  let l2 = ob[5]
+  let top = 1073741824
+  if x1 != x2 || l1 == l2 || n < 0 || n >= top || l1 < 0 || l2 < 0 || l1 >= top || l2 >= top {
+    return 0
+  }
+  var l = l1
+  var h = l2
+  if l2 < l1 {
+    l = l2
+    h = l1
+  }
+  let b = h - l
+  if b <= 0 {
+    return 0
+  }
+  if (b & (b - 1)) != 0 || (l & b) != 0 || l / b != (l + n) / b {
+    return 0
+  }
+  ob[0] = x1
+  ob[1] = l
+  ob[2] = b
+  ob[3] = n
+  return 1
+}
+
+fn zero_kind(t: i64) -> i64 {
+  let v = fir::imm(fir::arg(t, 1))
+  let o = fir::op(t)
+  if v == 0 {
+    if o == fir::EQ {
+      return 0
+    }
+    if o == fir::NE {
+      return 1
+    }
+    if o == fir::SLT {
+      return 2
+    }
+    if o == fir::SGE {
+      return 3
+    }
+    return 0 - 1
+  }
+  if v == 0 - 1 {
+    if o == fir::SLE {
+      return 2
+    }
+    if o == fir::SGT {
+      return 3
+    }
+  }
+  return 0 - 1
+}
+
+fn compare_pair(i: i64) -> i64 {
+  let p = fir::arg(i, 0)
+  let q = fir::arg(i, 1)
+  if facts::is_int_compare(fir::op(q)) == 0 || fir::is_const(fir::arg(p, 1)) == 0 || fir::is_const(fir::arg(q, 1)) == 0 {
+    return 0
+  }
+  if fir::op(i) == fir::OR && one_bit_apart(p, q) == 1 {
+    let x = ob[0]
+    let lo = ob[1]
+    let c = ob[3]
+    let xt = fir::ty(x)
+    let m = state::before2(i, state::ot(fir::AND, xt), x, state::k(xt, ob[2] ^ (0 - 1)))
+    var d = m
+    if lo != 0 {
+      d = state::before2(i, state::ot(fir::SUB, xt), m, state::k(xt, lo))
+    }
+    state::to2(i, fir::ULE, d, state::k(xt, c))
+    return 1
+  }
+  let pt = fir::ty(fir::arg(p, 0))
+  if pt != fir::ty(fir::arg(q, 0)) || fir::arg(p, 0) == fir::arg(q, 0) || facts::is_int_ty(pt) == 0 {
+    return 0
+  }
+  let kp = zero_kind(p)
+  if kp != zero_kind(q) || kp < 0 {
+    return 0
+  }
+  let is_or = i64(fir::op(i) == fir::OR)
+  var comb = 0
+  var cmp = 0
+  if kp == 0 && is_or == 0 {
+    comb = fir::OR
+    cmp = fir::EQ
+  } else if kp == 1 && is_or == 1 {
+    comb = fir::OR
+    cmp = fir::NE
+  } else if kp == 2 {
+    comb = fir::AND
+    if is_or == 1 {
+      comb = fir::OR
+    }
+    cmp = fir::SLT
+  } else if kp == 3 {
+    comb = fir::OR
+    if is_or == 1 {
+      comb = fir::AND
+    }
+    cmp = fir::SGE
+  } else {
+    return 0
+  }
+  state::need_value_uses()
+  if state::value_uses(p) != 1 || state::value_uses(q) != 1 {
+    return 0
+  }
+  if state::value_uses(i) == 0 && (state::value_uses(fir::arg(p, 0)) != 1 || state::value_uses(fir::arg(q, 0)) != 1) {
+    return 0
+  }
+  let x = fir::arg(p, 0)
+  let y = fir::arg(q, 0)
+  let v = state::before2(i, state::ot(comb, fir::ty(x)), x, y)
+  state::to2(i, cmp, v, state::k(fir::ty(x), 0))
+  return 1
+}
+
+# ---- a compare of x / c with a constant is a range test of x
+
+# k * c, kept within +-2^62 (only values near the 32-bit ranges matter)
+fn sat_mul(a: i64, b: i64) -> i64 {
+  let top = 4611686018427387904
+  let r = wrapping_mul(a, b)
+  if a != 0 {
+    var aa = a
+    if a < 0 {
+      aa = 0 - a
+    }
+    var bb = b
+    if b < 0 {
+      bb = 0 - b
+    }
+    if aa <= 0 {
+      return top
+    }
+    if bb > top / aa {
+      if i64(a < 0) == i64(b < 0) {
+        return top
+      }
+      return 0 - top
+    }
+  }
+  return r
+}
+
+fn clamp(v: i64, lo: i64, hi: i64) -> i64 {
+  if v < lo {
+    return lo
+  }
+  if v > hi {
+    return hi
+  }
+  return v
+}
+
+fn of_quotient(i: i64) -> i64 {
+  let c = fir::imm(fir::arg(i, 1))
+  let x = fir::arg(i, 0)
+  let xo = fir::op(x)
+  let o = fir::op(i)
+  if (xo != fir::SDIV && xo != fir::UDIV) || fir::is_const(fir::arg(x, 1)) == 0 || fir::imm(fir::arg(x, 1)) < 2 {
+    return 0
+  }
+  let t = fir::ty(x)
+  if facts::is_int_ty(t) == 0 || (xo == fir::SDIV && o >= fir::ULT) {
+    return 0
+  }
+  let sg = i64(xo == fir::SDIV)
+  let big_c = fir::imm(fir::arg(x, 1))
+  var mn = 0
+  var mx = 4294967295
+  var kk = c
+  if o >= fir::ULT {
+    kk = facts::u32of(c)
+  }
+  if t == fir::I64 {
+    # 64-bit ranges only for small values
+    if c < 0 - 1073741824 || c > 1073741824 || big_c > 1073741824 {
+      return 0
+    }
+    kk = c
+    if o >= fir::ULT && c < 0 {
+      return 0
+    }
+    if sg == 1 {
+      mn = facts::int_min(fir::I64) + 1
+      mx = 9223372036854775807 - 1
+    } else {
+      mn = 0
+      mx = 9223372036854775807 - 1
+      # an unsigned 64-bit quotient's range may pass the signed maximum
+      return 0
+    }
+  } else if sg == 1 {
+    mn = 0 - 2147483648
+    mx = 2147483647
+  }
+  var p = o
+  if p == fir::SLT || p == fir::ULT {
+    kk = wrapping_sub(kk, 1)
+    p = fir::SLE
+  }
+  if p == fir::SGT || p == fir::UGT {
+    kk = wrapping_add(kk, 1)
+    p = fir::SGE
+  }
+  if p == fir::ULE {
+    p = fir::SLE
+  }
+  if p == fir::UGE {
+    p = fir::SGE
+  }
+  kk = clamp(kk, mn - 1, mx + 1)
+  var lo = mn
+  if p != fir::SLE {
+    lo = sat_mul(kk, big_c)
+    if kk <= 0 {
+      lo = wrapping_sub(lo, big_c - 1)
+    }
+  }
+  var hi = mx
+  if p != fir::SGE {
+    hi = sat_mul(kk, big_c)
+    if kk >= 0 {
+      hi = wrapping_add(hi, big_c - 1)
+    }
+  }
+  if lo < mn {
+    lo = mn
+  }
+  if hi > mx {
+    hi = mx
+  }
+  let ne = i64(p == fir::NE)
+  let d = fir::arg(x, 0)
+  if lo > hi || (lo == mn && hi == mx) {
+    state::to_const(i, i64(i64(lo <= hi) != ne))
+  } else if lo == mn {
+    var n = fir::ULE
+    if sg == 1 {
+      n = fir::SLE
+    }
+    if ne == 1 {
+      n = fir::UGT
+      if sg == 1 {
+        n = fir::SGT
+      }
+    }
+    state::to2(i, n, d, state::k(t, hi))
+  } else if hi == mx {
+    var n = fir::UGE
+    if sg == 1 {
+      n = fir::SGE
+    }
+    if ne == 1 {
+      n = fir::ULT
+      if sg == 1 {
+        n = fir::SLT
+      }
+    }
+    state::to2(i, n, d, state::k(t, lo))
+  } else {
+    let off = state::before2(i, state::ot(fir::SUB, t), d, state::k(t, lo))
+    var n = fir::ULE
+    if ne == 1 {
+      n = fir::UGT
+    }
+    state::to2(i, n, off, state::k(t, wrapping_sub(hi, lo)))
+  }
+  state::bump_uses(x, 0 - 1)
+  if fir::op(i) != fir::CONST {
+    state::bump_uses(d, 1)
+  }
+  return state::touch()
+}
+
+# ---- FTLC's commute_rule: commutative operands, selects, and compares with 0
+
+fn commute_rule(i: i64) -> i64 {
+  let o = fir::op(i)
+  if fir::nargs(i) == 2 && fir::is_const(fir::arg(i, 0)) == 1 && (state::is_commutative(o) == 1 || o == fir::MULHU) && fir::is_const(fir::arg(i, 1)) == 0 {
+    fir::swap_args(i, 0, 1)
+    state::touch()
+  }
+  if o != fir::SELECT && o != fir::EQ && o != fir::NE {
+    return 1
+  }
+  if o == fir::SELECT {
+    if select_of_compare(i) == 1 {
+      return 1
+    }
+  }
+  if (fir::op(i) == fir::NE || fir::op(i) == fir::EQ) && fir::op(fir::arg(i, 0)) == fir::SELECT && fir::is_const(fir::arg(i, 1)) == 1 {
+    if compare_of_select(i) == 1 {
+      return 1
+    }
+  }
+  let n = fir::op(i)
+  let a = fir::arg(i, 0)
+  if n == fir::NE && fir::is_c(fir::arg(i, 1), 0) == 1 {
+    var yes = facts::is_compare(fir::op(a))
+    if yes == 0 && fir::ty(i) == fir::ty(a) && fir::op(a) != fir::LOAD {
+      yes = know::is_boolean(a)
+    }
+    if yes == 1 {
+      return state::repl(i, a)
+    }
+  }
+  if n == fir::EQ && fir::is_c(fir::arg(i, 1), 0) == 1 && facts::is_int_compare(fir::op(a)) == 1 {
+    fir::set_op(i, facts::inverted(fir::op(a)))
+    fir::set_args2(i, fir::arg(a, 0), fir::arg(a, 1))
+    return state::touch()
+  }
+  return 1
+}
+
+fn select_of_compare(i: i64) -> i64 {
+  var c = fir::arg(i, 0)
+  let co = fir::op(c)
+  if (co == fir::EQ || co == fir::NE) && fir::ty(c) == fir::I32 && fir::is_c(fir::arg(c, 1), 0) == 1 && facts::is_compare(fir::op(fir::arg(c, 0))) == 1 {
+    let eq = i64(co == fir::EQ)
+    fir::set_arg(i, 0, fir::arg(c, 0))
+    if eq == 1 {
+      fir::swap_args(i, 1, 2)
+    }
+    return state::touch()
+  }
+  if (co == fir::EQ || co == fir::NE) && fir::is_c(fir::arg(c, 1), 0) == 1 {
+    if zero_scan(i) == 1 {
+      return 1
+    }
+  }
+  let t = fir::ty(i)
+  c = fir::arg(i, 0)
+  if facts::is_int_ty(t) == 1 && fir::ty(c) == fir::I32 {
+    if know::is_boolean(c) == 1 {
+      return boolean_select(i)
+    }
+  }
+  return 0
+}
+
+# x == 0 ? width : ctz(x) is a ctz defined at zero
+fn zero_scan(i: i64) -> i64 {
+  let c = fir::arg(i, 0)
+  let x = fir::arg(c, 0)
+  let eq = i64(fir::op(c) == fir::EQ)
+  var z = fir::arg(i, 2)
+  var n = fir::arg(i, 1)
+  if eq == 1 {
+    z = fir::arg(i, 1)
+    n = fir::arg(i, 2)
+  }
+  let w = facts::width_of(fir::ty(x))
+  if fir::is_const(z) == 0 || facts::is_int_ty(fir::ty(x)) == 0 {
+    return 0
+  }
+  var scan = 0
+  let no = fir::op(n)
+  let t = fir::ty(i)
+  let zi = fir::imm(z)
+  if (no == fir::CTZ || no == fir::CLZ) && fir::arg(n, 0) == x && fir::ty(n) == fir::ty(x) && t == fir::ty(x) && zi == w {
+    fir::set(n, fir::F_IMM, 1)
+    scan = n
+  } else if no == fir::TRUNC && t == fir::I32 && fir::ty(x) == fir::I64 && zi == 64 && (fir::op(fir::arg(n, 0)) == fir::CTZ || fir::op(fir::arg(n, 0)) == fir::CLZ) && fir::arg(fir::arg(n, 0), 0) == x {
+    fir::set(fir::arg(n, 0), fir::F_IMM, 1)
+    scan = n
+  } else if no == fir::TRUNC && t == fir::I32 && fir::ty(x) == fir::I32 && zi == 32 && fir::op(fir::arg(n, 0)) == fir::CTZ && fir::op(fir::arg(fir::arg(n, 0), 0)) == fir::ZEXT && fir::arg(fir::arg(fir::arg(n, 0), 0), 0) == x {
+    scan = state::before1(i, state::ot(fir::CTZ, fir::I32), x)
+    fir::set(scan, fir::F_IMM, 1)
+  }
+  if scan != 0 {
+    return state::repl(i, scan)
+  }
+  return 0
+}
+
+fn step(x: i64, y: i64) -> i64 {
+  let o = fir::op(x)
+  if (o == fir::ADD || o == fir::XOR) && fir::arg(x, 0) == y && fir::is_const(fir::arg(x, 1)) == 1 && fir::imm(fir::arg(x, 1)) == 1 {
+    return o
+  }
+  return fir::CONST
+}
+
+fn xor_const_of(v: i64, x: i64) -> i64 {
+  return i64(fir::op(v) == fir::XOR && fir::arg(v, 0) == x && fir::is_const(fir::arg(v, 1)) == 1)
+}
+
+fn boolean_select(i: i64) -> i64 {
+  let c = fir::arg(i, 0)
+  let a = fir::arg(i, 1)
+  let e = fir::arg(i, 2)
+  let t = fir::ty(i)
+  let sa = step(a, e)
+  let se = step(e, a)
+  var inc = i64(sa != fir::CONST)
+  var inc_neg = i64(inc == 0 && se != fir::CONST)
+  if facts::is_compare(fir::op(c)) == 1 {
+    var counter = 0
+    var x = a
+    var s = se
+    if inc == 1 {
+      x = e
+      s = sa
+    }
+    if s == fir::ADD && fir::op(x) == fir::PHI {
+      var k = 0
+      while k < fir::nargs(x) {
+        if fir::arg(x, k) == i {
+          counter = 1
+        }
+        k += 1
+      }
+    }
+    inc = i64(inc == 1 && counter == 1)
+    inc_neg = i64(inc_neg == 1 && counter == 1)
+  }
+  if inc == 1 || inc_neg == 1 {
+    var bit = c
+    let sub = i64(inc_neg == 1 && facts::is_compare(fir::op(c)) == 1)
+    if inc_neg == 1 && sub == 0 {
+      bit = state::before2(i, state::ot(fir::XOR, fir::I32), c, state::k(fir::I32, 1))
+    }
+    if t == fir::I64 {
+      bit = state::before1(i, state::ot(fir::ZEXT, fir::I64), bit)
+    }
+    var n = se
+    if inc == 1 {
+      n = sa
+    }
+    var first = a
+    if sub == 1 || inc == 1 {
+      first = e
+    }
+    if sub == 1 {
+      n = fir::SUB
+    }
+    return state::to2(i, n, first, bit)
+  }
+  let cmp = facts::is_compare(fir::op(c))
+  let on = i64(cmp == 0 && xor_const_of(a, e) == 1)
+  let off = i64(cmp == 0 && xor_const_of(e, a) == 1)
+  if on == 1 || off == 1 {
+    var bit = c
+    if t == fir::I64 {
+      bit = state::before1(i, state::ot(fir::ZEXT, fir::I64), bit)
+    }
+    var m = 0
+    if on == 1 {
+      m = state::before2(i, state::ot(fir::SUB, t), state::k(t, 0), bit)
+    } else {
+      m = state::before2(i, state::ot(fir::ADD, t), bit, state::k(t, 0 - 1))
+    }
+    var x = a
+    var src = e
+    if on == 1 {
+      x = e
+      src = a
+    }
+    let masked = state::before2(i, state::ot(fir::AND, t), m, fir::arg(src, 1))
+    return state::to2(i, fir::XOR, x, masked)
+  }
+  if t == fir::I32 && cmp == 0 && fir::op(a) == fir::XOR && (fir::arg(a, 0) == e || fir::arg(a, 1) == e) {
+    var y = fir::arg(a, 0)
+    if fir::arg(a, 0) == e {
+      y = fir::arg(a, 1)
+    }
+    if y != e && know::is_boolean(y) == 1 {
+      let bit = state::before2(i, state::ot(fir::AND, fir::I32), c, y)
+      return state::to2(i, fir::XOR, e, bit)
+    }
+  }
+  return 0
+}
+
+fn differs(c: i64, x: i64, code: i64) -> i64 {
+  let on_true = code & 1
+  let k3 = facts::asr(code, 1)
+  if fir::nargs(c) != 2 || fir::arg(c, 0) != x || fir::is_c(fir::arg(c, 1), k3) == 0 {
+    return 0
+  }
+  let o = fir::op(c)
+  if on_true == 1 {
+    return i64(o == fir::ULT || o == fir::UGT || o == fir::SLT || o == fir::SGT)
+  }
+  return i64(o == fir::ULE || o == fir::UGE || o == fir::SLE || o == fir::SGE)
+}
+
+fn known_arm(c: i64, x: i64, code: i64) -> i64 {
+  if fir::is_const(x) == 1 {
+    return 1
+  }
+  return differs(c, x, code)
+}
+
+fn compare_of_select(i: i64) -> i64 {
+  let sel = fir::arg(i, 0)
+  let c = fir::arg(sel, 0)
+  let k3 = fir::imm(fir::arg(i, 1))
+  if known_arm(c, fir::arg(sel, 1), k3 * 2 + 1) == 1 && known_arm(c, fir::arg(sel, 2), k3 * 2) == 1 && fir::ty(c) == fir::I32 {
+    if know::is_boolean(c) == 1 {
+      let eq = i64(fir::op(i) == fir::EQ)
+      let t = i64(fir::is_c(fir::arg(sel, 1), k3) == eq)
+      let e = i64(fir::is_c(fir::arg(sel, 2), k3) == eq)
+      if t == 1 && e == 0 {
+        return state::repl(i, c)
+      }
+      if t == 0 && e == 1 {
+        fir::set_op(i, fir::EQ)
+        fir::set_args2(i, c, state::k(fir::I32, 0))
+        return state::touch()
+      }
+    }
+  }
+  let x = decided_arm(i)
+  if x != 0 {
+    fir::set_arg(i, 0, x)
+    state::touch()
+  }
+  return 0
+}
+
+# ---- the arm a compare with a constant can only take
+
+fn block_size(b: i64) -> i64 {
+  var n = 0
+  var j = fir::head(b)
+  while j != 0 {
+    if fir::dead(j) == 0 {
+      n += 1
+    }
+    j = fir::next(j)
+  }
+  return n
+}
+
+fn succ_count(b: i64) -> i64 {
+  let t = fir::tail(b)
+  if fir::op(t) == fir::BR {
+    return 1
+  }
+  if fir::op(t) == fir::CONDBR {
+    return 2
+  }
+  return 0
+}
+
+fn through(p: i64) -> i64 {
+  if block_size(p) == 1 && know::npreds(p) == 1 && succ_count(p) == 1 {
+    return know::pred_at(p, 0)
+  }
+  return p
+}
+
+fn decided_arm(i: i64) -> i64 {
+  let s = fir::arg(i, 0)
+  let phi = i64(fir::op(s) == fir::PHI)
+  if phi == 1 && fir::nargs(s) == 1 {
+    return fir::arg(s, 0)
+  }
+  if (fir::op(s) != fir::SELECT && (phi == 0 || fir::nargs(s) != 2)) || fir::is_const(fir::arg(i, 1)) == 0 {
+    return 0
+  }
+  let k3 = fir::imm(fir::arg(i, 1))
+  var a = 0
+  while a < 2 {
+    var ka = fir::arg(s, 1 + a)
+    var x = fir::arg(s, 2 - a)
+    if phi == 1 {
+      ka = fir::arg(s, a)
+      x = fir::arg(s, 1 - a)
+    }
+    var c = fir::arg(s, 0)
+    var on_true = i64(a == 0)
+    var ok = i64(fir::is_const(ka) == 1 && fir::is_c(ka, k3) == 0)
+    if ok == 1 && phi == 1 {
+      let j = fir::get(s, fir::F_BLK)
+      let pk = know::pred_at(j, a)
+      let px = know::pred_at(j, 1 - a)
+      let d = through(pk)
+      var sk = pk
+      if pk == d {
+        sk = j
+      }
+      var sx = px
+      if px == d {
+        sx = j
+      }
+      if fir::op(fir::tail(d)) != fir::CONDBR || (px != d && through(px) != d) || sk == sx {
+        ok = 0
+      } else {
+        let term = fir::tail(d)
+        on_true = i64(know::target(term, 0) == sk)
+        let s1 = know::target(term, on_true)
+        let s2 = know::target(term, 1 - on_true)
+        if s1 != sx || s2 != sk {
+          ok = 0
+        } else {
+          c = fir::resolve(fir::arg(term, 0))
+        }
+      }
+    }
+    if ok == 1 {
+      var want = fir::NE
+      if on_true == 1 {
+        want = fir::EQ
+      }
+      if fir::op(c) == want && fir::arg(c, 0) == x && fir::is_const(fir::arg(c, 1)) == 1 && fir::is_c(fir::arg(c, 1), k3) == 0 {
+        return x
+      }
+    }
+    a += 1
+  }
+  return 0
+}
