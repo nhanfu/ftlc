@@ -21,3 +21,29 @@ void *__ftl_std_stream(int k);
 struct __ftl_file;
 struct __ftl_never;
 typedef __ftl_file FILE;
+int __builtin_popcountll(unsigned long x) {
+    int n = 0;
+    for (; x; x &= x - 1)
+        n++;
+    return n;
+}
+int __builtin_popcountl(unsigned long x) { return __builtin_popcountll(x); }
+int __builtin_popcount(unsigned x) { return __builtin_popcountll((unsigned long)x); }
+int __builtin_parity(unsigned x) { return __builtin_popcount(x) & 1; }
+int __builtin_parityll(unsigned long x) { return __builtin_popcountll(x) & 1; }
+int __builtin_ctzll(unsigned long x) {
+    int n = 0;
+    while (n < 64 && !((x >> n) & 1ul))
+        n++;
+    return n;
+}
+int __builtin_ctzl(unsigned long x) { return __builtin_ctzll(x); }
+int __builtin_ctz(unsigned x) { return __builtin_ctzll((unsigned long)x); }
+int __builtin_clzll(unsigned long x) {
+    int n = 0;
+    while (n < 64 && !((x << n) >> 63))
+        n++;
+    return n;
+}
+int __builtin_clzl(unsigned long x) { return __builtin_clzll(x); }
+int __builtin_clz(unsigned x) { return __builtin_clzll((unsigned long)x) - 32; }
