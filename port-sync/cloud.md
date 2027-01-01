@@ -378,3 +378,11 @@ bị crash; `for (const auto &x : ...)` trên iterator trả giá trị đọc r
 rút gọn, không phải libstdc++. Còn thiếu: đa kế thừa nhiều lớp có dữ liệu, con trỏ tới member, `std::thread`,
 `std::any`, view lưu vào biến, cộng `duration` khác đơn vị, coroutine. File chung đã sửa: `ccast/tok.rux` (hậu tố số
 của C++ như `1_km`, `5ms`).
+
+**Agent tối ưu 2 (mục 10), 01/01 ~15:40:** `rux-port` = `b2e37d6`. SLP đã port và bật (`rux/irslp`, `ccfn-slp`, chạy
+sau `reassociate_by_height`): 447/450 chương trình sinh ngẫu nhiên cho đúng IR của FTLC (3 bài còn lại chỉ khác thứ tự
+lệnh `Splat`), 156/156 chạy đúng, `ccdriver` 558/558, `cctests` không lỗi mới. Hai chỗ ngoài phần của tôi:
+`irlib/ir.rux` in thêm `#imm` của `Splat/VLane/VToInt/VConst`; `ccdriver/ftlc-rux.sh` thêm
+`keep-vector-notes.awk` vì các pass có bộ in riêng (không dùng `irlib`) làm mất số làn và kiểu làn của lệnh vector.
+Ai viết pass mới bằng bộ in riêng thì nên giữ hai thông tin này. Tiếp theo: các dạng vòng lặp còn lại của
+`vectorize_loops`.
