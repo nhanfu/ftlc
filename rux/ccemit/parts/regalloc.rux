@@ -281,6 +281,112 @@ fn alloc_fuse(vty: arena i64, vstart: arena i64, vend: arena i64, vuses: arena u
   return 0
 }
 
+# How much keeping a value in memory costs: its definition and uses, each counted 8 times per loop around it. vdep is
+# the loop depth of each block, by its index in the function.
+arena vwt: i64 len 262144
+arena vdep: i64 len 32768
+# the cost of the value alloc_pick is choosing for
+arena vcw: i64 len 1
+
+fn weight_of_depth(d: i64) -> i64 {
+  var w = 1
+  var i = 0
+  while i < d && i < 6 {
+    w = w * 8
+    i = i + 1
+  }
+  return w
+}
+
+fn weight_add(v: i64, maxid: i64, w: i64) -> i64 {
+  if 0 <= v && v <= maxid {
+    let vi = v & 262143
+    vwt[vi] = wrapping_add(vwt[vi], w)
+  }
+  return 0
+}
+
+fn alloc_weights(bidv: arena i64, lstack: arena i64, alloff: arena i64, foldkind: arena u8, fi: i64, maxid: i64) -> i64 {
+  var i = 0
+  while i <= maxid {
+    vwt[i & 262143] = 0
+    i = i + 1
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  while b < nb {
+    vdep[b & 32767] = 0
+    b = b + 1
+  }
+  # a jump back from block t to block h makes a loop of the blocks h..t
+  var t = 0
+  while t < nb {
+    let n = liveness::fill_succs(bidv, lstack, fi, t, nb)
+    var s = 0
+    while s < n {
+      var h = lstack[s & 32767]
+      while 0 <= h && h <= t {
+        vdep[h & 32767] = vdep[h & 32767] + 1
+        h = h + 1
+      }
+      s = s + 1
+    }
+    t = t + 1
+  }
+  b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    let w = weight_of_depth(vdep[b & 32767])
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let nops = ir::inst_get(ii, ir::IN_NOPS)
+        let phi = i64(ir::inst_get(ii, ir::IN_OP) == defs::O_PHI)
+        var k = 0
+        while k < nops {
+          let oi = ob + k
+          if ir::op_get(oi, ir::OP_KIND) == defs::K_REF {
+            var uw = w
+            if phi == 1 {
+              let pred = ir::op_get(oi, ir::OP_PRED)
+              var pk = 0
+              while pk < nb && bidv[pk & 32767] != pred {
+                pk = pk + 1
+              }
+              if pk < nb {
+                uw = weight_of_depth(vdep[pk & 32767])
+              }
+            }
+            let v = ir::op_get(oi, ir::OP_VAL)
+            weight_add(v, maxid, uw)
+            # an address folded into its load or store reads its base and index there
+            let iop = ir::inst_get(ii, ir::IN_OP)
+            if (iop == defs::O_LOAD || iop == defs::O_STORE) && k == 0 && 0 <= v && v <= maxid {
+              if i64(foldkind[v & 262143]) == 1 {
+                let ai = alloff[v & 262143]
+                if 0 <= ai {
+                  weight_add(ir::inst_get(ai, ir::IN_TBAA), maxid, uw)
+                  weight_add(ir::inst_get(ai, ir::IN_IMM), maxid, uw)
+                }
+              }
+            }
+          }
+          k = k + 1
+        }
+        if 0 < ir::inst_get(ii, ir::IN_TY) {
+          weight_add(ir::inst_get(ii, ir::IN_ID), maxid, w)
+        }
+      }
+      j = j + 1
+    }
+    b = b + 1
+  }
+  return 0
+}
+
 fn alloc_pick(vloc: arena i64, rstate: arena i64, cur: i64, end: i64, cross: i64, hint: i64) -> i64 {
   if 0 <= hint && hint < 8 {
     if rstate[hint & 15] <= cur && (cross == 0 || hint < 5) {
@@ -307,18 +413,27 @@ fn alloc_pick(vloc: arena i64, rstate: arena i64, cur: i64, end: i64, cross: i64
   if cross == 0 {
     hi = 8
   }
+  # no register is free: the value that costs least in memory goes there, of two the one that lives longer
   var best = 0 - 1
   var best_end = 0 - 1
+  var best_w = 0
   var q = 0
   while q < hi {
     let e = rstate[q & 15]
-    if e > best_end {
+    let o = rstate[(8 + q) & 15]
+    var ow = 0
+    if 0 <= o {
+      ow = vwt[o & 262143]
+    }
+    if best < 0 || ow < best_w || (ow == best_w && e > best_end) {
       best_end = e
       best = q
+      best_w = ow
     }
     q = q + 1
   }
-  if 0 <= best && best_end > end {
+  let cw = vcw[0]
+  if 0 <= best && (best_w < cw || (best_w == cw && best_end > end)) {
     let old = rstate[(8 + best) & 15]
     if 0 <= old {
       let oi = old & 262143
@@ -374,6 +489,7 @@ fn alloc_assign(gs: arena i64, vty: arena i64, vloc: arena i64, vstart: arena i6
       if hint < 0 { hint = hints::hint_pool(vloc, (fw >> 20) & 1048575) }
       if hint < 0 { hint = hints::hint_pool(vloc, (fw >> 40) & 1048575) }
       if hint < 0 { hint = hints::hint_pool(vloc, vahint[vi2]) }
+      vcw[0] = vwt[vi2]
       let pick = alloc_pick(vloc, rstate, cur, en, cross, hint)
       if 0 <= pick {
         let pp = pick & 15
@@ -399,6 +515,7 @@ fn alloc_function(gs: arena i64, vty: arena i64, alloff: arena i64, meta_gl: are
   alloc_fuse(vty, vstart, vend, vuses, vdefii, vdefblk, vfused, fi, maxid)
   liveness::alloc_liveness(vty, alloff, meta_gl, vstart, vend, vdefii, vdefblk, bstart, bend, bidv, lstack, lbit, foldkind, fi, maxid)
   hints::build_phi_hints(vdefblk, vdhint, fi, maxid)
+  alloc_weights(bidv, lstack, alloff, foldkind, fi, maxid)
   alloc_assign(gs, vty, vloc, vstart, vend, vdefii, vdefblk, cnext, bhead, bnext, rstate, vdhint, vahint, fi, maxid, npos)
   return 0
 }
