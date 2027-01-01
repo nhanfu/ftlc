@@ -128,7 +128,7 @@ with_prog() {
       pass=${name#p_}
       pass_source "$pass" || exit 2
       src=$PASS_SRC
-      "$action" "$name" "$src" "${src%/*}" "$ROOT/rux/irlib" "$ROOT/rux/irfn" "$ROOT/rux/irsimp" "$ROOT/rux/irsroa" "$ROOT/rux/irunroll"
+      "$action" "$name" "$src" "${src%/*}" "$ROOT/rux/irlib" "$ROOT/rux/irfn" "$ROOT/rux/irsimp" "$ROOT/rux/irsroa" "$ROOT/rux/irunroll" "$ROOT/rux/irslp"
       ;;
     *)
       echo "ftlc-rux.sh: unknown program $name" >&2
@@ -387,7 +387,7 @@ sources_newer_than_stamp() {
            "$ROOT"/rux/ccemit/*.rux "$ROOT"/rux/ccemit/parts/*.rux \
            "$ROOT"/rux/ccasm/*.rux "$ROOT"/rux/ccelf/*.rux \
            "$ROOT"/rux/ccfn-*/*.rux "$ROOT"/rux/ccir-*/*.rux \
-           "$ROOT"/rux/irfn/*.rux "$ROOT"/rux/irsimp/*.rux "$ROOT"/rux/irsroa/*.rux "$ROOT"/rux/irunroll/*.rux; do
+           "$ROOT"/rux/irfn/*.rux "$ROOT"/rux/irsimp/*.rux "$ROOT"/rux/irsroa/*.rux "$ROOT"/rux/irunroll/*.rux "$ROOT"/rux/irslp/*.rux; do
     [ -f "$f" ] || continue
     [ "$f" -nt "$BUILD/.compiler.stamp" ] && return 0
   done
@@ -463,7 +463,7 @@ build_pass() {
   [ -x "$BUILD/p_$name" ] && return 0
   pass_source "$name" || exit 2
   src=$PASS_SRC
-  build_prog "p_$name" "$src" "${src%/*}" "$ROOT/rux/irlib" "$ROOT/rux/irfn" "$ROOT/rux/irsimp" "$ROOT/rux/irsroa" "$ROOT/rux/irunroll"
+  build_prog "p_$name" "$src" "${src%/*}" "$ROOT/rux/irlib" "$ROOT/rux/irfn" "$ROOT/rux/irsimp" "$ROOT/rux/irsroa" "$ROOT/rux/irunroll" "$ROOT/rux/irslp"
 }
 
 opt_passes() {
@@ -578,6 +578,7 @@ ccfn-eliminate_dead_stores
 ccfn-drop_stores_of_loaded_values
 ccfn-order_blocks
 ccfn-reassociate_by_height
+ccfn-slp
 ccfn-split_combined_stores
 ccfn-split_reloaded_copies
 ccfn-reduce_counter_products
@@ -711,6 +712,7 @@ compile_to_asm() {
   IRN="$U/unit.next.ir"
 
   if [ "$OPT_LEVEL" -ge 1 ]; then
+    vector=0
     while read -r p tag; do
       [ -n "$p" ] || continue
       run=1
@@ -731,7 +733,7 @@ compile_to_asm() {
       [ "$run" -eq 1 ] || continue
       [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
       rc=0
-      if [ "$p" = ccfn-constant_local_tables ]; then
+      if [ "$p" = ccfn-constant_local_tables ] || [ "$p" = ccfn-slp ]; then
         # the new constants it makes come on stderr as metadata lines
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" 2> "$U/newglobs" || rc=$?
         if [ "$rc" -eq 0 ]; then cat "$U/newglobs" >> "$U/unit.meta"; fi
@@ -739,6 +741,10 @@ compile_to_asm() {
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" || rc=$?
       else
         "$BUILD/p_$p" < "$IR" > "$IRN" || rc=$?
+      fi
+      # a pass with its own printer drops what the code generator needs to know of vector instructions
+      if [ "$rc" -eq 0 ] && [ "$vector" -eq 1 ]; then
+        awk -f "$ROOT/rux/ccdriver/keep-vector-notes.awk" "$IR" "$IRN" > "$IRN.v" && mv "$IRN.v" "$IRN" || rc=$?
       fi
       # a pass that refuses its input is skipped; FTLC_RUX_TRACE=1 names it
       if [ "$rc" -ne 0 ] && [ -n "${FTLC_RUX_TRACE:-}" ]; then
@@ -749,6 +755,9 @@ compile_to_asm() {
         IR=$IRN
         IRN=$tmp
         if [ "$p" = ccir-mem2reg ]; then hasphi=1; fi
+        case $p in
+          ccfn-slp|ccfn-vectorize*) vector=1 ;;
+        esac
       fi
     done < "$WORK/passes"
   fi
