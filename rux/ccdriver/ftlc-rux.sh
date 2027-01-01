@@ -557,6 +557,10 @@ ccfn-eliminate_dead_code
 ccfn-fold_dominated_branches
 ccir-branches
 ccfn-search_sorted_tables
+ccfn-unroll_and_jam
+ccfn-local_value_numbering
+ccfn-simplify
+ccfn-eliminate_dead_code
 ccfn-reassociate_loop_chains
 ccfn-count_up_loops
 ccfn-eliminate_dead_code
