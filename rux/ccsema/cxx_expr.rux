@@ -433,6 +433,8 @@ fn call_builtin_fd(fd: i64, arg: i64) -> i64 {
 }
 
 fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
+  let place = state::g(state::W_PLACE) - 1
+  state::s(state::W_PLACE, 0)
   let pty = state::ty_ptr(t)
   let pms = post_temp(pty)
   var zero = 1
@@ -452,7 +454,12 @@ fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
   if sz <= 0 {
     sz = 1
   }
-  let alloc = call_builtin_fd(fd, mk_int(sz, model::TK_LONG))
+  var alloc = -1
+  if place >= 0 {
+    alloc = cast_to(decay(place), pty)
+  } else {
+    alloc = call_builtin_fd(fd, mk_int(sz, model::TK_LONG))
+  }
   let seq0 = mk_assign(pty, var_node(pms, pty), alloc)
   var seq = seq0
   let obj = ast::un(model::NK_DEREF, t, var_node(pms, pty))
@@ -466,12 +473,27 @@ fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
       seq = comma2(seq, init)
     } else if state::cls_needs_ctor(t) == 1 {
       state::fail()
+    } else if args >= 0 {
+      # a copy of an aggregate
+      if ast::next(args) >= 0 {
+        state::fail()
+      }
+      if state::same_type(ast::ty(args), t) == 0 {
+        state::fail()
+      }
+      seq = comma2(seq, mk_assign(t, obj, args))
+    } else if place >= 0 && paren == 1 {
+      # value-initialization of memory that is not new
+      state::fail()
     }
   } else if args >= 0 {
     if ast::next(args) >= 0 {
       state::fail()
     }
     let init = mk_assign(t, obj, cast_to(decay(args), t))
+    seq = comma2(seq, init)
+  } else if place >= 0 && paren == 1 {
+    let init = mk_assign(t, obj, cast_to(mk_int(0, model::TK_INT), t))
     seq = comma2(seq, init)
   }
   return comma2(seq, var_node(pms, pty))
@@ -575,8 +597,11 @@ fn build_new_array(elem: i64, count: i64, zeroed: i64) -> i64 {
 
 fn parse_new_expr() -> i64 {
   tok::advance()
+  var place = -1
   if tok::peek_kind() == tok::K_LP {
-    state::fail()
+    tok::advance()
+    place = mat(parse_assign())
+    expect(tok::K_RP)
   }
   var t = typ::spec_parse()
   var more = 1
@@ -597,6 +622,9 @@ fn parse_new_expr() -> i64 {
     }
   }
   if tok::peek_kind() == tok::K_LBRACKET {
+    if place >= 0 {
+      state::fail()
+    }
     tok::advance()
     let cnt = parse_assign()
     if tok::peek_kind() != tok::K_RBRACKET {
@@ -626,13 +654,50 @@ fn parse_new_expr() -> i64 {
     paren = 1
     args = parse_args()
   } else if tok::peek_kind() == tok::K_LBRACE {
+    state::s(state::W_PLACE, place + 1)
     return new_brace(t)
   }
+  state::s(state::W_PLACE, place + 1)
   return build_new_scalar(t, args, paren)
 }
 
 fn free_call(arg: i64) -> i64 {
   return call_builtin_fd(state::g(state::W_FD_FREE), arg)
+}
+
+# `p->~T()` and `x.~T()`: the destructor alone; nothing for a type that has none
+fn destroy_call(e: i64, k: i64) -> i64 {
+  tok::advance()
+  while tok::peek_kind() == tok::K_ID || tok::peek_kind() == tok::K_KW || tok::peek_kind() == tok::K_STAR {
+    tok::advance()
+  }
+  expect(tok::K_LP)
+  expect(tok::K_RP)
+  var p = e
+  if k == tok::K_DOT {
+    p = addr_of(e)
+  }
+  let pty = ast::ty(p)
+  if state::is_ptr(pty) == 0 {
+    state::fail()
+  }
+  let elem = model::ty_base(pty)
+  var hasdtor = 0
+  if state::is_struct(elem) == 1 && state::cls_has_dtor(elem) == 1 {
+    hasdtor = 1
+  }
+  if hasdtor == 0 {
+    return ast::un(model::NK_CAST, model::TK_VOID, p)
+  }
+  let dc = state::clg(state::cls_of_ty(elem), state::C_DTOR)
+  if dc < 0 {
+    state::fail()
+  }
+  if state::cls_is_poly(elem) == 1 && state::fn_is_virtual(dc) == 1 {
+    let disp = virt::dispatcher_for(dc)
+    return call_fd(disp, -1, p)
+  }
+  return call_fd(dc, -1, p)
 }
 
 fn parse_delete_expr() -> i64 {
@@ -2907,7 +2972,11 @@ fn postfix(e0: i64) -> i64 {
     } else if k == tok::K_DOT || k == tok::K_ARROW {
       e = kept_result(mat(e))
       tok::advance()
-      e = member_access(e, k)
+      if tok::peek_kind() == tok::K_TILDE {
+        e = destroy_call(e, k)
+      } else {
+        e = member_access(e, k)
+      }
     } else if k == tok::K_INC || k == tok::K_DEC {
       e = post_inc(e)
     } else if k == tok::K_LP {
