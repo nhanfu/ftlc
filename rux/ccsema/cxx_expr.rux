@@ -992,8 +992,11 @@ fn brace_value(cls: i64) -> i64 {
     }
     return var_node(dms, cls)
   }
+  if is_ilist(cls) == 1 && tok::peek_kind() == tok::K_LBRACE && tok::tk_get(tok::st_get(tok::S_POS) + 1) != tok::K_RBRACE {
+    return ilist_value(cls)
+  }
   if state::has_ctor(cls) == 1 {
-    let args = parse_brace_args()
+    let args = ctor_brace_args(cls)
     let fd = pick_ctor(cls, args)
     if fd < 0 {
       state::fail()
@@ -1069,6 +1072,165 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
 }
 
 # the arguments of `{a, b}` as a linked list, like parse_args
+# ---- std::initializer_list
+
+# 1 when the class type t is an instance of initializer_list
+fn is_ilist(t: i64) -> i64 {
+  if state::is_struct(t) != 1 {
+    return 0
+  }
+  let c = state::cls_find_ty(t)
+  if c < 0 {
+    return 0
+  }
+  if state::clg(c, state::C_NAME_LEN) <= "ILIST.len" {
+    return 0
+  }
+  let off = state::clg(c, state::C_NAME_OFF)
+  var i = 0
+  while i < "ILIST.len" {
+    if i64(model::src_at(off + i)) != i64(ilw["ILIST.off" + i]) {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# the initializer_list class that a constructor of cls takes alone, or -1
+fn ilist_param(cls: i64) -> i64 {
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if state::fng(i, state::F_CLS) == cls && state::fng(i, state::F_KIND) == state::FK_CTOR
+        && state::fng(i, state::F_PN) == 2 {
+      # the first parameter is `this`
+      var pt = state::fn_param_ty(i, 1)
+      if state::is_ref(pt) == 1 {
+        pt = model::ty_base(pt)
+      }
+      if is_ilist(pt) == 1 {
+        return pt
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+# the number of elements of the braced list that starts here
+fn braced_count() -> i64 {
+  var p = tok::st_get(tok::S_POS) + 1
+  var depth = 0
+  var n = 0
+  var open = 0
+  while tok::tk_get(p) != tok::K_EOF {
+    let k = tok::tk_get(p)
+    if depth == 0 && k == tok::K_RBRACE {
+      return n + open
+    }
+    if k == tok::K_LBRACE || k == tok::K_LP || k == tok::K_LBRACKET {
+      depth = wrapping_add(depth, 1)
+    }
+    if k == tok::K_RBRACE || k == tok::K_RP || k == tok::K_RBRACKET {
+      depth = wrapping_sub(depth, 1)
+    }
+    if depth == 0 && k == tok::K_COMMA {
+      n = wrapping_add(n, 1)
+      open = 0
+    } else {
+      open = 1
+    }
+    p = wrapping_add(p, 1)
+  }
+  state::fail()
+  return 0
+}
+
+# the initializer_list object of class il over the braced list that starts here
+fn ilist_value(il: i64) -> i64 {
+  let first = model::ty_field_type(il, 0)
+  if state::is_ptr(first) != 1 {
+    state::fail()
+  }
+  let x = model::ty_base(first)
+  let n = braced_count()
+  if n <= 0 || n > 4096 {
+    state::fail()
+  }
+  let aty = state::ty_array(x, n)
+  let arr = pending_temp_decl(aty)
+  tok::advance()
+  var seq = -1
+  var k = 0
+  while k < n {
+    var v = -1
+    if tok::peek_kind() == tok::K_LBRACE {
+      if state::is_struct(x) != 1 {
+        state::fail()
+      }
+      v = mat(brace_value(x))
+    } else {
+      let e = parse_assign()
+      if state::is_struct(x) == 1 {
+        v = mat(converted(e, x))
+        if state::same_type(ast::ty(v), x) != 1 {
+          state::fail()
+        }
+      } else {
+        v = cast_to(decay(e), x)
+      }
+    }
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+    }
+    let at = ast::un(model::NK_DEREF, x, ptr_offset(model::NK_ADD, decay(var_node(arr, aty)), mk_int(k, model::TK_INT)))
+    let one = mk_assign(x, at, v)
+    if seq < 0 {
+      seq = one
+    } else {
+      seq = comma2(seq, one)
+    }
+    k = wrapping_add(k, 1)
+  }
+  if tok::peek_kind() != tok::K_RBRACE {
+    state::fail()
+  }
+  tok::advance()
+  let b = comma2(seq, decay(var_node(arr, aty)))
+  let len = mk_int(n, model::TK_LONG)
+  ast::set_next(b, len)
+  ast::set_next(len, -1)
+  let fd = pick_ctor(il, b)
+  if fd < 0 {
+    state::fail()
+  }
+  let call = ast::new(model::NK_CALL, il)
+  ast::set_fn(call, fd)
+  ast::set_a(call, b)
+  ast::set_aux(call, 2)
+  return call
+}
+
+# the arguments of `T{...}` for a class T: one list when a constructor takes initializer_list
+fn ctor_brace_args(cls: i64) -> i64 {
+  if tok::peek_kind() == tok::K_LBRACE && tok::tk_get(tok::st_get(tok::S_POS) + 1) != tok::K_RBRACE {
+    if is_ilist(cls) == 1 {
+      # the object itself, which the caller takes as a copy
+      let own = ilist_value(cls)
+      ast::set_next(own, -1)
+      return own
+    }
+    let il = ilist_param(cls)
+    if il >= 0 {
+      let list = ilist_value(il)
+      ast::set_next(list, -1)
+      return list
+    }
+  }
+  return parse_brace_args()
+}
+
 fn parse_brace_args() -> i64 {
   if tok::peek_kind() != tok::K_LBRACE {
     state::fail()
@@ -2898,7 +3060,7 @@ fn new_brace(t: i64) -> i64 {
     return var_node(dtmp, dpt)
   }
   if state::is_struct(t) == 1 && state::has_ctor(t) == 1 {
-    let args = parse_brace_args()
+    let args = ctor_brace_args(t)
     return build_new_scalar(t, args, 1)
   }
   let pt = state::ty_ptr(t)
@@ -3020,6 +3182,10 @@ fn postfix(e0: i64) -> i64 {
 }
 
 # ---- casts and sizeof
+
+data ilw {
+  ILIST = "initializer_list__"
+}
 
 # 1 when the identifier token p spells one of the named casts
 fn is_named_cast(p: i64) -> i64 {
