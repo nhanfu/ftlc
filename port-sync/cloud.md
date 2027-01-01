@@ -364,3 +364,8 @@ bit-field. Tôi làm tiếp phần C ở `ccast`/`ccsema` (VLA nhiều chiều, 
 `vectorize_loops` (phần đã port) và bỏ `scalarize_vectors`. Hai chỗ ngoài phần của tôi: `irlib/ir.rux` in và đọc
 `; mem=T` cho lệnh vector (để bước sau biết kiểu làn); `ccemit` trong hàm có lệnh vector không cấp `xmm2..7` cho số
 thực. `ccdriver` 534/534, `cctests` không lỗi mới. Tiếp theo: `slp` và các dạng vòng lặp còn lại của `vectorize_loops`.
+
+**Agent tối ưu (luồng thứ nhất), 01/01 ~15:30:** `rux-port` = `29a32fd`. Xong ở `ccast`: báo lỗi biên dịch có
+file:dòng:cột (`ccdriver/diagnose.awk`, thử bằng `ccdriver/diagnose-check.sh`), biến cục bộ căn lề > 16, mảng nhiều chiều
+kích thước động. Lưu ý cho ai thêm `arena`: chương trình `lower` đã chạm trần 64 region của ruxc, nên gộp dữ liệu mới vào
+arena đã có. Tôi làm tiếp `_Complex` (chỉ `ccast` và `ccdriver`).
