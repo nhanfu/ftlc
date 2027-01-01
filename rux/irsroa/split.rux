@@ -1,0 +1,2809 @@
+# rux/irsroa/split.rux: the module split, the splitting part of FTLC's sroa (src/ir/memory.cpp) on irlib.ir, over the
+# function graph of irfn.fir. It turns a local of up to 256 bytes that is read and written at known places into one
+# local per field; mem2reg then turns those into values.
+#
+#   use irsroa.split
+#   split::run(fi, how)   # how: HOW_SMALL, HOW_FIELDS; returns 1 when the function was split
+#
+# Ported: the scan of all accesses (with bounded variable indexes), the copy chains and the mixed widths of the default
+# options, and the splitting into scalar fields (with constant fills). Not ported: vector locals and vector accesses.
+
+use irlib.ir
+use irlib.values
+use irfn.fir
+
+data skeys {
+  K_LIFE = "lifetime"
+  K_EXTENT = "extent"
+  K_INB = "inbounds"
+}
+
+const HOW_SMALL = 1
+const HOW_FIELDS = 2
+
+const BAD_USE = 1
+const BOUNDED = 2
+const RECHECK = 4
+const MINV = 0 - 9223372036854775807 - 1
+const MAXV = 9223372036854775807
+const VAR = 0 - 9223372036854775807 - 1
+const LOCAL_MAX = 256
+const CAP = 1048576
+
+# per node (65536 each), in nd
+const N_SLOT = 0
+const N_OFF = 65536
+const N_BAD = 131072
+const N_VLO = 196608
+const N_VHI = 262144
+const N_MHEAD = 327680
+const N_MTAIL = 393216
+const N_FHEAD = 458752
+const N_FTAIL = 524288
+const N_MARK = 589824
+const N_USES = 655360
+const N_USER = 720896
+const N_KLO = 786432
+const N_KHI = 851968
+const N_KHAS = 917504
+const N_AIX = 983040
+const N_FITH = 1048576
+const N_FITT = 1114112
+const N_TODO = 1179648
+const N_WLO = 1245184
+const N_WW = 1310720
+const N_MOVED = 1376256
+const N_PART = 1441792
+const ND_END = 1507328
+
+# lists, in ls
+const L_ACI = 0
+const L_ACA = 65536
+const L_ACAT = 131072
+const L_ACSZ = 196608
+const L_MVI = 262144
+const L_MVA = 327680
+const L_MVAT = 393216
+const L_MVSZ = 458752
+const L_MVN = 524288
+const L_BI = 589824
+const L_BA = 655360
+const L_BAT = 720896
+const L_BSZ = 786432
+const L_FOFF = 851968
+const L_FTY = 917504
+const L_FNEXT = 983040
+const L_FPART = 1048576
+const L_SORT = 1114112
+const LS_END = 1245184
+
+# small lists, in sm
+const A_LIST = 0
+const A_VADD = 1024
+const A_FITL = 9216
+const A_KA = 10240
+const A_KLO = 14336
+const A_KHI = 18432
+const A_KVAR = 22528
+const A_FH = 26624
+const A_FV = 34816
+const A_FN = 43008
+const A_COV = 51200
+const A_VAL = 51712
+const A_CUT = 52224
+const A_NARI = 60416
+const A_NARS = 64512
+const SM_END = 68608
+
+# copies, in cp (16 words per copy), bounds and pieces (16 per copy)
+const C_LD = 0
+const C_ST = 1
+const C_A = 2
+const C_B = 3
+const C_AT = 4
+const C_BT = 5
+const C_SIZE = 6
+const C_NB = 7
+const NCOPY = 4096
+
+# cut points of the mixed-width step
+const NCUT = 600
+
+const G_NA = 0
+const G_NACC = 1
+const G_NMV = 2
+const G_NKEEP = 3
+const G_NF = 4
+const G_NVADD = 5
+const G_NFITL = 6
+const G_NFIT = 7
+const G_LO = 8
+const G_HI = 9
+const G_ANCHOR = 10
+const G_NCUT = 11
+const G_NCP = 12
+const G_NNAR = 13
+const G_ANY = 14
+const G_NBI = 15
+const G_NTODO = 16
+const G_TBAA = 17
+# node arrays are cleared up to here (a bound over the nodes any function used)
+const G_HW = 18
+
+arena nd: i64 len 2097152
+arena ls: i64 len 1245184
+arena sm: i64 len 131072
+arena cpy: i64 len 65536
+arena cpb: i64 len 131072
+arena cutm: i64 len 8192
+arena td: i64 len 131072
+arena cu: i64 len 3600
+arena g: i64 len 32
+
+# ---- node facts
+
+fn nget(base: i64, n: i64) -> i64 {
+  return nd[wrapping_add(base, n & 65535) & 2097151]
+}
+
+fn nset(base: i64, n: i64, v: i64) -> i64 {
+  nd[wrapping_add(base, n & 65535) & 2097151] = v
+  return 0
+}
+
+fn mem_of(n: i64) -> i64 {
+  let ii = fir::get(n, fir::F_II)
+  if ii < 0 {
+    return 0
+  }
+  return ir::inst_get(ii, ir::IN_MEM_TY)
+}
+
+fn sgn_of(n: i64) -> i64 {
+  let ii = fir::get(n, fir::F_II)
+  if ii < 0 {
+    return 0
+  }
+  return i64(ir::inst_get(ii, ir::IN_MEM_SIGNED) == 1)
+}
+
+fn tb_of(n: i64) -> i64 {
+  let ii = fir::get(n, fir::F_II)
+  if ii < 0 {
+    return 0
+  }
+  return ir::inst_get(ii, ir::IN_TBAA)
+}
+
+fn tsize(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 || t == 7 {
+    return 4
+  }
+  if t == 4 || t == 5 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+fn is_intc(n: i64) -> i64 {
+  return i64(fir::op(n) == fir::CONST)
+}
+
+fn is_int_ty(t: i64) -> i64 {
+  return i64(t >= fir::I8 && t <= fir::I64)
+}
+
+fn is_mem_op(n: i64) -> i64 {
+  return i64(fir::op(n) == fir::LOAD || fir::op(n) == fir::STORE)
+}
+
+fn same_data(off: i64, n: i64, lo: i64) -> i64 {
+  var i = 0
+  while i < n {
+    var c = 0
+    if 0 <= lo + i && lo + i < len(skeys) {
+      c = i64(skeys[lo + i])
+    }
+    if ir::inb(off + i) != c {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# 1 when instruction node n carries the key at (lo, ll)
+fn has_key(n: i64, lo: i64, ll: i64) -> i64 {
+  let ii = fir::get(n, fir::F_II)
+  if ii < 0 {
+    return 0
+  }
+  let kb = ir::inst_get(ii, ir::IN_KEY_BEGIN)
+  var k = 0
+  while k < ir::inst_get(ii, ir::IN_NKEYS) {
+    let ki = kb + k
+    if ir::key_get(ki, ir::KY_KLEN) == ll && same_data(ir::key_get(ki, ir::KY_KOFF), ll, lo) == 1 {
+      return 1
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+fn is_life(n: i64) -> i64 {
+  return has_key(n, "K_LIFE.off", "K_LIFE.len")
+}
+
+fn add_overflows(a: i64, b: i64) -> i64 {
+  let s = wrapping_add(a, b)
+  return i64(((a ^ s) & (b ^ s)) < 0)
+}
+
+fn within(off: i64, w: i64, n: i64) -> i64 {
+  return i64(off >= 0 && w <= n && off <= n - w)
+}
+
+# ---- new instructions
+
+# an instruction record that carries the memory fields of a new node
+fn scratch_inst(mem: i64, sgn: i64, tb: i64) -> i64 {
+  let ii = ir::gl_get(ir::G_NINST)
+  if ii < 0 || 131072 <= ii {
+    ir::fail(4)
+  }
+  ir::gl_set(ir::G_NINST, ii + 1)
+  var f = 0
+  while f < 32 {
+    ir::inst_set(ii, f, 0)
+    f += 1
+  }
+  ir::inst_set(ii, ir::IN_CALLEE_ATTRS, 0 - 1)
+  ir::inst_set(ii, ir::IN_CALLEE_RET, 0 - 1)
+  ir::inst_set(ii, ir::IN_TABLE, 0 - 1)
+  ir::inst_set(ii, ir::IN_MEM_TY, mem)
+  ir::inst_set(ii, ir::IN_MEM_SIGNED, sgn)
+  ir::inst_set(ii, ir::IN_TBAA, tb)
+  return ii
+}
+
+# place node n before the anchor instruction
+fn place(n: i64) -> i64 {
+  fir::insert_before(g[G_ANCHOR], n)
+  return n
+}
+
+fn konst(t: i64, v: i64) -> i64 {
+  return place(fir::konst(t, v))
+}
+
+fn make1(op: i64, t: i64, a: i64) -> i64 {
+  return place(fir::new1(op, t, a))
+}
+
+fn make2(op: i64, t: i64, a: i64, b: i64) -> i64 {
+  return place(fir::new2(op, t, a, b))
+}
+
+fn offset_addr(base: i64, off: i64) -> i64 {
+  if off == 0 {
+    return base
+  }
+  let c = konst(fir::I64, off)
+  return make2(fir::ADD, fir::I64, base, c)
+}
+
+# a load of memory type mem (msgn = mem * 2 + signed)
+fn load_at(t: i64, msgn: i64, addr: i64) -> i64 {
+  let n = fir::new1(fir::LOAD, t, addr)
+  fir::set(n, fir::F_II, scratch_inst(msgn / 2, msgn % 2, 0))
+  return place(n)
+}
+
+fn store_at(mem: i64, addr: i64, v: i64) -> i64 {
+  let n = fir::new2(fir::STORE, 0 - 1, addr, v)
+  fir::set(n, fir::F_II, scratch_inst(mem, 0, g[G_TBAA]))
+  return place(n)
+}
+
+fn kill(n: i64) -> i64 {
+  fir::set(n, fir::F_DEAD, 1)
+  return 0
+}
+
+# ---- the scan
+
+fn slot(n: i64) -> i64 {
+  return nget(N_SLOT, n)
+}
+
+fn off_of(n: i64) -> i64 {
+  return nget(N_OFF, n)
+}
+
+fn collect_allocas() -> i64 {
+  var i = fir::head(0)
+  while i != 0 {
+    if fir::op(i) == fir::ALLOCA && fir::imm(i) >= 2 && fir::imm(i) <= LOCAL_MAX {
+      let n = g[G_NA]
+      if n >= 0 && n < 1024 {
+        sm[A_LIST + (n & 65535)] = i
+        nset(N_SLOT, i, i)
+        nset(N_AIX, i, n)
+        g[G_NA] = n + 1
+      }
+    }
+    i = fir::next(i)
+  }
+  return g[G_NA]
+}
+
+fn base_candidate(i: i64) -> i64 {
+  return i64(fir::op(i) == fir::ADD && fir::ty(i) == fir::I64 && slot(i) == 0 && is_intc(fir::arg(i, 1)) == 1)
+}
+
+fn take_base(i: i64) -> i64 {
+  nset(N_SLOT, i, slot(fir::arg(i, 0)))
+  nset(N_OFF, i, wrapping_add(off_of(fir::arg(i, 0)), fir::imm(fir::arg(i, 1))))
+  return 0
+}
+
+# offsets_from_bases: an address plus a constant keeps the local of the address
+fn offsets_block(b: i64) -> i64 {
+  var i = fir::head(b)
+  while i != 0 {
+    if base_candidate(i) == 1 {
+      if slot(fir::arg(i, 0)) != 0 {
+        take_base(i)
+      } else if fir::op(fir::arg(i, 0)) == fir::ADD {
+        let n = g[G_NVADD]
+        if n >= 0 && n < 8192 {
+          sm[A_VADD + (n & 65535)] = i
+          g[G_NVADD] = n + 1
+        }
+      }
+    }
+    i = fir::next(i)
+  }
+  return 0
+}
+
+fn offsets_from_bases() -> i64 {
+  g[G_NVADD] = 0
+  var b = 0
+  while b < fir::nblocks() {
+    offsets_block(b)
+    b = wrapping_add(b, 1)
+  }
+  var more = i64(g[G_NVADD] > 0)
+  var rounds = 0
+  while more == 1 && rounds < 10000 {
+    more = 0
+    var w = 0
+    var k = 0
+    while k < g[G_NVADD] && k < 8192 {
+      let i = sm[A_VADD + (k & 65535)]
+      if slot(fir::arg(i, 0)) != 0 {
+        take_base(i)
+        more = 1
+      } else if w >= 0 && w < 8192 {
+        sm[A_VADD + (w & 65535)] = i
+        w = wrapping_add(w, 1)
+      }
+      k += 1
+    }
+    g[G_NVADD] = w
+    rounds += 1
+  }
+  g[G_NVADD] = 0
+  return 0
+}
+
+# index_bounds: the range of v, into g[G_LO] and g[G_HI]
+fn index_bounds(v: i64, depth: i64) -> i64 {
+  if is_intc(v) == 1 {
+    g[G_LO] = fir::imm(v)
+    g[G_HI] = fir::imm(v)
+    return bounds_ok()
+  }
+  if depth > 6 {
+    return 0
+  }
+  let x = fir::arg(v, 0)
+  var c = 0
+  if fir::nargs(v) == 2 && is_intc(fir::arg(v, 1)) == 1 {
+    c = fir::arg(v, 1)
+  }
+  let op = fir::op(v)
+  var k = 0
+  if c != 0 {
+    k = fir::imm(c)
+  }
+  if op == fir::AND {
+    if c == 0 || k < 0 {
+      return 0
+    }
+    g[G_LO] = 0
+    g[G_HI] = k
+    return bounds_ok()
+  }
+  if op == fir::UREM {
+    if c == 0 || k <= 0 {
+      return 0
+    }
+    g[G_LO] = 0
+    g[G_HI] = k - 1
+    return bounds_ok()
+  }
+  if op == fir::ZEXT8 {
+    g[G_LO] = 0
+    g[G_HI] = 255
+    return 1
+  }
+  if op == fir::ZEXT16 {
+    g[G_LO] = 0
+    g[G_HI] = 65535
+    return 1
+  }
+  if fir::nargs(v) == 0 {
+    return 0
+  }
+  if op == fir::SEXT {
+    return index_bounds(x, depth + 1)
+  }
+  if op == fir::ZEXT {
+    if index_bounds(x, depth + 1) == 0 {
+      return 0
+    }
+    return i64(g[G_LO] >= 0)
+  }
+  if c == 0 {
+    return 0
+  }
+  if op == fir::ADD {
+    if index_bounds(x, depth + 1) == 0 || k <= 0 - CAP || k >= CAP {
+      return 0
+    }
+    g[G_LO] = wrapping_add(g[G_LO], k)
+    g[G_HI] = wrapping_add(g[G_HI], k)
+    return bounds_ok()
+  }
+  if op == fir::SHL {
+    if k < 0 || k > 8 {
+      return 0
+    }
+    if index_bounds(x, depth + 1) == 0 {
+      return 0
+    }
+    g[G_LO] = wrapping_mul(g[G_LO], 1 << (k & 15))
+    g[G_HI] = wrapping_mul(g[G_HI], 1 << (k & 15))
+    return bounds_ok()
+  }
+  if op == fir::MUL {
+    if k <= 0 || k > 256 {
+      return 0
+    }
+    if index_bounds(x, depth + 1) == 0 {
+      return 0
+    }
+    g[G_LO] = wrapping_mul(g[G_LO], k)
+    g[G_HI] = wrapping_mul(g[G_HI], k)
+    return bounds_ok()
+  }
+  return 0
+}
+
+fn bounds_ok() -> i64 {
+  return i64(g[G_LO] <= g[G_HI] && g[G_LO] > 0 - CAP && g[G_HI] < CAP)
+}
+
+# array_extent: an in-bounds index into an array that starts at `at`; its size goes to g[G_LO]
+fn array_extent(i: i64, at: i64) -> i64 {
+  if fir::op(i) != fir::ADD || has_key(i, "K_EXTENT.off", "K_EXTENT.len") == 0 {
+    return 0
+  }
+  if has_key(i, "K_INB.off", "K_INB.len") == 0 || (fir::imm(i) >> 32) != at {
+    return 0
+  }
+  g[G_LO] = fir::imm(i) & 4294967295
+  return 1
+}
+
+# the flags of a use that is not a plain load or store of the local
+fn refused_use(i: i64) -> i64 {
+  if fir::op(i) == fir::ADD {
+    if fir::ty(i) == fir::I64 {
+      if index_bounds(fir::arg(i, 1), 0) == 1 || has_key(i, "K_EXTENT.off", "K_EXTENT.len") == 1 {
+        return BOUNDED
+      }
+    }
+    return BAD_USE
+  }
+  return BAD_USE
+}
+
+# 1 when operand k (value o of local a) of i is a plain load or store inside the local
+fn plain_access(i: i64, k: i64, a: i64) -> i64 {
+  if is_mem_op(i) == 0 || k != 0 || is_life(i) == 1 {
+    return 0
+  }
+  let m = mem_of(i)
+  if tsize(m) == 0 || m >= 8 {
+    return 0
+  }
+  return within(off_of(fir::arg(i, 0)), tsize(m), fir::imm(a))
+}
+
+fn push_acc(i: i64, a: i64) -> i64 {
+  let n = g[G_NACC]
+  if n < 0 || n >= 65536 {
+    ir::fail(4)
+  }
+  ls[L_ACI + (n & 65535)] = i
+  ls[L_ACA + (n & 65535)] = a
+  ls[L_ACAT + (n & 65535)] = off_of(fir::arg(i, 0))
+  ls[L_ACSZ + (n & 65535)] = tsize(mem_of(i))
+  g[G_NACC] = n + 1
+  return 0
+}
+
+fn scan_inst(i: i64) -> i64 {
+  var k = 0
+  while k < fir::nargs(i) {
+    let o = fir::arg(i, k)
+    let a = slot(o)
+    if a != 0 {
+      if !(fir::op(i) == fir::ADD && slot(i) == a && k == 0) {
+        if plain_access(i, k, a) == 1 {
+          push_acc(i, a)
+        } else {
+          var r = BAD_USE
+          if k == 0 {
+            r = refused_use(i)
+          }
+          nset(N_BAD, a, nget(N_BAD, a) | r)
+        }
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# the second look at a local with bounded variable indexes
+fn other_use(i: i64, k: i64, o: i64) -> i64 {
+  let a = slot(o)
+  var var_add = 0
+  if fir::op(i) == fir::ADD && k == 0 && fir::ty(i) == fir::I64 && slot(i) == 0 && is_intc(fir::arg(i, 1)) == 0 {
+    if index_bounds(fir::arg(i, 1), 0) == 1 || array_extent(i, off_of(o)) == 1 {
+      var_add = 1
+    }
+  }
+  if var_add == 1 {
+    let n = g[G_NVADD]
+    if n < 0 || n >= 8192 {
+      ir::fail(4)
+    }
+    sm[A_VADD + (n & 65535)] = i
+    g[G_NVADD] = n + 1
+  } else {
+    nset(N_BAD, a, BAD_USE)
+    return 0
+  }
+  if nget(N_BAD, a) != BAD_USE {
+    nset(N_BAD, a, BOUNDED)
+  }
+  return 0
+}
+
+fn recheck_inst(i: i64) -> i64 {
+  var k = 0
+  while k < fir::nargs(i) {
+    let o = fir::arg(i, k)
+    let a = slot(o)
+    if a != 0 && (nget(N_BAD, a) == RECHECK || nget(N_BAD, a) == BOUNDED) {
+      if !(fir::op(i) == fir::ADD && slot(i) == a && k == 0) {
+        if plain_access(i, k, a) == 0 {
+          other_use(i, k, o)
+        }
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+fn keep_region(a: i64, lo: i64, hi: i64) -> i64 {
+  let n = g[G_NKEEP]
+  if n < 0 || n >= 4096 {
+    ir::fail(4)
+  }
+  sm[A_KA + (n & 65535)] = a
+  sm[A_KLO + (n & 65535)] = lo
+  sm[A_KHI + (n & 65535)] = hi
+  sm[A_KVAR + (n & 65535)] = 1
+  g[G_NKEEP] = n + 1
+  return 0
+}
+
+fn var_use_inst(i: i64) -> i64 {
+  var k = 0
+  while k < fir::nargs(i) {
+    let o = fir::arg(i, k)
+    let a = slot(o)
+    if a != 0 && off_of(o) == VAR {
+      var kept = 0
+      if is_mem_op(i) == 1 && k == 0 && is_life(i) == 0 && tsize(mem_of(i)) != 0 {
+        let lo = nget(N_VLO, o)
+        var hi = nget(N_VHI, o)
+        let w = tsize(mem_of(i))
+        if hi < lo {
+          if w <= lo - hi {
+            hi = 2 * lo - hi
+          } else {
+            hi = MAXV
+          }
+        } else {
+          hi = wrapping_add(hi, w)
+        }
+        if lo >= 0 && hi <= fir::imm(a) {
+          keep_region(a, lo, hi)
+          kept = 1
+        }
+      }
+      if kept == 0 {
+        nset(N_BAD, a, BAD_USE)
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# the variable additions: their local, and the range of offsets they reach
+fn place_var_adds() -> i64 {
+  var k = 0
+  while k < g[G_NVADD] && k < 8192 {
+    let i = sm[A_VADD + (k & 65535)]
+    let at = off_of(fir::arg(i, 0))
+    nset(N_SLOT, i, slot(fir::arg(i, 0)))
+    if index_bounds(fir::arg(i, 1), 0) == 1 {
+      nset(N_VLO, i, wrapping_add(at, g[G_LO]))
+      nset(N_VHI, i, wrapping_add(at, g[G_HI]))
+    } else if array_extent(i, at) == 1 {
+      nset(N_VLO, i, at)
+      nset(N_VHI, i, wrapping_sub(at, g[G_LO]))
+    }
+    nset(N_OFF, i, VAR)
+    k += 1
+  }
+  return 0
+}
+
+fn for_insts(what: i64) -> i64 {
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      if fir::dead(i) == 0 {
+        if what == 0 {
+          scan_inst(i)
+        } else if what == 1 {
+          recheck_inst(i)
+        } else {
+          var_use_inst(i)
+        }
+      }
+      i = fir::next(i)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn classify_allocas() -> i64 {
+  var recheck = 0
+  var k = 0
+  while k < g[G_NA] && k < 1024 {
+    let a = sm[A_LIST + (k & 65535)]
+    let b = nget(N_BAD, a)
+    if b != 0 {
+      if (b & BAD_USE) != 0 || (b & BOUNDED) == 0 {
+        nset(N_BAD, a, BAD_USE)
+      } else {
+        nset(N_BAD, a, RECHECK)
+        recheck = 1
+      }
+    }
+    k += 1
+  }
+  return recheck
+}
+
+fn settle_recheck() -> i64 {
+  var k = 0
+  while k < g[G_NA] && k < 1024 {
+    let a = sm[A_LIST + (k & 65535)]
+    if nget(N_BAD, a) == RECHECK {
+      nset(N_BAD, a, BOUNDED)
+    }
+    k += 1
+  }
+  var w = 0
+  k = 0
+  while k < g[G_NVADD] && k < 8192 {
+    let i = sm[A_VADD + (k & 65535)]
+    if nget(N_BAD, slot(fir::arg(i, 0))) != BAD_USE && w >= 0 && w < 8192 {
+      sm[A_VADD + (w & 65535)] = i
+      w = wrapping_add(w, 1)
+    }
+    k += 1
+  }
+  g[G_NVADD] = w
+  return 0
+}
+
+fn scan() -> i64 {
+  if collect_allocas() == 0 {
+    return 0
+  }
+  offsets_from_bases()
+  for_insts(0)
+  if classify_allocas() == 0 {
+    return 1
+  }
+  g[G_NVADD] = 0
+  for_insts(1)
+  settle_recheck()
+  if g[G_NVADD] == 0 {
+    return 1
+  }
+  place_var_adds()
+  for_insts(2)
+  return 1
+}
+
+# ---- moved accesses
+
+# access (i, address at `at`) of local a replaces the access of old
+fn note(old: i64, i: i64, ax: i64) -> i64 {
+  let a = ax / 1048576
+  let at = ax % 1048576
+  let p = fir::arg(i, 0)
+  if slot(p) == 0 {
+    nset(N_SLOT, p, a)
+    nset(N_OFF, p, at)
+  }
+  let n = g[G_NMV]
+  if n < 1 || n >= 65536 {
+    ir::fail(4)
+  }
+  g[G_NMV] = n + 1
+  ls[L_MVI + (n & 65535)] = i
+  ls[L_MVA + (n & 65535)] = a
+  ls[L_MVAT + (n & 65535)] = at
+  ls[L_MVSZ + (n & 65535)] = tsize(mem_of(i))
+  ls[L_MVN + (n & 65535)] = 0
+  if nget(N_MHEAD, old) == 0 {
+    nset(N_MHEAD, old, n)
+  } else {
+    ls[L_MVN + (nget(N_MTAIL, old) & 65535)] = n
+  }
+  nset(N_MTAIL, old, n)
+  return 0
+}
+
+# put access (i, a) at place at (ax = at * 1048576 + size) into the new list
+fn put_access(k: i64, i: i64, a: i64) -> i64 {
+  if k < 0 || k >= 65536 {
+    ir::fail(4)
+  }
+  let m = k & 65535
+  ls[L_BI + m] = i
+  ls[L_BA + m] = a
+  return 0
+}
+
+fn put_place(k: i64, at: i64, size: i64) -> i64 {
+  let m = k & 65535
+  ls[L_BAT + m] = at
+  ls[L_BSZ + m] = size
+  return 0
+}
+
+# the new entries for old access k, at w; returns the next free place
+fn move_access(k: i64, w: i64) -> i64 {
+  let m = k & 65535
+  let i = ls[L_ACI + m]
+  var e = nget(N_MHEAD, i)
+  if e == 0 {
+    put_access(w, i, ls[L_ACA + m])
+    put_place(w, ls[L_ACAT + m], ls[L_ACSZ + m])
+    return w + 1
+  }
+  var n = w
+  while e != 0 {
+    let x = e & 65535
+    put_access(n, ls[L_MVI + x], ls[L_MVA + x])
+    put_place(n, ls[L_MVAT + x], ls[L_MVSZ + x])
+    n = wrapping_add(n, 1)
+    e = ls[L_MVN + x]
+  }
+  return n
+}
+
+fn take_new(k: i64) -> i64 {
+  let m = k & 65535
+  ls[L_ACI + m] = ls[L_BI + m]
+  ls[L_ACA + m] = ls[L_BA + m]
+  ls[L_ACAT + m] = ls[L_BAT + m]
+  ls[L_ACSZ + m] = ls[L_BSZ + m]
+  return 0
+}
+
+# rebuild the access list with the moved accesses in place of the old ones
+fn update_accesses() -> i64 {
+  if g[G_NMV] == 1 {
+    return 0
+  }
+  var w = 0
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    w = move_access(k, w)
+    k += 1
+  }
+  k = 0
+  while k < w && k < 65536 {
+    take_new(k)
+    k += 1
+  }
+  g[G_NACC] = w
+  clear_nodes(N_MHEAD)
+  g[G_NMV] = 1
+  return 0
+}
+
+# ---- sorting (heap sort of ls[L_SORT ..])
+
+fn sift(start: i64, n: i64) -> i64 {
+  var root = start & 131071
+  while root < 65536 {
+    var child = 2 * root + 1
+    if child >= n {
+      return 0
+    }
+    if child + 1 < n && ls[L_SORT + (child & 65535)] < ls[L_SORT + ((child + 1) & 65535)] {
+      child += 1
+    }
+    let r = ls[L_SORT + (root & 65535)]
+    let c = ls[L_SORT + (child & 65535)]
+    if r >= c {
+      return 0
+    }
+    ls[L_SORT + (root & 65535)] = c
+    ls[L_SORT + (child & 65535)] = r
+    root = child & 131071
+  }
+  return 0
+}
+
+fn sort_keys(n: i64) -> i64 {
+  var s = n / 2 - 1
+  while s >= 0 {
+    sift(s, n)
+    s = wrapping_sub(s, 1)
+  }
+  var end = n - 1
+  while end > 0 {
+    let a = ls[L_SORT]
+    let b = ls[L_SORT + (end & 65535)]
+    ls[L_SORT] = b
+    ls[L_SORT + (end & 65535)] = a
+    sift(0, end)
+    end = wrapping_sub(end, 1)
+  }
+  return 0
+}
+
+# ---- cut_copy_chains
+
+# 1 when two of the ranges recorded in L_SORT (local, low, high) of one local overlap; mark those locals
+fn mark_mixed(n: i64) -> i64 {
+  var any = 0
+  var prev = 0 - 1
+  var k = 0
+  while k < n && k < 65536 {
+    let key = ls[L_SORT + (k & 65535)]
+    if prev >= 0 && key != prev && (key >> 40) == (prev >> 40) {
+      let lo = (key >> 20) & 1048575
+      let phi = prev & 1048575
+      if lo < phi {
+        nset(N_MARK, sm[A_LIST + ((key >> 40) & 1023)], 1)
+        any = 1
+      }
+    }
+    prev = key
+    k += 1
+  }
+  return any
+}
+
+fn range_key(a: i64, lo: i64, hi: i64) -> i64 {
+  return (nget(N_AIX, a) << 40) | ((lo & 1048575) << 20) | (hi & 1048575)
+}
+
+fn push_key(n: i64, key: i64) -> i64 {
+  if n < 0 || n >= 65536 {
+    ir::fail(4)
+  }
+  ls[L_SORT + (n & 65535)] = key
+  return n + 1
+}
+
+fn clear_marks() -> i64 {
+  var k = 0
+  while k < g[G_NA] && k < 1024 {
+    nset(N_MARK, sm[A_LIST + (k & 65535)], 0)
+    k += 1
+  }
+  return 0
+}
+
+fn has_cut(a: i64, c: i64) -> i64 {
+  let w = (nget(N_AIX, a) & 1023) * 8 + ((c / 64) & 7)
+  return (cutm[w & 8191] >> (c & 63)) & 1
+}
+
+fn add_cut(a: i64, c: i64) -> i64 {
+  if c < 0 || c > LOCAL_MAX || has_cut(a, c) == 1 {
+    return 0
+  }
+  let w = (nget(N_AIX, a) & 1023) * 8 + ((c / 64) & 7)
+  cutm[w & 8191] = cutm[w & 8191] | (1 << (c & 63))
+  return 1
+}
+
+fn cget(c: i64, f: i64) -> i64 {
+  return cpy[(c & 4095) * 16 + (f & 15)]
+}
+
+fn cset(c: i64, f: i64, v: i64) -> i64 {
+  cpy[(c & 4095) * 16 + (f & 15)] = v
+  return 0
+}
+
+fn bget(c: i64, k: i64) -> i64 {
+  return cpb[(c & 4095) * 16 + (k & 15)]
+}
+
+fn bset(c: i64, k: i64, v: i64) -> i64 {
+  cpb[(c & 4095) * 16 + (k & 15)] = v
+  return 0
+}
+
+# the uses of every node and one user of each
+fn note_users() -> i64 {
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      if fir::dead(i) == 0 && fir::op(i) != fir::CONST && fir::op(i) != fir::FCONST {
+        var k = 0
+        while k < fir::nargs(i) {
+          let a = fir::arg(i, k)
+          nset(N_USES, a, nget(N_USES, a) + 1)
+          nset(N_USER, a, i)
+          k = wrapping_add(k, 1)
+        }
+      }
+      i = fir::next(i)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn copy_candidates() -> i64 {
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    let i = ls[L_ACI + (k & 65535)]
+    let a = ls[L_ACA + (k & 65535)]
+    let m = mem_of(i)
+    if fir::op(i) == fir::LOAD && nget(N_BAD, a) == 0 && (m == fir::I16 || m == fir::I32 || m == fir::I64) {
+      let n = g[G_NCP]
+      if n >= 0 && n < NCOPY {
+        cset(n, C_LD, i)
+        cset(n, C_A, a)
+        cset(n, C_AT, ls[L_ACAT + (k & 65535)])
+        cset(n, C_SIZE, ls[L_ACSZ + (k & 65535)])
+        g[G_NCP] = n + 1
+      }
+    }
+    k += 1
+  }
+  return g[G_NCP]
+}
+
+# 1 when copy c is a load used only by a store into a known local
+fn complete_copy(c: i64) -> i64 {
+  let ld = cget(c, C_LD)
+  if nget(N_USES, ld) != 1 {
+    return 0
+  }
+  let st = nget(N_USER, ld)
+  if fir::op(st) != fir::STORE || fir::arg(st, 1) != ld || fir::arg(st, 0) == ld || mem_of(st) != mem_of(ld) {
+    return 0
+  }
+  let sa = fir::arg(st, 0)
+  let b = slot(sa)
+  if b == 0 || nget(N_BAD, b) != 0 || off_of(sa) < 0 || is_life(st) == 1 {
+    return 0
+  }
+  cset(c, C_ST, st)
+  cset(c, C_B, b)
+  cset(c, C_BT, off_of(sa))
+  let at = cget(c, C_AT)
+  let bt = off_of(sa)
+  let size = cget(c, C_SIZE)
+  if cget(c, C_A) == b && at < bt + size && bt < at + size {
+    return 0
+  }
+  return 1
+}
+
+fn copy_to(m: i64, c: i64) -> i64 {
+  if m == c {
+    return 0
+  }
+  var f = 0
+  while f < 16 {
+    cset(m, f, cget(c, f))
+    bset(m, f, bget(c, f))
+    f += 1
+  }
+  return 0
+}
+
+fn filter_copies(what: i64) -> i64 {
+  var m = 0
+  var c = 0
+  while c < g[G_NCP] && c < NCOPY {
+    var ok = 0
+    if what == 0 {
+      ok = complete_copy(c)
+    } else if what == 1 {
+      ok = narrow_copy(c)
+    } else {
+      ok = unmixed_copy(c)
+    }
+    if ok == 1 {
+      copy_to(m, c)
+      m = wrapping_add(m, 1)
+    }
+    c += 1
+  }
+  g[G_NCP] = m
+  return 0
+}
+
+fn cut_ends() -> i64 {
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    let a = ls[L_ACA + (k & 65535)]
+    if nget(N_BAD, a) == 0 {
+      add_cut(a, ls[L_ACAT + (k & 65535)])
+      add_cut(a, ls[L_ACAT + (k & 65535)] + ls[L_ACSZ + (k & 65535)])
+    }
+    k += 1
+  }
+  return 0
+}
+
+# the cuts of `from` inside the copied range come over to the other side
+fn spread_side(c: i64, side: i64) -> i64 {
+  var from = cget(c, C_A)
+  var dst = cget(c, C_B)
+  var fo = cget(c, C_AT)
+  var to = cget(c, C_BT)
+  if side == 1 {
+    from = cget(c, C_B)
+    dst = cget(c, C_A)
+    fo = cget(c, C_BT)
+    to = cget(c, C_AT)
+  }
+  let size = cget(c, C_SIZE)
+  var found = 0
+  var x = 1
+  while x < size && x < 64 {
+    if has_cut(from, fo + x) == 1 {
+      found = found | (1 << (x & 63))
+    }
+    x += 1
+  }
+  var more = 0
+  x = 1
+  while x < size && x < 64 {
+    if ((found >> (x & 63)) & 1) == 1 {
+      more = more | add_cut(dst, to + x)
+    }
+    x += 1
+  }
+  return more
+}
+
+fn spread_cuts() -> i64 {
+  var round = 0
+  while round < 8 {
+    var more = 0
+    var c = 0
+    while c < g[G_NCP] && c < NCOPY {
+      more = more | spread_side(c, 0)
+      more = more | spread_side(c, 1)
+      c += 1
+    }
+    if more == 0 {
+      return 0
+    }
+    round += 1
+  }
+  return 0
+}
+
+fn narrow_copy(c: i64) -> i64 {
+  let size = cget(c, C_SIZE)
+  let a = cget(c, C_A)
+  let at = cget(c, C_AT)
+  var n = 0
+  bset(c, 0, 0)
+  n = 1
+  var x = 1
+  while x < size && x < 64 {
+    if has_cut(a, at + x) == 1 && n < 15 {
+      bset(c, n, x)
+      n += 1
+    }
+    x += 1
+  }
+  bset(c, n, size)
+  n += 1
+  cset(c, C_NB, n)
+  var ok = i64(n > 2)
+  var narrow = 0
+  var k = 0
+  while k + 1 < n && k < 15 {
+    let w = bget(c, k + 1) - bget(c, k)
+    if !(w == 1 || w == 2 || w == 4) {
+      ok = 0
+    }
+    if w < 4 {
+      narrow = 1
+    }
+    k += 1
+  }
+  if ok == 0 || narrow == 0 {
+    return 0
+  }
+  nset(N_MOVED, cget(c, C_LD), 1)
+  nset(N_MOVED, cget(c, C_ST), 1)
+  return 1
+}
+
+fn unmixed_copy(c: i64) -> i64 {
+  if nget(N_MARK, cget(c, C_A)) == 1 || nget(N_MARK, cget(c, C_B)) == 1 {
+    nset(N_MOVED, cget(c, C_LD), 0)
+    nset(N_MOVED, cget(c, C_ST), 0)
+    g[G_ANY] = 1
+    return 0
+  }
+  return 1
+}
+
+# the ranges of the accesses that stay, and the pieces of the copies
+fn gather_ranges() -> i64 {
+  var n = 0
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    let a = ls[L_ACA + (k & 65535)]
+    let i = ls[L_ACI + (k & 65535)]
+    if nget(N_BAD, a) == 0 && nget(N_MOVED, i) == 0 && !(fir::op(i) == fir::STORE && is_intc(fir::arg(i, 1)) == 1) {
+      n = push_key(n, range_key(a, ls[L_ACAT + (k & 65535)], ls[L_ACAT + (k & 65535)] + ls[L_ACSZ + (k & 65535)]))
+    }
+    k += 1
+  }
+  var c = 0
+  while c < g[G_NCP] && c < NCOPY {
+    var p = 0
+    while p + 1 < cget(c, C_NB) && p < 15 {
+      n = push_key(n, range_key(cget(c, C_A), cget(c, C_AT) + bget(c, p), cget(c, C_AT) + bget(c, p + 1)))
+      n = push_key(n, range_key(cget(c, C_B), cget(c, C_BT) + bget(c, p), cget(c, C_BT) + bget(c, p + 1)))
+      p += 1
+    }
+    c += 1
+  }
+  return n
+}
+
+fn settle_copies() -> i64 {
+  var again = 1
+  var rounds = 0
+  while again == 1 && g[G_NCP] > 0 && rounds < 4096 {
+    let n = gather_ranges()
+    sort_keys(n)
+    clear_marks()
+    mark_mixed(n)
+    g[G_ANY] = 0
+    filter_copies(2)
+    again = g[G_ANY]
+    rounds += 1
+  }
+  clear_marks()
+  return 0
+}
+
+fn mem_of_width(w: i64) -> i64 {
+  if w == 1 {
+    return fir::I8
+  }
+  if w == 2 {
+    return fir::I16
+  }
+  if w == 4 {
+    return fir::I32
+  }
+  return fir::I64
+}
+
+# split one copied load (phase 0) or store (phase 1) into its pieces
+fn split_copy_side(c: i64, phase: i64) -> i64 {
+  var i = cget(c, C_LD)
+  if phase == 1 {
+    i = cget(c, C_ST)
+  }
+  g[G_ANCHOR] = i
+  let base = fir::arg(i, 0)
+  var p = 0
+  while p + 1 < cget(c, C_NB) && p < 15 {
+    let o = bget(c, p)
+    let w = bget(c, p + 1) - o
+    let mem = mem_of_width(w)
+    var x = 0
+    if phase == 0 {
+      let addr = offset_addr(base, o)
+      x = load_at(fir::I32, mem * 2, addr)
+      cpb[65536 + (c & 4095) * 16 + (p & 15)] = x
+    } else {
+      let addr = offset_addr(base, o)
+      g[G_TBAA] = tb_of(i)
+      x = store_at(mem, addr, cpb[65536 + (c & 4095) * 16 + (p & 15)])
+      g[G_TBAA] = 0
+    }
+    note(i, x, slot(base) * 1048576 + ((off_of(base) + o) & 1048575))
+    p += 1
+  }
+  kill(i)
+  return 0
+}
+
+fn any_overlap() -> i64 {
+  var n = 0
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    let a = ls[L_ACA + (k & 65535)]
+    if nget(N_BAD, a) == 0 {
+      n = push_key(n, range_key(a, ls[L_ACAT + (k & 65535)], ls[L_ACAT + (k & 65535)] + ls[L_ACSZ + (k & 65535)]))
+    }
+    k += 1
+  }
+  sort_keys(n)
+  clear_marks()
+  let any = mark_mixed(n)
+  clear_marks()
+  return any
+}
+
+# which copy an instruction of a block belongs to, in N_WLO (copy + 1)
+fn cut_copy_chains() -> i64 {
+  if any_overlap() == 0 {
+    return 0
+  }
+  g[G_NCP] = 0
+  if copy_candidates() == 0 {
+    return 0
+  }
+  note_users()
+  filter_copies(0)
+  if g[G_NCP] == 0 {
+    return 0
+  }
+  var k = 0
+  while k < 8192 {
+    cutm[k] = 0
+    k += 1
+  }
+  cut_ends()
+  spread_cuts()
+  filter_copies(1)
+  settle_copies()
+  if g[G_NCP] == 0 {
+    return 0
+  }
+  var c = 0
+  while c < g[G_NCP] && c < NCOPY {
+    nset(N_WLO, cget(c, C_LD), c + 1)
+    nset(N_WLO, cget(c, C_ST), c + 1)
+    c += 1
+  }
+  split_moved(0)
+  split_moved(1)
+  c = 0
+  while c < g[G_NCP] && c < NCOPY {
+    nset(N_WLO, cget(c, C_LD), 0)
+    nset(N_WLO, cget(c, C_ST), 0)
+    nset(N_MOVED, cget(c, C_LD), 0)
+    nset(N_MOVED, cget(c, C_ST), 0)
+    c += 1
+  }
+  return 1
+}
+
+fn split_moved(phase: i64) -> i64 {
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      let following = fir::next(i)
+      let c = nget(N_WLO, i)
+      if c > 0 && fir::dead(i) == 0 && nget(N_MOVED, i) == 1 && i64(fir::op(i) == fir::LOAD) == i64(phase == 0) {
+        split_copy_side(c - 1, phase)
+      }
+      i = following
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+# ---- split_mixed_width_accesses
+
+# the accesses of local a, in L_SORT as indices into the access list
+fn accesses_of(a: i64) -> i64 {
+  var n = 0
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    if ls[L_ACA + (k & 65535)] == a {
+      n = push_key(n, k)
+    }
+    k += 1
+  }
+  return n
+}
+
+fn acc_i(k: i64) -> i64 {
+  return ls[L_ACI + (ls[L_SORT + (k & 65535)] & 65535)]
+}
+
+fn acc_at(k: i64) -> i64 {
+  return ls[L_ACAT + (ls[L_SORT + (k & 65535)] & 65535)]
+}
+
+fn acc_sz(k: i64) -> i64 {
+  return ls[L_ACSZ + (ls[L_SORT + (k & 65535)] & 65535)]
+}
+
+# sort the accesses of one local by (at ascending, size descending), keeping their order otherwise
+fn sort_by_place(n: i64) -> i64 {
+  var k = 0
+  while k < n && k < 65536 {
+    let x = ls[L_SORT + (k & 65535)] & 65535
+    ls[L_SORT + (k & 65535)] = (((ls[L_ACAT + (x & 65535)] & 1023) * 2048 + (2047 - (ls[L_ACSZ + (x & 65535)] & 2047))) << 32) | x
+    k += 1
+  }
+  sort_keys(n)
+  k = 0
+  while k < n && k < 65536 {
+    ls[L_SORT + (k & 65535)] = ls[L_SORT + (k & 65535)] & 65535
+    k += 1
+  }
+  return 0
+}
+
+# 1 when access k of a group of width w at lo may be widened; loads to widen go to sm[A_FH ..]
+fn widen_access(k: i64, lo: i64, w: i64) -> i64 {
+  let i = acc_i(k)
+  if acc_sz(k) == w {
+    return 1
+  }
+  if fir::op(i) == fir::STORE {
+    let vt = fir::ty(fir::arg(i, 1))
+    let m = mem_of(i)
+    if w != 8 || acc_at(k) != lo {
+      return 0
+    }
+    return i64((m == fir::I32 && vt == fir::I32) || (m == fir::F32 && vt != fir::I32 && vt != fir::I64))
+  }
+  let m = mem_of(i)
+  if !(m == fir::I8 || m == fir::I16 || m == fir::I32 || m == fir::F32) {
+    return 0
+  }
+  let n = g[G_NFIT]
+  if n >= 0 && n < 8 {
+    sm[A_FH + (n & 65535)] = i
+    sm[A_FV + (n & 65535)] = lo * 65536 + w
+  }
+  g[G_NFIT] = n + 1
+  return 1
+}
+
+fn widen_slices(n: i64) -> i64 {
+  sort_by_place(n)
+  var ok = 1
+  var any = 0
+  g[G_NFIT] = 0
+  var k = 0
+  while k < n && ok == 1 && k < 65536 {
+    let lo = acc_at(k)
+    var hi = lo + acc_sz(k)
+    var e = k + 1
+    while e < n && e < 65536 && acc_at(e) < hi {
+      let end = acc_at(e) + acc_sz(e)
+      if end > hi {
+        hi = end
+      }
+      e += 1
+    }
+    var same = 1
+    var j = k
+    while j < e && j < 65536 {
+      if acc_at(j) != lo || acc_sz(j) != hi - lo {
+        same = 0
+      }
+      j += 1
+    }
+    if same == 0 {
+      let w = hi - lo
+      ok = i64((w == 4 || w == 8) && acc_sz(k) == w)
+      j = k
+      while j < e && ok == 1 && j < 65536 {
+        ok = widen_access(j, lo, w)
+        j += 1
+      }
+      any = 1
+    }
+    k = e
+  }
+  if ok == 0 || any == 0 || g[G_NFIT] > 4 {
+    return 0
+  }
+  var m = 0
+  while m < g[G_NFIT] && m < 8 {
+    let i = sm[A_FH + (m & 65535)]
+    if nget(N_WW, i) == 0 {
+      nset(N_WLO, i, sm[A_FV + (m & 65535)] / 65536)
+      nset(N_WW, i, sm[A_FV + (m & 65535)] % 65536)
+      g[G_NBI] = g[G_NBI] + 1
+    }
+    m += 1
+  }
+  return 1
+}
+
+# the cut points, sorted and unique, in cu[0 .. g[G_NCUT])
+fn cu_insert(x: i64) -> i64 {
+  var n = g[G_NCUT]
+  var k = 0
+  while k < n && k < NCUT && cu[k & 1023] < x {
+    k += 1
+  }
+  if k < n && k < NCUT && cu[k & 1023] == x {
+    return 0
+  }
+  if n < 0 || n >= NCUT {
+    ir::fail(4)
+  }
+  var j = n
+  while j > k && j > 0 && j < NCUT {
+    cu[j & 1023] = cu[(j - 1) & 1023]
+    j -= 1
+  }
+  if k >= 0 && k < NCUT {
+    cu[k & 1023] = x
+  }
+  g[G_NCUT] = n + 1
+  return 0
+}
+
+fn cu_find(x: i64) -> i64 {
+  var k = 0
+  while k < g[G_NCUT] && k < NCUT && cu[k & 1023] < x {
+    k += 1
+  }
+  return k
+}
+
+fn power_or_zero(s: i64) -> i64 {
+  return i64((s & (s - 1)) == 0)
+}
+
+fn fill_cuts(n: i64) -> i64 {
+  g[G_NCUT] = 0
+  var k = 0
+  while k < n && k < 65536 {
+    cu_insert(acc_at(k))
+    cu_insert(acc_at(k) + acc_sz(k))
+    k += 1
+  }
+  k = 0
+  while k + 1 < g[G_NCUT] && k < NCUT - 1 {
+    let lo = cu[k & 1023]
+    let s = cu[(k + 1) & 1023] - lo
+    if !(s >= 8 || power_or_zero(s) == 1) {
+      var step = 4
+      if (lo & 1) != 0 {
+        step = 1
+      } else if (lo & 2) != 0 {
+        step = 2
+      }
+      while step > s && step > 1 {
+        step = step / 2
+      }
+      cu_insert(lo + step)
+    }
+    k += 1
+  }
+  return 0
+}
+
+# cut flags: in_multi 1, non_int 2, psign 4, read 8; kept in cu[NCUT + p]
+fn cflag(p: i64, bit: i64) -> i64 {
+  return i64((cu[NCUT + (p & 511)] & bit) != 0)
+}
+
+fn cflag_set(p: i64, bit: i64) -> i64 {
+  cu[NCUT + (p & 511)] = cu[NCUT + (p & 511)] | bit
+  return 0
+}
+
+# the first piece of access k and the number of pieces, as first * 65536 + count
+fn pieces(k: i64) -> i64 {
+  let first = cu_find(acc_at(k))
+  let last = cu_find(acc_at(k) + acc_sz(k))
+  return first * 65536 + (last - first)
+}
+
+fn mark_reads(k: i64) -> i64 {
+  if fir::op(acc_i(k)) == fir::LOAD {
+    let pc = pieces(k)
+    var p = pc / 65536
+    while p < pc / 65536 + pc % 65536 {
+      cflag_set(p, 8)
+      p += 1
+    }
+  }
+  return 0
+}
+
+fn stored_narrower(k: i64, n: i64) -> i64 {
+  var y = 0
+  while y < n && y < 65536 {
+    if fir::op(acc_i(y)) == fir::STORE && acc_sz(y) < acc_sz(k) && acc_at(y) < acc_at(k) + acc_sz(k) && acc_at(k) < acc_at(y) + acc_sz(y) {
+      return 1
+    }
+    y += 1
+  }
+  return 0
+}
+
+# the values stored as 16 bits, through phis and selects (N_MARK bit 2)
+fn mark_stored16() -> i64 {
+  var top = 0
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      if fir::dead(i) == 0 && fir::op(i) == fir::STORE && mem_of(i) == fir::I16 {
+        top = push_work(top, fir::arg(i, 1))
+      }
+      i = fir::next(i)
+    }
+    b = wrapping_add(b, 1)
+  }
+  while top > 0 && top <= 65536 {
+    top -= 1
+    let v = ls[L_BI + (top & 65535)]
+    if (nget(N_MARK, v) & 2) == 0 {
+      nset(N_MARK, v, nget(N_MARK, v) | 2)
+      if fir::op(v) == fir::PHI {
+        var k = 0
+        while k < fir::nargs(v) {
+          top = push_work(top, fir::arg(v, k))
+          k = wrapping_add(k, 1)
+        }
+      } else if fir::op(v) == fir::SELECT {
+        top = push_work(top, fir::arg(v, 1))
+        top = push_work(top, fir::arg(v, 2))
+      }
+    }
+  }
+  return 0
+}
+
+fn push_work(top: i64, v: i64) -> i64 {
+  if top < 0 || top >= 65536 {
+    ir::fail(4)
+  }
+  ls[L_BI + (top & 65535)] = v
+  return top + 1
+}
+
+# check access k of the local; the result: 0 not splittable, 1 single piece, 2 several pieces (plus 4: wide load, 8:
+# stores not joined)
+fn check_access(k: i64, n: i64) -> i64 {
+  let pc = pieces(k)
+  let first = pc / 65536
+  let np = pc % 65536
+  let i = acc_i(k)
+  var ok = 1
+  var p = first
+  while p < first + np && p < 511 {
+    let s = cu[(p + 1) & 511] - cu[p & 511]
+    if !(s == 1 || s == 2 || s == 4 || s == 8) {
+      ok = 0
+    }
+    if np > 1 {
+      cflag_set(p, 1)
+    }
+    if is_int_ty(mem_of(i)) == 0 {
+      cflag_set(p, 2)
+    }
+    if np == 1 && fir::op(i) == fir::LOAD && sgn_of(i) == 1 && acc_sz(k) < 4 {
+      cflag_set(p, 4)
+    }
+    p += 1
+  }
+  if ok == 0 {
+    return 0
+  }
+  if np == 1 {
+    return 1
+  }
+  var flags = 2
+  if !(np <= 2 || (np <= 4 && fir::op(i) == fir::STORE && (is_intc(fir::arg(i, 1)) == 1 || fir::op(fir::arg(i, 1)) == fir::OR))) {
+    return 0
+  }
+  if fir::op(i) == fir::LOAD && stored_narrower(k, n) == 1 {
+    flags = flags | 4
+  }
+  if fir::op(i) == fir::STORE {
+    let v = fir::arg(i, 1)
+    let vt = fir::ty(v)
+    var read_pieces = 0
+    p = first
+    while p < first + np && p < 512 {
+      read_pieces += cflag(p, 8)
+      p += 1
+    }
+    if !(fir::op(v) == fir::OR || (is_intc(v) == 1 && read_pieces <= 1)) {
+      flags = flags | 8
+    }
+    let m = mem_of(i)
+    if !((m == fir::I16 || m == fir::I32 || m == fir::I64) && (vt == fir::I32 || vt == fir::I64) && tsize(vt) >= tsize(m)) {
+      return 0
+    }
+  } else {
+    let m = mem_of(i)
+    let t = fir::ty(i)
+    let half = i64(m == fir::I16 && t == fir::I32 && sgn_of(i) == 0 && (nget(N_MARK, i) & 2) == 0)
+    if !((m == fir::I64 && t == fir::I64) || (m == fir::I32 && (t == fir::I32 || t == fir::I64)) || half == 1) {
+      return 0
+    }
+  }
+  return flags
+}
+
+fn record_split(k: i64, a: i64) -> i64 {
+  let pc = pieces(k)
+  let first = pc / 65536
+  let np = pc % 65536
+  let i = acc_i(k)
+  if np == 1 {
+    if fir::op(i) == fir::STORE && acc_sz(k) < 4 && cflag(first, 1) == 1 {
+      let v = fir::arg(i, 1)
+      if fir::ty(v) == fir::I32 && is_intc(v) == 0 {
+        let n = g[G_NNAR]
+        if n >= 0 && n < 4096 {
+          sm[A_NARI + (n & 65535)] = i
+          sm[A_NARS + (n & 65535)] = cflag(first, 4)
+          g[G_NNAR] = n + 1
+        }
+      }
+    }
+    return 0
+  }
+  if np > 4 {
+    return 0
+  }
+  var t = nget(N_TODO, i)
+  if t == 0 {
+    t = g[G_NTODO] + 1
+    if t >= 4095 {
+      ir::fail(4)
+    }
+    g[G_NTODO] = t
+    nset(N_TODO, i, t)
+  }
+  let at = (t & 4095) * 16
+  td[at & 65535] = a
+  td[(at + 1) & 65535] = np
+  put_bound(at + 2, first)
+  put_bound(at + 3, first + 1)
+  put_bound(at + 4, first + 2)
+  put_bound(at + 5, first + 3)
+  put_bound(at + 6, first + 4)
+  put_sign(at + 8, first)
+  put_sign(at + 9, first + 1)
+  put_sign(at + 10, first + 2)
+  put_sign(at + 11, first + 3)
+  return 0
+}
+
+fn put_bound(at: i64, p: i64) -> i64 {
+  td[at & 65535] = cu[p & 511]
+  return 0
+}
+
+fn put_sign(at: i64, p: i64) -> i64 {
+  td[at & 65535] = cflag(p, 4)
+  return 0
+}
+
+fn mixed_local(a: i64, small: i64) -> i64 {
+  let n = accesses_of(a)
+  if n == 0 {
+    return 0
+  }
+  if small == 0 && fir::imm(a) >= 4 && fir::nblocks() <= 1000 {
+    if widen_slices(n) == 1 {
+      return 0
+    }
+    accesses_of(a)
+  }
+  if fir::imm(a) < 5 || n > 256 {
+    return 0
+  }
+  fill_cuts(n)
+  if g[G_NCUT] > 500 {
+    return 0
+  }
+  var p = 0
+  while p < 512 {
+    cu[NCUT + p] = 0
+    p += 1
+  }
+  var k = 0
+  while k < n && k < 65536 {
+    mark_reads(k)
+    k += 1
+  }
+  var ok = 1
+  var any_multi = 0
+  var wide_load = 0
+  var joined = 1
+  k = 0
+  while k < n && ok == 1 && k < 65536 {
+    let r = check_access(k, n)
+    if r == 0 {
+      ok = 0
+    }
+    if r >= 2 {
+      any_multi = 1
+    }
+    if (r & 4) != 0 {
+      wide_load = 1
+    }
+    if (r & 8) != 0 {
+      joined = 0
+    }
+    k += 1
+  }
+  p = 0
+  while p < g[G_NCUT] && p < 512 {
+    if cflag(p, 1) == 1 && cflag(p, 2) == 1 {
+      ok = 0
+    }
+    p += 1
+  }
+  if ok == 0 || any_multi == 0 || (wide_load == 0 && joined == 0) {
+    return 0
+  }
+  k = 0
+  while k < n && k < 65536 {
+    record_split(k, a)
+    k += 1
+  }
+  return 0
+}
+
+fn or_part(v: i64, want: i64) -> i64 {
+  let at = want / 256
+  let bits = want % 256
+  var n = 0
+  var ns = 1
+  cu[1112] = v
+  while ns > 0 && ns <= 4 {
+    ns -= 1
+    let x = cu[1112 + (ns & 7)]
+    if fir::op(x) == fir::OR && ns + 2 <= 4 {
+      cu[1112 + (ns & 7)] = fir::arg(x, 0)
+      cu[1112 + ((ns + 1) & 7)] = fir::arg(x, 1)
+      ns += 2
+    } else if n < 4 {
+      cu[1120 + (n & 7)] = x
+      n += 1
+    } else {
+      return 0
+    }
+  }
+  var hit = 0
+  var k = 0
+  while k < n && k < 4 {
+    var x = cu[1120 + (k & 7)]
+    var sh = 0
+    if fir::op(x) == fir::SHL && is_intc(fir::arg(x, 1)) == 1 {
+      sh = fir::imm(fir::arg(x, 1))
+      x = fir::arg(x, 0)
+    }
+    if fir::op(x) == fir::ZEXT && fir::ty(x) == fir::I64 {
+      x = fir::arg(x, 0)
+    } else if sh != 0 || fir::ty(x) != fir::I32 {
+      return 0
+    }
+    var w = 32
+    if fir::op(x) == fir::ZEXT8 {
+      w = 8
+    } else if fir::op(x) == fir::ZEXT16 {
+      w = 16
+    }
+    if fir::ty(x) != fir::I32 {
+      return 0
+    }
+    if sh == at && w == bits {
+      if hit != 0 {
+        return 0
+      }
+      hit = x
+    } else if sh < at + bits && at < sh + w {
+      return 0
+    }
+    k += 1
+  }
+  return hit
+}
+
+fn ext_of(size: i64, sgn: i64) -> i64 {
+  if size == 1 {
+    if sgn == 1 {
+      return fir::SEXT8
+    }
+    return fir::ZEXT8
+  }
+  if sgn == 1 {
+    return fir::SEXT16
+  }
+  return fir::ZEXT16
+}
+
+fn widen_load(i: i64) -> i64 {
+  let lo = nget(N_WLO, i)
+  let w = nget(N_WW, i)
+  let addr = fir::arg(i, 0)
+  let a = slot(addr)
+  let r = off_of(addr) - lo
+  let size = tsize(mem_of(i))
+  var vt = fir::I32
+  if w == 8 {
+    vt = fir::I64
+  }
+  g[G_ANCHOR] = i
+  let at = offset_addr(a, lo)
+  var v = load_at(vt, vt * 2, at)
+  note(i, v, a * 1048576 + (lo & 1048575))
+  if r != 0 {
+    let c = konst(vt, 8 * r)
+    v = make2(fir::SHR, vt, v, c)
+  }
+  if vt == fir::I64 {
+    v = make1(fir::TRUNC, fir::I32, v)
+  }
+  let sgn = sgn_of(i)
+  let t = fir::ty(i)
+  if mem_of(i) == fir::F32 {
+    v = make1(fir::BITCAST, fir::F32, v)
+    if t != fir::F32 {
+      v = make1(fir::FEXT, t, v)
+    }
+  } else {
+    if size == 1 || size == 2 {
+      v = make1(ext_of(size, sgn), fir::I32, v)
+    }
+    if t == fir::I64 {
+      var e = fir::ZEXT
+      if sgn == 1 {
+        e = fir::SEXT
+      }
+      v = make1(e, fir::I64, v)
+    }
+  }
+  fir::replaced(i, v)
+  return 0
+}
+
+fn split_store(i: i64, t: i64) -> i64 {
+  let at = (t & 4095) * 16
+  let a = td[at & 65535]
+  let np = td[(at + 1) & 65535]
+  let first = td[(at + 2) & 65535]
+  let v = fir::arg(i, 1)
+  let vt = fir::ty(v)
+  var p = 0
+  while p < np && p < 4 {
+    let b = td[(at + 2 + p) & 65535]
+    let r = b - first
+    let size = td[(at + 3 + p) & 65535] - b
+    let sgn = td[(at + 8 + p) & 65535]
+    let pm = mem_of_width(size)
+    var w = 0
+    if is_intc(v) == 1 {
+      let bits = fir::imm(v) >> ((8 * r) & 63)
+      var x = bits
+      if size == 1 {
+        x = bits & 255
+        if sgn == 1 && x >= 128 {
+          x = x - 256
+        }
+      }
+      if size == 2 {
+        x = bits & 65535
+        if sgn == 1 && x >= 32768 {
+          x = x - 65536
+        }
+      }
+      var ct = fir::I32
+      if size == 8 {
+        ct = fir::I64
+      }
+      w = konst(ct, x)
+    } else {
+      var part = 0
+      if vt == fir::I64 {
+        part = or_part(v, 8 * r * 256 + 8 * size)
+      }
+      if part != 0 {
+        w = part
+      } else {
+        w = v
+        if r != 0 {
+          let c = konst(vt, 8 * r)
+          w = make2(fir::SHR, vt, v, c)
+        }
+        if vt == fir::I64 && size < 8 {
+          w = make1(fir::TRUNC, fir::I32, w)
+        }
+      }
+      if size == 1 || size == 2 {
+        w = make1(ext_of(size, sgn), fir::I32, w)
+      }
+    }
+    let addr = offset_addr(a, b)
+    let st = store_at(pm, addr, w)
+    note(i, st, a * 1048576 + (b & 1048575))
+    p += 1
+  }
+  kill(i)
+  return 0
+}
+
+fn clear_load_fields(i: i64) -> i64 {
+  let ii = fir::get(i, fir::F_II)
+  if ii >= 0 {
+    ir::inst_set(ii, ir::IN_MEM_TY, 0)
+    ir::inst_set(ii, ir::IN_MEM_SIGNED, 0)
+    ir::inst_set(ii, ir::IN_TBAA, 0)
+    ir::inst_set(ii, ir::IN_NKEYS, 0)
+  }
+  return 0
+}
+
+fn split_load(i: i64, tn: i64) -> i64 {
+  let at = (tn & 4095) * 16
+  let a = td[at & 65535]
+  let np = td[(at + 1) & 65535]
+  let first = td[(at + 2) & 65535]
+  var t = fir::I32
+  if mem_of(i) == fir::I64 {
+    t = fir::I64
+  }
+  let signed = sgn_of(i)
+  let ity = fir::ty(i)
+  var sum = 0
+  var joined = 0
+  var p = 0
+  while p < np && p < 4 {
+    let b = td[(at + 2 + p) & 65535]
+    let r = b - first
+    let size = td[(at + 3 + p) & 65535] - b
+    let sgn = td[(at + 8 + p) & 65535]
+    let addr = offset_addr(a, b)
+    var w = load_at(fir::I32, mem_of_width(size) * 2 + sgn, addr)
+    note(i, w, a * 1048576 + (b & 1048575))
+    if sgn == 1 {
+      var z = fir::ZEXT16
+      if size == 1 {
+        z = fir::ZEXT8
+      }
+      w = make1(z, fir::I32, w)
+    }
+    if t == fir::I64 {
+      w = make1(fir::ZEXT, fir::I64, w)
+    }
+    if r != 0 {
+      let c = konst(t, 8 * r)
+      w = make2(fir::SHL, t, w, c)
+    }
+    if sum == 0 {
+      sum = w
+    } else if p + 1 < np || ity != t {
+      sum = make2(fir::OR, t, sum, w)
+    } else {
+      fir::set_op(i, fir::OR)
+      fir::set_args2(i, sum, w)
+      joined = 1
+    }
+    p += 1
+  }
+  clear_load_fields(i)
+  if ity != t {
+    var e = fir::ZEXT
+    if signed == 1 {
+      e = fir::SEXT
+    }
+    fir::set_op(i, e)
+    fir::set_args1(i, sum)
+  } else if joined == 0 {
+    fir::replaced(i, sum)
+  }
+  return 0
+}
+
+fn rewrite_mixed(i: i64) -> i64 {
+  if fir::op(i) == fir::LOAD && nget(N_WW, i) != 0 {
+    widen_load(i)
+    return 0
+  }
+  let t = nget(N_TODO, i)
+  if t == 0 {
+    return 0
+  }
+  g[G_ANCHOR] = i
+  if fir::op(i) == fir::STORE {
+    split_store(i, t)
+  } else if fir::op(i) == fir::LOAD {
+    split_load(i, t)
+  }
+  return 0
+}
+
+fn narrow_one_store(st: i64, sgn: i64) -> i64 {
+  var size = 2
+  if mem_of(st) == fir::I8 {
+    size = 1
+  }
+  g[G_ANCHOR] = st
+  let e = make1(ext_of(size, sgn), fir::I32, fir::arg(st, 1))
+  fir::set_arg(st, 1, e)
+  return 0
+}
+
+fn resolve_all() -> i64 {
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      fir::resolve_ops(i)
+      i = fir::next(i)
+    }
+    b = wrapping_add(b, 1)
+  }
+  return 0
+}
+
+fn split_mixed_widths(small: i64) -> i64 {
+  clear_nodes(N_TODO)
+  clear_nodes(N_WW)
+  clear_nodes(N_WLO)
+  clear_nodes(N_MARK)
+  var k = 0
+  g[G_NTODO] = 0
+  g[G_NNAR] = 0
+  g[G_NBI] = 0
+  mark_stored16()
+  k = 0
+  while k < g[G_NA] && k < 1024 {
+    let a = sm[A_LIST + (k & 65535)]
+    if nget(N_BAD, a) == 0 {
+      mixed_local(a, small)
+    }
+    k += 1
+  }
+  let widened = i64(g[G_NBI] > 0)
+  if g[G_NTODO] == 0 && widened == 0 {
+    return 0
+  }
+  k = 0
+  while k < g[G_NNAR] && k < 4096 {
+    narrow_one_store(sm[A_NARI + (k & 65535)], sm[A_NARS + (k & 65535)])
+    k += 1
+  }
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      let following = fir::next(i)
+      if fir::dead(i) == 0 && is_mem_op(i) == 1 {
+        rewrite_mixed(i)
+      }
+      i = following
+    }
+    b = wrapping_add(b, 1)
+  }
+  resolve_all()
+  clear_nodes(N_WLO)
+  clear_nodes(N_WW)
+  return widened
+}
+
+# ---- split_scalar_allocas_scanned
+
+fn pun(t: i64) -> i64 {
+  return i64(t == fir::I32 || t == fir::I64 || t == fir::F32 || t == fir::F64)
+}
+
+fn find_field(a: i64, at: i64) -> i64 {
+  var e = nget(N_FHEAD, a)
+  while e != 0 {
+    if ls[L_FOFF + (e & 65535)] == at {
+      return e
+    }
+    e = ls[L_FNEXT + (e & 65535)]
+  }
+  return 0
+}
+
+fn add_field(a: i64, at: i64, mem: i64) -> i64 {
+  let e = find_field(a, at)
+  if e != 0 {
+    let ft = ls[L_FTY + (e & 65535)]
+    if ft != mem {
+      if pun(ft) == 0 || pun(mem) == 0 {
+        nset(N_BAD, a, BAD_USE)
+      } else if tsize(mem) > tsize(ft) {
+        ls[L_FTY + (e & 65535)] = mem
+      }
+    }
+    return 0
+  }
+  let n = g[G_NF]
+  if n < 1 || n >= 65536 {
+    ir::fail(4)
+  }
+  g[G_NF] = n + 1
+  ls[L_FOFF + (n & 65535)] = at
+  ls[L_FTY + (n & 65535)] = mem
+  ls[L_FNEXT + (n & 65535)] = 0
+  ls[L_FPART + (n & 65535)] = 0
+  if nget(N_FHEAD, a) == 0 {
+    nset(N_FHEAD, a, n)
+  } else {
+    ls[L_FNEXT + (nget(N_FTAIL, a) & 65535)] = n
+  }
+  nset(N_FTAIL, a, n)
+  return 0
+}
+
+fn overlaps_kept(a: i64, at: i64, size: i64) -> i64 {
+  return i64(at < nget(N_KHI, a) && at + size > nget(N_KLO, a))
+}
+
+# the byte ranges of a local that its variable indexes reach, grown over overlapping accesses
+fn kept_ranges() -> i64 {
+  var any = 0
+  var k = 0
+  while k < g[G_NKEEP] && k < 4096 {
+    let a = sm[A_KA + (k & 65535)]
+    if sm[A_KVAR + (k & 65535)] == 1 && nget(N_BAD, a) == BOUNDED && nget(N_KHAS, a) == 0 {
+      nset(N_KHAS, a, 1)
+      nset(N_KLO, a, sm[A_KLO + (k & 65535)])
+      nset(N_KHI, a, sm[A_KHI + (k & 65535)])
+      any = 1
+    }
+    k += 1
+  }
+  if any == 0 {
+    return 0
+  }
+  k = 0
+  while k < g[G_NKEEP] && k < 4096 {
+    let a = sm[A_KA + (k & 65535)]
+    if nget(N_KHAS, a) == 1 {
+      grow_kept(a, sm[A_KLO + (k & 65535)], sm[A_KHI + (k & 65535)])
+    }
+    k += 1
+  }
+  var more = 1
+  var rounds = 0
+  while more == 1 && rounds < 4096 {
+    more = 0
+    k = 0
+    while k < g[G_NACC] && k < 65536 {
+      let a = ls[L_ACA + (k & 65535)]
+      if nget(N_KHAS, a) == 1 {
+        let at = ls[L_ACAT + (k & 65535)]
+        let size = ls[L_ACSZ + (k & 65535)]
+        if overlaps_kept(a, at, size) == 1 && (at < nget(N_KLO, a) || at + size > nget(N_KHI, a)) {
+          grow_kept(a, at, at + size)
+          more = 1
+        }
+      }
+      k += 1
+    }
+    rounds += 1
+  }
+  return 0
+}
+
+fn grow_kept(a: i64, lo: i64, hi: i64) -> i64 {
+  if lo < nget(N_KLO, a) {
+    nset(N_KLO, a, lo)
+  }
+  if hi > nget(N_KHI, a) {
+    nset(N_KHI, a, hi)
+  }
+  return 0
+}
+
+# 1 when access k may move to a field local
+fn splits(k: i64) -> i64 {
+  let a = ls[L_ACA + (k & 65535)]
+  let b = nget(N_BAD, a)
+  if b == 0 {
+    return 1
+  }
+  if b == BOUNDED && nget(N_KHAS, a) == 1 {
+    return i64(overlaps_kept(a, ls[L_ACAT + (k & 65535)], ls[L_ACSZ + (k & 65535)]) == 0)
+  }
+  return 0
+}
+
+# 1 when instruction i stores a constant integer (const_bytes)
+fn const_bytes(i: i64) -> i64 {
+  if fir::op(i) != fir::STORE || is_int_ty(mem_of(i)) == 0 {
+    return 0
+  }
+  let c = fir::arg(i, 1)
+  return i64(fir::op(c) == fir::CONST && fir::ty(c) != fir::F64)
+}
+
+# whether the constant store k is to be split over the fields below it
+fn fits_fields(k: i64) -> i64 {
+  let a = ls[L_ACA + (k & 65535)]
+  let at = ls[L_ACAT + (k & 65535)]
+  let size = ls[L_ACSZ + (k & 65535)]
+  let end = at + size
+  var tiled = 0
+  var over = 0
+  var e = nget(N_FHEAD, a)
+  while e != 0 {
+    let fo = ls[L_FOFF + (e & 65535)]
+    let ft = ls[L_FTY + (e & 65535)]
+    let fe = fo + tsize(ft)
+    if !(fo >= end || at >= fe) {
+      over += 1
+      if fo >= at && fe <= end && (ft == fir::I8 || ft == fir::I16 || ft == fir::I32) {
+        tiled += fe - fo
+      } else {
+        tiled += size + 1
+      }
+    }
+    e = ls[L_FNEXT + (e & 65535)]
+  }
+  return i64(over >= 2 && tiled == size)
+}
+
+fn collect_fields() -> i64 {
+  var k = 0
+  while k < g[G_NACC] && k < 65536 {
+    if splits(k) == 1 {
+      let i = ls[L_ACI + (k & 65535)]
+      if !(const_bytes(i) == 1 && mem_of(i) != fir::I8) {
+        add_field(ls[L_ACA + (k & 65535)], ls[L_ACAT + (k & 65535)], mem_of(i))
+      } else {
+        nset(N_MARK, i, nget(N_MARK, i) | 4)
+      }
+    }
+    k += 1
+  }
+  k = 0
+  while k < g[G_NACC] && k < 65536 {
+    let i = ls[L_ACI + (k & 65535)]
+    if (nget(N_MARK, i) & 4) != 0 {
+      nset(N_MARK, i, nget(N_MARK, i) & 3)
+      let a = ls[L_ACA + (k & 65535)]
+      if fits_fields(k) == 0 {
+        add_field(a, ls[L_ACAT + (k & 65535)], mem_of(i))
+      } else {
+        note_fit_local(a)
+        nset(N_MARK, i, nget(N_MARK, i) | 8)
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn note_fit_local(a: i64) -> i64 {
+  var k = 0
+  while k < g[G_NFITL] && k < 1024 {
+    if sm[A_FITL + (k & 65535)] == a {
+      return 0
+    }
+    k += 1
+  }
+  let n = g[G_NFITL]
+  if n >= 0 && n < 1024 {
+    sm[A_FITL + (n & 65535)] = a
+    g[G_NFITL] = n + 1
+  }
+  return 0
+}
+
+# the fields of local a must not overlap (sorted by offset)
+fn check_overlap(a: i64) -> i64 {
+  var e = nget(N_FHEAD, a)
+  while e != 0 {
+    var f = nget(N_FHEAD, a)
+    let lo = ls[L_FOFF + (e & 65535)]
+    let hi = lo + tsize(ls[L_FTY + (e & 65535)])
+    while f != 0 {
+      let x = ls[L_FOFF + (f & 65535)]
+      if f != e && x >= lo && x < hi {
+        nset(N_BAD, a, BAD_USE)
+      }
+      f = ls[L_FNEXT + (f & 65535)]
+    }
+    e = ls[L_FNEXT + (e & 65535)]
+  }
+  return 0
+}
+
+# the fields of local a in offset order, in sm[A_FH ..]; returns their number
+fn order_fields(a: i64) -> i64 {
+  var n = 0
+  var e = nget(N_FHEAD, a)
+  while e != 0 {
+    var k = n
+    while k > 0 && k < 1024 && ls[L_FOFF + (sm[A_FH + ((k - 1) & 1023)] & 65535)] > ls[L_FOFF + (e & 65535)] {
+      sm[A_FH + (k & 65535)] = sm[A_FH + ((k - 1) & 1023)]
+      k -= 1
+    }
+    if k >= 0 && k < 1024 {
+      sm[A_FH + (k & 65535)] = e
+    }
+    if n >= 1000 {
+      ir::fail(4)
+    }
+    n += 1
+    e = ls[L_FNEXT + (e & 65535)]
+  }
+  return n
+}
+
+# relink the fields of a in offset order
+fn sort_fields(a: i64) -> i64 {
+  let n = order_fields(a)
+  if n == 0 {
+    return 0
+  }
+  var k = 0
+  while k + 1 < n && k < 1023 {
+    ls[L_FNEXT + (sm[A_FH + (k & 65535)] & 65535)] = sm[A_FH + k + 1]
+    k += 1
+  }
+  ls[L_FNEXT + (sm[A_FH + ((n - 1) & 1023)] & 65535)] = 0
+  nset(N_FHEAD, a, sm[A_FH])
+  nset(N_FTAIL, a, sm[A_FH + ((n - 1) & 1023)])
+  return 0
+}
+
+# one store of a constant into a fit local: the fields it completes (N_MARK bit 8 marks the stores to fit)
+fn fit_access(k: i64, n: i64) -> i64 {
+  let i = ls[L_ACI + (k & 65535)]
+  let a = ls[L_ACA + (k & 65535)]
+  let at = ls[L_ACAT + (k & 65535)]
+  let size = ls[L_ACSZ + (k & 65535)]
+  var fit = i64((nget(N_MARK, i) & 8) != 0 && const_bytes(i) == 1)
+  var v = 0
+  if fit == 1 {
+    v = fir::imm(fir::arg(i, 1))
+  }
+  var h = 0
+  while h < n && h < 512 {
+    let e = sm[A_FH + (h & 65535)]
+    let fo = ls[L_FOFF + (e & 65535)]
+    let ft = ls[L_FTY + (e & 65535)]
+    let fsz = tsize(ft)
+    let end = at + size
+    if !(fo >= end || at >= fo + fsz) {
+      if fit == 0 {
+        if fir::op(i) == fir::LOAD && sm[A_COV + (h & 65535)] != 0 {
+          nset(N_BAD, a, BAD_USE)
+        }
+        sm[A_COV + (h & 65535)] = 0
+      } else {
+        cover(h, i, v)
+      }
+    }
+    h += 1
+  }
+  return 0
+}
+
+# the bytes of the constant store i (value v) that fall in field h
+fn cover(h: i64, i: i64, v: i64) -> i64 {
+  let e = sm[A_FH + (h & 511)]
+  let fo = ls[L_FOFF + (e & 65535)]
+  let ft = ls[L_FTY + (e & 65535)]
+  let fsz = tsize(ft)
+  let at = off_of(fir::arg(i, 0))
+  let size = tsize(mem_of(i))
+  var p = at
+  if fo > p {
+    p = fo
+  }
+  var stop = at + size
+  if fo + fsz < stop {
+    stop = fo + fsz
+  }
+  while p < stop {
+    var byte = 0
+    if p - at < 8 {
+      byte = (v >> ((8 * (p - at)) & 63)) & 255
+    }
+    if is_int_ty(ft) == 0 {
+      nset(N_BAD, slot(fir::arg(i, 0)), BAD_USE)
+    }
+    sm[A_COV + (h & 511)] = sm[A_COV + (h & 511)] | (1 << ((p - fo) & 63))
+    if p - fo < 8 {
+      let sh = (8 * (p - fo)) & 63
+      sm[A_VAL + (h & 511)] = (sm[A_VAL + (h & 511)] & ((255 << sh) ^ (0 - 1))) | (byte << sh)
+    }
+    p = wrapping_add(p, 1)
+  }
+  if sm[A_COV + (h & 511)] == (1 << (fsz & 63)) - 1 {
+    push_fit(i, h)
+    sm[A_COV + (h & 511)] = 0
+  }
+  return 0
+}
+
+fn push_fit(i: i64, h: i64) -> i64 {
+  let n = g[G_NFIT]
+  if n < 1 || n >= 8192 {
+    ir::fail(4)
+  }
+  g[G_NFIT] = n + 1
+  sm[A_FN + (n & 8191)] = 0
+  ls[L_BA + (n & 65535)] = h
+  ls[L_BAT + (n & 65535)] = sm[A_VAL + (h & 511)]
+  if nget(N_FITH, i) == 0 {
+    nset(N_FITH, i, n)
+  } else {
+    sm[A_FN + (nget(N_FITT, i) & 8191)] = n
+  }
+  nset(N_FITT, i, n)
+  return 0
+}
+
+fn clear_cover(n: i64) -> i64 {
+  var h = 0
+  while h < n && h < 512 {
+    sm[A_COV + (h & 65535)] = 0
+    h += 1
+  }
+  return 0
+}
+
+fn any_cover(n: i64) -> i64 {
+  var h = 0
+  while h < n && h < 512 {
+    if sm[A_COV + (h & 65535)] != 0 {
+      return 1
+    }
+    h += 1
+  }
+  return 0
+}
+
+# the constant stores of a fit local must complete every field they touch inside their block
+fn fit_local(a: i64) -> i64 {
+  let n = order_fields(a)
+  if n > 511 {
+    nset(N_BAD, a, BAD_USE)
+    return 0
+  }
+  clear_cover(n)
+  var h = 0
+  while h < n && h < 512 {
+    sm[A_VAL + (h & 65535)] = 0
+    h += 1
+  }
+  let was = nget(N_BAD, a)
+  var block = 0 - 1
+  var k = 0
+  while k < g[G_NACC] && k < 65536 && nget(N_BAD, a) == was {
+    if ls[L_ACA + (k & 65535)] == a && splits(k) == 1 {
+      let b = fir::get(ls[L_ACI + (k & 65535)], fir::F_BLK)
+      if b != block {
+        if any_cover(n) == 1 {
+          nset(N_BAD, a, BAD_USE)
+        }
+        clear_cover(n)
+        block = b
+      }
+      fit_access(k, n)
+    }
+    k += 1
+  }
+  if nget(N_BAD, a) == was && any_cover(n) == 1 {
+    nset(N_BAD, a, BAD_USE)
+  }
+  return 0
+}
+
+# the field locals of a; returns 1 when made
+fn make_parts(a: i64, k: i64) -> i64 {
+  let b = nget(N_BAD, a)
+  let part_of = i64(b == BOUNDED && nget(N_KHAS, a) == 1)
+  if b != 0 && part_of == 0 {
+    return k
+  }
+  var count = 0
+  var e = nget(N_FHEAD, a)
+  while e != 0 {
+    count += 1
+    e = ls[L_FNEXT + (e & 65535)]
+  }
+  var need = 2
+  if b != 0 {
+    need = 1
+  }
+  if count < need {
+    return k
+  }
+  var made = k
+  e = nget(N_FHEAD, a)
+  while e != 0 {
+    let p = fir::new_node(fir::ALLOCA, fir::I64)
+    fir::set(p, fir::F_IMM, tsize(ls[L_FTY + (e & 65535)]))
+    ls[L_FPART + (e & 65535)] = p
+    made = push_made(made, p)
+    e = ls[L_FNEXT + (e & 65535)]
+  }
+  nset(N_PART, a, 1)
+  return made
+}
+
+fn push_made(k: i64, p: i64) -> i64 {
+  if k < 0 || k >= 8192 {
+    ir::fail(4)
+  }
+  sm[A_VADD + (k & 65535)] = p
+  return k + 1
+}
+
+# replace the constant store i by stores of its parts
+fn split_fill(i: i64) -> i64 {
+  g[G_ANCHOR] = i
+  let a = slot(fir::arg(i, 0))
+  var x = nget(N_FITH, i)
+  order_fields(a)
+  while x != 0 {
+    let h = ls[L_BA + (x & 65535)]
+    let v = ls[L_BAT + (x & 65535)]
+    let e = sm[A_FH + (h & 511)]
+    let ft = ls[L_FTY + (e & 65535)]
+    var ct = fir::I32
+    var val = v & 4294967295
+    if ft == fir::I64 {
+      ct = fir::I64
+      val = v
+    }
+    let c = konst(ct, val)
+    g[G_TBAA] = tb_of(i)
+    store_at(ft, ls[L_FPART + (e & 65535)], c)
+    g[G_TBAA] = 0
+    x = sm[A_FN + (x & 8191)]
+  }
+  kill(i)
+  return 0
+}
+
+fn retarget(i: i64) -> i64 {
+  let p = fir::arg(i, 0)
+  let a = slot(p)
+  if a == 0 || nget(N_PART, a) == 0 {
+    return 0
+  }
+  if fir::op(i) == fir::STORE && (nget(N_MARK, i) & 8) != 0 {
+    split_fill(i)
+    return 0
+  }
+  let e = find_field(a, off_of(p))
+  if e != 0 {
+    fir::set_arg(i, 0, ls[L_FPART + (e & 65535)])
+  }
+  return 0
+}
+
+fn split_scalars() -> i64 {
+  clear_nodes(N_FHEAD)
+  clear_nodes(N_KHAS)
+  clear_nodes(N_FITH)
+  clear_nodes(N_PART)
+  clear_nodes(N_MARK)
+  var k = 0
+  g[G_NF] = 1
+  g[G_NFIT] = 1
+  g[G_NFITL] = 0
+  kept_ranges()
+  collect_fields()
+  k = 0
+  while k < g[G_NA] && k < 1024 {
+    let a = sm[A_LIST + (k & 65535)]
+    sort_fields(a)
+    check_overlap(a)
+    k += 1
+  }
+  k = 0
+  while k < g[G_NFITL] && k < 1024 {
+    fit_local(sm[A_FITL + (k & 65535)])
+    k += 1
+  }
+  var made = 0
+  k = 0
+  while k < g[G_NA] && k < 1024 {
+    made = make_parts(sm[A_LIST + (k & 65535)], made)
+    k += 1
+  }
+  if made == 0 {
+    return 0
+  }
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      let following = fir::next(i)
+      if fir::dead(i) == 0 && is_mem_op(i) == 1 {
+        retarget(i)
+      }
+      i = following
+    }
+    b = wrapping_add(b, 1)
+  }
+  k = 0
+  while k < made && k < 8192 {
+    fir::insert_head(0, sm[A_VADD + (k & 65535)])
+    k += 1
+  }
+  return 1
+}
+
+# ---- the function
+
+fn clear_nodes(base: i64) -> i64 {
+  var k = 0
+  while k < g[G_HW] && k < 65536 {
+    nd[wrapping_add(base, k) & 2097151] = 0
+    k += 1
+  }
+  return 0
+}
+
+fn reset() -> i64 {
+  var hw = g[G_HW]
+  var k = 0
+  while k < 32 {
+    g[k] = 0
+    k += 1
+  }
+  let n = fir::nnodes() + 8192
+  if n > hw {
+    hw = n
+  }
+  g[G_HW] = hw
+  var base = 0
+  while base < 23 {
+    clear_nodes(base * 65536)
+    base += 1
+  }
+  g[G_NMV] = 1
+  return 0
+}
+
+fn small_to_bad() -> i64 {
+  var k = 0
+  while k < g[G_NA] && k < 1024 {
+    let a = sm[A_LIST + (k & 65535)]
+    if fir::imm(a) < 5 && nget(N_BAD, a) == 0 {
+      nset(N_BAD, a, BAD_USE)
+    }
+    k += 1
+  }
+  return 0
+}
+
+# split the locals of function fi, which is loaded in the graph; returns 1 when it changed
+fn split_loaded(how: i64) -> i64 {
+  reset()
+  if scan() == 0 {
+    return 0
+  }
+  let small = how & HOW_SMALL
+  var widened = 0
+  var copied = 0
+  if (how & HOW_FIELDS) != 0 {
+    if small == 0 {
+      var k = 0
+      while k < g[G_NA] && k < 1024 {
+        if fir::imm(sm[A_LIST + (k & 65535)]) < 5 {
+          nset(N_BAD, sm[A_LIST + (k & 65535)], BAD_USE)
+        }
+        k += 1
+      }
+    }
+  } else {
+    if small == 0 {
+      copied = cut_copy_chains()
+    }
+    update_accesses()
+    widened = split_mixed_widths(small)
+    update_accesses()
+    if small == 0 {
+      small_to_bad()
+    }
+  }
+  let s = split_scalars()
+  return i64(s == 1 || widened == 1)
+}
+
+fn run(fi: i64, how: i64) -> i64 {
+  if ir::fn_get(fi, ir::FN_NBLOCKS) == 0 {
+    return 0
+  }
+  fir::load(fi)
+  let r = split_loaded(how)
+  fir::store(fi)
+  return r
+}

@@ -5,18 +5,12 @@ Reference: FTLC 0.4.28 (`/tmp/claude-1000/s/215139395683/scratchpad/ftlc-base`),
 | Piece | Where | Compared with | State |
 |---|---|---|---|
 | `promote_allocas` (mem2reg), the prerequisite of every sroa variant | `sroa/promote.rux` (module, `promote::run`), `mem2reg.rux` (program) | `cmp.sh mem2reg BIN` | matches: 56 of 56 files that FTLC changes (48 corpus + 8 in `tests/`); plain format exits 3 |
-| `sroa` (default options) | not started | `cmp.sh sroa BIN` | the corpus has no file it changes (0 of 57); needs its own test files |
-| `sroa_fields` | not started | `cmp.sh sroa_fields BIN` | the corpus has no file it changes (0 of 57); needs its own test files |
-| `sroa_small_fields` (small, fields, promote) | not started | `cmp.sh sroa_small_fields BIN` | changes all 57 corpus files; needs the scan and split below plus the mem2reg above |
+| `sroa`, `sroa_fields`, `sroa_small_fields` | `../irsroa/split.rux` (module, `split::run(fi, how)`: HOW_SMALL 1, HOW_FIELDS 2), `sroa.rux` (program, default options) | `irpass-ref` with `IRREF_FULL=1`, split then `promote::run` | every function without vector types matches; the differences left are vector locals (not ported) and attributes lost when the split and the promotion run as two programs (`; mem=`, `; lifetime=1`) |
 
-Still missing for the sroa passes (FTLC src/ir/memory.cpp, lines 415-1317):
+Not ported: vector locals and vector accesses of `sroa` (FTLC src/ir/memory.cpp).
 
-- `index_bounds`, `array_extent`, `LocalScan` (`Access`, `Region`, `note`, `update`), `scan_all_local_accesses`, the
-  recheck path with `other_local_use` and `var_index` (lines 415-616);
-- `offsets_from_bases` (lines 15-42), used by the scan;
-- `split_scalar_allocas_scanned` (lines 617-823) with its use of `or_part` (825-860);
-- for `sroa` and `sroa_fields` only: `split_mixed_width_accesses`, `cut_copy_chains`, `split_mixed_then_scalar`
-  (lines 899-1281), used when `fields` is off.
+The split keeps the constants typed (`fir::keep_consts(1)`) when its output goes to the promotion in full format.
+The split and `sroa.promote` cannot be in one program (more than 64 regions).
 
 Build (from the worktree root):
 
