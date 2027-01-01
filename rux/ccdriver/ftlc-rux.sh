@@ -128,7 +128,7 @@ with_prog() {
       pass=${name#p_}
       pass_source "$pass" || exit 2
       src=$PASS_SRC
-      "$action" "$name" "$src" "${src%/*}" "$ROOT/rux/irlib"
+      "$action" "$name" "$src" "${src%/*}" "$ROOT/rux/irlib" "$ROOT/rux/irfn" "$ROOT/rux/irsimp"
       ;;
     *)
       echo "ftlc-rux.sh: unknown program $name" >&2
@@ -386,7 +386,8 @@ sources_newer_than_stamp() {
            "$ROOT"/rux/ccast/*.rux "$ROOT"/rux/irlib/*.rux \
            "$ROOT"/rux/ccemit/*.rux "$ROOT"/rux/ccemit/parts/*.rux \
            "$ROOT"/rux/ccasm/*.rux "$ROOT"/rux/ccelf/*.rux \
-           "$ROOT"/rux/ccfn-*/*.rux "$ROOT"/rux/ccir-*/*.rux; do
+           "$ROOT"/rux/ccfn-*/*.rux "$ROOT"/rux/ccir-*/*.rux \
+           "$ROOT"/rux/irfn/*.rux "$ROOT"/rux/irsimp/*.rux; do
     [ -f "$f" ] || continue
     [ "$f" -nt "$BUILD/.compiler.stamp" ] && return 0
   done
@@ -462,7 +463,7 @@ build_pass() {
   [ -x "$BUILD/p_$name" ] && return 0
   pass_source "$name" || exit 2
   src=$PASS_SRC
-  build_prog "p_$name" "$src" "${src%/*}" "$ROOT/rux/irlib"
+  build_prog "p_$name" "$src" "${src%/*}" "$ROOT/rux/irlib" "$ROOT/rux/irfn" "$ROOT/rux/irsimp"
 }
 
 opt_passes() {

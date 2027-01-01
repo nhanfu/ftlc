@@ -1,0 +1,779 @@
+# rux/ccfn-simplify/rules.rux: the walk over a function and the rules on phis, selects, constants, extensions,
+# shifts, masks and floats.
+
+use irlib.ir
+use irlib.values
+use irfn.fir
+use irfn.facts
+use irfn.know
+use irsimp.state
+use irsimp.ints
+use irsimp.peel
+use irsimp.divide
+use irsimp.compares
+use irsimp.g17
+use irsimp.rhs
+
+fn simplify_fn(f: i64) -> i64 {
+  fir::load(f)
+  state::reset()
+  divide::remainder_tests()
+  var b = 0
+  while b < fir::nblocks() {
+    var i = fir::head(b)
+    while i != 0 {
+      if fir::dead(i) == 0 {
+        fir::resolve_ops(i)
+        if no_rule(fir::op(i)) == 0 && plain_add(i) == 0 && plain_compare(i) == 0 {
+          visit(i)
+        }
+      }
+      i = fir::next(i)
+    }
+    b += 1
+  }
+  fir::store(f)
+  return 0
+}
+
+fn no_rule(o: i64) -> i64 {
+  if o == fir::CONST || o == fir::FCONST || o == fir::ARG || o == fir::ALLOCA || o == fir::GLOBALADDR || o == fir::STRADDR {
+    return 1
+  }
+  if o == fir::LOAD || o == fir::STORE || o == fir::COPY || o == fir::FSQRT || o == fir::FFMA || o == fir::CALL || o == fir::SYSCALL || o == fir::MEMCOPY {
+    return 1
+  }
+  if (o >= fir::SPLAT && o <= fir::GOP) || o == fir::BR || o == fir::CONDBR || o == fir::RET || o == fir::UNREACHABLE {
+    return 1
+  }
+  return 0
+}
+
+fn plain_add(i: i64) -> i64 {
+  if fir::op(i) != fir::ADD {
+    return 0
+  }
+  let x = fir::arg(i, 0)
+  let y = fir::arg(i, 1)
+  let xo = fir::op(x)
+  let yo = fir::op(y)
+  if xo == fir::ADD || xo == fir::CONST || (yo == fir::CONST && ints::mul_of_add_const(x) == 1) {
+    return 0
+  }
+  if yo == fir::CONST && fir::imm(y) == 0 {
+    return 0
+  }
+  if yo != fir::CONST && (yo == fir::ADD || yo == fir::SUB || yo == fir::NEG) {
+    return 0
+  }
+  if xo == fir::NOT && yo == fir::CONST && fir::imm(y) == 1 {
+    return 0
+  }
+  return 1
+}
+
+fn plain_compare(i: i64) -> i64 {
+  let o = fir::op(i)
+  if facts::is_int_compare(o) == 0 || fir::op(fir::arg(i, 0)) == fir::CONST {
+    return 0
+  }
+  return i64((o != fir::EQ && o != fir::NE && o != fir::SLE) || fir::op(fir::arg(i, 1)) != fir::CONST)
+}
+
+fn fp_rule(o: i64) -> i64 {
+  return i64(o == fir::SITOF || o == fir::UITOF || (o >= fir::FADD && o <= fir::FNEG) || (o >= fir::FEQ && o <= fir::FGE) || o == fir::FROUND32 || o == fir::FTRUNC || o == fir::FEXT || o == fir::FTOSI || o == fir::FROUND || o == fir::BITCAST)
+}
+
+fn int_rule(o: i64) -> i64 {
+  if o >= fir::ADD && o <= fir::ROTL {
+    return 1
+  }
+  if o >= fir::EQ && o <= fir::UGE {
+    return 1
+  }
+  return i64(o == fir::SEXT || o == fir::ZEXT || o == fir::UITOF)
+}
+
+fn visit(i: i64) -> i64 {
+  let o = fir::op(i)
+  if o == fir::PHI {
+    return phi_rule(i)
+  }
+  if early(i) == 1 {
+    return 1
+  }
+  if const_folds(i) == 1 {
+    return 1
+  }
+  if narrow_rules(i) == 1 {
+    return 1
+  }
+  if fp_rule(fir::op(i)) == 1 {
+    if floats(i) == 1 {
+      return 1
+    }
+  }
+  if fir::op(i) == fir::FCONST {
+    return 1
+  }
+  if int_rule(fir::op(i)) == 1 {
+    if ints::arith(i) == 1 {
+      return 1
+    }
+    if ints::logic(i) == 1 {
+      return 1
+    }
+    if compares::rules(i) == 1 {
+      return 1
+    }
+    if fir::op(i) < fir::EQ || fir::op(i) > fir::UGE {
+      if facts::is_compare(fir::op(i)) == 0 {
+        if rhs::const_rhs(i) == 1 {
+          return 1
+        }
+        if divide::by_const(i) == 1 {
+          return 1
+        }
+      }
+    }
+  }
+  return compares::commute_rule(i)
+}
+
+# ---- phis
+
+fn phi_rule(i: i64) -> i64 {
+  var same = 0
+  var uniq = 1
+  var m = 0
+  while m < fir::nargs(i) && uniq == 1 {
+    let a = fir::arg(i, m)
+    if a != i && a != same && (same == 0 || same_const(a, same) == 0) {
+      if same != 0 {
+        uniq = 0
+      } else {
+        same = a
+      }
+    }
+    m += 1
+  }
+  if uniq == 1 && same != 0 {
+    return state::repl(i, same)
+  }
+  if fir::ty(i) != fir::I32 {
+    return 1
+  }
+  let first = fir::arg(i, 0)
+  if fir::op(first) != fir::TRUNC && fir::is_const(first) == 0 {
+    return 1
+  }
+  var truncs = 0
+  m = 0
+  while m < fir::nargs(i) {
+    let a = fir::arg(i, m)
+    if fir::op(a) == fir::TRUNC && fir::ty(fir::arg(a, 0)) == fir::I64 {
+      truncs += 1
+    } else if fir::is_const(a) == 0 {
+      truncs = 0 - 1000
+    }
+    m += 1
+  }
+  if truncs < 2 {
+    return 1
+  }
+  let n = fir::nargs(i)
+  let p = fir::new_node(fir::PHI, fir::I64)
+  let at = fir::alloc_args(n)
+  fir::set(p, fir::F_AB, at)
+  fir::set(p, fir::F_AN, n)
+  m = 0
+  while m < n {
+    let a = fir::arg(i, m)
+    var v = 0
+    if fir::is_const(a) == 1 {
+      v = fir::konst(fir::I64, fir::imm(a))
+    } else {
+      v = fir::arg(a, 0)
+    }
+    fir::set_arg(p, m, v)
+    fir::set_pred(p, m, fir::phi_pred(i, m))
+    m += 1
+  }
+  fir::insert_before(i, p)
+  var after = i
+  while after != 0 && fir::op(after) == fir::PHI {
+    after = fir::next(after)
+  }
+  let t = fir::insert_before(after, fir::new1(fir::TRUNC, fir::I32, p))
+  return state::repl(i, t)
+}
+
+# FTLC's phis compare operand instructions; a constant operand is one instruction per (type, value) after its passes
+fn same_const(a: i64, b: i64) -> i64 {
+  # the full format keeps FTLC's constant instructions apart; the plain one cannot
+  if fir::get(a, fir::F_ID) >= 0 || fir::get(b, fir::F_ID) >= 0 {
+    return 0
+  }
+  if fir::op(a) != fir::op(b) || fir::ty(a) != fir::ty(b) {
+    return 0
+  }
+  if fir::op(a) == fir::CONST {
+    return i64(fir::imm(a) == fir::imm(b))
+  }
+  return 0
+}
+
+# ---- selects, fmin/fmax, ovf
+
+fn early(i: i64) -> i64 {
+  let o = fir::op(i)
+  let t = fir::ty(i)
+  let a = fir::arg(i, 0)
+  let b = fir::arg(i, 1)
+  let c = fir::arg(i, 2)
+  if o == fir::SELECT && (fir::op(a) == fir::CONST || same_value(b, c) == 1) {
+    var v = c
+    if fir::op(a) != fir::CONST || fir::imm(a) != 0 {
+      v = b
+    }
+    return state::repl(i, v)
+  }
+  if (o == fir::FMIN || o == fir::FMAX) && same_value(a, b) == 1 {
+    return state::repl(i, a)
+  }
+  if o == fir::SELECT && t == fir::I32 && fir::ty(a) == fir::I32 && fir::is_c(b, 1) == 1 && fir::is_c(c, 0) == 1 {
+    if know::is_boolean(a) == 1 {
+      return state::repl(i, a)
+    }
+  }
+  if o == fir::SELECT && facts::is_int_ty(t) == 1 && (fir::op(a) == fir::EQ || fir::op(a) == fir::NE) && fir::nargs(a) == 2 {
+    let eq = i64(fir::op(a) == fir::EQ)
+    var e = b
+    var other = c
+    if eq == 1 {
+      e = c
+      other = b
+    }
+    if fir::is_const(other) == 1 {
+      if value_where_equal(e, a, fir::imm(other)) == 1 {
+        return state::repl(i, e)
+      }
+    }
+  }
+  if o == fir::OVF {
+    let x = a
+    let y = b
+    let wide = i64(fir::ty(x) == fir::I64)
+    let kind = fir::imm(i) & 3
+    var v = 0 - 1
+    if fir::is_const(x) == 1 && fir::is_const(y) == 1 {
+      v = facts::ovf_of_consts(fir::imm(i) * 2 + wide, fir::imm(x), fir::imm(y))
+    } else if fir::is_c(y, 0) == 1 || (kind != 1 && fir::is_c(x, 0) == 1) || (kind == 2 && (fir::is_c(x, 1) == 1 || fir::is_c(y, 1) == 1)) {
+      v = 0
+    }
+    if v >= 0 {
+      state::to_const(i, v)
+    }
+    return 1
+  }
+  return 0
+}
+
+fn same_value(a: i64, b: i64) -> i64 {
+  if a == b {
+    return 1
+  }
+  return same_const(a, b)
+}
+
+# e, computed with x == v substituted for cmp's x == y, equals v (FTLC's value_where_equal)
+fn value_where_equal(e: i64, cmp: i64, v: i64) -> i64 {
+  var x = fir::arg(cmp, 0)
+  var y = fir::arg(cmp, 1)
+  if fir::is_const(x) == 1 {
+    x = fir::arg(cmp, 1)
+    y = fir::arg(cmp, 0)
+  }
+  let eo = fir::op(e)
+  if (eo == fir::SUB || eo == fir::XOR) && v == 0 {
+    let p = fir::arg(e, 0)
+    let q = fir::arg(e, 1)
+    if (p == x && same_value(q, y) == 1) || (same_value(p, y) == 1 && q == x) {
+      return 1
+    }
+  }
+  if fir::is_const(y) == 0 || fir::is_const(x) == 1 || fir::ty(x) != fir::ty(e) {
+    return 0
+  }
+  let wide = i64(fir::ty(e) == fir::I64)
+  if e == x {
+    return same_wide(fir::imm(y), v, wide)
+  }
+  if fir::nargs(e) != 2 || int_rule(eo) == 0 || facts::is_compare(eo) == 1 {
+    return 0
+  }
+  let p = fir::arg(e, 0)
+  let q = fir::arg(e, 1)
+  if p == x && fir::is_const(q) == 1 {
+    if facts::fold_ok(eo, fir::imm(q), wide) == 1 {
+      return same_wide(facts::fold_val(eo + wide * 1000, fir::imm(y), fir::imm(q)), v, wide)
+    }
+    return 0
+  }
+  if q == x && fir::is_const(p) == 1 && facts::fold_ok(eo, fir::imm(y), wide) == 1 {
+    return same_wide(facts::fold_val(eo + wide * 1000, fir::imm(p), fir::imm(y)), v, wide)
+  }
+  return 0
+}
+
+fn same_wide(a: i64, v: i64, wide: i64) -> i64 {
+  if wide == 1 {
+    return i64(a == v)
+  }
+  return i64(facts::s32(a) == facts::s32(v))
+}
+
+# ---- constant operands
+
+fn const_folds(i: i64) -> i64 {
+  let o = fir::op(i)
+  let a = fir::arg(i, 0)
+  let b = fir::arg(i, 1)
+  if fir::nargs(i) == 2 && fir::is_const(a) == 1 && fir::is_const(b) == 1 {
+    let wide = i64(fir::ty(a) == fir::I64)
+    if facts::fold_ok(o, fir::imm(b), wide) == 1 {
+      let r = facts::fold_val(o + wide * 1000, fir::imm(a), fir::imm(b))
+      return state::to_const(i, const_imm(fir::ty(i), r))
+    }
+  }
+  if fir::nargs(i) == 1 && fir::is_const(a) == 1 {
+    return unary_fold(i, fir::imm(a))
+  }
+  return 0
+}
+
+fn const_imm(t: i64, v: i64) -> i64 {
+  if t == fir::I32 {
+    return facts::s32(v)
+  }
+  return v
+}
+
+fn bswap64(x: i64) -> i64 {
+  var r = 0
+  var j = 0
+  while j < 8 {
+    r = (r << 8) | ((x >> ((j * 8) & 63)) & 255)
+    j += 1
+  }
+  return r
+}
+
+fn unary_fold(i: i64, x: i64) -> i64 {
+  let o = fir::op(i)
+  let t = fir::ty(i)
+  var r = 0
+  if o == fir::SEXT || o == fir::TRUNC {
+    r = facts::s32(x)
+  } else if o == fir::ZEXT {
+    r = facts::u32of(x)
+  } else if o == fir::SEXT8 {
+    r = fir::wrap_to(fir::I8, x)
+  } else if o == fir::ZEXT8 {
+    r = x & 255
+  } else if o == fir::SEXT16 {
+    r = fir::wrap_to(fir::I16, x)
+  } else if o == fir::ZEXT16 {
+    r = x & 65535
+  } else if o == fir::NEG {
+    r = wrapping_sub(0, x)
+  } else if o == fir::NOT {
+    r = x ^ (0 - 1)
+  } else if o == fir::BSWAP {
+    if t == fir::I64 {
+      r = bswap64(x)
+    } else {
+      r = facts::s32(bswap64(x) >> 32)
+    }
+  } else if o == fir::POPCNT {
+    if t == fir::I64 {
+      r = facts::popcnt64(x)
+    } else {
+      r = facts::popcnt64(facts::u32of(x))
+    }
+  } else if o == fir::CLZ || o == fir::CTZ {
+    var ux = x
+    if t != fir::I64 {
+      ux = facts::u32of(x)
+    }
+    if ux == 0 && fir::imm(i) == 1 {
+      r = facts::width_of(t)
+    } else if ux == 0 {
+      return 0
+    } else if o == fir::CTZ {
+      r = facts::ctz64(ux)
+    } else {
+      r = facts::clz64(ux)
+      if t != fir::I64 {
+        r -= 32
+      }
+    }
+  } else {
+    return 0
+  }
+  return state::to_const(i, const_imm(t, r))
+}
+
+# ---- not/neg, extensions, demanded bits
+
+fn narrow_rules(i: i64) -> i64 {
+  let o = fir::op(i)
+  let t = fir::ty(i)
+  let a = fir::arg(i, 0)
+  let b = fir::arg(i, 1)
+  let ao = fir::op(a)
+  if o == fir::NOT && ao == fir::ADD && fir::is_c(fir::arg(a, 1), 0 - 1) == 1 {
+    return state::to1(i, fir::NEG, fir::arg(a, 0))
+  }
+  if o == fir::TRUNC && (ao == fir::ZEXT || ao == fir::SEXT) && fir::ty(fir::arg(a, 0)) == t {
+    return state::repl(i, fir::arg(a, 0))
+  }
+  if (o == fir::SHR && fir::is_const(b) == 1) || o == fir::TRUNC {
+    if peel::demanded(i) == 1 {
+      return state::touch()
+    }
+  }
+  if ((o == fir::ZEXT8 || o == fir::SEXT8) && (ao == fir::ZEXT8 || ao == fir::SEXT8)) || ((o == fir::ZEXT16 || o == fir::SEXT16) && (ao == fir::ZEXT16 || ao == fir::SEXT16)) {
+    fir::set_arg(i, 0, fir::arg(a, 0))
+    return state::touch()
+  }
+  if o == fir::AND && fir::is_const(b) == 1 && facts::is_int_ty(t) == 1 && fir::ty(a) == t && fir::is_const(a) == 0 {
+    let m = know::known_umax(a)
+    let c = fir::imm(b)
+    if c > 0 && (c & wrapping_add(c, 1)) == 0 && facts::ule(m, c) == 1 {
+      return state::repl(i, a)
+    }
+    var can = 0
+    if m != 0 {
+      can = facts::low_mask(64 - facts::clz64(m))
+    }
+    if (can & c & facts::all_of(t)) == 0 {
+      return state::repl(i, state::k(t, 0))
+    }
+  }
+  if (o == fir::SHR || o == fir::SAR) && fir::is_const(b) == 1 && facts::is_int_ty(t) == 1 && bounded_op(ao) == 1 {
+    if (know::known_umax(a) >> ((fir::imm(b) & (facts::width_of(t) - 1)) & 63)) == 0 {
+      return state::repl(i, state::k(t, 0))
+    }
+  }
+  if (o == fir::SHR || o == fir::SAR) && fir::is_const(b) == 1 && (ao == o || (o == fir::SHR && (ao == fir::XOR || ao == fir::OR))) {
+    if peel::constant_shift(i) == 1 {
+      return state::touch()
+    }
+  }
+  if o == fir::AND && fir::is_const(b) == 1 && (ao == fir::XOR || ao == fir::OR || ao == fir::SHR || ao == fir::ADD || ao == fir::MUL || ao == fir::ALLOCA) {
+    if peel::drop_operand(i) == 1 {
+      return state::touch()
+    }
+  }
+  if o == fir::AND && fir::is_const(b) == 1 && fir::imm(b) >= 0 && (ao == fir::ZEXT8 || ao == fir::ZEXT16) && fir::ty(fir::arg(a, 0)) == t {
+    var top = 65535
+    if ao == fir::ZEXT8 {
+      top = 255
+    }
+    if fir::imm(b) <= top {
+      fir::set_arg(i, 0, fir::arg(a, 0))
+      return state::touch()
+    }
+  }
+  return 0
+}
+
+fn bounded_op(o: i64) -> i64 {
+  if o == fir::ZEXT || o == fir::ZEXT8 || o == fir::ZEXT16 || o == fir::TRUNC || o == fir::AND || o == fir::SHR || o == fir::POPCNT {
+    return 1
+  }
+  if o == fir::VTOINT || o == fir::UDIV || o == fir::UREM || o == fir::LOAD {
+    return 1
+  }
+  return facts::is_int_compare(o)
+}
+
+# ---- floating point (no folding of constants)
+
+# 1 when the text of the float constant v is exactly lo (an operand written by FTLC with %.17g)
+fn ftext(v: i64, off: i64, len: i64) -> i64 {
+  if fir::op(v) != fir::FCONST || fir::get(v, fir::F_NLEN) != len {
+    return 0
+  }
+  let at = fir::get(v, fir::F_NOFF)
+  var k = 0
+  while k < len {
+    if ir::inb(at + k) != tch(off + k) {
+      return 0
+    }
+    k += 1
+  }
+  return 1
+}
+
+data txt {
+  ONE = "1"
+  MONE = "-1"
+  TWO = "2"
+  ZERO = "0"
+  MZERO = "-0"
+}
+
+fn tch(i: i64) -> i64 {
+  if 0 <= i && i < len(txt) {
+    return i64(txt[i])
+  }
+  return 0
+}
+
+# 1 when the float constant v is written as a plain decimal that is exactly a f32 value
+fn exact_f32_text(v: i64) -> i64 {
+  let off = fir::get(v, fir::F_NOFF)
+  let n = fir::get(v, fir::F_NLEN)
+  var i = 0
+  if ir::inb(off) == 45 {
+    i = 1
+  }
+  var m = 0
+  var d = 0
+  var dot = 0
+  var digits = 0
+  while i < n {
+    let c = ir::inb(off + i)
+    if c == 46 && dot == 0 {
+      dot = 1
+    } else {
+      if c < 48 || c > 57 || digits >= 17 {
+        return 0
+      }
+      m = m * 10 + (c - 48)
+      d += dot
+      if m != 0 {
+        digits += 1
+      }
+    }
+    i += 1
+  }
+  var k = 0
+  while k < d {
+    if m % 5 != 0 {
+      return 0
+    }
+    m = m / 5
+    k += 1
+  }
+  var steps = 0
+  while m != 0 && (m & 1) == 0 && steps < 64 {
+    m = m >> 1
+    steps += 1
+  }
+  return i64(m < 16777216)
+}
+
+# a new constant node of type t with the text of v
+fn fcopy(v: i64, t: i64) -> i64 {
+  let n = fir::read_node(fir::FCONST, t)
+  fir::set(n, fir::F_NOFF, fir::get(v, fir::F_NOFF))
+  fir::set(n, fir::F_NLEN, fir::get(v, fir::F_NLEN))
+  return n
+}
+
+# i becomes the float constant with the given text
+fn to_fconst(i: i64, off: i64, len: i64) -> i64 {
+  if fir::typed() == 0 {
+    return 1
+  }
+  fir::set_op(i, fir::FCONST)
+  fir::set(i, fir::F_AN, 0)
+  fir::set(i, fir::F_NOFF, off)
+  fir::set(i, fir::F_NLEN, len)
+  return state::touch()
+}
+
+# [0] offset and [1] length of the reciprocal's text
+arena rec: i64 len 4
+
+# the text of 2^k (inverse 0) or 2^-k (inverse 1)
+fn power_text(k: i64, inverse: i64) -> i64 {
+  g17::set_one()
+  var j = 0
+  while j < k {
+    if inverse == 1 {
+      g17::times(5)
+    } else {
+      g17::times(2)
+    }
+    j += 1
+  }
+  if inverse == 1 {
+    g17::format(k)
+  } else {
+    g17::format(0)
+  }
+  return 0
+}
+
+fn is_made_text(off: i64, n: i64) -> i64 {
+  if g17::length() != n {
+    return 0
+  }
+  let o = g17::text()
+  var j = 0
+  while j < n {
+    if ir::inb(off + j) != ir::inb(o + j) {
+      return 0
+    }
+    j += 1
+  }
+  return 1
+}
+
+# when the constant v is a power of two between 2^-64 and 2^64 (not 1), the text of 1 / v goes to rec
+fn reciprocal_text(v: i64) -> i64 {
+  let off = fir::get(v, fir::F_NOFF)
+  let n = fir::get(v, fir::F_NLEN)
+  var k = 1
+  while k <= 64 {
+    var inverse = 0
+    while inverse < 2 {
+      power_text(k, inverse)
+      if is_made_text(off, n) == 1 {
+        power_text(k, 1 - inverse)
+        rec[0] = g17::text()
+        rec[1] = g17::length()
+        return 1
+      }
+      inverse += 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+# a new float constant of type f64 with the text at off/len
+fn fconst(pos: i64, off: i64, len: i64) -> i64 {
+  let n = fir::new_node(fir::FCONST, fir::F64)
+  fir::set(n, fir::F_NOFF, off)
+  fir::set(n, fir::F_NLEN, len)
+  return n
+}
+
+fn floats(i: i64) -> i64 {
+  var o = fir::op(i)
+  let t = fir::ty(i)
+  var a = fir::arg(i, 0)
+  var b = fir::arg(i, 1)
+  if (o == fir::FROUND32 || o == fir::FTRUNC || o == fir::FEXT) && fir::op(a) == fir::FCONST && exact_f32_text(a) == 1 {
+    return to_fconst(i, fir::get(a, fir::F_NOFF), fir::get(a, fir::F_NLEN))
+  }
+  if (o == fir::SITOF || o == fir::UITOF) && fir::op(a) == fir::CONST {
+    var limit = 9007199254740992
+    if t == fir::F32 {
+      limit = 16777216
+    }
+    let v = fir::imm(a)
+    if v > 0 - limit && v < limit && (o == fir::SITOF || v >= 0) {
+      let off = values::num_text(v)
+      return to_fconst(i, off, ir::text_len(off))
+    }
+  }
+  if o == fir::FTOSI && fir::op(a) == fir::FROUND && (fir::imm(a) & 3) == 3 {
+    fir::set_arg(i, 0, fir::arg(a, 0))
+    return state::touch()
+  }
+  if t == fir::F64 && (o == fir::FADD || o == fir::FSUB) && fir::op(b) == fir::FNEG {
+    var n = fir::FSUB
+    if o == fir::FSUB {
+      n = fir::FADD
+    }
+    fir::set_op(i, n)
+    fir::set_arg(i, 1, fir::arg(b, 0))
+    return state::touch()
+  }
+  if t == fir::F64 && o == fir::FADD && fir::op(a) == fir::FNEG {
+    let y = fir::arg(a, 0)
+    return state::to2(i, fir::FSUB, b, y)
+  }
+  if (o == fir::BITCAST && fir::op(a) == fir::BITCAST && fir::ty(fir::arg(a, 0)) == t) || (o == fir::FTRUNC && fir::op(a) == fir::FEXT) {
+    return state::repl(i, fir::arg(a, 0))
+  }
+  if o == fir::FEXT && fir::op(a) == fir::FTRUNC && float_exact(fir::arg(a, 0), 0) == 1 {
+    return state::repl(i, fir::arg(a, 0))
+  }
+  if o == fir::FNEG && fir::op(a) == fir::FNEG {
+    return state::repl(i, fir::arg(a, 0))
+  }
+  if (o == fir::FADD || o == fir::FMUL) && fir::op(a) == fir::FCONST && fir::op(b) != fir::FCONST {
+    fir::swap_args(i, 0, 1)
+    state::touch()
+    a = fir::arg(i, 0)
+    b = fir::arg(i, 1)
+  }
+  if o == fir::FMUL && ftext(b, "TWO.off", "TWO.len") == 1 {
+    fir::set_op(i, fir::FADD)
+    fir::set_arg(i, 1, a)
+    state::touch()
+    o = fir::FADD
+    b = a
+  }
+  if o == fir::FDIV && t == fir::F64 && fir::op(b) == fir::FCONST {
+    if reciprocal_text(b) == 1 {
+      let r = fconst(i, rec[0], rec[1])
+      fir::set_op(i, fir::FMUL)
+      fir::set_arg(i, 1, r)
+      return state::touch()
+    }
+  }
+  if (o == fir::FMUL || o == fir::FDIV) && ftext(b, "ONE.off", "ONE.len") == 1 {
+    return state::repl(i, a)
+  }
+  if (o == fir::FMUL || o == fir::FDIV) && ftext(b, "MONE.off", "MONE.len") == 1 {
+    return state::to1(i, fir::FNEG, a)
+  }
+  if (o == fir::FSUB && ftext(b, "ZERO.off", "ZERO.len") == 1) || (o == fir::FADD && ftext(b, "MZERO.off", "MZERO.len") == 1) {
+    return state::repl(i, a)
+  }
+  if o == fir::FADD && ftext(b, "ZERO.off", "ZERO.len") == 1 {
+    if (fir::op(a) == fir::FMUL && fir::arg(a, 0) == fir::arg(a, 1)) || fir::op(a) == fir::FABS {
+      return state::repl(i, a)
+    }
+  }
+  return 0
+}
+
+# FTLC's is_float_exact: the f64 value v is exactly a f32 value
+fn float_exact(v: i64, depth: i64) -> i64 {
+  let o = fir::op(v)
+  if o == fir::FROUND32 || o == fir::FEXT {
+    return 1
+  }
+  if o == fir::LOAD {
+    return i64(facts::load_mem(v) == fir::F32)
+  }
+  if o == fir::FNEG {
+    return float_exact(fir::arg(v, 0), depth)
+  }
+  if o == fir::PHI {
+    if depth >= 3 {
+      return 0
+    }
+    var k = 0
+    while k < fir::nargs(v) {
+      let a = fir::arg(v, k)
+      if a != v {
+        if float_exact(a, depth + 1) == 0 {
+          return 0
+        }
+      }
+      k += 1
+    }
+    return 1
+  }
+  return 0
+}
