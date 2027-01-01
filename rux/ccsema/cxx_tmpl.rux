@@ -99,6 +99,8 @@ const I_T = 0
 const I_NAME = 1
 const I_LEN = 2
 const I_ARGS = 3
+# for each instance: 1 once its definition is written
+const IDONE_BASE = 8192
 # a request record (16 words): template, frame of the argument ranges, done flag
 const R_T = 0
 const R_DONE = 1
@@ -1464,7 +1466,9 @@ fn use_template(t: i64, i: i64) -> i64 {
   if inst < 0 {
     inst = add_instance(t, start, n)
     keep_arguments(inst, fr)
+    put(IDONE_BASE + (inst & 1023), 0)
     instantiate(t, fr, inst)
+    put(IDONE_BASE + (inst & 1023), 1)
   }
   put(W_NFRAME, fr)
   put(W_NB, mark)
@@ -1941,6 +1945,58 @@ fn is_closure_name(i: i64) -> i64 {
       && tok::src_get(o + 3) == 97 && tok::src_get(o + 4) == 109)
 }
 
+# the class template whose instance argument token i names (`vector__int`), or -1
+fn instance_of(i: i64) -> i64 {
+  if bk(i) != tok::K_ID {
+    return -1
+  }
+  let off = bv(i)
+  let n = bl(i)
+  let nt = get(W_NT)
+  var t = 0
+  while t < nt {
+    if tg(t, T_KIND) == TK_CLASS {
+      let m = tg(t, T_LEN)
+      if n > m + 2 {
+        if same_text(off, m, tg(t, T_NAME), m) == 1 {
+          if tok::src_get(off + m) == 95 && tok::src_get(off + m + 1) == 95 {
+            return t
+          }
+        }
+      }
+    }
+    t = wrapping_add(t, 1)
+  }
+  return -1
+}
+
+# when request r can be written: 0 now; 1 now as a declaration, as a class it names is only being
+# written; 2 later, as a class it names has not been begun
+fn class_state(r: i64) -> i64 {
+  let t = rg(r, R_T)
+  var state = 0
+  var p = 0
+  while p < tg(t, T_NP) {
+    let a = rg(r, R_AFIRST + p)
+    let n = rg(r, R_ACOUNT + p)
+    var k = 0
+    while k < n {
+      if instance_of(a + k) >= 0 {
+        let inst = find_instance(bv(a + k), bl(a + k))
+        if inst < 0 {
+          return 2
+        }
+        if get(IDONE_BASE + (inst & 1023)) == 0 {
+          state = 1
+        }
+      }
+      k = wrapping_add(k, 1)
+    }
+    p = wrapping_add(p, 1)
+  }
+  return state
+}
+
 fn names_closure(r: i64) -> i64 {
   let t = rg(r, R_T)
   var p = 0
@@ -1982,11 +2038,23 @@ fn declare_late(t: i64, fr: i64, r: i64) -> i64 {
     let n = rg(r, R_ACOUNT + p)
     var k = 0
     while k < n {
-      if is_closure_name(a + k) == 1 {
+      var home = -1
+      var named = is_closure_name(a + k)
+      if named == 0 {
+        home = instance_of(a + k)
+        if home >= 0 {
+          named = 1
+          ns_switch(tg(home, T_NS1), tg(home, T_NS2))
+        }
+      }
+      if named == 1 {
         # `struct` is keyword 24
         emit(tok::K_KW, 24, 6, bf(a + k))
         emit(tok::K_ID, bv(a + k), bl(a + k), bf(a + k))
         emit(tok::K_SEMI, 0, 1, bf(a + k))
+      }
+      if home >= 0 {
+        ns_switch(0, 0)
       }
       k = wrapping_add(k, 1)
     }
@@ -2043,7 +2111,11 @@ fn run_requests(t: i64) -> i64 {
   let nr = get(W_NR)
   var r = 0
   while r < nr {
+    var ready = 2
     if rg(r, R_T) == t && rg(r, R_DONE) == 0 {
+      ready = class_state(r)
+    }
+    if ready < 2 {
       rp(r, R_DONE, 1)
       let fr = new_frame()
       var p = 0
@@ -2059,7 +2131,7 @@ fn run_requests(t: i64) -> i64 {
       put(W_ELEM, 0)
       if rg(r, R_NA) > 0 {
         instantiate(t, fr, rg(r, R_NA) - 1)
-      } else if names_closure(r) == 1 && tg(t, T_KIND) == TK_FUNC {
+      } else if (ready == 1 || names_closure(r) == 1) && tg(t, T_KIND) == TK_FUNC {
         declare_late(t, fr, r)
       } else {
         instantiate(t, fr, -1)
@@ -2601,15 +2673,64 @@ fn say_fnptr_name(t: i64) -> i64 {
   return 0
 }
 
+# `struct NAME;` ahead of a typedef that names a class of the global namespace, declared later or not
+fn print_forward(t: i64) -> i64 {
+  var u = t
+  var more = 1
+  while more == 1 {
+    let k = model::ty_kind(u)
+    if k == model::TK_PTR || k == model::TK_ARRAY || state::is_ref(u) == 1 {
+      u = model::ty_base(u)
+    } else {
+      more = 0
+    }
+  }
+  if state::is_struct(u) != 1 || model::ty_is_union(u) == 1 {
+    return 0
+  }
+  let c = state::cls_of_ty(u)
+  if c < 0 {
+    return 0
+  }
+  if state::clg(c, state::C_NS) != 0 {
+    return 0
+  }
+  dump::out_byte(115)
+  dump::out_byte(116)
+  dump::out_byte(114)
+  dump::out_byte(117)
+  dump::out_byte(99)
+  dump::out_byte(116)
+  dump::out_byte(32)
+  let off = state::clg(c, state::C_NAME_OFF)
+  var i = 0
+  while i < state::clg(c, state::C_NAME_LEN) {
+    dump::out_byte(i64(model::src_at(off + i)))
+    i = wrapping_add(i, 1)
+  }
+  dump::out_byte(59)
+  dump::out_byte(10)
+  return 0
+}
+
 # the typedef of function pointer type t, written to the output
 fn print_typedef(t: i64) -> i64 {
   let f = model::ty_base(t)
+  print_forward(model::ty_base(f))
+  var q = 0
+  while q < model::ty_nparams(f) {
+    print_forward(model::ty_param(f, q))
+    q = wrapping_add(q, 1)
+  }
   let start = tok::name_begin()
   say_data("T_TYPEDEF.off", "T_TYPEDEF.len")
   put(W_WORD, 1)
   tok::name_put(32)
   if say_type(model::ty_base(f)) == 0 {
     fail()
+  }
+  if state::is_ref(model::ty_base(f)) == 1 {
+    say_byte(38)
   }
   say_byte(40)
   say_byte(42)
@@ -2624,6 +2745,9 @@ fn print_typedef(t: i64) -> i64 {
     put(W_WORD, 0)
     if say_type(model::ty_param(f, k)) == 0 {
       fail()
+    }
+    if state::is_ref(model::ty_param(f, k)) == 1 {
+      say_byte(38)
     }
     k = wrapping_add(k, 1)
   }

@@ -4,8 +4,9 @@
 use ccast.tok
 use ccsema.model
 use ccsema.cxx_ast as ast
+use ccsema.dump
 
-arena cxxmem: i64 len 131072
+arena cxxmem: i64 len 262144
 const B_CS = 0
 const B_SYR = 256
 const B_FNR = 65792
@@ -120,6 +121,11 @@ const W_AUTONEXT = 92
 const W_LAMGEN = 93
 # the address of `new (p) T`, plus 1, for the allocation about to be built
 const W_PLACE = 94
+# members that did not compile in an earlier run (`__ftl_skip` lines: hash of the name, which of that name)
+const W_NSKIP = 95
+# the member being compiled, plus 1: a failure there leaves it out instead
+const W_CURBODY = 96
+const B_SKIP = 131072
 const B_LREQ = 130984
 const B_AUTOTY = 131016
 const B_FPS = 121500
@@ -235,16 +241,19 @@ const L_DEPTH = 2
 const L_CLS = 3
 
 fn fail() -> i64 {
+  if cell(B_CS + W_CURBODY) > 0 {
+    skip_request(cell(B_CS + W_CURBODY) - 1)
+  }
   tok::fail(3)
   return 0
 }
 
 fn cell(i: i64) -> i64 {
-  return cxxmem[i & 131071]
+  return cxxmem[i & 262143]
 }
 
 fn put(i: i64, v: i64) -> i64 {
-  cxxmem[i & 131071] = v
+  cxxmem[i & 262143] = v
   return 0
 }
 
@@ -322,7 +331,7 @@ fn lvset(i: i64, f: i64, v: i64) -> i64 {
 
 
 data wd {
-  W = "class@namespace@using@this@operator@public@private@protected@virtual@template@typename@constexpr@noexcept@new@delete@try@catch@throw@decltype@nullptr@friend@explicit@mutable@final@override@static_cast@reinterpret_cast@const_cast@dynamic_cast@__ftl_lam"
+  W = "class@namespace@using@this@operator@public@private@protected@virtual@template@typename@constexpr@noexcept@new@delete@try@catch@throw@decltype@nullptr@friend@explicit@mutable@final@override@static_cast@reinterpret_cast@const_cast@dynamic_cast@__ftl_lam@__ftl_skip"
 }
 
 fn dch(i: i64) -> i64 {
@@ -406,6 +415,7 @@ const CW_REINTERPRET_CAST = 26
 const CW_CONST_CAST = 27
 const CW_DYNAMIC_CAST = 28
 const CW_FTL_LAM = 29
+const CW_FTL_SKIP = 30
 # the dynamic_cast helpers to fill in once all classes are known: function and target class
 const W_NDC = 82
 # the live objects below this index belong to the function around a lambda body
@@ -818,7 +828,19 @@ fn ns_visible(is: i64, ns: i64, depth: i64) -> i64 {
   var n = g(W_NUS)
   var i = 0
   while i < n {
-    if usg(i, U_NS) == is {
+    # a directive in an enclosing scope counts as one here
+    var up = is
+    var d = 0
+    var here = 0
+    while up >= 0 && d < 32 {
+      if usg(i, U_NS) == up {
+        here = 1
+        break
+      }
+      up = nsg(up, N_PARENT)
+      d = wrapping_add(d, 1)
+    }
+    if here == 1 && usg(i, U_TARGET) != is {
       if ns_visible(usg(i, U_TARGET), ns, depth + 1) == 1 {
         return 1
       }
@@ -922,6 +944,89 @@ fn dmi_find(ty: i64, fi: i64) -> i64 {
     i = wrapping_add(i, 1)
   }
   return -1
+}
+
+# ---- members that are left out
+#
+# C++ compiles a member of a class template only when it is used. Here every member is compiled; one that
+# fails is asked to be left out, and a use of one that was left out fails in its user.
+
+fn name_hash(fd: i64) -> i64 {
+  let off = fng(fd, F_NAME_OFF)
+  let n = fng(fd, F_NAME_LEN)
+  var h: i64 = 2166136261
+  var i = 0
+  while i < n {
+    h = wrapping_mul(h ^ i64(model::src_at(off + i)), 16777619) & 2147483647
+    i = wrapping_add(i, 1)
+  }
+  return h
+}
+
+# how many earlier functions have the name of fd
+fn name_ordinal(fd: i64, h: i64) -> i64 {
+  var k = 0
+  var i = 0
+  while i < fd {
+    if name_hash(i) == h {
+      k = wrapping_add(k, 1)
+    }
+    i = wrapping_add(i, 1)
+  }
+  return k
+}
+
+fn skip_add(h: i64, ord: i64) -> i64 {
+  let n = g(W_NSKIP)
+  if n >= 512 {
+    tok::fail(3)
+  }
+  put(B_SKIP + (n & 511) * 2, h)
+  put(B_SKIP + (n & 511) * 2 + 1, ord)
+  s(W_NSKIP, n + 1)
+  return 0
+}
+
+fn skip_listed(fd: i64) -> i64 {
+  let n = g(W_NSKIP)
+  if n == 0 {
+    return 0
+  }
+  let h = name_hash(fd)
+  var i = 0
+  while i < n {
+    if cell(B_SKIP + (i & 511) * 2) == h {
+      if cell(B_SKIP + (i & 511) * 2 + 1) == name_ordinal(fd, h) {
+        return 1
+      }
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# print the line that leaves fd out and end with the status that asks for another run
+fn skip_request(fd: i64) -> i64 {
+  let h = name_hash(fd)
+  dump::out_byte(95)
+  dump::out_byte(95)
+  dump::out_byte(102)
+  dump::out_byte(116)
+  dump::out_byte(108)
+  dump::out_byte(95)
+  dump::out_byte(115)
+  dump::out_byte(107)
+  dump::out_byte(105)
+  dump::out_byte(112)
+  dump::out_byte(32)
+  dump::out_num(h)
+  dump::out_byte(32)
+  dump::out_num(name_ordinal(fd, h))
+  dump::out_byte(59)
+  dump::out_byte(10)
+  dump::out_flush()
+  sys_exit(10)
+  return 0
 }
 
 # a member body to parse when its class is complete
@@ -1380,6 +1485,19 @@ fn ah_set(cls: i64, kind: i64, fd: i64) -> i64 {
     fail()
   }
   put(B_AH + (c & 511) * 4 + (kind & 3), fd)
+  return 0
+}
+
+# 1 when cls declares a constructor: those the front end adds for it (F_AUX 8192) do not count
+fn has_user_ctor(cls: i64) -> i64 {
+  var i = 0
+  let n = g(W_NFN)
+  while i < n {
+    if fng(i, F_CLS) == cls && fng(i, F_KIND) == FK_CTOR && (fng(i, F_AUX) / 8192) % 2 == 0 {
+      return 1
+    }
+    i = wrapping_add(i, 1)
+  }
   return 0
 }
 
@@ -2039,11 +2157,11 @@ fn fps_get(i: i64, k: i64) -> i64 {
 
 # field f of lambda record i (LA_*)
 fn lam(i: i64, f: i64) -> i64 {
-  return cell(B_LAM + (i & 31) * 24 + f % 24)
+  return cell(B_LAM + (i & 511) * 24 + f % 24)
 }
 
 fn lam_set(i: i64, f: i64, v: i64) -> i64 {
-  put(B_LAM + (i & 31) * 24 + f % 24, v)
+  put(B_LAM + (i & 511) * 24 + f % 24, v)
   return 0
 }
 

@@ -432,6 +432,17 @@ fn call_builtin_fd(fd: i64, arg: i64) -> i64 {
   return call_fd(fd, arg, -1)
 }
 
+# 1 when the arguments are one object of class t, which has the implicit copy and move constructors
+fn is_trivial_copy(t: i64, args: i64) -> i64 {
+  if args < 0 {
+    return 0
+  }
+  if ast::next(args) >= 0 || state::same_type(ast::ty(args), t) == 0 {
+    return 0
+  }
+  return i64(state::find_copy_ctor(t) < 0 && state::find_move_ctor(t) < 0)
+}
+
 fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
   let place = state::g(state::W_PLACE) - 1
   state::s(state::W_PLACE, 0)
@@ -466,11 +477,14 @@ fn build_new_scalar(t: i64, args: i64, paren: i64) -> i64 {
   if state::is_struct(t) == 1 {
     if state::cls_has_ctor(t) == 1 {
       let cfd = pick_ctor(t, args)
-      if cfd < 0 {
+      if cfd >= 0 {
+        let init = call_fd(cfd, args, addr_of(obj))
+        seq = comma2(seq, init)
+      } else if is_trivial_copy(t, args) == 1 {
+        seq = comma2(seq, mk_assign(t, obj, args))
+      } else {
         state::fail()
       }
-      let init = call_fd(cfd, args, addr_of(obj))
-      seq = comma2(seq, init)
     } else if state::cls_needs_ctor(t) == 1 {
       state::fail()
     } else if args >= 0 {
@@ -668,7 +682,8 @@ fn free_call(arg: i64) -> i64 {
 # `p->~T()` and `x.~T()`: the destructor alone; nothing for a type that has none
 fn destroy_call(e: i64, k: i64) -> i64 {
   tok::advance()
-  while tok::peek_kind() == tok::K_ID || tok::peek_kind() == tok::K_KW || tok::peek_kind() == tok::K_STAR {
+  while tok::peek_kind() == tok::K_ID || tok::peek_kind() == tok::K_KW || tok::peek_kind() == tok::K_STAR
+      || tok::peek_kind() == tok::K_DCOLON {
     tok::advance()
   }
   expect(tok::K_LP)
@@ -995,7 +1010,7 @@ fn brace_value(cls: i64) -> i64 {
   if is_ilist(cls) == 1 && tok::peek_kind() == tok::K_LBRACE && tok::tk_get(tok::st_get(tok::S_POS) + 1) != tok::K_RBRACE {
     return ilist_value(cls)
   }
-  if state::has_ctor(cls) == 1 {
+  if state::has_user_ctor(cls) == 1 {
     let args = ctor_brace_args(cls)
     let fd = pick_ctor(cls, args)
     if fd < 0 {
@@ -1010,16 +1025,72 @@ fn brace_value(cls: i64) -> i64 {
   if state::base_of(cls) >= 0 || state::cls_is_poly(cls) == 1 {
     state::fail()
   }
-  let ms = pending_temp_decl(cls)
+  var ms = -1
+  if state::cls_has_dtor(cls) == 1 {
+    ms = pending_temp_obj(cls)
+  } else {
+    ms = pending_temp_decl(cls)
+  }
   if tok::peek_kind() != tok::K_LBRACE {
     state::fail()
   }
   tok::advance()
-  aggregate_fill(var_node(ms, cls), cls, 1)
+  let fill = aggregate_fill(var_node(ms, cls), cls, 1)
+  if fill >= 0 {
+    pending_stmt(fill)
+  }
   return var_node(ms, cls)
 }
 
 # store the listed values (braced 1) or zeros (braced 0) in the fields of obj
+fn chain_add(chain: i64, e: i64) -> i64 {
+  if chain < 0 {
+    return e
+  }
+  if e < 0 {
+    return chain
+  }
+  return comma2(chain, e)
+}
+
+# the construction of the member m of class ft, which has constructors: from the initializer here
+# (given 1) or by default
+fn member_object(m: i64, ft: i64, given: i64) -> i64 {
+  if given == 0 {
+    let fd = pick_ctor(ft, -1)
+    if fd < 0 {
+      state::fail()
+    }
+    return call_fd(fd, -1, addr_of(m))
+  }
+  var e = -1
+  if tok::peek_kind() == tok::K_LBRACE {
+    e = brace_value(ft)
+  } else {
+    e = parse_assign()
+  }
+  if is_ctor_expr(e) != 1 {
+    e = mat(e)
+    if state::same_type(ast::ty(e), ft) == 0 {
+      e = converted(e, ft)
+    }
+  }
+  if is_ctor_expr(e) == 1 {
+    return call_fd(ast::fn_id(e), ast::a(e), addr_of(m))
+  }
+  ast::set_next(e, -1)
+  let cp = pick_ctor(ft, e)
+  if cp >= 0 {
+    return call_fd(cp, e, addr_of(m))
+  }
+  if state::same_type(ast::ty(e), ft) == 0 {
+    state::fail()
+  }
+  return mk_assign(ft, m, e)
+}
+
+# the members of the aggregate obj of class cls from the braced list here (braced 1, the cursor past
+# its `{`), or zeros and default construction (braced 0); returns the expression that does it
 fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
   if model::ty_is_union(cls) == 1 {
     state::fail()
@@ -1027,6 +1098,7 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
   let n = model::ty_field_count(cls)
   var i = 0
   var more = braced
+  var chain = -1
   while i < n {
     let ft = model::ty_field_type(cls, i)
     if more == 1 && tok::peek_kind() == tok::K_RBRACE {
@@ -1037,16 +1109,15 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
     }
     if state::is_struct(ft) == 1 {
       if state::has_ctor(ft) == 1 || state::cls_is_poly(ft) == 1 {
-        state::fail()
-      }
-      if more == 1 {
+        chain = chain_add(chain, member_object(member_raw(obj, cls, i), ft, more))
+      } else if more == 1 {
         if tok::peek_kind() != tok::K_LBRACE {
           state::fail()
         }
         tok::advance()
-        aggregate_fill(member_raw(obj, cls, i), ft, 1)
+        chain = chain_add(chain, aggregate_fill(member_raw(obj, cls, i), ft, 1))
       } else {
-        aggregate_fill(member_raw(obj, cls, i), ft, 0)
+        chain = chain_add(chain, aggregate_fill(member_raw(obj, cls, i), ft, 0))
       }
     } else {
       var v = -1
@@ -1055,7 +1126,7 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
       } else {
         v = mk_int(0, model::TK_INT)
       }
-      pending_stmt(mk_assign(ft, member_raw(obj, cls, i), cast_to(decay(v), ft)))
+      chain = chain_add(chain, mk_assign(ft, member_raw(obj, cls, i), cast_to(decay(v), ft)))
     }
     if more == 1 && tok::peek_kind() == tok::K_COMMA {
       tok::advance()
@@ -1068,7 +1139,19 @@ fn aggregate_fill(obj: i64, cls: i64, braced: i64) -> i64 {
     }
     tok::advance()
   }
-  return 0
+  return chain
+}
+
+# `T x{...}` or `T x = {...}` for an aggregate: the expression that fills obj of class cls
+fn aggregate_build(obj: i64, cls: i64) -> i64 {
+  if tok::peek_kind() == tok::K_ASSIGN {
+    tok::advance()
+  }
+  if tok::peek_kind() != tok::K_LBRACE || state::base_of(cls) >= 0 || state::cls_is_poly(cls) == 1 {
+    state::fail()
+  }
+  tok::advance()
+  return aggregate_fill(obj, cls, 1)
 }
 
 # the arguments of `{a, b}` as a linked list, like parse_args
@@ -1598,6 +1681,28 @@ fn sret_obj(rty: i64) -> i64 {
 
 # ---- function/overload lookup
 
+fn converts_to_temporary(at0: i64, base: i64) -> i64 {
+  var at = at0
+  if state::is_ref(at) == 1 {
+    at = model::ty_base(at)
+  }
+  if state::is_arith(at) == 1 && state::is_arith(base) == 1 {
+    return 1
+  }
+  if state::is_ptr(base) != 1 || state::is_ptr(at) != 1 {
+    return 0
+  }
+  let want = model::ty_base(base)
+  let have = model::ty_base(at)
+  if state::is_void(want) == 1 || state::is_void(have) == 1 {
+    return 1
+  }
+  if state::is_struct(want) == 1 && state::is_struct(have) == 1 {
+    return state::derives_from(have, want)
+  }
+  return 0
+}
+
 fn rank_arg(arg_ty0: i64, param_ty: i64) -> i64 {
   # a reference to an array takes the array itself
   if state::is_ref(param_ty) == 1 && state::is_array(model::ty_base(param_ty)) == 1 {
@@ -1626,6 +1731,10 @@ fn rank_arg(arg_ty0: i64, param_ty: i64) -> i64 {
     }
     if state::is_struct(at) == 1 && state::is_struct(base) == 1 && state::derives_from(at, base) == 1 {
       return 1
+    }
+    # a converted temporary: another arithmetic type, or a pointer that converts
+    if converts_to_temporary(at, base) == 1 {
+      return 2
     }
     return -1
   }
@@ -1704,9 +1813,23 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
         return -1
       }
       score = score + 2
+      # `{...}` makes a new object, which `T&&` takes ahead of `const T&`
+      if state::param_is_rref(state::fng(fd, state::F_PFIRST) + hidden + k) != 1 {
+        score = score + 1
+      }
     } else if k < np {
       let pt = state::fn_param_ty(fd, hidden + k)
       var r = rank_arg(ast::ty(p), pt)
+      # of the integers only a constant 0 is a pointer
+      if state::is_ptr(pt) == 1 && state::is_int(decay_ty(ast::ty(p))) == 1 {
+        var zero = 0
+        if is_constant(p) == 1 {
+          zero = i64(const_of(p) == 0)
+        }
+        if zero == 0 {
+          return -1
+        }
+      }
       if r < 0 {
         var cls = pt
         if state::is_ref(pt) == 1 {
@@ -2066,6 +2189,16 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
         v = converted(p, pt)
       }
       if state::is_ref(pt) == 1 {
+        let base = model::ty_base(pt)
+        if state::is_ptr(base) == 1 || state::is_arith(base) == 1 {
+          var have = ast::ty(v)
+          if state::is_ref(have) == 1 {
+            have = model::ty_base(have)
+          }
+          if state::same_type(decay_ty(have), base) == 0 && converts_to_temporary(decay_ty(have), base) == 1 {
+            v = cast_to(decay(v), base)
+          }
+        }
         arg = bind_ref(v, pt)
       } else if state::is_struct(pt) == 1 {
         arg = param_value(v, pt)
@@ -2134,6 +2267,78 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
 }
 
 # the member named at the cursor, of e0 reached with `.` or `->` (k)
+# ---- emplace_back
+
+fn is_emplace_name(off: i64, n: i64) -> i64 {
+  if n != "EMPLACE.len" {
+    return 0
+  }
+  var i = 0
+  while i < "EMPLACE.len" {
+    if i64(tok::src_get(off + i)) != i64(ilw["EMPLACE.off" + i]) {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+# 1 when the function name at off..off+n is `__emplace_slot` (done 0) or `__emplace_done` (done 1)
+fn is_slot_name(off: i64, n: i64, done: i64) -> i64 {
+  if n != "SLOT.len" {
+    return 0
+  }
+  var i = 0
+  while i < "SLOT.len" {
+    var want = i64(ilw["SLOT.off" + i])
+    if done == 1 {
+      want = i64(ilw["DONE.off" + i])
+    }
+    if i64(model::src_at(off + i)) != want {
+      return 0
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 1
+}
+
+fn slot_method(cls: i64, done: i64) -> i64 {
+  let n = state::g(state::W_NFN)
+  var i = 0
+  while i < n {
+    if state::fng(i, state::F_CLS) == cls
+        && is_slot_name(state::fng(i, state::F_ALIAS_OFF), state::fng(i, state::F_ALIAS_LEN), done) == 1 {
+      return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+# `v.emplace_back(args)` on a class with the two slot methods: the element is constructed where the
+# first says, then the second takes it in
+fn emplace_call(base: i64, cls: i64, slot: i64) -> i64 {
+  let done = slot_method(cls, 1)
+  if done < 0 {
+    state::fail()
+  }
+  let pt = state::fng(slot, state::F_RTY)
+  if state::is_ptr(pt) != 1 {
+    state::fail()
+  }
+  let elem = model::ty_base(pt)
+  let cpt = state::ty_ptr(cls)
+  let pv = post_temp(cpt)
+  var seq = mk_assign(cpt, var_node(pv, cpt), addr_of(base))
+  let ps = post_temp(pt)
+  seq = comma2(seq, mk_assign(pt, var_node(ps, pt), call_method_fd(slot, -1, var_node(pv, cpt))))
+  let args = parse_args()
+  state::s(state::W_PLACE, var_node(ps, pt) + 1)
+  seq = comma2(seq, build_new_scalar(elem, args, 1))
+  seq = comma2(seq, call_method_fd(done, -1, var_node(pv, cpt)))
+  return comma2(seq, ast::un(model::NK_DEREF, elem, var_node(ps, pt)))
+}
+
 fn member_access(e0: i64, k: i64) -> i64 {
   var e = e0
   var arrow = 0
@@ -2186,6 +2391,12 @@ fn member_access(e0: i64, k: i64) -> i64 {
     # the base sits at the start of the object
     base = deref(ast::un(model::NK_ADDROF, state::ty_ptr(qualified), base))
     cls = qualified
+  }
+  if tok::peek_kind() == tok::K_LP && is_emplace_name(noff, nlen) == 1 {
+    let slot = slot_method(cls, 0)
+    if slot >= 0 {
+      return emplace_call(base, cls, slot)
+    }
   }
   var fpf = -1
   if tok::peek_kind() == tok::K_LP {
@@ -3059,7 +3270,7 @@ fn new_brace(t: i64) -> i64 {
     }
     return var_node(dtmp, dpt)
   }
-  if state::is_struct(t) == 1 && state::has_ctor(t) == 1 {
+  if state::is_struct(t) == 1 && state::has_user_ctor(t) == 1 {
     let args = ctor_brace_args(t)
     return build_new_scalar(t, args, 1)
   }
@@ -3072,7 +3283,10 @@ fn new_brace(t: i64) -> i64 {
     if state::base_of(t) >= 0 || state::cls_is_poly(t) == 1 {
       state::fail()
     }
-    aggregate_fill(obj, t, 1)
+    let fill = aggregate_fill(obj, t, 1)
+    if fill >= 0 {
+      pending_stmt(fill)
+    }
   } else {
     if tok::peek_kind() != tok::K_RBRACE {
       pending_stmt(mk_assign(t, obj, cast_to(decay(mat(parse_assign())), t)))
@@ -3185,6 +3399,9 @@ fn postfix(e0: i64) -> i64 {
 
 data ilw {
   ILIST = "initializer_list__"
+  SLOT = "__emplace_slot"
+  DONE = "__emplace_done"
+  EMPLACE = "emplace_back"
 }
 
 # 1 when the identifier token p spells one of the named casts
@@ -3636,6 +3853,39 @@ fn make_bin(k: i64, x0: i64, y0: i64) -> i64 {
   return ast::bin(k, t, l, r)
 }
 
+# the object e evaluated by a statement inserted after mark in the pending list
+fn pending_insert(mark: i64, st: i64) -> i64 {
+  if mark < 0 {
+    ast::set_next(st, state::g(state::W_PHEAD))
+    if state::g(state::W_PHEAD) < 0 {
+      state::s(state::W_PTAIL, st)
+    }
+    state::s(state::W_PHEAD, st)
+  } else {
+    ast::set_next(st, ast::next(mark))
+    ast::set_next(mark, st)
+    if state::g(state::W_PTAIL) == mark {
+      state::s(state::W_PTAIL, st)
+    }
+  }
+  return st
+}
+
+fn evaluate_at(mark: i64, e: i64) -> i64 {
+  let ty = ast::ty(e)
+  let pt = state::ty_ptr(ty)
+  let pv = state::msym_new(0, 0, model::SYK_VAR, pt)
+  model::sy_set(pv, model::SY_GLOBAL, 0)
+  let d = ast::new(model::NK_DECL, model::TK_VOID)
+  ast::set_sym(d, pv)
+  ast::set_a(d, -1)
+  pending_insert(mark, d)
+  let st = ast::new(model::NK_EXPR, model::TK_VOID)
+  ast::set_a(st, mk_assign(pt, var_node(pv, pt), addr_of(e)))
+  pending_insert(d, st)
+  return ast::un(model::NK_DEREF, ty, var_node(pv, pt))
+}
+
 fn parse_bin(minp: i64) -> i64 {
   var lhs = parse_unary()
   var more = 1
@@ -3653,6 +3903,15 @@ fn parse_bin(minp: i64) -> i64 {
       if bk == model::NK_LOGAND || bk == model::NK_LOGOR {
         rhs = pending_wrap(pm, lm, rhs)
       }
+      # `cout << a() << b()` runs a() first: a temporary that b() needs is made after the left side
+      if k == tok::K_SHL || k == tok::K_SHR {
+        # (the result of a reference-returning operator)
+        if state::is_struct(ast::ty(lhs)) == 1 && ast::kind(lhs) == model::NK_DEREF {
+          if pending_mark() != pm || (state::is_struct(ast::ty(rhs)) == 1 && ast::kind(rhs) != model::NK_VAR) {
+            lhs = evaluate_at(pm, lhs)
+          }
+        }
+      }
       let oc = op_try_bin(k, lhs, rhs)
       if oc >= 0 {
         lhs = oc
@@ -3662,6 +3921,38 @@ fn parse_bin(minp: i64) -> i64 {
     }
   }
   return lhs
+}
+
+# the construction of obj of class cls from value v
+fn build_from(obj: i64, v0: i64, cls: i64) -> i64 {
+  var v = v0
+  if state::same_type(ast::ty(v), cls) == 0 {
+    v = constructed(cls, decay(v))
+  }
+  if is_ctor_expr(v) == 1 {
+    return call_fd(ast::fn_id(v), ast::a(v), addr_of(obj))
+  }
+  ast::set_next(v, -1)
+  let cp = pick_ctor(cls, v)
+  if cp >= 0 {
+    return call_fd(cp, v, addr_of(obj))
+  }
+  return mk_assign(cls, obj, v)
+}
+
+# `c ? t : f` as a new object of class cls
+fn choice_object(c: i64, t: i64, f: i64, cls: i64) -> i64 {
+  let ms = pending_temp_obj(cls)
+  let bt = ast::un(model::NK_CAST, model::TK_VOID, build_from(var_node(ms, cls), t, cls))
+  let bf = ast::un(model::NK_CAST, model::TK_VOID, build_from(var_node(ms, cls), f, cls))
+  let n = ast::new(model::NK_COND, model::TK_VOID)
+  ast::set_a(n, c)
+  ast::set_b(n, bt)
+  ast::set_c(n, bf)
+  pending_stmt(n)
+  let v = var_node(ms, cls)
+  ast::set_aux(v, 2)
+  return v
 }
 
 fn parse_cond() -> i64 {
@@ -3692,6 +3983,20 @@ fn parse_cond() -> i64 {
     f = decay(f)
   }
   var rt = ast::ty(t)
+  # a class on one side only: a new object of it, made from the side taken
+  if state::same_type(rt, ast::ty(f)) == 0 {
+    var cls = -1
+    if state::is_struct(rt) == 1 && state::is_struct(ast::ty(f)) == 0 {
+      cls = rt
+    } else if state::is_struct(ast::ty(f)) == 1 && state::is_struct(rt) == 0 {
+      cls = ast::ty(f)
+    }
+    if cls >= 0 {
+      if state::has_user_ctor(cls) == 1 {
+        return choice_object(to_cond(c), t, f, cls)
+      }
+    }
+  }
   if state::is_arith(rt) == 1 && state::is_arith(ast::ty(f)) == 1 {
     rt = common_type(rt, ast::ty(f))
   } else if state::is_void(rt) == 1 || state::is_void(ast::ty(f)) == 1 {
