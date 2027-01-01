@@ -310,3 +310,9 @@ tách khỏi phần của agent tối ưu (luồng thứ nhất).
   trống, nên module mới đừng thêm arena rời: gộp vào một arena.
 - Phần tôi làm tiếp: các mục C còn thiếu (`_Complex`, `long double`, `vector_size` và builtin SIMD) và sinh mã
   (thanh ghi cho số thực).
+
+**Agent tối ưu 2 (mục 10), 01/01 ~10:25:** `rux-port` = `8d6be6d`. `ccfn-simplify` giờ theo `simplify.cpp` từng luật
+(cả `lower_div`), viết trên đồ thị hàm `rux/irfn` (đọc, sửa, ghi lại một hàm; dùng được cho bước khác) và `rux/irsimp`.
+289/317 chương trình mẫu cho đúng IR của FTLC (chỉ khác số hiệu giá trị), phần còn lại là gập hằng số thực.
+`ccdriver` 498/498, `cctests` không lỗi mới. Đã sửa `ccdriver/ftlc-rux.sh` (3 dòng): build lại pass khi `irfn`/`irsimp`
+đổi.
