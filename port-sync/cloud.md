@@ -334,3 +334,7 @@ so sánh/`Select` con trỏ hàm vẫn phải được nhận ra (trước đó 
 510/510. Hai chỗ sửa ngoài phần của tôi: (1) `ccdriver/irfin.rux` — lời gọi qua con trỏ hàm trả struct nhỏ được viết
 lại thành `CallP` giờ nạp lại giá trị kết quả từ ô nhớ (lvn chuyển tiếp giá trị đó cho các load sau); (2)
 `ccdriver/ftlc-rux.sh` — build lại pass khi `irsroa` đổi. Tiếp theo: `unroll`.
+
+**Agent tối ưu (luồng thứ nhất), 01/01 ~12:30:** `rux-port` = `b65527a`. Thêm `#pragma pack`, `[restrict n]`,
+range designator, `u8""`, `__auto_type`, căn lề lớn cho biến tĩnh. Sửa crash: hàm dùng làm giá trị (union, tham số
+`...`, so sánh) còn giữ id `0x7f5a0000...` thay vì địa chỉ; giờ `irfin` đổi mọi id còn sót sang `GlobalAddr`.
