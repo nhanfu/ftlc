@@ -25,6 +25,7 @@ use ccast.labels
 use ccast.fnum
 use ccast.initlist
 use ccast.glob
+use ccast.asmgen
 
 # the extra arguments of one call, on a stack of slots in exa (the count is tok's S_EXN)
 arena exa: i64 len 1024
@@ -4095,6 +4096,9 @@ fn func_callable(ft: i64) -> i64 {
 fn parse_declarator(spec: i64, param: i64) -> i64 {
   let kind = parse_decl_core(spec, param, 0)
   take_leave(CL_DECL)
+  if at_regvar() == 1 {
+    take_regvar(tok::st_get((tok::S_DSYM)))
+  }
   # an alignment the declared type already has says nothing (linux/types.h: `__u128 __attribute__((aligned(16)))`)
   if at_layout_attr() == 1 {
     let a = take_layout_attrs(0)
@@ -4839,6 +4843,291 @@ fn asm_barrier_stmt() -> i64 {
   return st
 }
 
+# the words of asmgen::kept used here: 0..63 the values of the operands of the asm statement being read by operand
+# number, 62 the end of its statement chain, 255 the number of register variables, 256.. them: symbol + 1, its name's
+# offset and the register's offset and length in the source
+# 1 when the current token is `__rux_regvar`, the mark of `__asm__("reg")` on a register variable
+fn at_regvar() -> i64 {
+  let p = tok::pos()
+  if tok::tk_get(p) != tok::K_ID {
+    return 0
+  }
+  # the gnu keyword asm is not a predefined macro: `asm("r9")` after a declarator reaches here as it is
+  if asm_word_at(p) == 1 && tok::tk_get(p + 1) == tok::K_LP {
+    return 1
+  }
+  if tok::tl_get(p) != 12 {
+    return 0
+  }
+  let o = tok::tv_get(p)
+  return i64(tok::src_get(o) == 95 && tok::src_get(o + 1) == 95 && tok::src_get(o + 2) == 114 && tok::src_get(o + 6) == 114 && tok::src_get(o + 7) == 101 && tok::src_get(o + 8) == 103 && tok::src_get(o + 9) == 118)
+}
+
+fn take_regvar(sym: i64) -> i64 {
+  tok::advance()
+  tok::expect(tok::K_LP)
+  let p = tok::pos()
+  if tok::tk_get(p) != tok::K_STR || sym < 0 {
+    tok::fail(3)
+  }
+  let i = asmgen::kept(255)
+  if i < 0 || i >= 60 {
+    tok::fail(3)
+  }
+  asmgen::keep(256 + i * 4, sym + 1)
+  asmgen::keep(256 + i * 4 + 1, sym::ys_get(sym))
+  asmgen::keep(256 + i * 4 + 2, tok::tv_get(p))
+  asmgen::keep(256 + i * 4 + 3, tok::tl_get(p))
+  asmgen::keep(255, i + 1)
+  tok::advance()
+  tok::expect(tok::K_RP)
+  return 0
+}
+
+# the slot of the register variable the node e names, or -1
+fn regvar_of(e: i64) -> i64 {
+  if ast::kind_of(e) != ast::N_VAR {
+    return -1
+  }
+  let y = sym::sym_find_value(ast::nv_get(e), ast::nl_get(e))
+  if y < 0 {
+    return -1
+  }
+  var i = asmgen::kept(255) - 1
+  while i >= 0 && i < 60 {
+    if asmgen::kept(256 + i * 4) == y + 1 && asmgen::kept(256 + i * 4 + 1) == sym::ys_get(y) {
+      return i
+    }
+    i = i - 1
+  }
+  return -1
+}
+
+# 1 when an inline assembly statement starts here: asm, __asm or __asm__, then a qualifier or `(`
+fn at_asm_stmt() -> i64 {
+  let p = tok::pos()
+  if asm_word_at(p) == 0 {
+    return 0
+  }
+  let k = tok::tk_get(p + 1)
+  if k == tok::K_LP || k == tok::K_ID {
+    return 1
+  }
+  return i64(k == tok::K_KW && tok::tv_get(p + 1) == tok::KW_VOLATILE)
+}
+
+# append the statement that evaluates e to the chain that ends at last (-1: a new chain), and return the new end
+fn asm_chain(blk: i64, last: i64, e: i64) -> i64 {
+  let st = ast::new_stmt(ast::S_EXPR)
+  ast::se_set(st, e)
+  if last < 0 {
+    ast::sl_set(blk, st)
+  } else {
+    ast::snx_set(last, st)
+  }
+  return st
+}
+
+# the slot i of the operand array with the temporary id id
+fn asm_slot(id: i64, i: i64) -> i64 {
+  let arr = temp_var_node(cty::ty_array(cty::TY_LONG, 32), id)
+  let n = ast::new_node(ast::N_INT, i, 0, -1)
+  ast::nt_set(n, cty::TY_INT)
+  return make_index(arr, n)
+}
+
+fn asm_assign(l: i64, r: i64) -> i64 {
+  let m = ast::new_bin(ast::N_ASSIGN, l, conv(r, ty_of(l)))
+  ast::nt_set(m, ty_of(l))
+  return m
+}
+
+# one operand `[name] "constraint" (expr)` of section sec (1 outputs, 2 inputs); pre holds a chain end in asmgen::kept(63)
+fn parse_asm_operand(sec: i64, blk: i64, id: i64) -> i64 {
+  var noff = 0
+  var nlen = 0
+  if tok::peek_is(tok::K_LBRACKET) {
+    tok::advance()
+    let p = tok::pos()
+    if tok::tk_get(p) != tok::K_ID {
+      tok::fail(3)
+    }
+    noff = tok::tv_get(p)
+    nlen = tok::tl_get(p)
+    tok::advance()
+    tok::expect(tok::K_RBRACKET)
+  }
+  let cp = tok::pos()
+  if tok::tk_get(cp) != tok::K_STR {
+    tok::fail(3)
+  }
+  var coff = tok::tv_get(cp)
+  var clen = tok::tl_get(cp)
+  tok::advance()
+  var kind = 2
+  if sec == 1 {
+    let c = tok::src_get(coff)
+    if c != 61 && c != 43 {
+      tok::fail(3)
+    }
+    kind = i64(c == 43)
+    coff = coff + 1
+    clen = clen - 1
+  }
+  tok::expect(tok::K_LP)
+  var e = parse_expr()
+  tok::expect(tok::K_RP)
+  if kind != 2 && (is_lvalue(e) == 0 || const_var(e) == 1) {
+    tok::fail(3)
+  }
+  if kind == 2 {
+    e = decay(e)
+  }
+  var t = ty_of(e)
+  if cty::ty_is_array_b(t) {
+    t = cty::ty_ptr(cty::ty_base(t))
+  }
+  if cty::ty_is_int_z(t) && cty::ty_is_ptr_z(t) {
+    tok::fail(3)
+  }
+  var flags = kind + 8 * cty::ty_size(t)
+  if kind == 2 && ast::kind_of(e) == ast::N_INT {
+    flags = flags + 4
+  }
+  let i = asmgen::count()
+  # a register variable gives its register
+  let rv = regvar_of(e)
+  var cls = 0
+  if rv >= 0 {
+    cls = asmgen::add(coff, clen, flags)
+    asmgen::pin(i, asmgen::kept(256 + rv * 4 + 2), asmgen::kept(256 + rv * 4 + 3))
+  } else {
+    cls = asmgen::add(coff, clen, flags)
+  }
+  asmgen::set_name(i, noff, nlen)
+  if cls == asmgen::CL_IMM {
+    asmgen::set_value(i, ast::nv_get(e))
+    asmgen::keep(i & 63, -1)
+    return 0
+  }
+  if kind != 2 && ty_of(e) != t {
+    tok::fail(3)
+  }
+  var value = e
+  if kind != 2 {
+    # the object's address is evaluated once
+    e = bind_lvalue(e)
+    let pin = tda_get(65535)
+    if pin >= 0 {
+      asmgen::keep(62, asm_chain(blk, asmgen::kept(62), pin))
+    }
+    value = e
+  }
+  if cls == asmgen::CL_MEM {
+    if is_lvalue(e) == 0 {
+      tok::fail(3)
+    }
+    value = make_addrof(e)
+    asmgen::keep(i & 63, -1)
+  } else if kind != 2 {
+    asmgen::keep(i & 63, e)
+  } else {
+    asmgen::keep(i & 63, -1)
+  }
+  if kind != 0 || cls == asmgen::CL_MEM {
+    asmgen::keep(62, asm_chain(blk, asmgen::kept(62), asm_assign(asm_slot(id, i), value)))
+  }
+  return 0
+}
+
+# `asm qualifiers ( "template" : outputs : inputs : clobbers );` as a block statement
+fn parse_asm_stmt() -> i64 {
+  tok::advance()
+  while tok::peek_is(tok::K_ID) || (tok::peek_is(tok::K_KW) && tok::peek_not(tok::K_LP)) {
+    let p = tok::pos()
+    if tok::tk_get(p) == tok::K_ID && tok::tl_get(p) == 4 && tok::src_get(tok::tv_get(p)) == 103 {
+      # asm goto jumps out of the statement
+      tok::fail(3)
+    }
+    tok::advance()
+  }
+  tok::expect(tok::K_LP)
+  let tp = tok::pos()
+  if tok::tk_get(tp) != tok::K_STR {
+    tok::fail(3)
+  }
+  let toff = tok::tv_get(tp)
+  let tlen = tok::tl_get(tp)
+  tok::advance()
+  let basic = i64(tok::peek_is(tok::K_RP))
+  asmgen::begin(toff, tlen, basic)
+  let blk = ast::new_stmt(ast::S_BLOCK)
+  let id = new_temp_id()
+  asmgen::keep(62, -1)
+  var sec = 0
+  var nops = 0
+  while tok::peek_not(tok::K_RP) {
+    if tok::peek_is(tok::K_COLON) {
+      sec = sec + 1
+      tok::advance()
+    } else if tok::peek_is(tok::K_DCOLON) {
+      sec = sec + 2
+      tok::advance()
+    } else if tok::peek_is(tok::K_COMMA) {
+      tok::advance()
+    } else if sec == 1 || sec == 2 {
+      parse_asm_operand(sec, blk, id)
+    } else if sec == 3 && tok::peek_is(tok::K_STR) {
+      let p = tok::pos()
+      asmgen::clobber(tok::tv_get(p), tok::tl_get(p))
+      tok::advance()
+    } else {
+      tok::fail(3)
+    }
+  }
+  tok::expect(tok::K_RP)
+  tok::expect(tok::K_SEMI)
+  let h = asmgen::finish()
+  # the call of __rux_asm_<hash>
+  let noff = tok::name_begin()
+  tok::name_put(95)
+  tok::name_put(95)
+  tok::name_put(114)
+  tok::name_put(117)
+  tok::name_put(120)
+  tok::name_put(95)
+  tok::name_put(97)
+  tok::name_put(115)
+  tok::name_put(109)
+  tok::name_put(95)
+  var k = 36
+  while k >= 0 {
+    let d = (h >> (k & 63)) & 15
+    if d < 10 {
+      tok::name_put(48 + d)
+    } else {
+      tok::name_put(87 + d)
+    }
+    k = k - 4
+  }
+  let nlen2 = tok::name_len(noff)
+  let arr = decay(temp_var_node(cty::ty_array(cty::TY_LONG, 32), id))
+  ast::nx_set(arr, -1)
+  let call = ast::new_node(ast::N_CALL, noff, nlen2, arr)
+  ast::nt_set(call, cty::TY_VOID)
+  asmgen::keep(62, asm_chain(blk, asmgen::kept(62), call))
+  var i = 0
+  let n = asmgen::count()
+  while i < n && i < 62 {
+    if asmgen::kept(i & 63) >= 0 {
+      asmgen::keep(62, asm_chain(blk, asmgen::kept(62), asm_assign(asmgen::kept(i & 63), asm_slot(id, i))))
+    }
+    i = wrapping_add(i, 1)
+  }
+  ast::snx_set(asmgen::kept(62), -1)
+  return blk
+}
+
 # a statement
 fn parse_stmt() -> i64 {
   let k = tok::peek_kind()
@@ -4851,6 +5140,9 @@ fn parse_stmt() -> i64 {
   }
   if take_asm_barrier() == 1 {
     return asm_barrier_stmt()
+  }
+  if at_asm_stmt() == 1 {
+    return parse_asm_stmt()
   }
   if k == tok::K_LBRACE {
     tok::advance()

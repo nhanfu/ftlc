@@ -665,7 +665,8 @@ compile_to_asm() {
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
   : > "$U/weak"
   if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c" "$U/weak"; fi
-  "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" || return $?
+  # meta also writes the functions of the unit's inline assembly on standard error
+  "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" 2> "$U/asm.s" || { rc=$?; cat "$U/asm.s" >&2; return "$rc"; }
   "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
   # a call of a weak function must not be bound to this unit's body: the optimizer sees an unknown function
   while read -r name; do
@@ -775,6 +776,9 @@ compile_to_asm() {
     while IFS= read -r l; do
       printf '%s\n' "$l"
     done < "$U/unit.ftypes" >> "$asm_out" || return 2
+  fi
+  if [ -s "$U/asm.s" ]; then
+    sed -n '/^# rux-asm/,$p' "$U/asm.s" >> "$asm_out" || return 2
   fi
   if [ -s "$U/weak" ]; then
     sed -i 's/__rux_weakref_//g' "$asm_out" || return 2
