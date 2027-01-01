@@ -1,0 +1,3512 @@
+# rux/irunroll/full.rux: the module irunroll.full. FTLC's FullUnroller (src/ir/unroll.cpp) on irlib.ir: a loop whose
+# trip count is a small constant is written out, with its side exits, an entry skip for a counting-down loop that starts
+# below a bound, and the straight inner loops it holds.
+#   full::run(f, in_nest) returns 0 (nothing), 1 (a loop written out) or 2 (a loop nest: FTLC then folds the copies).
+# The function must be in the full format (Const lines), as the reference sees it. Not ported: the local-load and
+# nested-constant callers (unroll_local_loops, unroll_nested_constant_loops).
+# A value is an operand record index (>= 0) or -(id + 1) for the value id.
+
+use irlib.ir
+use irlib.edit
+use irlib.values
+use irlib.cfg
+use irlib.loops
+
+const O_CONST = 0
+const O_ALLOCA = 3
+const O_GLOBALADDR = 4
+const O_ARG = 2
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_UREM = 15
+const O_AND = 16
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_NEG = 29
+const O_NOT = 30
+const O_EQ = 31
+const O_NE = 32
+const O_SLT = 33
+const O_SLE = 34
+const O_SGT = 35
+const O_SGE = 36
+const O_ULT = 37
+const O_ULE = 38
+const O_UGT = 39
+const O_UGE = 40
+const O_FMUL = 43
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_ZEXT8 = 63
+const O_ZEXT16 = 65
+const O_FROUND32 = 69
+const O_SELECT = 73
+const O_CALL = 74
+const O_SYSCALL = 75
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const O_SWITCH = 91
+const O_RET = 92
+const O_UNREACHABLE = 93
+
+const MAXTRIP = 16
+const MAXBUDGET = 32
+const BIAS = 1099511627776
+const IDM = 262143
+const BM = 32767
+const MININT = -9223372036854775807
+const MAXINT = 9223372036854775807
+const I32MIN = -2147483648
+const I32MAX = 2147483647
+
+# one arena for the maps and lists; see the R_ regions
+arena w: i64 len 4194304
+const R_VM = 0
+const R_VMS = 262144
+const R_CPC = 524288
+const R_SLOT = 786432
+const R_SLOTS = 1048576
+const R_INL = 1310720
+const R_BODY = 1376256
+const R_COPIES = 1384448
+const R_KEPT = 1417216
+const R_BMAP = 1449984
+const R_BMAPS = 1482752
+const R_VALS = 2007040
+const R_WANT = 2531328
+const R_USES = 2539520
+const R_EXITS = 2564096
+const R_HPHI = 2564352
+const R_CARRY = 2564608
+const R_INNER = 2564864
+const R_TMP = 2573056
+const R_TMPP = 2577152
+const R_TMPS = 2581248
+const R_ORIG = 2585344
+const R_CLONES = 2618112
+const R_WORK = 2650880
+
+# scalars
+arena g: i64 len 256
+const G_F = 0
+const G_CB = 1
+const G_STAMP = 2
+const G_EVOK = 3
+const G_COEF = 4
+const G_CST = 5
+const G_BASE = 6
+const G_VMS = 7
+const G_CPCS = 8
+const G_INLS = 9
+const G_SLOTS = 10
+const G_NWANT = 11
+const G_NUSE = 12
+const G_NEXITS = 13
+const G_NINNER = 14
+const G_INNEST = 15
+const G_NB = 16
+const G_NHPHI = 17
+const G_ARG = 18
+# the Counted record, 24 words per cb (0 the loop, 1 an inner loop)
+const C_BASE = 128
+const C_LATCH = 0
+const C_PRE = 1
+const C_EXIT = 2
+const C_IV = 3
+const C_PREIDX = 4
+const C_BOUND = 5
+const C_STEP = 6
+const C_ASKED = 7
+const C_OFFSET = 8
+const C_UNSIGNED = 9
+const C_DOWN = 10
+const C_HEADTEST = 11
+const C_SIDE = 12
+const C_ATMOST = 13
+const C_BYSIZE = 14
+const C_WALK = 15
+const C_FIXED = 16
+const C_NBODY = 17
+const C_STAMPV = 18
+const C_H = 19
+
+fn die(c: i64) -> i64 {
+  sys_exit(c)
+  return 0
+}
+
+fn cg(f: i64) -> i64 {
+  return g[(C_BASE + g[G_CB] * 24 + f) & 255]
+}
+
+fn cs(f: i64, v: i64) -> i64 {
+  g[(C_BASE + g[G_CB] * 24 + f) & 255] = v
+  return 0
+}
+
+fn wg(base: i64, k: i64) -> i64 {
+  return w[(base + k) & 4194303]
+}
+
+fn ws(base: i64, k: i64, v: i64) -> i64 {
+  w[(base + k) & 4194303] = v
+  return 0
+}
+
+# ---- blocks
+
+fn nblk() -> i64 {
+  return ir::fn_get(g[G_F], ir::FN_NBLOCKS)
+}
+
+fn bidx(k: i64) -> i64 {
+  return ir::fn_block(g[G_F], k)
+}
+
+fn ninsts(k: i64) -> i64 {
+  return ir::blk_get(bidx(k), ir::BK_NINSTS)
+}
+
+fn npreds(k: i64) -> i64 {
+  return ir::blk_get(bidx(k), ir::BK_NPREDS)
+}
+
+fn pred(k: i64, j: i64) -> i64 {
+  return ir::pred_get(ir::blk_get(bidx(k), ir::BK_PRED_BEGIN) + j)
+}
+
+fn inst_at(k: i64, j: i64) -> i64 {
+  return ir::blk_inst(bidx(k), j)
+}
+
+fn term(k: i64) -> i64 {
+  let n = ninsts(k)
+  if n == 0 {
+    return 0 - 1
+  }
+  return inst_at(k, n - 1)
+}
+
+fn term_op(k: i64) -> i64 {
+  let t = term(k)
+  if t < 0 {
+    return 0 - 1
+  }
+  return ir::inst_get(t, ir::IN_OP)
+}
+
+# successors in FTLC's order (cfg::succs fills them); the count
+fn succs(k: i64) -> i64 {
+  return cfg::succs(g[G_F], k)
+}
+
+fn has_succ(k: i64, s: i64) -> i64 {
+  let n = succs(k)
+  var i = 0
+  while i < n {
+    if cfg::succ_at(i) == s {
+      return 1
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn blk_pos(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_BLK) - bidx(0)
+}
+
+fn op_of(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_OP)
+}
+
+fn ty_of(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_TY)
+}
+
+fn nops(i: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_NOPS)
+}
+
+fn opn(i: i64, m: i64) -> i64 {
+  return ir::inst_get(i, ir::IN_OP_BEGIN) + m
+}
+
+fn is_term(o: i64) -> i64 {
+  return i64(o >= O_BR && o <= O_UNREACHABLE)
+}
+
+fn dead_inst(i: i64) -> i64 {
+  return i64(ir::inst_get(i, ir::IN_DEAD) != 0)
+}
+
+# ---- operands
+
+fn ref_of(id: i64) -> i64 {
+  return 0 - 1 - id
+}
+
+fn val(i: i64) -> i64 {
+  return ref_of(ir::inst_get(i, ir::IN_ID))
+}
+
+# the value id of a value, or -1 for a number
+fn vid(v: i64) -> i64 {
+  if v < 0 {
+    return 0 - 1 - v
+  }
+  if ir::op_get(v, ir::OP_KIND) == ir::K_REF {
+    return ir::op_get(v, ir::OP_VAL)
+  }
+  return 0 - 1
+}
+
+# Rux evaluates both sides of && and ||, so every guard that protects a read is its own if
+fn is_num(v: i64) -> i64 {
+  if v < 0 {
+    return 0
+  }
+  if ir::op_get(v, ir::OP_KIND) != ir::K_NUM {
+    return 0
+  }
+  return values::is_small(v)
+}
+
+# 1 when d is an instruction with operation o
+fn opis(d: i64, o: i64) -> i64 {
+  if d < 0 {
+    return 0
+  }
+  return i64(op_of(d) == o)
+}
+
+fn imm_of(v: i64) -> i64 {
+  return values::int_of(v)
+}
+
+# the defining instruction of a value, or -1
+fn def_of(v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 {
+    return 0 - 1
+  }
+  return values::def(id)
+}
+
+fn is_op(v: i64, o: i64) -> i64 {
+  return opis(def_of(v), o)
+}
+
+# a value that is an Add with a constant second operand; its instruction or -1
+fn add_const(v: i64) -> i64 {
+  let d = def_of(v)
+  if opis(d, O_ADD) == 1 {
+    if is_num(opn(d, 1)) == 1 {
+      return d
+    }
+  }
+  return 0 - 1
+}
+
+fn same_value(a: i64, b: i64) -> i64 {
+  if is_num(a) == 1 {
+    if is_num(b) == 0 {
+      return 0
+    }
+    return i64(imm_of(a) == imm_of(b))
+  }
+  return i64(vid(a) >= 0 && vid(a) == vid(b))
+}
+
+# the operand of phi i from block p, or -1
+fn phi_in(i: i64, p: i64) -> i64 {
+  var m = 0
+  while m < nops(i) {
+    if ir::op_get(opn(i, m), ir::OP_PRED) == p {
+      return opn(i, m)
+    }
+    m += 1
+  }
+  return 0 - 1
+}
+
+# ---- entry guards (cfg.h's chain_decides): the constant bound a dominating branch puts on x
+
+# 1 and g[G_ARG] = the largest value when a guard on the chain into b says x is below a constant
+fn below_chain(q: i64, b: i64, x: i64, jumps: i64) -> i64 {
+  var at = q
+  var from = b
+  var n = 0
+  while n < 4 {
+    n += 1
+    let t = term(at)
+    if t >= 0 && op_of(t) == O_CONDBR && ir::inst_get(t, ir::IN_TARGET0) != ir::inst_get(t, ir::IN_TARGET1) {
+      let r = below(def_of(opn(t, 0)), x, i64(ir::inst_get(t, ir::IN_TARGET0) == from))
+      if r >= 0 {
+        return r
+      }
+    } else if jumps == 1 && succs(at) != 1 {
+      return 0
+    }
+    if npreds(at) != 1 {
+      return 0
+    }
+    from = at
+    at = pred(at, 0)
+  }
+  return 0
+}
+
+# FullUnroller::below: 1 (bound in G_ARG) or -1
+fn below(c: i64, x: i64, taken: i64) -> i64 {
+  if c < 0 {
+    return 0 - 1
+  }
+  if nops(c) != 2 {
+    return 0 - 1
+  }
+  if same_value(opn(c, 0), x) == 0 || is_num(opn(c, 1)) == 0 {
+    return 0 - 1
+  }
+  let k = imm_of(opn(c, 1))
+  let o = op_of(c)
+  if taken == 1 && o == O_SLT && k > MININT {
+    g[G_ARG] = k - 1
+    return 1
+  }
+  if taken == 1 && o == O_SLE {
+    g[G_ARG] = k
+    return 1
+  }
+  if taken == 0 && o == O_SGE && k > MININT {
+    g[G_ARG] = k - 1
+    return 1
+  }
+  if taken == 0 && o == O_SGT {
+    g[G_ARG] = k
+    return 1
+  }
+  return 0 - 1
+}
+
+fn guarded_below(b: i64, x: i64) -> i64 {
+  if npreds(b) != 1 {
+    return 0
+  }
+  return below_chain(pred(b, 0), b, x, 0)
+}
+
+# entered_above: 1 and G_ARG = the least value of s (+ k) that the chain into h from pre promises
+fn above_chain(pre: i64, h: i64, v: i64, k: i64) -> i64 {
+  var at = pre
+  var from = h
+  var n = 0
+  while n < 4 {
+    n += 1
+    let t = term(at)
+    if t >= 0 && op_of(t) == O_CONDBR && ir::inst_get(t, ir::IN_TARGET0) != ir::inst_get(t, ir::IN_TARGET1) {
+      let c = def_of(opn(t, 0))
+      let taken = i64(ir::inst_get(t, ir::IN_TARGET0) == from)
+      var fits = 0
+      if c >= 0 {
+        if nops(c) == 2 {
+          fits = i64(same_value(opn(c, 0), v) == 1 && is_num(opn(c, 1)) == 1)
+        }
+      }
+      if fits == 1 {
+        let kc = imm_of(opn(c, 1))
+        let o = op_of(c)
+        if (taken == 1 && o == O_SGT) || (taken == 0 && o == O_SLE) {
+          g[G_ARG] = kc + 1 + k
+          return i64(kc < I32MAX)
+        }
+        if (taken == 1 && o == O_SGE) || (taken == 0 && o == O_SLT) {
+          g[G_ARG] = kc + k
+          return 1
+        }
+      }
+    }
+    if npreds(at) != 1 {
+      return 0
+    }
+    from = at
+    at = pred(at, 0)
+  }
+  return 0
+}
+
+# FullUnroller::max_bound: 1 and G_ARG = the largest value v can have, when a constant bound is known
+fn max_bound(v: i64, depth: i64) -> i64 {
+  var sum = 0
+  var x = v
+  var more = 1
+  while more == 1 && sum > 0 - 1073741824 && sum < 1073741824 {
+    if is_num(x) == 1 {
+      let m = imm_of(x) + sum
+      g[G_ARG] = m
+      return i64(!(is_i32(x) == 1) || (m >= I32MIN && m <= I32MAX))
+    }
+    let d = add_const(x)
+    if d < 0 {
+      more = 0
+    } else {
+      sum += imm_of(opn(d, 1))
+      x = opn(d, 0)
+    }
+  }
+  let d = def_of(v)
+  if opis(d, O_SELECT) == 1 && depth <= 1 {
+    var m = MININT
+    var k = 1
+    while k < 3 {
+      let arm = opn(d, k)
+      if max_bound(arm, depth + 1) == 0 {
+        if below(def_of(opn(d, 0)), arm, i64(k == 1)) != 1 {
+          return 0
+        }
+      }
+      if g[G_ARG] > m {
+        m = g[G_ARG]
+      }
+      k += 1
+    }
+    g[G_ARG] = m
+    return 1
+  }
+  if opis(d, O_PHI) == 0 || depth > 1 {
+    return 0
+  }
+  if nops(d) != npreds(blk_pos(d)) {
+    return 0
+  }
+  let b = blk_pos(d)
+  var m = MININT
+  var k = 0
+  while k < nops(d) {
+    let a = opn(d, k)
+    let from = ir::op_get(a, ir::OP_PRED)
+    if max_bound(a, depth + 1) == 0 {
+      if guarded_below(from, a) == 0 {
+        return 0
+      }
+    }
+    if g[G_ARG] > m {
+      m = g[G_ARG]
+    }
+    k += 1
+  }
+  g[G_ARG] = m
+  return 1
+}
+
+fn is_i32(v: i64) -> i64 {
+  let d = def_of(v)
+  if d >= 0 {
+    return i64(ty_of(d) == ir::TY_I32)
+  }
+  if v < 0 {
+    return 0
+  }
+  if ir::op_get(v, ir::OP_CST) != 1 {
+    return 0
+  }
+  return is_i32_const(v)
+}
+
+fn is_i32_const(v: i64) -> i64 {
+  let d = values::def(ir::op_get(v, ir::OP_VAL))
+  return i64(d >= 0 && ty_of(d) == ir::TY_I32)
+}
+
+# an upper bound of v read as unsigned, MAXINT when none (known_umax, the shapes that give a small bound)
+fn umax(v: i64, depth: i64) -> i64 {
+  if is_num(v) == 1 {
+    let k = imm_of(v)
+    if k < 0 {
+      return MAXINT
+    }
+    return k
+  }
+  let d = def_of(v)
+  if d < 0 || depth > 6 {
+    return MAXINT
+  }
+  let o = op_of(d)
+  if o >= O_EQ && o <= O_UGE {
+    return 1
+  }
+  if o == O_ZEXT8 {
+    return 255
+  }
+  if o == O_ZEXT16 {
+    return 65535
+  }
+  if o == O_ZEXT || o == O_TRUNC {
+    let a = umax(opn(d, 0), depth + 1)
+    if a > 4294967295 {
+      return 4294967295
+    }
+    return a
+  }
+  if o == O_AND {
+    let a = umax(opn(d, 0), depth + 1)
+    let b = umax(opn(d, 1), depth + 1)
+    if a < b {
+      return a
+    }
+    return b
+  }
+  if o == O_UREM && is_num(opn(d, 1)) == 1 {
+    if imm_of(opn(d, 1)) > 0 {
+      return imm_of(opn(d, 1)) - 1
+    }
+  }
+  if o == O_SELECT {
+    return bound_umax(v, depth)
+  }
+  return MAXINT
+}
+
+# FullUnroller::bound_umax
+fn bound_umax(v: i64, depth: i64) -> i64 {
+  let d = def_of(v)
+  var plus = 0
+  if depth < 4 && opis(d, O_ADD) == 1 {
+    if is_num(opn(d, 1)) == 1 {
+      plus = i64(imm_of(opn(d, 1)) >= 0)
+    }
+  }
+  if plus == 1 {
+    let m = bound_umax(opn(d, 0), depth + 1)
+    let k = imm_of(opn(d, 1))
+    if m <= MAXINT - k {
+      return m + k
+    }
+    return MAXINT
+  }
+  if depth < 4 && opis(d, O_SELECT) == 1 {
+    let a = bound_umax(opn(d, 1), depth + 1)
+    let b = bound_umax(opn(d, 2), depth + 1)
+    let c = def_of(opn(d, 0))
+    var is_min = 0
+    var two = 0
+    if c >= 0 {
+      two = i64(nops(c) == 2)
+    }
+    if two == 1 {
+      let co = op_of(c)
+      if (co == O_ULT || co == O_ULE) && same_value(opn(c, 0), opn(d, 1)) == 1 && same_value(opn(c, 1), opn(d, 2)) == 1 {
+        is_min = 1
+      }
+      if (co == O_UGT || co == O_UGE) && same_value(opn(c, 0), opn(d, 2)) == 1 && same_value(opn(c, 1), opn(d, 1)) == 1 {
+        is_min = 1
+      }
+    }
+    if is_min == 1 {
+      if a < b {
+        return a
+      }
+      return b
+    }
+    if a > b {
+      return a
+    }
+    return b
+  }
+  return umax(v, depth)
+}
+
+# ---- the counted loop
+
+fn inverted(o: i64) -> i64 {
+  if o == O_EQ {
+    return O_NE
+  }
+  if o == O_NE {
+    return O_EQ
+  }
+  if o == O_SLT {
+    return O_SGE
+  }
+  if o == O_SLE {
+    return O_SGT
+  }
+  if o == O_SGT {
+    return O_SLE
+  }
+  if o == O_SGE {
+    return O_SLT
+  }
+  if o == O_ULT {
+    return O_UGE
+  }
+  if o == O_ULE {
+    return O_UGT
+  }
+  if o == O_UGT {
+    return O_ULE
+  }
+  return O_ULT
+}
+
+const G_BOP = 20
+const G_BK = 21
+
+# FullUnroller::bound_cmp: 1 with the operation in G_BOP and the constant in G_BK
+fn bound_cmp(c: i64, invert: i64) -> i64 {
+  if c < 0 {
+    return 0
+  }
+  if nops(c) != 2 {
+    return 0
+  }
+  if is_num(opn(c, 1)) == 0 || op_of(c) < O_EQ || op_of(c) > O_UGE {
+    return 0
+  }
+  var o = op_of(c)
+  if invert == 1 {
+    o = inverted(o)
+  }
+  var k = imm_of(opn(c, 1))
+  let uns = i64(o == O_ULT || o == O_ULE || o == O_UGT || o == O_UGE)
+  let adjust = o == O_SLE || o == O_ULE || o == O_SGE || o == O_UGE
+  var low = I32MIN + 1
+  if uns == 1 {
+    low = 0
+  }
+  if adjust && (k < low || k >= I32MAX) {
+    return 0
+  }
+  if o == O_SLT || o == O_ULT || o == O_SGT || o == O_UGT {
+    g[G_BOP] = o
+    g[G_BK] = k
+    return 1
+  }
+  if o == O_SLE {
+    o = O_SLT
+    k += 1
+  } else if o == O_ULE {
+    o = O_ULT
+    k += 1
+  } else if o == O_SGE {
+    o = O_SGT
+    k -= 1
+  } else if o == O_UGE {
+    o = O_UGT
+    k -= 1
+    if k < 0 {
+      return 0
+    }
+  } else {
+    return 0
+  }
+  g[G_BOP] = o
+  g[G_BK] = k
+  return 1
+}
+
+fn set_bound(o: i64, k: i64) -> i64 {
+  cs(C_BOUND, k)
+  cs(C_UNSIGNED, i64(o == O_ULT || o == O_UGT))
+  let down = i64(o == O_SGT || o == O_UGT)
+  cs(C_DOWN, down)
+  if down != i64(cg(C_STEP) < 0) {
+    return 0
+  }
+  return i64(!(cg(C_UNSIGNED) == 1 && down == 1 && k < 0 - cg(C_STEP) - 1))
+}
+
+# loop_body of header h and latch l, into the body list and the in-marks of the current cb
+fn loop_body(h: i64, l: i64) -> i64 {
+  let cb = g[G_CB]
+  g[G_INLS] = g[G_INLS] + 1
+  let s = g[G_INLS]
+  cs(C_STAMPV, s)
+  ws(R_BODY + cb * 4096, 0, h)
+  ws(R_INL + cb * 32768, h, s)
+  var n = 1
+  var top = 1
+  ws(R_WORK, 0, l)
+  while top > 0 {
+    top -= 1
+    let x = wg(R_WORK, top)
+    if wg(R_INL + cb * 32768, x) == s {
+      continue
+    }
+    ws(R_INL + cb * 32768, x, s)
+    if n >= 4096 {
+      die(3)
+    }
+    ws(R_BODY + cb * 4096, n, x)
+    n += 1
+    var j = 0
+    while j < npreds(x) {
+      let p = pred(x, j)
+      if wg(R_INL + cb * 32768, p) != s {
+        if top >= 30000 {
+          die(3)
+        }
+        ws(R_WORK, top, p)
+        top += 1
+      }
+      j += 1
+    }
+  }
+  cs(C_NBODY, n)
+  return 0
+}
+
+fn in_body(k: i64) -> i64 {
+  return i64(k >= 0 && wg(R_INL + g[G_CB] * 32768, k) == cg(C_STAMPV))
+}
+
+fn body_at(i: i64) -> i64 {
+  return wg(R_BODY + g[G_CB] * 4096, i)
+}
+
+# FullUnroller::finish_body
+fn finish_body(exiting: i64, allow: i64) -> i64 {
+  var k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    let ns = succs(x)
+    var i = 0
+    while i < ns {
+      let sx = cfg::succ_at(i)
+      i += 1
+      if sx == cg(C_EXIT) || in_body(sx) == 1 || term_op(sx) != O_UNREACHABLE {
+        continue
+      }
+      var inside = 1
+      var j = 0
+      while j < npreds(sx) {
+        if in_body(pred(sx, j)) == 0 {
+          inside = 0
+        }
+        j += 1
+      }
+      if inside == 0 {
+        continue
+      }
+      ws(R_INL + g[G_CB] * 32768, sx, cg(C_STAMPV))
+      ws(R_BODY + g[G_CB] * 4096, cg(C_NBODY), sx)
+      cs(C_NBODY, cg(C_NBODY) + 1)
+    }
+    succs(x)
+    k += 1
+  }
+  k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    let ns = succs(x)
+    var i = 0
+    while i < ns {
+      let sx = cfg::succ_at(i)
+      if in_body(sx) == 0 && x != exiting {
+        if allow == 0 {
+          return 0
+        }
+        cs(C_SIDE, 1)
+      }
+      i += 1
+    }
+    k += 1
+  }
+  return 1
+}
+
+fn reset_counted() -> i64 {
+  var k = 0
+  while k < 24 {
+    cs(k, 0)
+    k += 1
+  }
+  return 0
+}
+
+fn back_edge(h: i64, p: i64) -> i64 {
+  return i64((p == h || cfg::rpo_of(p) > cfg::rpo_of(h)) && cfg::dominates(h, p) == 1)
+}
+
+# the latch and preheader of header h (two predecessors)
+fn ends(h: i64) -> i64 {
+  var j = 0
+  var latch = 0 - 1
+  var pre = 0 - 1
+  while j < npreds(h) {
+    let p = pred(h, j)
+    if back_edge(h, p) == 1 {
+      latch = p
+    } else {
+      pre = p
+    }
+    j += 1
+  }
+  cs(C_LATCH, latch)
+  cs(C_PRE, pre)
+  return i64(latch >= 0 && pre >= 0)
+}
+
+fn branch_ok(b: i64) -> i64 {
+  let t = term(b)
+  return i64(t >= 0 && op_of(t) == O_CONDBR && ir::inst_get(t, ir::IN_TARGET0) != ir::inst_get(t, ir::IN_TARGET1))
+}
+
+fn head_counted(h: i64) -> i64 {
+  reset_counted()
+  cs(C_H, h)
+  if branch_ok(h) == 0 || ends(h) == 0 || cg(C_LATCH) == h {
+    return 0
+  }
+  loop_body(h, cg(C_LATCH))
+  let t = term(h)
+  let t0 = ir::inst_get(t, ir::IN_TARGET0)
+  let t1 = ir::inst_get(t, ir::IN_TARGET1)
+  let on_true = in_body(t0)
+  if on_true == in_body(t1) {
+    return 0
+  }
+  if on_true == 1 {
+    cs(C_EXIT, t1)
+  } else {
+    cs(C_EXIT, t0)
+  }
+  let cmp = def_of(opn(t, 0))
+  if bound_cmp(cmp, 1 - on_true) == 0 {
+    return 0
+  }
+  var x = opn(cmp, 0)
+  var off = 0
+  var d = 0
+  while d < 4 && is_op(x, O_PHI) == 0 {
+    d += 1
+    let ac = add_const(x)
+    var small = 0
+    if ac >= 0 {
+      small = i64(imm_of(opn(ac, 1)) > 0 - 1073741824 && imm_of(opn(ac, 1)) < 1073741824)
+    }
+    var wide_ext = 0
+    if is_op(x, O_SEXT) == 1 {
+      wide_ext = is_i32(opn(def_of(x), 0))
+    }
+    if small == 1 {
+      off += imm_of(opn(ac, 1))
+      x = opn(ac, 0)
+    } else if wide_ext == 1 {
+      x = opn(def_of(x), 0)
+    } else {
+      return 0
+    }
+  }
+  let iv = def_of(x)
+  if opis(iv, O_PHI) == 0 {
+    return 0
+  }
+  if blk_pos(iv) != h {
+    return 0
+  }
+  var pre_idx = 1
+  if pred(h, 0) == cg(C_PRE) {
+    pre_idx = 0
+  }
+  cs(C_PREIDX, pre_idx)
+  cs(C_IV, iv)
+  let nx = add_const(phi_in(iv, pred(h, 1 - pre_idx)))
+  if nx < 0 {
+    return 0
+  }
+  if same_value(opn(nx, 0), val(iv)) == 0 {
+    return 0
+  }
+  let step = imm_of(opn(nx, 1))
+  if step == 0 || step <= 0 - 1073741824 || step >= 1073741824 {
+    return 0
+  }
+  cs(C_STEP, step)
+  cs(C_OFFSET, off)
+  if set_bound(g[G_BOP], g[G_BK]) == 0 {
+    return 0
+  }
+  cs(C_HEADTEST, 1)
+  cs(C_ATMOST, 1)
+  cs(C_SIDE, 1)
+  return finish_body(h, 1)
+}
+
+const G_EV = 22
+
+# FullUnroller::eval_at: 1 and G_EV = the value of v when iv is at
+fn eval_at(v: i64, iv: i64, at: i64, depth: i64) -> i64 {
+  if vid(v) >= 0 && vid(v) == ir::inst_get(iv, ir::IN_ID) {
+    g[G_EV] = at
+    return 1
+  }
+  if is_num(v) == 1 {
+    g[G_EV] = imm_of(v)
+    return 1
+  }
+  let d = def_of(v)
+  if depth > 8 || d < 0 {
+    return 0
+  }
+  if nops(d) < 1 || nops(d) > 2 {
+    return 0
+  }
+  if eval_at(opn(d, 0), iv, at, depth + 1) == 0 {
+    return 0
+  }
+  let x = g[G_EV]
+  let o = op_of(d)
+  if nops(d) == 1 {
+    var r = 0
+    if o == O_SEXT {
+      r = sext32(x)
+    } else if o == O_ZEXT {
+      r = x & 4294967295
+    } else if o == O_TRUNC {
+      r = x
+    } else if o == O_NEG {
+      r = 0 - x
+    } else if o == O_NOT {
+      r = x ^ (0 - 1)
+    } else {
+      return 0
+    }
+    g[G_EV] = wrap_ty(ty_of(d), r)
+    return 1
+  }
+  if eval_at(opn(d, 1), iv, at, depth + 1) == 0 {
+    return 0
+  }
+  let y = g[G_EV]
+  var wide = 0
+  if is_i32(opn(d, 0)) == 0 {
+    wide = 1
+  }
+  if o < O_ADD || o > O_UGE || loops_folds(o, y, wide) == 0 {
+    return 0
+  }
+  g[G_EV] = wrap_ty(ty_of(d), loops::fold2(o, x, y, wide))
+  return 1
+}
+
+fn loops_folds(o: i64, y: i64, wide: i64) -> i64 {
+  return loops::folds(o, y, wide)
+}
+
+fn sext32(x: i64) -> i64 {
+  let l = x & 4294967295
+  if l >= 2147483648 {
+    return l - 4294967296
+  }
+  return l
+}
+
+fn wrap_ty(t: i64, v: i64) -> i64 {
+  if t == ir::TY_I32 {
+    return sext32(v)
+  }
+  if t == 1 {
+    let l = v & 255
+    if l >= 128 {
+      return l - 256
+    }
+    return l
+  }
+  if t == 2 {
+    let l = v & 65535
+    if l >= 32768 {
+      return l - 65536
+    }
+    return l
+  }
+  return v
+}
+
+fn chain_of(v: i64, iv: i64, depth: i64) -> i64 {
+  if vid(v) >= 0 && vid(v) == ir::inst_get(iv, ir::IN_ID) {
+    return 1
+  }
+  let d = def_of(v)
+  if depth > 8 || d < 0 {
+    return 0
+  }
+  if nops(d) < 1 || nops(d) > 2 {
+    return 0
+  }
+  var k = 0
+  if nops(d) == 2 && is_num(opn(d, 0)) == 1 {
+    k = 1
+  }
+  if nops(d) == 2 && is_num(opn(d, 1 - k)) == 0 {
+    return 0
+  }
+  return chain_of(opn(d, k), iv, depth + 1)
+}
+
+fn rec_counted(h: i64) -> i64 {
+  reset_counted()
+  cs(C_H, h)
+  if ends(h) == 0 {
+    return 0
+  }
+  let latch = cg(C_LATCH)
+  if branch_ok(latch) == 0 {
+    return 0
+  }
+  let t = term(latch)
+  let t0 = ir::inst_get(t, ir::IN_TARGET0)
+  let stay = i64(t0 == h)
+  if stay == 0 && ir::inst_get(t, ir::IN_TARGET1) != h {
+    return 0
+  }
+  if stay == 1 {
+    cs(C_EXIT, ir::inst_get(t, ir::IN_TARGET1))
+  } else {
+    cs(C_EXIT, t0)
+  }
+  var pre_idx = 1
+  if pred(h, 0) == cg(C_PRE) {
+    pre_idx = 0
+  }
+  cs(C_PREIDX, pre_idx)
+  let pre = pred(h, pre_idx)
+  let cond = opn(t, 0)
+  var iv = 0 - 1
+  var j = 0
+  while j < ninsts(h) {
+    let p = inst_at(h, j)
+    j += 1
+    if op_of(p) != O_PHI || dead_inst(p) == 1 {
+      continue
+    }
+    let a = phi_in(p, pre)
+    if iv < 0 && is_num(a) == 1 {
+      if eval_at(cond, p, imm_of(a), 0) == 1 {
+        iv = p
+      }
+    }
+  }
+  if iv < 0 {
+    return 0
+  }
+  cs(C_IV, iv)
+  let step_v = phi_in(iv, pred(h, 1 - pre_idx))
+  if chain_of(step_v, iv, 0) == 0 {
+    return 0
+  }
+  var v = imm_of(phi_in(iv, pre))
+  var n = 1
+  while n <= MAXBUDGET && cg(C_FIXED) == 0 {
+    if eval_at(cond, iv, v, 0) == 0 {
+      return 0
+    }
+    if i64(g[G_EV] != 0) != stay {
+      cs(C_FIXED, n)
+    } else if eval_at(step_v, iv, v, 0) == 0 {
+      return 0
+    } else {
+      v = g[G_EV]
+    }
+    n += 1
+  }
+  loop_body(h, latch)
+  return i64(cg(C_FIXED) > 1 && in_body(cg(C_EXIT)) == 0 && finish_body(latch, 0) == 1)
+}
+
+fn const_bound(v: i64) -> i64 {
+  let d = def_of(v)
+  if d < 0 {
+    return 0
+  }
+  if op_of(d) != O_SLT && op_of(d) != O_ULT {
+    return 0
+  }
+  return is_num(opn(d, 1))
+}
+
+fn twin_counter(h: i64, v: i64) -> i64 {
+  var x = v
+  let ac = add_const(v)
+  if ac >= 0 {
+    x = opn(ac, 0)
+  }
+  let p = def_of(x)
+  if opis(p, O_PHI) == 0 {
+    return 0
+  }
+  if blk_pos(p) != h || nops(p) != 2 {
+    return 0
+  }
+  var k = 0
+  while k < 2 {
+    let o = add_const(opn(p, k))
+    if o >= 0 {
+      if same_value(opn(o, 0), val(p)) == 1 {
+        return 1
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+# FullUnroller::affine: v = coef * iv + cst + base (an alloca); 1 on success, the parts in G_COEF, G_CST, G_BASE
+fn affine(v: i64, iv: i64, depth: i64) -> i64 {
+  if vid(v) >= 0 && vid(v) == ir::inst_get(iv, ir::IN_ID) {
+    g[G_COEF] = 1
+    g[G_CST] = 0
+    return 1
+  }
+  if is_num(v) == 1 {
+    g[G_COEF] = 0
+    g[G_CST] = imm_of(v)
+    return 1
+  }
+  let d = def_of(v)
+  if d < 0 {
+    return 0
+  }
+  let o = op_of(d)
+  if o == O_ALLOCA {
+    if g[G_BASE] != 0 {
+      return 0
+    }
+    g[G_BASE] = d + 1
+    g[G_COEF] = 0
+    g[G_CST] = 0
+    return 1
+  }
+  if depth > 6 || nops(d) < 1 {
+    return 0
+  }
+  if o == O_SEXT {
+    return affine(opn(d, 0), iv, depth + 1)
+  }
+  if nops(d) != 2 || affine(opn(d, 0), iv, depth + 1) == 0 {
+    return 0
+  }
+  let c0 = g[G_COEF]
+  let k0 = g[G_CST]
+  let b1 = g[G_BASE]
+  if affine(opn(d, 1), iv, depth + 1) == 0 {
+    return 0
+  }
+  if o != O_ADD && g[G_BASE] != b1 {
+    return 0
+  }
+  let c1 = g[G_COEF]
+  let k1 = g[G_CST]
+  if small31(c0) == 0 || small31(k0) == 0 || small31(c1) == 0 || small31(k1) == 0 {
+    return 0
+  }
+  if o == O_ADD {
+    g[G_COEF] = c0 + c1
+    g[G_CST] = k0 + k1
+    return 1
+  }
+  if o == O_SUB {
+    g[G_COEF] = c0 - c1
+    g[G_CST] = k0 - k1
+    return 1
+  }
+  if o == O_MUL {
+    if c0 != 0 && c1 != 0 {
+      return 0
+    }
+    if c1 == 0 {
+      g[G_COEF] = c0 * k1
+      g[G_CST] = k0 * k1
+    } else {
+      g[G_COEF] = c1 * k0
+      g[G_CST] = k1 * k0
+    }
+    return 1
+  }
+  if o == O_SHL {
+    if c1 != 0 || k1 < 0 || k1 > 16 {
+      return 0
+    }
+    g[G_COEF] = c0 << k1
+    g[G_CST] = k0 << k1
+    return 1
+  }
+  return 0
+}
+
+fn small31(x: i64) -> i64 {
+  return i64(x > 0 - 2147483648 && x < 2147483648)
+}
+
+fn affine_of(v: i64, iv: i64) -> i64 {
+  g[G_BASE] = 0
+  return affine(v, iv, 0)
+}
+
+fn mem_size(t: i64) -> i64 {
+  if t == 1 {
+    return 1
+  }
+  if t == 2 {
+    return 2
+  }
+  if t == 3 || t == 7 {
+    return 4
+  }
+  if t == 4 || t == 5 {
+    return 8
+  }
+  if t == 6 || t == 8 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+fn size_bound() -> i64 {
+  let iv = cg(C_IV)
+  let h = cg(C_H)
+  let s0 = phi_in(iv, cg(C_PRE))
+  let step = cg(C_STEP)
+  if is_num(s0) == 0 || step <= 0 || step > 1048576 {
+    return 0
+  }
+  if imm_of(s0) < 0 - 1073741824 || imm_of(s0) > 1073741824 {
+    return 0
+  }
+  let start = imm_of(s0)
+  var k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    let ns = succs(x)
+    var i = 0
+    while i < ns {
+      if in_body(cfg::succ_at(i)) == 0 && x != cg(C_LATCH) {
+        return 0
+      }
+      i += 1
+    }
+    var j = 0
+    while j < ninsts(x) {
+      let o = op_of(inst_at(x, j))
+      if o == O_CALL || o == O_SYSCALL {
+        return 0
+      }
+      j += 1
+    }
+    k += 1
+  }
+  var most = 0
+  k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    k += 1
+    if cfg::dominates(x, cg(C_LATCH)) == 0 {
+      continue
+    }
+    var j = 0
+    while j < ninsts(x) {
+      let i = inst_at(x, j)
+      j += 1
+      let o = op_of(i)
+      if (o != O_LOAD && o != O_STORE) || nops(i) == 0 || mem_size(ir::inst_get(i, ir::IN_MEM_TY)) == 0 {
+        continue
+      }
+      if affine_of(opn(i, 0), iv) == 0 || g[G_BASE] == 0 || g[G_COEF] == 0 {
+        continue
+      }
+      let coef = g[G_COEF]
+      let cst = g[G_CST]
+      let size = ir::inst_get(g[G_BASE] - 1, ir::IN_IMM)
+      let width = mem_size(ir::inst_get(i, ir::IN_MEM_TY))
+      if size <= 0 {
+        continue
+      }
+      var n = 0
+      var more = 1
+      while n <= MAXTRIP && more == 1 {
+        let at = coef * (start + n * step) + cst
+        if at < 0 || at + width > size {
+          more = 0
+        } else {
+          n += 1
+        }
+      }
+      if n == 0 {
+        return 0
+      }
+      if n <= MAXTRIP && (most == 0 || n < most) {
+        most = n
+      }
+    }
+  }
+  cs(C_BOUND, start + most * step)
+  return i64(most != 0)
+}
+
+# FullUnroller::latch_counted
+fn latch_counted(h: i64, allow: i64) -> i64 {
+  reset_counted()
+  cs(C_H, h)
+  var j = 0
+  var any = 0
+  while j < npreds(h) {
+    let p = pred(h, j)
+    if term_op(p) == O_CONDBR && has_succ(p, h) == 1 {
+      any = 1
+    }
+    j += 1
+  }
+  if any == 0 || ends(h) == 0 {
+    return 0
+  }
+  let latch = cg(C_LATCH)
+  let pre = cg(C_PRE)
+  if branch_ok(latch) == 0 {
+    return 0
+  }
+  let t = term(latch)
+  let exits_true = i64(ir::inst_get(t, ir::IN_TARGET1) == h)
+  if exits_true == 1 {
+    cs(C_EXIT, ir::inst_get(t, ir::IN_TARGET0))
+  } else {
+    cs(C_EXIT, ir::inst_get(t, ir::IN_TARGET1))
+  }
+  cs(C_ASKED, ir::inst_get(t, ir::IN_IMM))
+  var cmp = def_of(opn(t, 0))
+  if cmp < 0 {
+    return 0
+  }
+  if op_of(cmp) == O_AND && allow == 1 && exits_true == 0 {
+    var a = 0 - 1
+    if const_bound(opn(cmp, 0)) == 1 {
+      a = def_of(opn(cmp, 0))
+    } else if const_bound(opn(cmp, 1)) == 1 {
+      a = def_of(opn(cmp, 1))
+    }
+    if a < 0 {
+      return 0
+    }
+    cmp = a
+    cs(C_ATMOST, 1)
+    cs(C_SIDE, 1)
+  }
+  return latch_shape(h, cmp, allow, exits_true)
+}
+
+# the bound of the latch's test; L_ holds what the shape found
+const G_NEXT = 23
+const G_WBEG = 24
+const G_WW = 25
+const G_VBND = 26
+const G_VMAX = 27
+const G_BYS = 28
+const G_NE = 29
+const G_NEK = 30
+
+# 1 when d is a phi of two operands in block h
+fn head_phi(d: i64, h: i64) -> i64 {
+  if opis(d, O_PHI) == 0 {
+    return 0
+  }
+  return i64(blk_pos(d) == h && nops(d) == 2)
+}
+
+fn latch_shape(h: i64, cmp: i64, allow: i64, exits_true: i64) -> i64 {
+  let pre = cg(C_PRE)
+  var pre_idx = 1
+  if pred(h, 0) == pre {
+    pre_idx = 0
+  }
+  g[G_NEXT] = opn(cmp, 0)
+  g[G_WBEG] = 0 - 1
+  g[G_VBND] = 0 - 1
+  g[G_VMAX] = 0
+  g[G_BYS] = 0
+  g[G_NE] = 0
+  g[G_NEK] = 0
+  g[G_BOP] = op_of(cmp)
+  g[G_BK] = 0
+  let o = op_of(cmp)
+  var x0 = 0 - 1
+  var x1 = 0 - 1
+  if nops(cmp) == 2 {
+    x0 = def_of(opn(cmp, 0))
+    x1 = def_of(opn(cmp, 1))
+  }
+  let c1 = i64(nops(cmp) == 2 && is_num(opn(cmp, 1)) == 1)
+  if exits_true == 1 {
+    if bound_cmp(cmp, 1) == 0 {
+      return 0
+    }
+  } else if o == O_NE && c1 == 1 && head_phi(x0, h) == 1 {
+    g[G_NE] = 2
+    g[G_NEK] = imm_of(opn(cmp, 1))
+    g[G_NEXT] = phi_in(x0, pred(h, 1 - pre_idx))
+  } else if o == O_NE && c1 == 1 && opis(x0, O_ADD) == 1 {
+    g[G_NE] = 1
+    g[G_NEK] = imm_of(opn(cmp, 1))
+  } else if o == O_NE && allow == 1 {
+    var k = 0
+    while k < 2 && g[G_WBEG] < 0 {
+      let a = add_const(opn(cmp, k))
+      let b = add_const(opn(cmp, 1 - k))
+      if a >= 0 && b >= 0 {
+        g[G_NEXT] = opn(cmp, k)
+        g[G_WBEG] = opn(b, 0)
+        g[G_WW] = imm_of(opn(b, 1))
+      }
+      k += 1
+    }
+    if g[G_WBEG] < 0 {
+      return 0
+    }
+  } else if o == O_SLT && allow == 1 && walk_slt(h, cmp, pre_idx) == 1 {
+    let b = def_of(opn(cmp, 1))
+    let n = def_of(opn(cmp, 0))
+    g[G_NEXT] = opn(cmp, 0)
+    g[G_WBEG] = opn(b, 0)
+    g[G_WW] = imm_of(opn(b, 1)) + imm_of(opn(n, 1)) - 1
+  } else if o == O_SLT && allow == 1 && c1 == 0 && nops(cmp) == 2 {
+    if max_bound(opn(cmp, 1), 0) == 1 {
+      g[G_VBND] = opn(cmp, 1)
+      g[G_VMAX] = g[G_ARG]
+    } else if twin_counter(h, opn(cmp, 1)) == 1 {
+      g[G_BYS] = 1
+    } else {
+      return 0
+    }
+    cs(C_ATMOST, 1)
+    cs(C_SIDE, 1)
+  } else if o == O_ULT && allow == 1 && c1 == 0 && nops(cmp) == 2 && bound_umax(opn(cmp, 1), 0) <= MAXTRIP {
+    g[G_VBND] = opn(cmp, 1)
+    g[G_VMAX] = bound_umax(opn(cmp, 1), 0)
+    cs(C_ATMOST, 1)
+    cs(C_SIDE, 1)
+    cs(C_UNSIGNED, 1)
+  } else {
+    if cg(C_ATMOST) == 1 {
+      if !((o == O_SLT || o == O_ULT) && c1 == 1) {
+        return 0
+      }
+    } else if bound_cmp(cmp, 0) == 0 {
+      return 0
+    }
+  }
+  return latch_step(h, cmp, allow, pre_idx)
+}
+
+# cmp = Slt (Add (phi iv, k>0), Add (bound, c)) with iv starting at bound
+fn walk_slt(h: i64, cmp: i64, pre_idx: i64) -> i64 {
+  if nops(cmp) != 2 {
+    return 0
+  }
+  let b = add_const(opn(cmp, 1))
+  let n = add_const(opn(cmp, 0))
+  if b < 0 || n < 0 {
+    return 0
+  }
+  if imm_of(opn(n, 1)) <= 0 {
+    return 0
+  }
+  let p = def_of(opn(n, 0))
+  if opis(p, O_PHI) == 0 {
+    return 0
+  }
+  if blk_pos(p) != h {
+    return 0
+  }
+  let init = phi_in(p, pred(h, pre_idx))
+  return i64(init >= 0 && same_value(init, opn(b, 0)) == 1)
+}
+
+fn latch_step(h: i64, cmp: i64, allow: i64, pre_idx: i64) -> i64 {
+  let nx = add_const(g[G_NEXT])
+  if nx < 0 {
+    return 0
+  }
+  if imm_of(opn(nx, 1)) == 0 {
+    return 0
+  }
+  if imm_of(opn(nx, 1)) < 0 && (g[G_WBEG] >= 0 || g[G_VBND] >= 0 || cg(C_ATMOST) == 1 || g[G_BYS] == 1) {
+    return 0
+  }
+  let iv = def_of(opn(nx, 0))
+  if opis(iv, O_PHI) == 0 {
+    return 0
+  }
+  if blk_pos(iv) != h {
+    return 0
+  }
+  if g[G_NE] == 2 && same_value(val(iv), opn(cmp, 0)) == 0 {
+    return 0
+  }
+  cs(C_IV, iv)
+  cs(C_PREIDX, pre_idx)
+  var step = imm_of(opn(nx, 1))
+  var shift = 0
+  let bv = phi_in(iv, pred(h, 1 - pre_idx))
+  if def_of(bv) != nx {
+    let b = add_const(bv)
+    if g[G_WBEG] >= 0 || g[G_VBND] >= 0 || cg(C_ATMOST) == 1 || b < 0 {
+      return 0
+    }
+    if same_value(opn(b, 0), val(iv)) == 0 {
+      return 0
+    }
+    let bs = imm_of(opn(b, 1))
+    if bs == 0 || i64(bs < 0) != i64(step < 0) {
+      return 0
+    }
+    shift = step - bs
+    step = bs
+    if shift < 0 - 1048576 || shift > 1048576 {
+      return 0
+    }
+  }
+  cs(C_STEP, step)
+  if g[G_NE] != 0 {
+    if shift != 0 {
+      return 0
+    }
+    let s0 = phi_in(iv, pred(h, pre_idx))
+    let nk = g[G_NEK]
+    if (step != 1 && step != 0 - 1) || is_num(s0) == 0 || nk < I32MIN + 1 || nk > I32MAX - 1 {
+      return 0
+    }
+    var bk = nk
+    if g[G_NE] == 2 {
+      bk = nk + step
+    }
+    let first = imm_of(s0) + step
+    if (step > 0 && first > bk) || (step < 0 && first < bk) {
+      return 0
+    }
+    g[G_BK] = bk
+    if step > 0 {
+      g[G_BOP] = O_SLT
+    } else {
+      g[G_BOP] = O_SGT
+    }
+  }
+  return latch_finish(h, cmp, allow, shift)
+}
+
+fn latch_finish(h: i64, cmp: i64, allow: i64, shift: i64) -> i64 {
+  let iv = cg(C_IV)
+  let step = cg(C_STEP)
+  if g[G_WBEG] >= 0 {
+    let walk = g[G_WW]
+    cs(C_WALK, walk)
+    if same_value(phi_in(iv, cg(C_PRE)), g[G_WBEG]) == 0 || walk <= 0 || step == 0 {
+      return 0
+    }
+    if walk % step != 0 {
+      return 0
+    }
+  } else if g[G_VBND] >= 0 {
+    cs(C_BOUND, g[G_VMAX])
+  } else if cg(C_ATMOST) == 1 {
+    # a bound by size has no constant here; size_bound sets it below
+    cs(C_BOUND, 0)
+    if is_num(opn(cmp, 1)) == 1 {
+      cs(C_BOUND, imm_of(opn(cmp, 1)))
+    }
+    cs(C_UNSIGNED, i64(op_of(cmp) == O_ULT))
+  } else {
+    if set_bound(g[G_BOP], g[G_BK]) == 0 {
+      return 0
+    }
+    if shift != 0 && cg(C_UNSIGNED) == 1 && (cg(C_BOUND) - shift < 0 || (cg(C_DOWN) == 1 && shift < 0)) {
+      return 0
+    }
+  }
+  cs(C_BOUND, cg(C_BOUND) - shift)
+  loop_body(h, cg(C_LATCH))
+  if g[G_VBND] >= 0 {
+    let vd = def_of(g[G_VBND])
+    if vd < 0 {
+      return 0
+    }
+    if in_body(blk_pos(vd)) == 1 {
+      return 0
+    }
+  }
+  if in_body(cg(C_EXIT)) == 1 {
+    return 0
+  }
+  if g[G_BYS] == 1 {
+    if size_bound() == 0 {
+      return 0
+    }
+  }
+  cs(C_BYSIZE, g[G_BYS])
+  return finish_body(cg(C_LATCH), allow)
+}
+
+fn counted(h: i64, allow: i64) -> i64 {
+  if npreds(h) != 2 {
+    return 0
+  }
+  if latch_counted(h, allow) == 1 {
+    return 1
+  }
+  if allow == 0 {
+    return 0
+  }
+  if head_counted(h) == 1 {
+    return 1
+  }
+  return rec_counted(h)
+}
+
+# Counted::trip
+fn trip(start: i64) -> i64 {
+  if cg(C_FIXED) != 0 {
+    return cg(C_FIXED)
+  }
+  var asked = cg(C_ASKED)
+  if asked < MAXTRIP {
+    asked = MAXTRIP
+  }
+  let walk = cg(C_WALK)
+  let step = cg(C_STEP)
+  if step == 0 {
+    return 0
+  }
+  if walk != 0 {
+    if walk < 0 || step < 0 {
+      return 0
+    }
+    let n = walk / step
+    if n <= asked {
+      return n
+    }
+    return 0
+  }
+  let bound = cg(C_BOUND)
+  let uns = cg(C_UNSIGNED)
+  let down = cg(C_DOWN)
+  if uns == 1 && (start < 0 || bound < 0) {
+    return 0
+  }
+  if start > 4611686018427387904 || start < 0 - 4611686018427387904 || bound > 4611686018427387904 || bound < 0 - 4611686018427387904 {
+    return 0
+  }
+  if cg(C_HEADTEST) == 1 {
+    let off = cg(C_OFFSET)
+    var u = 0
+    while u <= asked && u <= 100000 {
+      let iv = start + u * step
+      let v = iv + off
+      if iv < I32MIN || iv > I32MAX || v < I32MIN || v > I32MAX || (uns == 1 && v < 0) {
+        return 0
+      }
+      if (down == 1 && v <= bound) || (down == 0 && v >= bound) {
+        return u + 1
+      }
+      u += 1
+    }
+    return 0
+  }
+  var d = bound - start
+  var s = step
+  if down == 1 {
+    d = start - bound
+    s = 0 - step
+  }
+  var n = 0
+  if d > 0 && s > 0 {
+    n = (d + s - 1) / s
+  }
+  if n < 1 {
+    n = 1
+  }
+  var lim = MAXBUDGET
+  if cg(C_ASKED) > lim {
+    lim = cg(C_ASKED)
+  }
+  if n > lim {
+    return 0
+  }
+  let last = start + n * step
+  var top = MAXINT
+  if ty_of(cg(C_IV)) == ir::TY_I32 {
+    top = I32MAX
+  }
+  var low = 0 - top - 1
+  if uns == 1 {
+    low = 0
+  }
+  if last > top || last < low {
+    return 0
+  }
+  return n
+}
+
+# ---- the cost of writing the loop out
+
+fn skip_entry() -> i64 {
+  if cg(C_DOWN) == 0 || cg(C_STEP) != 0 - 1 || cg(C_ATMOST) == 1 || cg(C_HEADTEST) == 1 || cg(C_UNSIGNED) == 1 || g[G_INNEST] == 1 {
+    return 0
+  }
+  let iv = cg(C_IV)
+  let pre = cg(C_PRE)
+  let h = cg(C_H)
+  let s = phi_in(iv, pre)
+  var x = s
+  var k = 0
+  let ac = add_const(s)
+  if ac >= 0 {
+    if imm_of(opn(ac, 1)) > 0 - 64 && imm_of(opn(ac, 1)) < 64 {
+      k = imm_of(opn(ac, 1))
+      x = opn(ac, 0)
+    }
+  }
+  if max_bound(x, 0) == 0 {
+    return 0
+  }
+  let top = g[G_ARG] + k
+  let bound = cg(C_BOUND)
+  if top - bound > 8 || top <= bound {
+    return 0
+  }
+  var ok = above_chain(pre, h, s, 0)
+  if ok == 0 && same_value(x, s) == 0 {
+    ok = above_chain(pre, h, x, k)
+  }
+  if ok == 0 || g[G_ARG] <= bound {
+    return 0
+  }
+  var b = 0
+  while b < cg(C_NBODY) {
+    let y = body_at(b)
+    var j = 0
+    while j < ninsts(y) {
+      let i = inst_at(y, j)
+      let o = op_of(i)
+      if o == O_LOAD || o == O_STORE {
+        if affine_of(opn(i, 0), iv) == 1 && g[G_BASE] != 0 && g[G_COEF] != 0 {
+          g[G_ARG] = top
+          return 1
+        }
+      }
+      j += 1
+    }
+    b += 1
+  }
+  return 0
+}
+
+fn value_at(v: i64, iv: i64, at: i64, depth: i64) -> i64 {
+  if vid(v) >= 0 && vid(v) == ir::inst_get(iv, ir::IN_ID) {
+    g[G_EV] = at
+    return 1
+  }
+  if is_num(v) == 1 {
+    g[G_EV] = imm_of(v)
+    return 1
+  }
+  let d = def_of(v)
+  if depth > 4 || d < 0 {
+    return 0
+  }
+  if op_of(d) != O_ADD && op_of(d) != O_SUB {
+    return 0
+  }
+  if value_at(opn(d, 0), iv, at, depth + 1) == 0 {
+    return 0
+  }
+  let a = g[G_EV]
+  if value_at(opn(d, 1), iv, at, depth + 1) == 0 {
+    return 0
+  }
+  let b = g[G_EV]
+  if op_of(d) == O_ADD {
+    g[G_EV] = a + b
+  } else {
+    g[G_EV] = a - b
+  }
+  return i64(g[G_EV] >= 0 && g[G_EV] <= I32MAX)
+}
+
+# const_per_copy
+fn cpc(v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 {
+    return 0
+  }
+  return i64(wg(R_CPC, id & IDM) == g[G_CPCS])
+}
+
+fn cpc_set(id: i64, on: i64) -> i64 {
+  if on == 1 {
+    ws(R_CPC, id & IDM, g[G_CPCS])
+  } else {
+    ws(R_CPC, id & IDM, 0)
+  }
+  return 0
+}
+
+fn foldable_op(o: i64) -> i64 {
+  return i64((o >= O_ADD && o <= O_UGE) || (o >= O_SEXT && o <= O_ZEXT16) || o == O_SELECT || (o >= 41 && o <= 45) || o == 66 || o == 67 || (o >= 69 && o <= 71))
+}
+
+fn copies(x: i64) -> i64 {
+  return wg(R_COPIES, x)
+}
+
+# the body blocks of the loop in reverse postorder
+fn sort_body() -> i64 {
+  let n = cg(C_NBODY)
+  var i = 1
+  while i < n {
+    let x = body_at(i)
+    let rx = cfg::rpo_of(x)
+    var j = i
+    while j > 0 && cfg::rpo_of(body_at(j - 1)) > rx {
+      ws(R_BODY + g[G_CB] * 4096, j, body_at(j - 1))
+      j -= 1
+    }
+    ws(R_BODY + g[G_CB] * 4096, j, x)
+    i += 1
+  }
+  return 0
+}
+
+fn mark_consts() -> i64 {
+  g[G_CPCS] = g[G_CPCS] + 1
+  let iv = cg(C_IV)
+  let h = cg(C_H)
+  cpc_set(ir::inst_get(iv, ir::IN_ID), i64(cg(C_WALK) == 0))
+  let pre = cg(C_PRE)
+  var j = 0
+  while j < ninsts(h) {
+    let p = inst_at(h, j)
+    j += 1
+    if op_of(p) != O_PHI || dead_inst(p) == 1 {
+      continue
+    }
+    let a = phi_in(p, pre)
+    let nx = add_const(phi_in(p, cg(C_LATCH)))
+    if is_num(a) == 1 && nx >= 0 {
+      if same_value(opn(nx, 0), val(p)) == 1 {
+        cpc_set(ir::inst_get(p, ir::IN_ID), 1)
+      }
+    }
+  }
+  var k = 0
+  while k < cg(C_NBODY) {
+    ws(R_COPIES, body_at(k), g[G_NB])
+    k += 1
+  }
+  return 0
+}
+
+const G_TRIP = 31
+const G_KEPTI = 29
+const MAXINNER = 8
+# per inner loop: 1024 words: 0 nbody, 1 longest trip, 2.. the body blocks
+fn inner_slot(n: i64) -> i64 {
+  return R_INNER + (n & 7) * 1024
+}
+
+# find the inner loops of the loop (cb 0) and count the copies; 0 when the loop cannot be written out
+fn inner_loops(trip_n: i64, skip: i64) -> i64 {
+  g[G_NINNER] = 0
+  var kept = 0
+  let h = cg(C_H)
+  var k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    k += 1
+    let ns = succs(x)
+    var i = 0
+    while i < ns {
+      let ih = cfg::succ_at(i)
+      i += 1
+      if ih == h || in_body(ih) == 0 || cfg::dominates(ih, x) == 0 {
+        continue
+      }
+      if cg(C_SIDE) == 1 || cg(C_WALK) != 0 || cg(C_FIXED) != 0 || skip == 1 {
+        return 0 - 1
+      }
+      g[G_CB] = 1
+      let ok = counted(ih, 0)
+      g[G_CB] = 0
+      if ok == 0 {
+        if keep_inner(trip_n) == 1 {
+          kept = 1
+          succs(x)
+          continue
+        }
+        return 0 - 1
+      }
+      let r = one_inner(ih, trip_n)
+      if r < 0 {
+        return 0 - 1
+      }
+      if r == 2 {
+        kept = 1
+      } else if kept == 1 {
+        return 0 - 1
+      }
+      succs(x)
+    }
+  }
+  return kept
+}
+
+fn keep_inner(trip_n: i64) -> i64 {
+  return i64(!(trip_n > 4 || g[G_INNEST] == 1 || cg(C_SIDE) == 1 || cg(C_WALK) != 0 || g[G_NINNER] != 0))
+}
+
+# the counted inner loop in cb 1: 1 counted in, 2 kept as it is, -1 refuse
+fn one_inner(ih: i64, trip_n: i64) -> i64 {
+  g[G_CB] = 1
+  var k = 0
+  while k < cg(C_NBODY) {
+    let y = body_at(k)
+    let ns = succs(y)
+    var i = 0
+    while i < ns {
+      let sy = cfg::succ_at(i)
+      if sy != ih && in_body(sy) == 1 && cfg::dominates(sy, y) == 1 {
+        g[G_CB] = 0
+        return 0 - 1
+      }
+      i += 1
+    }
+    k += 1
+  }
+  let iv2 = cg(C_IV)
+  let init = phi_in(iv2, cg(C_PRE))
+  g[G_CB] = 0
+  let iv = cg(C_IV)
+  let step = cg(C_STEP)
+  let start = g[G_START]
+  var total = 0
+  var longest = 0
+  var consts = 1
+  var trips = 1
+  var u = 0
+  while u < trip_n && consts == 1 {
+    var t2 = 0
+    consts = value_at(init, iv, start + u * step, 0)
+    if consts == 1 {
+      let s = g[G_EV]
+      g[G_CB] = 1
+      t2 = trip(s)
+      g[G_CB] = 0
+    }
+    if t2 == 0 || t2 > MAXTRIP {
+      trips = 0
+    }
+    total += t2
+    if t2 > longest {
+      longest = t2
+    }
+    u += 1
+  }
+  if consts == 0 {
+    if keep_inner(trip_n) == 1 {
+      return 2
+    }
+    return 0 - 1
+  }
+  if trips == 0 || g[G_NINNER] >= MAXINNER {
+    return 0 - 1
+  }
+  let n = g[G_NINNER]
+  g[G_CB] = 1
+  ws(inner_slot(n), 0, cg(C_NBODY))
+  ws(inner_slot(n), 1, longest)
+  k = 0
+  while k < cg(C_NBODY) && k < 1000 {
+    let y = body_at(k)
+    ws(inner_slot(n), 2 + k, y)
+    ws(R_COPIES, y, total)
+    k += 1
+  }
+  let id2 = ir::inst_get(cg(C_IV), ir::IN_ID)
+  g[G_CB] = 0
+  cpc_set(id2, 1)
+  g[G_NINNER] = n + 1
+  return 1
+}
+
+const G_N = 40
+const G_RAW = 41
+const G_SROA = 42
+const G_CALLS = 43
+const G_WEIGHTS = 44
+const G_DOWNU = 45
+const G_SHIFTS = 46
+
+fn local_at(a: i64) -> i64 {
+  var x = a
+  var d = def_of(x)
+  var n = 0
+  var more = 1
+  while more == 1 && n < 64 {
+    more = 0
+    if opis(d, O_ADD) == 1 {
+      if is_num(opn(d, 1)) == 1 || cpc(opn(d, 1)) == 1 {
+        x = opn(d, 0)
+        d = def_of(x)
+        n += 1
+        more = 1
+      }
+    }
+  }
+  if opis(d, O_ALLOCA) == 0 {
+    return 0
+  }
+  return i64(ir::inst_get(d, ir::IN_IMM) <= 64)
+}
+
+# FTLC's count of the instructions and the shapes they take; 0 when a call or syscall forbids it
+fn count_body() -> i64 {
+  g[G_N] = 0
+  g[G_RAW] = 0
+  g[G_SROA] = 0
+  g[G_CALLS] = 0
+  g[G_WEIGHTS] = 0
+  g[G_SHIFTS] = 0
+  var k = 0
+  while k < cg(C_NBODY) {
+    ws(R_KEPT, body_at(k), 0)
+    k += 1
+  }
+  let iv = cg(C_IV)
+  let latch = cg(C_LATCH)
+  var down = i64(cg(C_DOWN) == 1 && cg(C_HEADTEST) == 1)
+  let next = phi_in(iv, latch)
+  let latch_cmp = def_of(opn(term(latch), 0))
+  let ivid = ir::inst_get(iv, ir::IN_ID)
+  k = 0
+  while k < cg(C_NBODY) && cg(C_DOWN) == 1 {
+    let x = body_at(k)
+    var j = 0
+    while j < ninsts(x) {
+      let i = inst_at(x, j)
+      j += 1
+      var m = 0
+      while m < nops(i) {
+        let o = opn(i, m)
+        let is_iv = i64(vid(o) == ivid || (vid(o) >= 0 && vid(next) >= 0 && vid(o) == vid(next)))
+        if is_iv == 1 && i != iv && i != def_of(next) && i != latch_cmp {
+          down = 1
+        }
+        m += 1
+      }
+    }
+    k += 1
+  }
+  g[G_DOWNU] = down
+  k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    k += 1
+    let n = ninsts(x)
+    var j = 0
+    while j < n {
+      let i = inst_at(x, j)
+      j += 1
+      let o = op_of(i)
+      if o == O_PHI || is_term(o) == 1 || dead_inst(i) == 1 {
+        continue
+      }
+      if (cg(C_SIDE) == 1 || down == 1) && (o == O_CALL || o == O_SYSCALL) && term_op(x) != O_UNREACHABLE {
+        return 0
+      }
+      g[G_RAW] = g[G_RAW] + copies(x)
+      if o == O_CALL {
+        g[G_CALLS] = 1
+      }
+      var fold = foldable_op(o)
+      var m = 0
+      while fold == 1 && m < nops(i) {
+        let a = opn(i, m)
+        if is_num(a) == 0 && cpc(a) == 0 {
+          fold = 0
+        }
+        m += 1
+      }
+      if ty_of(i) >= 0 {
+        cpc_set(ir::inst_get(i, ir::IN_ID), fold)
+      }
+      if fold == 0 && ((o >= O_MUL && o <= O_SHR) || o == O_FMUL) && nops(i) >= 2 && (cpc(opn(i, 0)) == 1 || cpc(opn(i, 1)) == 1) {
+        g[G_WEIGHTS] = 1
+      }
+      var local = 0
+      if o == O_LOAD || o == O_STORE {
+        local = local_at(opn(i, 0))
+      }
+      if local == 1 {
+        g[G_SROA] = g[G_SROA] + copies(x)
+      } else if fold == 0 && o != O_FROUND32 {
+        ws(R_KEPT, x, wg(R_KEPT, x) + 1)
+        g[G_N] = g[G_N] + copies(x)
+      }
+    }
+  }
+  k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    k += 1
+    var j = 0
+    while j < ninsts(x) {
+      let i = inst_at(x, j)
+      j += 1
+      let o = op_of(i)
+      if (o == O_SHR || o == O_SAR || o == O_SHL) && is_num(opn(i, 1)) == 0 && cpc(opn(i, 1)) == 1 {
+        g[G_SHIFTS] = 1
+      }
+    }
+  }
+  return 1
+}
+
+# 1 when the loop is cheap enough to write out
+fn cheap(trip_n: i64, kept: i64) -> i64 {
+  var n = g[G_N]
+  let raw = g[G_RAW]
+  var sroa = g[G_SROA]
+  let calls = g[G_CALLS]
+  var limit = 0
+  if g[G_NINNER] > 0 {
+    limit = 640
+  } else if g[G_INNEST] == 1 {
+    limit = 256
+  }
+  if g[G_SHIFTS] == 1 && g[G_NINNER] == 0 && g[G_INNEST] == 0 && n * n >= 200 * raw {
+    limit = 256
+  }
+  if kept == 1 && (g[G_SHIFTS] == 0 || g[G_NINNER] > 0) {
+    return 0
+  }
+  if cg(C_SIDE) == 1 && cg(C_BYSIZE) == 0 {
+    limit = 96
+  }
+  if cg(C_ASKED) != 0 {
+    limit = 4096
+  }
+  if calls == 1 {
+    n += sroa
+    sroa = 0
+  }
+  var over = 0
+  var asked = cg(C_ASKED)
+  if asked < MAXTRIP {
+    asked = MAXTRIP
+  }
+  if limit != 0 {
+    if n + sroa > limit || trip_n > asked {
+      over = 1
+    }
+  } else {
+    if n * n >= 200 * raw || (n > 200 && (calls == 1 || trip_n > 10)) || (trip_n > MAXTRIP && (g[G_WEIGHTS] == 0 || n > 150)) {
+      over = 1
+    }
+  }
+  var cap = limit
+  if cap < 800 {
+    cap = 800
+  }
+  if over == 1 || raw > cap {
+    return 0
+  }
+  var l = 0
+  while l < g[G_NINNER] {
+    let s = inner_slot(l)
+    var size = 0
+    var k = 0
+    while k < wg(s, 0) && k < 1000 {
+      size += wg(R_KEPT, wg(s, 2 + k))
+      k += 1
+    }
+    if size * wg(s, 1) > 256 {
+      return 0
+    }
+    l += 1
+  }
+  return 1
+}
+
+# ---- side exits
+
+fn want(v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 {
+    return 0
+  }
+  if wg(R_SLOTS, id & IDM) != g[G_SLOTS] {
+    let n = g[G_NWANT]
+    if n >= 8000 {
+      die(3)
+    }
+    ws(R_SLOTS, id & IDM, g[G_SLOTS])
+    ws(R_SLOT, id & IDM, n)
+    ws(R_WANT, n, id)
+    g[G_NWANT] = n + 1
+  }
+  return 0
+}
+
+fn exit_index(x: i64) -> i64 {
+  var k = 0
+  while k < g[G_NEXITS] {
+    if wg(R_EXITS, k) == x {
+      return k
+    }
+    k += 1
+  }
+  return 0 - 1
+}
+
+# 1 when the side exits can be rewritten
+fn analyze_exits() -> i64 {
+  g[G_NEXITS] = 0
+  g[G_NWANT] = 0
+  g[G_NUSE] = 0
+  g[G_SLOTS] = g[G_SLOTS] + 1
+  var k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    let ns = succs(x)
+    var i = 0
+    while i < ns {
+      let s = cfg::succ_at(i)
+      if in_body(s) == 0 && exit_index(s) < 0 {
+        if g[G_NEXITS] >= 250 {
+          return 0
+        }
+        ws(R_EXITS, g[G_NEXITS], s)
+        g[G_NEXITS] = g[G_NEXITS] + 1
+      }
+      i += 1
+    }
+    k += 1
+  }
+  var e = 0
+  while e < g[G_NEXITS] {
+    let x = wg(R_EXITS, e)
+    e += 1
+    var j = 0
+    while j < npreds(x) {
+      let p = pred(x, j)
+      j += 1
+      if in_body(p) == 0 {
+        continue
+      }
+      var m = j
+      while m < npreds(x) {
+        if pred(x, m) == p {
+          return 0
+        }
+        m += 1
+      }
+      var q = 0
+      while q < ninsts(x) {
+        let phi = inst_at(x, q)
+        q += 1
+        if op_of(phi) == O_PHI && dead_inst(phi) == 0 {
+          let a = phi_in(phi, p)
+          if a >= 0 {
+            want(a)
+          }
+        }
+      }
+    }
+  }
+  return uses_outside()
+}
+
+# the values of the body read in other blocks
+fn uses_outside() -> i64 {
+  var hr = cfg::rpo_of(body_at(0))
+  var k = 0
+  while k < cg(C_NBODY) {
+    let r = cfg::rpo_of(body_at(k))
+    if r < hr {
+      hr = r
+    }
+    k += 1
+  }
+  var y = 0
+  while y < g[G_NB] {
+    if in_body(y) == 0 && cfg::rpo_of(y) >= 0 {
+      if block_uses(y, hr) == 0 {
+        return 0
+      }
+    }
+    y += 1
+  }
+  return 1
+}
+
+fn def_in_body(v: i64) -> i64 {
+  let d = def_of(v)
+  if d < 0 {
+    return 0
+  }
+  return in_body(blk_pos(d))
+}
+
+fn block_uses(y: i64, hr: i64) -> i64 {
+  let is_exit = i64(exit_index(y) >= 0)
+  var j = 0
+  while j < ninsts(y) {
+    let i = inst_at(y, j)
+    j += 1
+    if dead_inst(i) == 1 {
+      continue
+    }
+    let phi = i64(op_of(i) == O_PHI)
+    if cfg::rpo_of(y) < hr && phi == 0 {
+      continue
+    }
+    var m = 0
+    while m < nops(i) {
+      let o = opn(i, m)
+      m += 1
+      if def_in_body(o) == 0 {
+        continue
+      }
+      var ub = y
+      if phi == 1 {
+        if is_exit == 1 {
+          if in_body(ir::op_get(o, ir::OP_PRED)) == 1 {
+            continue
+          }
+          return 0
+        }
+        ub = ir::op_get(o, ir::OP_PRED)
+      }
+      var e = 0
+      var found = 0 - 1
+      while e < g[G_NEXITS] && found < 0 {
+        if cfg::dominates(wg(R_EXITS, e), ub) == 1 {
+          found = e
+        }
+        e += 1
+      }
+      if found < 0 {
+        return 0
+      }
+      let x = wg(R_EXITS, found)
+      let d = blk_pos(def_of(o))
+      var p = 0
+      while p < npreds(x) {
+        if in_body(pred(x, p)) == 0 || cfg::dominates(d, pred(x, p)) == 0 {
+          return 0
+        }
+        p += 1
+      }
+      want(o)
+      let n = g[G_NUSE]
+      if n >= 8000 {
+        die(3)
+      }
+      ws(R_USES, n * 3, i)
+      ws(R_USES, n * 3 + 1, m - 1)
+      ws(R_USES, n * 3 + 2, found)
+      g[G_NUSE] = n + 1
+    }
+  }
+  return 1
+}
+
+# ---- the copies
+
+fn vm_get(v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 || wg(R_VMS, id & IDM) != g[G_VMS] {
+    return v
+  }
+  return wg(R_VM, id & IDM)
+}
+
+fn vm_set(id: i64, v: i64) -> i64 {
+  ws(R_VM, id & IDM, v)
+  ws(R_VMS, id & IDM, g[G_VMS])
+  return 0
+}
+
+fn put(i: i64, v: i64) -> i64 {
+  if v >= 0 {
+    edit::op_add_copy(i, v)
+  } else {
+    ir::op_add_ref(i, 0 - 1 - v)
+  }
+  return 0
+}
+
+fn put_from(i: i64, v: i64, p: i64) -> i64 {
+  put(i, v)
+  let at = ir::inst_get(i, ir::IN_OP_BEGIN) + ir::inst_get(i, ir::IN_NOPS) - 1
+  ir::op_set(at, ir::OP_PRED, p)
+  return 0
+}
+
+fn make(op: i64, ty: i64) -> i64 {
+  if ty < 0 {
+    ir::new_id(g[G_F])
+  }
+  return edit::run_new(g[G_F], op, ty)
+}
+
+fn bmap(x: i64) -> i64 {
+  let m = wg(R_BMAP, x)
+  if m == 0 {
+    return x
+  }
+  return m - 1
+}
+
+fn bmap_clear() -> i64 {
+  var k = 0
+  while k < 32768 {
+    ws(R_BMAP, k, 0)
+    k += 1
+  }
+  return 0
+}
+
+fn pred_list(x: i64, base: i64) -> i64 {
+  var j = 0
+  while j < npreds(x) {
+    ws(base, j, pred(x, j))
+    j += 1
+  }
+  return j
+}
+
+fn set_preds(x: i64, base: i64, n: i64) -> i64 {
+  let f = g[G_F]
+  edit::preds_begin(f, x)
+  var j = 0
+  while j < n {
+    edit::pred_push(f, x, wg(base, j))
+    j += 1
+  }
+  return 0
+}
+
+fn one_pred(x: i64, p: i64) -> i64 {
+  ws(R_TMPP, 0, p)
+  return set_preds(x, R_TMPP, 1)
+}
+
+# FTLC's clone_region of the body (header phis are not cloned; the value map holds their values)
+fn clone_copy() -> i64 {
+  let f = g[G_F]
+  let h = cg(C_H)
+  bmap_clear()
+  var k = 0
+  while k < cg(C_NBODY) {
+    ws(R_BMAP, body_at(k), edit::new_block(f) + 1)
+    k += 1
+  }
+  var nc = 0
+  k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    k += 1
+    let n = ninsts(x)
+    edit::run_begin()
+    var j = 0
+    while j < n {
+      let i = inst_at(x, j)
+      j += 1
+      if dead_inst(i) == 1 || (x == h && op_of(i) == O_PHI) {
+        continue
+      }
+      let c = edit::run_copy(i)
+      let id = ir::new_id(f)
+      ir::inst_set(c, ir::IN_ID, id)
+      if ty_of(i) >= 0 {
+        vm_set(ir::inst_get(i, ir::IN_ID), ref_of(id))
+      }
+      if nc >= 30000 {
+        die(3)
+      }
+      ws(R_CLONES, nc, c)
+      ws(R_ORIG, nc, i)
+      nc += 1
+    }
+    edit::run_end(f, bmap(x))
+  }
+  k = 0
+  while k < nc {
+    fix_clone(wg(R_CLONES, k), wg(R_ORIG, k))
+    k += 1
+  }
+  k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    k += 1
+    let nx = bmap(x)
+    let n = pred_list(x, R_TMPP)
+    var j = 0
+    while j < n {
+      ws(R_TMPS, j, bmap(wg(R_TMPP, j)))
+      j += 1
+    }
+    set_preds(nx, R_TMPS, n)
+  }
+  return 0
+}
+
+# operands and targets of a clone c of instruction i
+fn fix_clone(c: i64, i: i64) -> i64 {
+  let n = nops(i)
+  edit::ops_begin(c)
+  var m = 0
+  while m < n {
+    let a = opn(i, m)
+    let from = ir::op_get(a, ir::OP_PRED)
+    let kind = ir::op_get(a, ir::OP_KIND)
+    if kind == ir::K_REF {
+      put(c, vm_get(a))
+    } else {
+      edit::op_add_copy(c, a)
+    }
+    if op_of(i) == O_PHI {
+      let at = ir::inst_get(c, ir::IN_OP_BEGIN) + ir::inst_get(c, ir::IN_NOPS) - 1
+      ir::op_set(at, ir::OP_PRED, bmap(from))
+    }
+    m += 1
+  }
+  let o = op_of(i)
+  if o == O_BR || o == O_CONDBR {
+    ir::inst_set(c, ir::IN_TARGET0, bmap(ir::inst_get(i, ir::IN_TARGET0)))
+  }
+  if o == O_CONDBR {
+    ir::inst_set(c, ir::IN_TARGET1, bmap(ir::inst_get(i, ir::IN_TARGET1)))
+  }
+  if o == O_SWITCH {
+    copy_cases(c)
+  }
+  return 0
+}
+
+# a switch's clone gets case records of its own, with its targets mapped
+fn copy_cases(c: i64) -> i64 {
+  ir::inst_set(c, ir::IN_SW_DEFAULT, bmap(ir::inst_get(c, ir::IN_SW_DEFAULT)))
+  let from = ir::inst_get(c, ir::IN_SW_BEGIN)
+  let n = ir::inst_get(c, ir::IN_NCASE)
+  let at = ir::gl_get(ir::G_NCASE)
+  if at + n >= ir::NCASE {
+    die(3)
+  }
+  ir::gl_set(ir::G_NCASE, at + n)
+  var k = 0
+  while k < n {
+    ir::case_set(at + k, ir::CS_LO, ir::case_get(from + k, ir::CS_LO))
+    ir::case_set(at + k, ir::CS_HI, ir::case_get(from + k, ir::CS_HI))
+    ir::case_set(at + k, ir::CS_SUCC, bmap(ir::case_get(from + k, ir::CS_SUCC)))
+    k += 1
+  }
+  ir::inst_set(c, ir::IN_SW_BEGIN, at)
+  return 0
+}
+
+# targets of block b equal to from become to
+fn retarget_term(b: i64, from: i64, to: i64) -> i64 {
+  let t = term(b)
+  let o = op_of(t)
+  if (o == O_BR || o == O_CONDBR) && ir::inst_get(t, ir::IN_TARGET0) == from {
+    ir::inst_set(t, ir::IN_TARGET0, to)
+  }
+  if o == O_CONDBR && ir::inst_get(t, ir::IN_TARGET1) == from {
+    ir::inst_set(t, ir::IN_TARGET1, to)
+  }
+  if o == O_SWITCH {
+    if ir::inst_get(t, ir::IN_SW_DEFAULT) == from {
+      ir::inst_set(t, ir::IN_SW_DEFAULT, to)
+    }
+    let cb = ir::inst_get(t, ir::IN_SW_BEGIN)
+    var k = 0
+    while k < ir::inst_get(t, ir::IN_NCASE) {
+      if ir::case_get(cb + k, ir::CS_SUCC) == from {
+        ir::case_set(cb + k, ir::CS_SUCC, to)
+      }
+      k += 1
+    }
+  }
+  return 0
+}
+
+fn make_br(b: i64, to: i64) -> i64 {
+  let t = term(b)
+  ir::inst_set(t, ir::IN_OP, O_BR)
+  ir::inst_set(t, ir::IN_NOPS, 0)
+  ir::inst_set(t, ir::IN_TARGET0, to)
+  return 0
+}
+
+const NOWHERE = 1000000
+const G_PREVL = 47
+const G_ENTRY = 48
+const G_NWOUT = 49
+const G_NBMAPS = 50
+const G_START = 56
+
+fn hphi(k: i64) -> i64 {
+  return wg(R_HPHI, k)
+}
+
+fn carried(k: i64) -> i64 {
+  return wg(R_CARRY, k)
+}
+
+# a block that ends in "Br to" (preds set by the caller)
+fn br_block(b: i64, to: i64) -> i64 {
+  let f = g[G_F]
+  let n = ninsts(b)
+  edit::run_begin()
+  var j = 0
+  while j < n {
+    edit::run_copy(inst_at(b, j))
+    j += 1
+  }
+  let br = make(O_BR, 0 - 1)
+  ir::inst_set(br, ir::IN_TARGET0, to)
+  edit::run_end(f, b)
+  return 0
+}
+
+# the values of body index k in copy u are kept for the side exits
+fn save_copy(u: i64) -> i64 {
+  let nb = cg(C_NBODY)
+  if (u + 1) * nb >= 500000 || (u + 1) * g[G_NWANT] >= 500000 {
+    die(3)
+  }
+  var k = 0
+  while k < nb {
+    ws(R_BMAPS, u * nb + k, bmap(body_at(k)))
+    k += 1
+  }
+  k = 0
+  while k < g[G_NWANT] {
+    ws(R_VALS, u * g[G_NWANT] + k, vm_get(ref_of(wg(R_WANT, k))))
+    k += 1
+  }
+  return 0
+}
+
+fn body_index(x: i64) -> i64 {
+  var k = 0
+  while k < cg(C_NBODY) {
+    if body_at(k) == x {
+      return k
+    }
+    k += 1
+  }
+  return 0 - 1
+}
+
+# the value of v in copy u
+fn copy_val(u: i64, v: i64) -> i64 {
+  let id = vid(v)
+  if id < 0 || wg(R_SLOTS, id & IDM) != g[G_SLOTS] {
+    return v
+  }
+  return wg(R_VALS, u * g[G_NWANT] + wg(R_SLOT, id & IDM))
+}
+
+# the join blocks and guard blocks of an entry skip: blocks g[G_ARG..], top = the largest start
+const G_J0 = 51
+const G_GD0 = 52
+const G_NGD = 53
+const G_TOP = 54
+
+fn make_skip(trip_n: i64) -> i64 {
+  let f = g[G_F]
+  let top = g[G_TOP]
+  let pre = cg(C_PRE)
+  let iv = cg(C_IV)
+  g[G_J0] = nblk()
+  var u = 0
+  while u < trip_n {
+    edit::new_block(f)
+    u += 1
+  }
+  g[G_GD0] = nblk()
+  g[G_NGD] = trip_n - 1
+  u = 0
+  while u < trip_n - 1 {
+    edit::new_block(f)
+    u += 1
+  }
+  let start = phi_in(iv, pre)
+  u = 0
+  while u < trip_n - 1 {
+    let gb = g[G_GD0] + u
+    let join = g[G_J0] + u
+    var other = g[G_J0] + trip_n - 1
+    if u + 1 < trip_n - 1 {
+      other = g[G_GD0] + u + 1
+    }
+    edit::run_begin()
+    let c = make(O_SGE, ir::TY_I32)
+    put(c, start)
+    values::op_add_int(c, top - u)
+    let br = make(O_CONDBR, 0 - 1)
+    put(br, val(c))
+    ir::inst_set(br, ir::IN_TARGET0, join)
+    ir::inst_set(br, ir::IN_TARGET1, other)
+    edit::run_end(f, gb)
+    one_pred(join, gb)
+    one_pred(other, gb)
+    u += 1
+  }
+  if trip_n - 1 > 0 {
+    g[G_ENTRY] = g[G_GD0]
+  } else {
+    g[G_ENTRY] = g[G_J0]
+  }
+  one_pred(g[G_ENTRY], pre)
+  return 0
+}
+
+# the join block of copy u: prev_latch added to its preds, and the phis of the header's values
+fn fill_join(u: i64) -> i64 {
+  let f = g[G_F]
+  let join = g[G_J0] + u
+  let prev = g[G_PREVL]
+  let pre = cg(C_PRE)
+  let iv = cg(C_IV)
+  if u > 0 {
+    let n = pred_list(join, R_TMPP)
+    ws(R_TMPP, n, prev)
+    set_preds(join, R_TMPP, n + 1)
+  }
+  edit::run_begin()
+  var k = 0
+  while k < g[G_NHPHI] {
+    let p = hphi(k)
+    let c = carried(k)
+    k += 1
+    let id = ir::inst_get(p, ir::IN_ID)
+    if p == iv {
+      continue
+    }
+    if u > 0 {
+      let phi = make(O_PHI, ty_of(p))
+      var j = 0
+      while j < npreds(join) {
+        let q = pred(join, j)
+        if q == prev {
+          put_from(phi, c, q)
+        } else {
+          put_from(phi, phi_in(p, pre), q)
+        }
+        j += 1
+      }
+      vm_set(id, val(phi))
+    }
+  }
+  edit::run_end(f, join)
+  return 0
+}
+
+fn set_iv_const(u: i64) -> i64 {
+  let iv = cg(C_IV)
+  let f = g[G_F]
+  edit::run_begin()
+  let c = make(0, ty_of(iv))
+  ir::inst_set(c, ir::IN_DEAD, 1)
+  values::op_add_int(c, g[G_TOP] - u)
+  vm_set(ir::inst_get(iv, ir::IN_ID), opn(c, 0))
+  edit::run_end(f, g[G_J0] + u)
+  return 0
+}
+
+fn collect_hphis() -> i64 {
+  let h = cg(C_H)
+  let pre = cg(C_PRE)
+  var n = 0
+  var j = 0
+  while j < ninsts(h) {
+    let p = inst_at(h, j)
+    j += 1
+    if op_of(p) == O_PHI && dead_inst(p) == 0 {
+      if n >= 200 {
+        die(3)
+      }
+      ws(R_HPHI, n, p)
+      ws(R_CARRY, n, phi_in(p, pre))
+      n += 1
+    }
+  }
+  g[G_NHPHI] = n
+  return 0
+}
+
+# the preheader gets its own block when it has other successors
+fn dedicated() -> i64 {
+  let pre = cg(C_PRE)
+  let h = cg(C_H)
+  let f = g[G_F]
+  if succs(pre) == 1 {
+    return pre
+  }
+  let ph = edit::new_block(f)
+  edit::add_br(f, ph, h)
+  one_pred(ph, pre)
+  retarget_term(pre, h, ph)
+  edit::replace_pred(f, h, edit::pair(pre, ph))
+  return ph
+}
+
+# write the trips of the loop out
+fn write_out(trip_n: i64, skip: i64) -> i64 {
+  let f = g[G_F]
+  let h = cg(C_H)
+  let latch = cg(C_LATCH)
+  let exit = cg(C_EXIT)
+  let pre = dedicated()
+  cs(C_PRE, pre)
+  g[G_VMS] = g[G_VMS] + 1
+  collect_hphis()
+  g[G_PREVL] = 0 - 1
+  g[G_ENTRY] = 0 - 1
+  if skip == 1 {
+    make_skip(trip_n)
+  }
+  var u = 0
+  while u < trip_n {
+    var k = 0
+    while k < g[G_NHPHI] {
+      vm_set(ir::inst_get(hphi(k), ir::IN_ID), carried(k))
+      k += 1
+    }
+    if skip == 1 {
+      set_iv_const(u)
+      fill_join(u)
+    }
+    clone_copy()
+    var j = 0
+    while j < cg(C_NBODY) {
+      retarget_term(bmap(body_at(j)), bmap(h), NOWHERE)
+      j += 1
+    }
+    let nh = bmap(h)
+    if skip == 1 {
+      one_pred(nh, g[G_J0] + u)
+      br_block(g[G_J0] + u, nh)
+    } else if u == 0 {
+      one_pred(nh, pre)
+    } else {
+      one_pred(nh, g[G_PREVL])
+    }
+    var to = nh
+    if skip == 1 {
+      to = g[G_J0] + u
+    }
+    if u == 0 {
+      if skip == 0 {
+        g[G_ENTRY] = nh
+      }
+    } else if cg(C_ATMOST) == 1 {
+      retarget_term(g[G_PREVL], NOWHERE, to)
+    } else {
+      make_br(g[G_PREVL], to)
+    }
+    k = 0
+    while k < g[G_NHPHI] {
+      ws(R_CARRY, k, vm_get(phi_in(hphi(k), latch)))
+      k += 1
+    }
+    g[G_PREVL] = bmap(latch)
+    if cg(C_SIDE) == 1 {
+      save_copy(u)
+    }
+    u += 1
+  }
+  let last = g[G_PREVL]
+  if cg(C_HEADTEST) == 1 {
+    let never = edit::new_block(f)
+    edit::run_begin()
+    make(O_UNREACHABLE, 0 - 1)
+    edit::run_end(f, never)
+    one_pred(never, last)
+    retarget_term(last, NOWHERE, never)
+  } else {
+    make_br(last, exit)
+  }
+  retarget_term(pre, h, g[G_ENTRY])
+  g[G_NBMAPS] = trip_n
+  if cg(C_SIDE) == 1 {
+    rewrite_exits(trip_n)
+  } else {
+    straight_exit(last)
+  }
+  var k = 0
+  while k < cg(C_NBODY) {
+    let x = body_at(k)
+    ir::blk_set(bidx(x), ir::BK_NINSTS, 0)
+    ir::blk_set(bidx(x), ir::BK_NPREDS, 0)
+    k += 1
+  }
+  edit::remove_unreachable(f)
+  return 0
+}
+
+# without side exits: the exit's predecessor is the last latch and later uses take the last values
+fn straight_exit(last: i64) -> i64 {
+  let latch = cg(C_LATCH)
+  let exit = cg(C_EXIT)
+  let h = cg(C_H)
+  edit::replace_pred(g[G_F], exit, edit::pair(latch, last))
+  var j = 0
+  while j < ninsts(exit) {
+    let i = inst_at(exit, j)
+    if op_of(i) == O_PHI {
+      var m = 0
+      while m < nops(i) {
+        if ir::op_get(opn(i, m), ir::OP_PRED) == latch {
+          ir::op_set(opn(i, m), ir::OP_PRED, last)
+        }
+        m += 1
+      }
+    }
+    j += 1
+  }
+  var y = 0
+  let hr = cfg::rpo_of(h)
+  while y < g[G_NB] {
+    if cfg::rpo_of(y) >= 0 && in_body(y) == 0 {
+      replace_uses(y, i64(cfg::rpo_of(y) < hr))
+    }
+    y += 1
+  }
+  return 0
+}
+
+fn replace_uses(y: i64, phis_only: i64) -> i64 {
+  var j = 0
+  while j < ninsts(y) {
+    let i = inst_at(y, j)
+    j += 1
+    if phis_only == 1 && op_of(i) != O_PHI {
+      return 0
+    }
+    var m = 0
+    while m < nops(i) {
+      let o = opn(i, m)
+      if def_in_body(o) == 1 {
+        set_use(i, m, vm_get(o))
+      }
+      m += 1
+    }
+  }
+  return 0
+}
+
+# operand m of instruction i becomes value v (the phi's predecessor stays)
+fn set_use(i: i64, m: i64, v: i64) -> i64 {
+  let o = opn(i, m)
+  let from = ir::op_get(o, ir::OP_PRED)
+  if v >= 0 {
+    values::op_assign(o, v)
+  } else {
+    ir::op_set(o, ir::OP_KIND, ir::K_REF)
+    ir::op_set(o, ir::OP_VAL, 0 - 1 - v)
+    ir::op_set(o, ir::OP_DEF, 0 - 1)
+  }
+  ir::op_set(o, ir::OP_PRED, from)
+  return 0
+}
+
+# the side exits get the predecessors of every copy, with phis for the body values read after them
+fn rewrite_exits(trips: i64) -> i64 {
+  var e = 0
+  while e < g[G_NEXITS] {
+    rewrite_exit(e, trips)
+    e += 1
+  }
+  return 0
+}
+
+# new predecessors of exit x: R_TMPS the blocks, R_TMPP source (old pred), R_TMP the copy (-1: outside)
+fn exit_preds(x: i64, trips: i64) -> i64 {
+  var n = 0
+  var j = 0
+  let nb = cg(C_NBODY)
+  while j < npreds(x) {
+    let p = pred(x, j)
+    j += 1
+    let bi = body_index(p)
+    if bi < 0 {
+      ws(R_TMPS, n, p)
+      ws(R_TMPP, n, p)
+      ws(R_TMP, n, 0 - 1)
+      n += 1
+    } else if p == cg(C_LATCH) && cg(C_ATMOST) == 0 {
+      ws(R_TMPS, n, wg(R_BMAPS, (trips - 1) * nb + bi))
+      ws(R_TMPP, n, p)
+      ws(R_TMP, n, trips - 1)
+      n += 1
+    } else {
+      var u = 0
+      while u < trips {
+        ws(R_TMPS, n, wg(R_BMAPS, u * nb + bi))
+        ws(R_TMPP, n, p)
+        ws(R_TMP, n, u)
+        n += 1
+        u += 1
+      }
+    }
+    if n > 3000 {
+      die(3)
+    }
+  }
+  return n
+}
+
+# operands of the phi for value v in exit x over the n new predecessors
+fn exit_operands(phi: i64, v: i64, n: i64) -> i64 {
+  var k = 0
+  while k < n {
+    let u = wg(R_TMP, k)
+    var val2 = v
+    if u >= 0 {
+      val2 = copy_val(u, v)
+    }
+    put_from(phi, val2, wg(R_TMPS, k))
+    k += 1
+  }
+  return 0
+}
+
+const G_NMADE = 55
+const R_MADE = 2683648
+
+fn made_phi(v: i64) -> i64 {
+  var k = 0
+  while k < g[G_NMADE] {
+    if wg(R_MADE, k * 2) == vid(v) {
+      return wg(R_MADE, k * 2 + 1)
+    }
+    k += 1
+  }
+  return 0 - 1
+}
+
+fn rewrite_exit(e: i64, trips: i64) -> i64 {
+  let f = g[G_F]
+  let x = wg(R_EXITS, e)
+  let n = exit_preds(x, trips)
+  # existing phis: ops for the new predecessors
+  var j = 0
+  while j < ninsts(x) {
+    let phi = inst_at(x, j)
+    j += 1
+    if op_of(phi) != O_PHI || dead_inst(phi) == 1 {
+      continue
+    }
+    rewrite_phi(phi, n)
+  }
+  # new phis for the values of the body read past x
+  g[G_NMADE] = 0
+  var q = 0
+  while q < g[G_NUSE] {
+    if wg(R_USES, q * 3 + 2) == e {
+      let user = wg(R_USES, q * 3)
+      let m = wg(R_USES, q * 3 + 1)
+      let v = opn(user, m)
+      if made_phi(v) < 0 {
+        let d = def_of(v)
+        let k = g[G_NMADE]
+        if k >= 2000 {
+          die(3)
+        }
+        ws(R_MADE, k * 2, vid(v))
+        ws(R_MADE, k * 2 + 1, d)
+        g[G_NMADE] = k + 1
+      }
+    }
+    q += 1
+  }
+  insert_phis(x, n)
+  q = 0
+  while q < g[G_NUSE] {
+    if wg(R_USES, q * 3 + 2) == e {
+      let user = wg(R_USES, q * 3)
+      let m = wg(R_USES, q * 3 + 1)
+      let v = opn(user, m)
+      let k = made_phi(v)
+      if k >= 0 {
+        set_use(user, m, val(k))
+      }
+    }
+    q += 1
+  }
+  split_bases(x)
+  set_preds(x, R_TMPS, n)
+  return 0
+}
+
+# rewrite the operands of an exit's phi: one per new predecessor
+fn rewrite_phi(phi: i64, n: i64) -> i64 {
+  var k = 0
+  while k < n {
+    let u = wg(R_TMP, k)
+    let old = phi_in(phi, wg(R_TMPP, k))
+    var v = old
+    if u >= 0 {
+      v = copy_val(u, old)
+    }
+    ws(R_CLONES, k, v)
+    k += 1
+  }
+  edit::ops_begin(phi)
+  k = 0
+  while k < n {
+    put_from(phi, wg(R_CLONES, k), wg(R_TMPS, k))
+    k += 1
+  }
+  return 0
+}
+
+# the new phis go first (the last made first), then the block's own instructions
+fn insert_phis(x: i64, n: i64) -> i64 {
+  let f = g[G_F]
+  let nm = g[G_NMADE]
+  if nm == 0 {
+    return 0
+  }
+  let cnt = ninsts(x)
+  edit::run_begin()
+  var k = nm - 1
+  while k >= 0 {
+    let d = wg(R_MADE, k * 2 + 1)
+    let v = ref_of(wg(R_MADE, k * 2))
+    let phi = make(O_PHI, ty_of(d))
+    exit_operands(phi, v, n)
+    ws(R_MADE, k * 2 + 1, phi)
+    k -= 1
+  }
+  var j = 0
+  while j < cnt {
+    edit::run_copy(inst_at(x, j))
+    j += 1
+  }
+  edit::run_end(f, x)
+  # the records of the run were copied: find the made phis again by their ids
+  k = 0
+  while k < nm {
+    let id = ir::inst_get(wg(R_MADE, k * 2 + 1), ir::IN_ID)
+    var q = 0
+    while q < ninsts(x) {
+      if ir::inst_get(inst_at(x, q), ir::IN_ID) == id {
+        ws(R_MADE, k * 2 + 1, inst_at(x, q))
+      }
+      q += 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+# FullUnroller::const_value
+fn const_value(v: i64, depth: i64) -> i64 {
+  if is_num(v) == 1 {
+    g[G_EV] = imm_of(v)
+    return 1
+  }
+  let d = def_of(v)
+  if depth > 4 || d < 0 {
+    return 0
+  }
+  if ty_of(d) != ir::TY_I64 || nops(d) < 1 {
+    return 0
+  }
+  if const_value(opn(d, 0), depth + 1) == 0 {
+    return 0
+  }
+  let a = g[G_EV]
+  let o = op_of(d)
+  if o == O_SEXT {
+    g[G_EV] = sext32(a)
+    return 1
+  }
+  if o == O_ZEXT {
+    g[G_EV] = a & 4294967295
+    return 1
+  }
+  if nops(d) != 2 || const_value(opn(d, 1), depth + 1) == 0 {
+    return 0
+  }
+  let b = g[G_EV]
+  if o == O_ADD {
+    g[G_EV] = wrapping_add(a, b)
+  } else if o == O_SUB {
+    g[G_EV] = wrapping_sub(a, b)
+  } else if o == O_MUL {
+    g[G_EV] = wrapping_mul(a, b)
+  } else if o == O_SHL && b >= 0 && b < 64 {
+    g[G_EV] = a << b
+  } else {
+    return 0
+  }
+  return 1
+}
+
+# FullUnroller::split_base on every phi of exit x: a phi of base + constants is base + a phi of the constants
+fn split_bases(x: i64) -> i64 {
+  var k = 0
+  while k < ninsts(x) {
+    let phi = inst_at(x, k)
+    var done = 0
+    if op_of(phi) == O_PHI && dead_inst(phi) == 0 {
+      done = split_one(x, phi)
+    }
+    if done == 1 {
+      k = 0
+    } else {
+      k += 1
+    }
+  }
+  return 0
+}
+
+fn split_one(x: i64, phi: i64) -> i64 {
+  let n = nops(phi)
+  if ty_of(phi) != ir::TY_I64 || n < 2 {
+    return 0
+  }
+  var base = 0 - 1
+  var base_v = 0
+  var k = 0
+  while k < n {
+    let o = opn(phi, k)
+    var c = 0
+    var b = o
+    let d = def_of(o)
+    if opis(d, O_ADD) == 1 {
+      if const_value(opn(d, 1), 0) == 1 {
+        c = g[G_EV]
+        b = opn(d, 0)
+      }
+    }
+    if base >= 0 && vid(b) != base {
+      return 0
+    }
+    if vid(b) < 0 {
+      return 0
+    }
+    base = vid(b)
+    base_v = b
+    ws(R_CLONES, k, c)
+    ws(R_ORIG, k, ir::op_get(o, ir::OP_PRED))
+    k += 1
+  }
+  let bd = def_of(base_v)
+  if opis(bd, O_GLOBALADDR) == 0 && opis(bd, O_ARG) == 0 {
+    return 0
+  }
+  # a phi of the constants first, then the other phis, then the address as base + that phi
+  let f = g[G_F]
+  let cnt = ninsts(x)
+  var lead = 0
+  var j = 0
+  while j < cnt {
+    let i = inst_at(x, j)
+    if op_of(i) == O_PHI && i != phi {
+      lead += 1
+    }
+    j += 1
+  }
+  edit::run_begin()
+  let pc = make(O_PHI, ir::TY_I64)
+  k = 0
+  while k < n {
+    values::op_add_int(pc, wg(R_CLONES, k))
+    let at = ir::inst_get(pc, ir::IN_OP_BEGIN) + ir::inst_get(pc, ir::IN_NOPS) - 1
+    ir::op_set(at, ir::OP_PRED, wg(R_ORIG, k))
+    k += 1
+  }
+  j = 0
+  while j < cnt {
+    let i = inst_at(x, j)
+    if op_of(i) == O_PHI && i != phi {
+      edit::run_copy(i)
+    }
+    j += 1
+  }
+  let a = edit::run_copy(phi)
+  ir::inst_set(a, ir::IN_OP, O_ADD)
+  ir::inst_set(a, ir::IN_NOPS, 0)
+  edit::ops_begin(a)
+  put(a, base_v)
+  put(a, val(pc))
+  j = 0
+  while j < cnt {
+    let i = inst_at(x, j)
+    if op_of(i) != O_PHI {
+      edit::run_copy(i)
+    }
+    j += 1
+  }
+  edit::run_end(f, x)
+  return 1
+}
+
+# ---- one loop
+
+fn try_loop(h: i64) -> i64 {
+  if npreds(h) != 2 {
+    return 0
+  }
+  if cfg::rpo_of(pred(h, 0)) < cfg::rpo_of(h) && cfg::rpo_of(pred(h, 1)) < cfg::rpo_of(h) {
+    return 0
+  }
+  g[G_CB] = 0
+  if counted(h, i64(g[G_INNEST] == 0)) == 0 {
+    return 0
+  }
+  let iv = cg(C_IV)
+  let init = phi_in(iv, cg(C_PRE))
+  let skip = i64(cg(C_WALK) == 0 && is_num(init) == 0)
+  if skip == 1 {
+    if skip_entry() == 0 {
+      return 0
+    }
+  }
+  var start = 0
+  if cg(C_WALK) == 0 {
+    if skip == 1 {
+      start = g[G_ARG]
+      g[G_TOP] = start
+    } else {
+      start = imm_of(init)
+    }
+  }
+  let trip_n = trip(start)
+  if trip_n == 0 || trip_n > 4096 {
+    return 0
+  }
+  sort_body()
+  g[G_TRIP] = trip_n
+  g[G_NB] = nblk()
+  var k = 0
+  while k < cg(C_NBODY) {
+    ws(R_COPIES, body_at(k), trip_n)
+    k += 1
+  }
+  mark_consts_for(trip_n)
+  g[G_START] = start
+  let kept = inner_loops(trip_n, skip)
+  if kept < 0 {
+    return 0
+  }
+  if count_body() == 0 {
+    return 0
+  }
+  if cheap(trip_n, kept) == 0 {
+    return 0
+  }
+  if cg(C_SIDE) == 1 {
+    if analyze_exits() == 0 {
+      return 0
+    }
+  }
+  if skip == 1 {
+    g[G_TOP] = start
+  }
+  let inner = g[G_NINNER]
+  write_out(trip_n, skip)
+  if inner == 0 {
+    return 1
+  }
+  return 2
+}
+
+fn mark_consts_for(trip_n: i64) -> i64 {
+  mark_consts()
+  var k = 0
+  while k < cg(C_NBODY) {
+    ws(R_COPIES, body_at(k), trip_n)
+    k += 1
+  }
+  return 0
+}
+
+fn reorder() -> i64 {
+  let f = g[G_F]
+  edit::remove_unreachable(f)
+  let n = cfg::rpo(f)
+  var i = 0
+  var moved = 0
+  while i < n {
+    if cfg::rpo_at(i) != i {
+      moved = 1
+    }
+    i += 1
+  }
+  if moved == 0 {
+    return 0
+  }
+  edit::order_begin(f)
+  i = 0
+  while i < n {
+    edit::order_put(cfg::rpo_at(i))
+    i += 1
+  }
+  edit::order_end(f)
+  return 0
+}
+
+# 1 when some edge goes back (FTLC unroll_loops returns at once without one)
+fn has_back_edge(f: i64) -> i64 {
+  g[G_F] = f
+  var b = 0
+  while b < nblk() {
+    var j = 0
+    while j < npreds(b) {
+      if pred(b, j) >= b {
+        return 1
+      }
+      j += 1
+    }
+    b += 1
+  }
+  return 0
+}
+
+# one round of FTLC's FullUnroller on function f: 0, 1 or 2
+fn run(f: i64, in_nest: i64) -> i64 {
+  g[G_F] = f
+  g[G_CB] = 0
+  g[G_INNEST] = in_nest
+  # FTLC's compute_rpo puts the blocks in reverse postorder
+  reorder()
+  cfg::dominators(f)
+  values::build_defs(f)
+  let n = nblk()
+  var h = 0
+  while h < n {
+    let r = try_loop(h)
+    if r != 0 {
+      return r
+    }
+    h += 1
+  }
+  return 0
+}
