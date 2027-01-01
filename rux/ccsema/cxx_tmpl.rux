@@ -31,6 +31,7 @@ arena tm: i64 len 32768
 const T_BASE = 16384
 # the keyword number of `bool`
 const KW_BOOL = 11
+const KW_TRUEWORD = 31
 const I_BASE = 4096
 const R_BASE = 10240
 const W_NOUT = 12288
@@ -187,6 +188,9 @@ data tw {
   TRAIT_ARITHMETIC = "is_arithmetic_v"
   TRAIT_POINTER = "is_pointer_v"
   BOOLWORD = "bool"
+  TRAITS = "@is_same@is_integral@is_floating_point@is_arithmetic@is_pointer@is_const@is_reference@is_signed@is_unsigned@decay@remove_reference@remove_cv@remove_const@remove_cvref@remove_pointer@add_pointer@enable_if@conditional@"
+  VALUEWORD = "value"
+  TYPEWORD = "type"
   RANGES = "ranges"
   RANGE_PREFIX = "__rg_"
   REQUIRES = "requires"
@@ -1524,6 +1528,13 @@ fn mangle(t: i64, fr: i64) -> i64 {
         tok::name_put(95)
       } else if kk == tok::K_DCOLON || kk == tok::K_COMMA {
         tok::name_put(95)
+      } else if kk == tok::K_LT {
+        # a default argument that is a template itself (`ratio<1>`) is still spelled out here
+        tok::name_put(95)
+        tok::name_put(76)
+      } else if kk == tok::K_GT || kk == tok::K_SHR {
+        tok::name_put(95)
+        tok::name_put(71)
       } else {
         fail()
       }
@@ -2529,12 +2540,81 @@ fn stmt_end(i: i64) -> i64 {
 }
 
 # the value of the condition in the parentheses at token lp: 1, 0, or -1 when it is not a constant of numbers
+# the size of the basic or pointer type pushed at a..b; 0 when it is another
+fn pushed_size(a: i64, b: i64) -> i64 {
+  var size = 0
+  var longs = 0
+  var k = a
+  while k < b {
+    let c = past_std(k, b)
+    if c != k {
+      k = c
+      continue
+    }
+    if bk(k) == tok::K_STAR {
+      return 8
+    }
+    # `sizeof` of a reference is that of the type referred to
+    if bk(k) == tok::K_AMP || bk(k) == tok::K_ANDAND {
+      k = wrapping_add(k, 1)
+      continue
+    }
+    if bk(k) != tok::K_KW {
+      return 0
+    }
+    let w = bv(k)
+    if w == tok::KW_CHAR || w == KW_BOOL {
+      size = 1
+    } else if w == tok::KW_SHORT {
+      size = 2
+    } else if w == tok::KW_LONG || w == tok::KW_DOUBLE {
+      longs = 1
+    } else if w == tok::KW_FLOAT {
+      size = 4
+    } else if w == tok::KW_INT || w == tok::KW_UNSIGNED || w == tok::KW_SIGNED {
+      if size == 0 {
+        size = 4
+      }
+    } else if w != tok::KW_CONST {
+      return 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  if longs == 1 {
+    return 8
+  }
+  return size
+}
+
+# `sizeof(T)` at token i for a basic type: pushes the number and returns the token after it, or -1
+fn push_sizeof(i: i64) -> i64 {
+  if kind(i) != tok::K_KW || tok::tv_get(i) != tok::KW_SIZEOF || kind(i + 1) != tok::K_LP {
+    return -1
+  }
+  let end = matching(i + 1, tok::K_LP, tok::K_RP)
+  let m0 = get(W_NB)
+  var k = i + 2
+  while k < end - 1 {
+    k = push_argument_token(k)
+  }
+  let size = pushed_size(m0, get(W_NB))
+  put(W_NB, m0)
+  if size == 0 {
+    return -1
+  }
+  push(tok::K_NUM, size, 1, source_word(i))
+  return end
+}
+
 fn condition_value(lp: i64) -> i64 {
   let rp = matching(lp, tok::K_LP, tok::K_RP) - 1
   let first = get(W_NB)
   var j = lp + 1
   while j < rp {
-    let t = push_trait(j)
+    var t = push_trait(j)
+    if t < 0 {
+      t = push_sizeof(j)
+    }
     if t >= 0 {
       j = t
       continue
@@ -6707,6 +6787,280 @@ fn list_extrema() -> i64 {
   return 0
 }
 
+# 0.. the place of the name off/n in TRAITS; -1 none
+fn trait_index(off: i64, n: i64) -> i64 {
+  var at = 0
+  var index = 0
+  while at + 1 < "TRAITS.len" {
+    var m = 0
+    while at + 1 + m < "TRAITS.len" && ch("TRAITS.off" + at + 1 + m) != 64 {
+      m = wrapping_add(m, 1)
+    }
+    if m == n {
+      var k = 0
+      while k < n && ch("TRAITS.off" + at + 1 + k) == tok::src_get(off + k) {
+        k = wrapping_add(k, 1)
+      }
+      if k == n {
+        return index
+      }
+    }
+    at = at + 1 + m
+    index = wrapping_add(index, 1)
+  }
+  return -1
+}
+
+# the stream tokens a..b copied onto the push stack
+fn push_raw(a: i64, b: i64) -> i64 {
+  var k = a
+  while k < b {
+    push(tok::tk_get(k), tok::tv_get(k), tok::tl_get(k), source_word(k))
+    k = wrapping_add(k, 1)
+  }
+  return 0
+}
+
+# the end of the first argument of the list that starts at a and ends at e (the closing `>`)
+fn arg_end(a: i64, e: i64) -> i64 {
+  var d = 0
+  var k = a
+  while k < e {
+    let t = kind(k)
+    if t == tok::K_LP {
+      # a `>` inside parentheses is the operator
+      k = matching(k, tok::K_LP, tok::K_RP)
+      continue
+    }
+    if t == tok::K_LT {
+      d = wrapping_add(d, 1)
+    } else if t == tok::K_GT {
+      d = wrapping_sub(d, 1)
+    } else if t == tok::K_SHR {
+      d = wrapping_sub(d, 2)
+    } else if t == tok::K_COMMA && d == 0 {
+      return k
+    }
+    k = wrapping_add(k, 1)
+  }
+  return e
+}
+
+fn is_const_word(i: i64) -> i64 {
+  return i64(kind(i) == tok::K_KW && tok::tv_get(i) == 25)
+}
+
+# the value of value trait `which` (0..8) for the argument(s) a..e
+fn trait_value(which: i64, a: i64, e: i64) -> i64 {
+  let c = arg_end(a, e)
+  let m0 = get(W_NB)
+  push_raw(a, c)
+  let m1 = get(W_NB)
+  var v = 0
+  if which == 0 {
+    if c < e {
+      push_raw(c + 1, e)
+      v = same_type_tokens(m0, m1, get(W_NB))
+    }
+  } else if which <= 4 {
+    v = type_category(m0, m1, which)
+  } else if which == 5 {
+    var k = a
+    while k < c {
+      if is_const_word(k) == 1 {
+        v = 1
+      }
+      k = wrapping_add(k, 1)
+    }
+  } else if which == 6 {
+    if c > a {
+      v = i64(kind(c - 1) == tok::K_AMP || kind(c - 1) == tok::K_ANDAND)
+    }
+  } else {
+    var unsigned = 0
+    var k = a
+    while k < c {
+      if kind(k) == tok::K_KW && tok::tv_get(k) == tok::KW_UNSIGNED {
+        unsigned = 1
+      } else if kind(k) == tok::K_ID && tok::tl_get(k) > 4 && tok::src_get(tok::tv_get(k)) == 117 {
+        unsigned = 1
+      } else if kind(k) == tok::K_ID && tok::tl_get(k) == 6 && tok::src_get(tok::tv_get(k)) == 115
+          && tok::src_get(tok::tv_get(k) + 1) == 105 {
+        unsigned = 1
+      }
+      k = wrapping_add(k, 1)
+    }
+    if which == 8 {
+      v = i64(unsigned == 1 && type_category(m0, m1, 1) == 1)
+    } else {
+      v = i64(unsigned == 0 && type_category(m0, m1, 3) == 1)
+    }
+  }
+  put(W_NB, m0)
+  return v
+}
+
+# type trait `which` (9..17) at tokens at..after with its arguments a..e (span is a * 4194304 + e): only
+# the tokens of the resulting type stay
+fn trait_type(which: i64, at: i64, span: i64, after: i64) -> i64 {
+  let a = span / 4194304
+  let e = span % 4194304
+  var from = a
+  var to = arg_end(a, e)
+  if which == 16 {
+    if to >= e {
+      return 0
+    }
+    from = to + 1
+    to = e
+  } else if which == 17 {
+    let c1 = to
+    if c1 >= e || (c1 != a + 1 && kind(a) != tok::K_LP) {
+      return 0
+    }
+    let c2 = arg_end(c1 + 1, e)
+    if c2 >= e {
+      return 0
+    }
+    var yes = 0
+    if kind(a) == tok::K_NUM {
+      yes = i64(tok::tv_get(a) != 0)
+    } else if kind(a) == tok::K_KW {
+      yes = i64(tok::tv_get(a) == KW_TRUEWORD)
+    } else if kind(a) == tok::K_LP {
+      yes = condition_value(a)
+      if yes < 0 {
+        return 0
+      }
+    } else {
+      return 0
+    }
+    if yes == 1 {
+      from = c1 + 1
+      to = c2
+    } else {
+      from = c2 + 1
+      to = e
+    }
+  } else {
+    if which == 9 || which == 10 || which == 13 {
+      while to > from && (kind(to - 1) == tok::K_AMP || kind(to - 1) == tok::K_ANDAND) {
+        to = wrapping_sub(to, 1)
+      }
+    }
+    if which == 9 || which == 11 || which == 12 || which == 13 {
+      if to > from && is_const_word(to - 1) == 1 {
+        to = wrapping_sub(to, 1)
+      } else if to > from && is_const_word(from) == 1 {
+        var star = 0
+        var k = from
+        while k < to {
+          if kind(k) == tok::K_STAR {
+            star = 1
+          }
+          k = wrapping_add(k, 1)
+        }
+        if star == 0 {
+          from = wrapping_add(from, 1)
+        }
+      }
+    }
+    if which == 14 {
+      if to > from && is_const_word(to - 1) == 1 {
+        to = wrapping_sub(to, 1)
+      }
+      if to > from && kind(to - 1) == tok::K_STAR {
+        to = wrapping_sub(to, 1)
+      }
+    }
+  }
+  var drop_after = after - to
+  if which == 15 {
+    # the closing `>` becomes the `*`
+    tok::tk_set(after - 1, tok::K_STAR)
+    drop_after = after - 1 - to
+  }
+  close_gap(to, drop_after)
+  close_gap(at, from - at)
+  return 0
+}
+
+# `std::is_same_v<A, B>`, `is_integral<T>::value`, `std::decay_t<T>` and the other traits of <type_traits>
+# on the instantiated tokens: a value becomes a number and a type becomes its own tokens
+fn rewrite_trait(i: i64) -> i64 {
+  if kind(i) != tok::K_ID || kind(i + 1) != tok::K_LT {
+    return 0
+  }
+  let off = tok::tv_get(i)
+  var n = tok::tl_get(i)
+  var form = 0
+  if n > 2 && tok::src_get(off + n - 2) == 95 {
+    form = tok::src_get(off + n - 1)
+    if form == 118 || form == 116 {
+      n = n - 2
+    } else {
+      form = 0
+    }
+  }
+  let which = trait_index(off, n)
+  if which < 0 {
+    return 0
+  }
+  let end = angle_end(i + 1)
+  if kind(end - 1) != tok::K_GT {
+    return 0
+  }
+  var after = end
+  if form == 0 {
+    if kind(end) != tok::K_DCOLON {
+      return 0
+    }
+    if is_word(end + 1, "VALUEWORD.off", "VALUEWORD.len") == 1 {
+      form = 118
+    } else if is_word(end + 1, "TYPEWORD.off", "TYPEWORD.len") == 1 {
+      form = 116
+    } else {
+      return 0
+    }
+    after = end + 2
+  }
+  var at = i
+  if i >= 2 && kind(i - 1) == tok::K_DCOLON && is_word(i - 2, "STD.off", "STD.len") == 1 {
+    at = i - 2
+  }
+  if which <= 8 {
+    if form != 118 {
+      return 0
+    }
+    let v = trait_value(which, i + 2, end - 1)
+    tok::tk_set(at, tok::K_NUM)
+    tok::tv_set(at, v)
+    tok::tl_set(at, 1)
+    close_gap(at + 1, after - at - 1)
+    return 0
+  }
+  if form != 116 {
+    return 0
+  }
+  if at >= 1 && is_word(at - 1, "TYPENAME.off", "TYPENAME.len") == 1 {
+    let start = at - 1
+    trait_type(which, start, (i + 2) * 4194304 + end - 1, after)
+    return 0
+  }
+  trait_type(which, at, (i + 2) * 4194304 + end - 1, after)
+  return 0
+}
+
+fn rewrite_traits() -> i64 {
+  # from the end, so that a trait inside another's arguments is done first
+  var i = tok::st_get(tok::S_TN) - 2
+  while i >= 0 {
+    rewrite_trait(i)
+    i = wrapping_sub(i, 1)
+  }
+  return 0
+}
+
 fn run() -> i64 {
   drop_attributes()
   strip_concepts()
@@ -6717,6 +7071,7 @@ fn run() -> i64 {
   tuple_words()
   list_extrema()
   expand()
+  rewrite_traits()
   return 0
 }
 
