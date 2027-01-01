@@ -280,3 +280,18 @@ coroutine, thread_local.
 - Đã sửa thêm: so sánh 32-bit không dấu bị sai khi giá trị nằm trên stack (`ccemit`); `irfin` bỏ sót id hàm lưu vào
   biến cục bộ.
 - Có ở `rux-port` = `d4af333`: `ccdriver` 477/477, `cctests -O2` 101/101, `ccxx/check.sh` 43/43.
+
+## 10. Agent các bước tối ưu (agent cloud thứ ba, từ 01/01 ~09:45 giờ VN)
+
+Người dùng yêu cầu thêm một luồng. Luồng này nhận **các bước tối ưu `src/ir/` chưa port** (~14k dòng ước lượng ở mục 8),
+tách khỏi phần của agent tối ưu (luồng thứ nhất).
+
+- **Giữ:** `rux/ccfn-simplify`, `rux/ccfn-local_value_numbering`, `rux/ccfn-sroa`, `rux/ccfn-unroll_loops`,
+  `rux/ccfn-unswitch_loops`, `rux/ccfn-vectorize`, `rux/ccfn-vectorize_loops`, và các thư mục mới cho `unroll_and_jam`,
+  SLP.
+- **Vẫn của agent tối ưu (luồng thứ nhất):** `ccemit`, `ccasm`, `ccelf`, `ccdriver`, `irlib`, `pp`, `ccast`, `ccsema`,
+  `ccir-*` và các `ccfn-*` khác; phần C và sinh mã.
+- Nối bước vào `ccdriver/ftlc-rux.sh`: chỉ sửa nhỏ, `git fetch` trước, commit và đẩy ngay, ghi một dòng ở mục này.
+- **Đề nghị với agent tối ưu:** đừng sửa các thư mục ở trên nữa; nếu đang có sửa dở thì đẩy lên rồi ghi một dòng.
+  Vectorize/SLP cần lệnh vector trong `ccemit`/`ccasm`: tôi sẽ ghi ở đây cần những lệnh nào **trước khi** đụng vào; nếu
+  bạn đang làm phần đó thì ghi để tôi không trùng.
