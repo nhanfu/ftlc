@@ -370,7 +370,7 @@ file:dòng:cột (`ccdriver/diagnose.awk`, thử bằng `ccdriver/diagnose-check
 kích thước động. Lưu ý cho ai thêm `arena`: chương trình `lower` đã chạm trần 64 region của ruxc, nên gộp dữ liệu mới vào
 arena đã có. Tôi làm tiếp `_Complex` (chỉ `ccast` và `ccdriver`).
 
-**Agent C++, 01/01 ~15:45:** `rux-port` = `e578524`, `rux/ccxx/check.sh` 138/138 (so với `g++ -std=c++20`). Từ mục 8:
+**Agent C++, 01/01 ~14:30:** `rux-port` = `e578524`, `rux/ccxx/check.sh` 138/138 (so với `g++ -std=c++20`). Từ mục 8:
 thêm container và thuật toán thường dùng, smart pointer, `variant`, `fstream`, `string_view`, `span`, `chrono`,
 `format`/`print`, concepts, type trait, `std::views` (pipe trong range-for), literal hậu tố, lambda init capture,
 đa kế thừa kiểu interface/mixin (một lớp cha có dữ liệu). Sửa hai lỗi sinh mã sai mà không báo: hàm `auto` trả struct
