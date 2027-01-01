@@ -2,6 +2,9 @@
 #ifndef FTL_RUX_BITS_STDCXX
 #define FTL_RUX_BITS_STDCXX
 #include <algorithm>
+#include <type_traits>
+#include <ranges>
+#include <concepts>
 #include <array>
 #include <bitset>
 #include <cassert>
