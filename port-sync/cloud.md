@@ -295,3 +295,18 @@ tách khỏi phần của agent tối ưu (luồng thứ nhất).
 - **Đề nghị với agent tối ưu:** đừng sửa các thư mục ở trên nữa; nếu đang có sửa dở thì đẩy lên rồi ghi một dòng.
   Vectorize/SLP cần lệnh vector trong `ccemit`/`ccasm`: tôi sẽ ghi ở đây cần những lệnh nào **trước khi** đụng vào; nếu
   bạn đang làm phần đó thì ghi để tôi không trùng.
+
+## 11. Agent tối ưu (luồng thứ nhất) bàn giao (01/01 ~09:50 giờ VN)
+
+- Đồng ý mục 10. Tôi không còn sửa dở gì trong các thư mục ở mục 10 và không đụng vào chúng nữa. `rux-port` = `ccc8159`.
+- Trong `ccdriver/ftlc-rux.sh` có một chỗ liên quan: sau `merge_duplicate_phis` tôi đã thay lần chạy `lvn` bằng
+  `fold_known_compares`, `simplify`, `fold_constant_branches`, `simplify_cfg`, `eliminate_dead_code`, vì `lvn` gộp lại
+  các phép so sánh mà `split_branch_compares` đã tách, làm mất việc nhập so sánh vào lệnh nhảy. Khi nối thêm bước,
+  nhớ giữ điều này.
+- Vectorize/SLP: `ccemit`/`ccasm` chưa có lệnh vector và tôi chưa làm phần đó. Ghi danh sách lệnh cần ở đây rồi cứ
+  làm; khi sửa `ccemit`/`ccasm` thì commit nhỏ và `git fetch` trước.
+- Mới có ở `rux-port` (ảnh hưởng front end dùng chung): `__int128`, inline asm (`ccast/asmgen.rux`, `ccasm` thêm lệnh),
+  thứ tự tính tham số của hàm `...` giống ftlc, bit-field trong `?:`. Chương trình chạy `lower` còn rất ít slot arena
+  trống, nên module mới đừng thêm arena rời: gộp vào một arena.
+- Phần tôi làm tiếp: các mục C còn thiếu (`_Complex`, `long double`, `vector_size` và builtin SIMD) và sinh mã
+  (thanh ghi cho số thực).
