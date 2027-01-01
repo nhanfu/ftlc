@@ -55,6 +55,8 @@ while :; do
   [ "$rc" -eq 10 ] || break
   round=$((round + 1))
   [ "$round" -le 200 ] || exit 3
+  # the same request twice means the instance did not help
+  grep -qxF -- "$(tail -n 1 "$WORK/unit.raw")" "$WORK/inst" && exit 3
   cat "$WORK/unit.raw" >> "$WORK/inst"
 done
 [ "$rc" -eq 0 ] || exit "$rc"

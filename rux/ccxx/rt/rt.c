@@ -25,3 +25,6 @@ int __cxxrt_is_constant_evaluated(void) { return 0; }
 /* exceptions: the thrown object, and the end of a program that did not catch one */
 void __cxxrt_terminate(void) { fflush(stdout); abort(); }
 void *__cxxrt_exc_alloc(long n) { void *p = calloc(1, n > 0 ? (size_t)n : 1); if (!p) abort(); return p; }
+
+/* stdin, stdout and stderr, which the front end names through this */
+void *__cxxrt_std_stream(int k) { return k == 0 ? (void *)stdin : k == 1 ? (void *)stdout : (void *)stderr; }
