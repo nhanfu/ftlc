@@ -8,6 +8,7 @@ use ccsema.cxx_type as typ
 use ccsema.cxx_expr as expr
 use ccsema.cxx_decl as decl
 use ccsema.cxx_ops as ops
+use ccsema.cxx_copy as copy
 use ccsema.cxx_eh as eh
 use ccsema.cxx_static as static_init
 use ccsema.cxx_over as over
@@ -1025,9 +1026,6 @@ fn parse_return() -> i64 {
   if cur >= 0 && state::fn_is_auto(cur) == 1 && e >= 0 && state::is_void(rty) == 1 {
     e = expr::mat(e)
     rty = ast::ty(expr::decay(e))
-    if state::is_struct(rty) == 1 {
-      state::fail()
-    }
     state::fn_retype(cur, rty)
     state::s(state::W_RETTY, rty)
   }
@@ -1076,8 +1074,10 @@ fn parse_return() -> i64 {
       e = expr::constructed(rty, expr::decay(e))
     } else if state::is_struct(rty) == 1 && state::is_struct(ast::ty(e)) == 1 {
       # a value of another class, which a constructor of the result's class takes
-      if state::same_type(ast::ty(e), rty) == 0 && state::exact_converting(rty, ast::ty(e)) >= 0 {
-        e = expr::constructed(rty, e)
+      if state::same_type(ast::ty(e), rty) == 0 && state::derives_from(ast::ty(e), rty) != 1 {
+        if expr::conversion_ctor(rty, e) >= 0 {
+          e = expr::constructed(rty, e)
+        }
       }
     }
     if state::is_void(rty) == 1 {
@@ -1805,6 +1805,10 @@ fn parse_auto_decl() -> i64 {
   } else if state::is_struct(ty) == 1 {
     if ast::kind(e) == model::NK_CALL {
       init = e
+    } else if ast::kind(e) == model::NK_VAR && ast::aux(e) == 2 {
+      # a temporary handed over: the variable takes it
+      state::live_drop(ast::sym(e))
+      init = ast::bin(model::NK_ASSIGN, ty, expr::var_node(ms, ty), e)
     } else {
       init = ops::copy_construct(ty, expr::var_node(ms, ty), e)
       if init < 0 {
@@ -2432,8 +2436,6 @@ fn closure_class(i: i64) -> i64 {
     }
     if c % 2 == 1 {
       vt = state::ty_ptr(vt)
-    } else if state::is_struct(vt) == 1 && state::cls_has_dtor(vt) == 1 {
-      state::fail()
     } else if state::is_array(vt) == 1 {
       state::fail()
     }
@@ -2444,6 +2446,9 @@ fn closure_class(i: i64) -> i64 {
     model::ty_field_add(ty, name, 7, model::TK_CHAR)
   }
   model::ty_struct_finish(ty)
+  # captured objects are copied and destroyed with the closure
+  copy::implicit_copies(ty)
+  ops::finalize_class(ty)
   return ty
 }
 
@@ -2493,6 +2498,9 @@ fn lambda_enter(fd: i64) -> i64 {
   lsave(11, state::g(state::W_LFLOOR))
   lsave(12, state::g(state::W_NRTOK))
   lsave(13, state::g(state::W_NRMS))
+  # an exception leaves a lambda like any function, not for a handler around where it is written
+  lsave(14, eh::get(2))
+  eh::put(2, 0)
   state::s(state::W_NRTOK, 0)
   state::s(state::W_NRMS, 0)
   state::s(state::W_LFLOOR, state::live_count())
@@ -2521,6 +2529,7 @@ fn lambda_leave() -> i64 {
   state::s(state::W_LFLOOR, lsaved(11))
   state::s(state::W_NRTOK, lsaved(12))
   state::s(state::W_NRMS, lsaved(13))
+  eh::put(2, lsaved(14))
   state::s(state::W_LAMDEPTH, state::g(state::W_LAMDEPTH) - 1)
   return 0
 }
@@ -2692,6 +2701,63 @@ fn has_auto_parameter(p: i64) -> i64 {
   return 0
 }
 
+data stmtw {
+  SWSTD = "std"
+  SWSTRING = "string"
+}
+
+# 1 when the name token p spells the word at off..off+n of stmtw
+fn spelled(p: i64, off: i64, n: i64) -> i64 {
+  if tok::tl_get(p) != n {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    let at = off + k
+    var c = 0
+    if 0 <= at && at < len(stmtw) {
+      c = i64(stmtw[at])
+    }
+    if tok::src_get(tok::tv_get(p) + k) != c {
+      return 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 1
+}
+
+# 1 when the body at token b seems to return a class object: `return std::...`, a class name, or a name in a body
+# that uses std or string
+fn returns_object(b: i64) -> i64 {
+  if tok::tk_get(b) != tok::K_LBRACE {
+    return 0
+  }
+  let e = group_end(b)
+  var library = 0
+  var named = 0
+  var j = b
+  while j < e {
+    if tok::tk_get(j) == tok::K_ID && (spelled(j, "SWSTD.off", "SWSTD.len") == 1 || spelled(j, "SWSTRING.off", "SWSTRING.len") == 1) {
+      library = 1
+    }
+    if tok::tk_get(j) == tok::K_KW && tok::tv_get(j) == tok::KW_RETURN {
+      if tok::tk_get(j + 1) == tok::K_ID {
+        if spelled(j + 1, "SWSTD.off", "SWSTD.len") == 1 || spelled(j + 1, "SWSTRING.off", "SWSTRING.len") == 1 {
+          return 1
+        }
+        if state::cls_find_name(state::g(state::W_CURNS), tok::tv_get(j + 1), tok::tl_get(j + 1), 0) >= 0 {
+          return 1
+        }
+        if tok::tk_get(j + 2) == tok::K_SEMI {
+          named = 1
+        }
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return i64(library == 1 && named == 1)
+}
+
 # 1 when a parameter list at token p has a class passed by value: such a lambda cannot be a function pointer
 fn takes_class_value(p: i64) -> i64 {
   if tok::tk_get(p) != tok::K_LP {
@@ -2710,6 +2776,7 @@ fn takes_class_value(p: i64) -> i64 {
   }
   typ::params_clear()
   # ... or returned
+  var trailing = 0
   while tok::peek_kind() != tok::K_LBRACE && tok::peek_kind() != tok::K_EOF {
     if tok::peek_kind() == tok::K_ARROW {
       tok::advance()
@@ -2717,9 +2784,13 @@ fn takes_class_value(p: i64) -> i64 {
       if state::is_struct(typ::declarator(base, 1)) == 1 {
         found = 1
       }
+      trailing = 1
       break
     }
     tok::advance()
+  }
+  if trailing == 0 && found == 0 {
+    found = returns_object(tok::st_get(tok::S_POS))
   }
   tok::st_set(tok::S_POS, back)
   return found
@@ -2795,10 +2866,10 @@ fn lambda_instance(i: i64, after_caps: i64, body_at: i64, cls: i64) -> i64 {
   if trailing >= 0 {
     state::fnset(fd, state::F_RTY, trailing)
   }
-  state::fn_make_msyms(fd)
   if trailing < 0 {
     state::fn_set_auto(fd)
   }
+  state::fn_make_msyms(fd)
   # the body's own `auto`s are deduced as usual
   let gen = state::g(state::W_LAMGEN)
   state::s(state::W_LAMGEN, 0)
@@ -2886,7 +2957,7 @@ fn propagation(live: i64) -> i64 {
     ast::set_next(blk, -1)
     return blk
   }
-  var floor = 0
+  var floor = state::g(state::W_LFLOOR)
   if label != 0 {
     floor = eh::get(3)
   }
