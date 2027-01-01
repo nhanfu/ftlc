@@ -877,6 +877,7 @@ static const PassEntry passes[] = {
     {"unroll_and_jam", "src/ir/unroll_jam.cpp", "promote_allocas", irref_prep_ssa,
      [](Module& m) { irref_each(m, [&](Function& f) { unroll_and_jam(m, f); }); }},
 
+    {"all", "src/ir/pipeline.cpp", "none", nullptr, [](Module&) {}},
     {"vectorize", "src/ir/vectorize.cpp", "promote_allocas", irref_prep_ssa,
      [](Module& m) { irref_each(m, [&](Function& f) { irref_vectorize(f, m); }); }},
     {"vectorize_loops", "src/ir/vectorize.cpp", "promote_allocas", irref_prep_ssa,
@@ -1061,6 +1062,15 @@ void optimize(Module& m, int level, FunctionSink*) {
     // Our lowering was just built; the per-function global-use cache from
     // lower() is not used, so invalidate it before any structural prep.
     m.global_uses_ready = false;
+    // "all" runs FTLC's whole pipeline; print it with IRREF_FULL=1 and --after.
+    if (g_out_mode == 2 && !std::strcmp(g_pass_name, "all")) {
+        ftlc_optimize_impl(m, level, nullptr);
+        for (Function* f : m.funcs)
+            if (!f->blocks.empty()) drop_dead(*f);
+        irref_print(m, stdout);
+        std::fflush(stdout);
+        std::exit(0);
+    }
     irref_base_prep(m);
     const PassEntry* e = g_entry;
     if (e->prep) e->prep(m);
