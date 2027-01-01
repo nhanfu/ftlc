@@ -1,0 +1,600 @@
+# rux/irunroll/entries.rux: the module irunroll.entries, FTLC's merge_loop_entries (src/ir/unroll.cpp) with the gate as
+# a parameter (unroll_loops calls it without one). Copied from rux/ccfn-merge_loop_entries, which describes the pass;
+# run(f, max_insts): 0 for no gate.
+
+use irlib.ir
+use irlib.cfg
+use irlib.edit
+
+# the pass's arrays: wsc holds the replacement of each value id and the removed phis; wsd holds the dominator data
+# and the data of the header being merged (its entries and latches, the phis' decisions)
+# one region for both (a program has 64 at most): wsc at 0, wsd at 1048576, the gate at the end
+arena ent: i64 len 2097153
+
+const NBLK = 32768
+const NINST = 131072
+const NPRED = 131072
+const NVAL = 131072
+const LIM = 2097152
+const K_REF = 0
+const K_NUM = 1
+const K_NULL = 2
+const O_PHI = 76
+const O_BR = 89
+
+# wsc regions (indexed by value id, or by a count)
+const C_RKIND = 0
+const C_RVAL = 131072
+const C_ROFF = 262144
+const C_RLEN = 393216
+const C_RCST = 524288
+const C_GONE = 655360
+const C_GCNT = 786432
+
+# wsd regions (indexed by block position, pred index, or phi index)
+const D_IDOM = 0
+const D_RPO = 32768
+const D_MARK = 65536
+const D_BODY = 98304
+const D_WORK = 131072
+const D_LAT = 262144
+const D_SAME = 393216
+const D_F1 = 524288
+const D_CAR = 655360
+const D_MID = 786432
+
+# checked access to wsc (cget, cset) and wsd (dget, dset); the index is in range or the program fails with 4
+fn cget(r: i64) -> i64 {
+  if 0 <= r && r < 1048576 {
+    return ent[r]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn cset(r: i64, v: i64) -> i64 {
+  if 0 <= r && r < 1048576 {
+    ent[r] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn dget(r: i64) -> i64 {
+  if 0 <= r && r < 1048576 {
+    return ent[r + 1048576]
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn dset(r: i64, v: i64) -> i64 {
+  if 0 <= r && r < 1048576 {
+    ent[r + 1048576] = v
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# ---- the replacement table (Replacer): rkind is -1 for none, else the kind of the operand that replaces the id
+# (K_REF: the value rval; K_NUM: the constant rval with its text at roff, rlen and its Const flag rcst)
+
+fn init_repl() -> i64 {
+  var v = 0
+  while v < NVAL {
+    cset(C_RKIND + v, 0 - 1)
+    v = v + 1
+  }
+  return 0
+}
+
+fn rkind(id: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    return cget(C_RKIND + id)
+  }
+  ir::fail(4)
+  return 0
+}
+
+fn set_repl_ref(id: i64, v: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    cset(C_RKIND + id, K_REF)
+    cset(C_RVAL + id, v)
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# the replacement of id is the operand record src (its value or number)
+fn set_repl_from(id: i64, src: i64) -> i64 {
+  if 0 <= id && id < NVAL {
+    let k = ir::op_get(src, ir::OP_KIND)
+    cset(C_RKIND + id, k)
+    cset(C_RVAL + id, ir::op_get(src, ir::OP_VAL))
+    cset(C_ROFF + id, ir::op_get(src, ir::OP_OFF))
+    cset(C_RLEN + id, ir::op_get(src, ir::OP_LEN))
+    cset(C_RCST + id, ir::op_get(src, ir::OP_CST))
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+fn push_gone(id: i64) -> i64 {
+  let g = cget(C_GCNT)
+  if 0 <= g && g < NINST {
+    cset(C_GONE + g, id)
+    cset(C_GCNT, g + 1)
+  } else {
+    ir::fail(4)
+  }
+  return 0
+}
+
+# Replacer::resolve of the K_REF operand oi: follow the value replacements; a constant replacement copies the constant
+fn resolve_op(oi: i64) -> i64 {
+  var x = ir::op_get(oi, ir::OP_VAL)
+  var steps = 0
+  var more = 1
+  while more == 1 {
+    let rk = rkind(x)
+    if rk == K_REF {
+      x = cget(C_RVAL + x)
+      steps = steps + 1
+      if steps > NVAL {
+        ir::fail(4)
+      }
+    } else {
+      more = 0
+      if rk == K_NUM {
+        ir::op_set(oi, ir::OP_KIND, K_NUM)
+        ir::op_set(oi, ir::OP_VAL, cget(C_RVAL + x))
+        ir::op_set(oi, ir::OP_OFF, cget(C_ROFF + x))
+        ir::op_set(oi, ir::OP_LEN, cget(C_RLEN + x))
+        ir::op_set(oi, ir::OP_CST, cget(C_RCST + x))
+      } else {
+        ir::op_set(oi, ir::OP_VAL, x)
+      }
+    }
+  }
+  return 0
+}
+
+# Replacer::apply: the operands of the live instructions follow the replacements
+fn apply_repl(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::is_live(ii) == 1 {
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let nops = ir::inst_get(ii, ir::IN_NOPS)
+        var m = 0
+        while m < nops {
+          if ir::op_get(ob + m, ir::OP_KIND) == K_REF {
+            resolve_op(ob + m)
+          }
+          m = m + 1
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# forget the replacements of this function (its removed phis)
+fn reset_repl() -> i64 {
+  var g = 0
+  while g < cget(C_GCNT) {
+    let id = cget(C_GONE + g)
+    if 0 <= id && id < NVAL {
+      cset(C_RKIND + id, 0 - 1)
+    }
+    g = g + 1
+  }
+  cset(C_GCNT, 0)
+  return 0
+}
+
+# ---- operand comparisons (FTLC compares the Inst pointers of the operands)
+
+# the operand records a and b are the same object: 1 yes, 0 no, 2 the text does not say.
+# A value (K_REF) is its id. A constant of full-format input (K_NUM with the Const flag) is the Const instance of
+# its id; two of them are the same object exactly when the ids are equal. Plain-format numbers have no id: with
+# different texts they are different values, with equal texts they may or may not be one object.
+fn same_op(a: i64, b: i64) -> i64 {
+  let ka = ir::op_get(a, ir::OP_KIND)
+  let kb = ir::op_get(b, ir::OP_KIND)
+  if ka == K_NULL || kb == K_NULL {
+    return 2
+  }
+  if ka == K_REF && kb == K_REF {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  if ka == K_REF || kb == K_REF {
+    return 0
+  }
+  if ir::op_get(a, ir::OP_CST) == 1 && ir::op_get(b, ir::OP_CST) == 1 {
+    if ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL) {
+      return 1
+    }
+    return 0
+  }
+  if num_same(a, b) == 0 {
+    return 0
+  }
+  return 2
+}
+
+# 1 when the number texts of operands a and b are equal
+fn num_same(a: i64, b: i64) -> i64 {
+  let na = ir::op_get(a, ir::OP_LEN)
+  if na != ir::op_get(b, ir::OP_LEN) {
+    return 0
+  }
+  let oa = ir::op_get(a, ir::OP_OFF)
+  let ob = ir::op_get(b, ir::OP_OFF)
+  var i = 0
+  var same = 1
+  while i < na {
+    if ir::inb(oa + i) != ir::inb(ob + i) {
+      same = 0
+    }
+    i = i + 1
+  }
+  return same
+}
+
+# ---- dominators (kept up to date by hand, as FTLC does for the new block)
+
+# FTLC's dominates(a, b): a is b or an idom ancestor of b
+fn dominates(a: i64, b: i64) -> i64 {
+  var x = b
+  var steps = 0
+  while steps < NBLK {
+    if x == a {
+      return 1
+    }
+    let d = dget(D_IDOM + x)
+    if d == x || d < 0 {
+      return 0
+    }
+    x = d
+    steps = steps + 1
+  }
+  return 0
+}
+
+# FTLC's is_back_edge(h, p)
+fn is_back(h: i64, p: i64) -> i64 {
+  if p == h || dget(D_RPO + p) > dget(D_RPO + h) {
+    return dominates(h, p)
+  }
+  return 0
+}
+
+# ---- the pass
+
+fn leading_phis(bb: i64) -> i64 {
+  let ni = ir::blk_get(bb, ir::BK_NINSTS)
+  var k = 0
+  var more = 1
+  while more == 1 {
+    if k < ni {
+      if ir::inst_get(ir::blk_inst(bb, k), ir::IN_OP) == O_PHI {
+        k = k + 1
+      } else {
+        more = 0
+      }
+    } else {
+      more = 0
+    }
+  }
+  return k
+}
+
+# the natural loop of h (FTLC's loop_body from h, with h marked first): the number of its live instructions. The
+# latches are the predecessors with dget(D_LAT) set. Plain input (no module line) with a number operand in the loop and
+# at most 40 instructions is exit 3: the Const instructions behind the numbers are not in the text.
+fn loop_size(fi: i64, h: i64, np: i64, hpb: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    dset(D_MARK + k, 0)
+    k = k + 1
+  }
+  dset(D_MARK + h, 1)
+  dset(D_BODY, h)
+  var nbody = 1
+  var wn = 0
+  var j = 0
+  while j < np {
+    if dget(D_LAT + j) == 1 {
+      dset(D_WORK + wn, ir::pred_get(hpb + j))
+      wn = wn + 1
+    }
+    j = j + 1
+  }
+  while wn > 0 {
+    wn = wn - 1
+    let x = dget(D_WORK + wn)
+    if dget(D_MARK + x) == 0 {
+      dset(D_MARK + x, 1)
+      dset(D_BODY + nbody, x)
+      nbody = nbody + 1
+      let xb = ir::fn_block(fi, x)
+      let xp = ir::blk_get(xb, ir::BK_PRED_BEGIN)
+      let xn = ir::blk_get(xb, ir::BK_NPREDS)
+      var q = 0
+      while q < xn {
+        let p = ir::pred_get(xp + q)
+        if dget(D_MARK + p) == 0 {
+          dset(D_WORK + wn, p)
+          wn = wn + 1
+        }
+        q = q + 1
+      }
+    }
+  }
+  var n = 0
+  var plain = 0
+  var b = 0
+  while b < nbody {
+    let bb = ir::fn_block(fi, dget(D_BODY + b))
+    let ni = ir::blk_get(bb, ir::BK_NINSTS)
+    var i = 0
+    while i < ni {
+      let ii = ir::blk_inst(bb, i)
+      if ir::is_live(ii) == 1 {
+        n = n + 1
+        let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+        let nops = ir::inst_get(ii, ir::IN_NOPS)
+        var m = 0
+        while m < nops {
+          if ir::op_get(ob + m, ir::OP_KIND) == K_NUM && ir::op_get(ob + m, ir::OP_CST) == 0 {
+            plain = 1
+          }
+          m = m + 1
+        }
+      }
+      i = i + 1
+    }
+    b = b + 1
+  }
+  # the text of plain input does not show the Const instructions, so the count is only known when it is over 40 or the
+  # loop has no plain number (the full format has a module line, which the reader records as G_MODN)
+  if n <= ent[LIM] && plain == 1 && ir::gl_get(ir::G_MODN) == 0 {
+    ir::fail(3)
+  }
+  return n
+}
+
+# the decision for phi j (the phi at position j of the header, np entries): dget(D_SAME) is 1 when its entry values
+# are one value, dget(D_F1) is the first entry operand, dget(D_CAR) is 1 when every latch operand is the phi itself
+fn scan_phi(ii: i64, j: i64, np: i64) -> i64 {
+  if ir::inst_get(ii, ir::IN_NOPS) != np {
+    ir::fail(3)
+  }
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  var f1 = 0 - 1
+  var same = 1
+  var unknown = 0
+  var carried = 1
+  var k = 0
+  while k < np {
+    let oi = ob + k
+    if dget(D_LAT + k) == 0 {
+      if f1 < 0 {
+        f1 = k
+      } else {
+        let r = same_op(ob + f1, oi)
+        if r == 0 {
+          same = 0
+        }
+        if r == 2 {
+          unknown = 1
+        }
+      }
+    } else {
+      var lk = 0
+      if ir::op_get(oi, ir::OP_KIND) == K_REF {
+        if ir::op_get(oi, ir::OP_VAL) == id {
+          lk = 1
+        }
+      }
+      if lk == 0 {
+        carried = 0
+      }
+    }
+    k = k + 1
+  }
+  # equal values that cannot be compared count as different
+  if unknown == 1 {
+    same = 0
+  }
+  dset(D_SAME + j, same)
+  dset(D_F1 + j, f1)
+  dset(D_CAR + j, carried)
+  return 0
+}
+
+# the phi at position j of the header, with the new entry ph: its operands become [value, latch operands], and a
+# carried phi is replaced and removed
+fn rewrite_phi(ii: i64, j: i64, ph: i64) -> i64 {
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  let same = dget(D_SAME + j)
+  let f1 = dget(D_F1 + j)
+  let id = ir::inst_get(ii, ir::IN_ID)
+  edit::ops_begin(ii)
+  var at = 0
+  if same == 0 {
+    at = ir::op_add_ref(ii, dget(D_MID + j))
+  } else {
+    at = edit::op_add_copy(ii, ob + f1)
+  }
+  ir::op_set(at, ir::OP_PRED, ph)
+  var k = 0
+  while k < nops {
+    if dget(D_LAT + k) == 1 {
+      edit::op_add_copy(ii, ob + k)
+    }
+    k = k + 1
+  }
+  if dget(D_CAR + j) == 1 {
+    if same == 0 {
+      set_repl_ref(id, dget(D_MID + j))
+    } else {
+      set_repl_from(id, ob + f1)
+    }
+    push_gone(id)
+    ir::kill_inst(ii)
+  }
+  return 0
+}
+
+# FTLC's merge_loop_entries for the header at position h (its loop of at most 40 instructions, at least 3 preds)
+fn merge_header(fi: i64, h: i64) -> i64 {
+  let hb0 = ir::fn_block(fi, h)
+  let hpb = ir::blk_get(hb0, ir::BK_PRED_BEGIN)
+  let np = ir::blk_get(hb0, ir::BK_NPREDS)
+  var nl = 0
+  var j = 0
+  while j < np {
+    let lat = is_back(h, ir::pred_get(hpb + j))
+    dset(D_LAT + j, lat)
+    nl = nl + lat
+    j = j + 1
+  }
+  if nl == 0 || np - nl < 2 {
+    return 0
+  }
+  let size = loop_size(fi, h, np, hpb)
+  if size > ent[LIM] {
+    return 0
+  }
+  # the new entry block ph (FTLC's f.new_block)
+  let ph = edit::new_block(fi)
+  let hb = ir::fn_block(fi, h)
+  let nphi = leading_phis(hb)
+  j = 0
+  while j < nphi {
+    scan_phi(ir::blk_inst(hb, j), j, np)
+    j = j + 1
+  }
+  # the new phis of ph (in phi order), then the branch to h
+  edit::run_begin()
+  j = 0
+  while j < nphi {
+    if dget(D_SAME + j) == 0 {
+      let ii = ir::blk_inst(hb, j)
+      let mi = edit::run_new(fi, O_PHI, ir::inst_get(ii, ir::IN_TY))
+      edit::ops_begin(mi)
+      let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+      let nops = ir::inst_get(ii, ir::IN_NOPS)
+      var k = 0
+      while k < nops {
+        if dget(D_LAT + k) == 0 {
+          edit::op_add_copy(mi, ob + k)
+        }
+        k = k + 1
+      }
+      dset(D_MID + j, ir::inst_get(mi, ir::IN_ID))
+    }
+    j = j + 1
+  }
+  let br = edit::run_new(fi, O_BR, 0 - 1)
+  # FTLC's new_inst takes a fresh id for every instruction, the branch too: the ids of the later blocks follow it
+  ir::inst_set(br, ir::IN_ID, ir::new_id(fi))
+  ir::inst_set(br, ir::IN_TARGET0, h)
+  edit::run_end(fi, ph)
+  # the predecessors: ph takes the entries, h takes ph and the latches
+  edit::preds_begin(fi, ph)
+  j = 0
+  while j < np {
+    if dget(D_LAT + j) == 0 {
+      edit::pred_push(fi, ph, ir::pred_get(hpb + j))
+    }
+    j = j + 1
+  }
+  edit::preds_begin(fi, h)
+  edit::pred_push(fi, h, ph)
+  j = 0
+  while j < np {
+    if dget(D_LAT + j) == 1 {
+      edit::pred_push(fi, h, ir::pred_get(hpb + j))
+    }
+    j = j + 1
+  }
+  # the phis (their operands, and the removal of the carried ones)
+  j = 0
+  while j < nphi {
+    rewrite_phi(ir::blk_inst(ir::fn_block(fi, h), j), j, ph)
+    j = j + 1
+  }
+  # the entries branch to ph instead of h
+  j = 0
+  while j < np {
+    if dget(D_LAT + j) == 0 {
+      edit::retarget(fi, ir::pred_get(hpb + j), edit::pair(h, ph))
+    }
+    j = j + 1
+  }
+  # the dominator data of ph is the one of h (FTLC's new_block copies the idom and the rpo), and ph is h's idom
+  dset(D_IDOM + ph, dget(D_IDOM + h))
+  dset(D_RPO + ph, dget(D_RPO + h))
+  dset(D_IDOM + h, ph)
+  return 0
+}
+
+fn merge_fn(fi: i64) -> i64 {
+  let nb0 = ir::fn_get(fi, ir::FN_NBLOCKS)
+  cset(C_GCNT, 0)
+  var doms = 0
+  var h = 0
+  while h < nb0 {
+    if ir::blk_get(ir::fn_block(fi, h), ir::BK_NPREDS) >= 3 {
+      if doms == 0 {
+        cfg::dominators(fi)
+        let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+        var k = 0
+        while k < nb {
+          dset(D_IDOM + k, cfg::idom(k))
+          dset(D_RPO + k, cfg::rpo_of(k))
+          k = k + 1
+        }
+        doms = 1
+      }
+      merge_header(fi, h)
+    }
+    h = h + 1
+  }
+  if cget(C_GCNT) > 0 {
+    apply_repl(fi)
+    reset_repl()
+  }
+  return 0
+}
+
+fn run(fi: i64, max_insts: i64) -> i64 {
+  ent[LIM] = max_insts
+  if max_insts == 0 {
+    ent[LIM] = 1000000000
+  }
+  init_repl()
+  merge_fn(fi)
+  return 0
+}
