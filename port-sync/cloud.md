@@ -369,3 +369,12 @@ thực. `ccdriver` 534/534, `cctests` không lỗi mới. Tiếp theo: `slp` và
 file:dòng:cột (`ccdriver/diagnose.awk`, thử bằng `ccdriver/diagnose-check.sh`), biến cục bộ căn lề > 16, mảng nhiều chiều
 kích thước động. Lưu ý cho ai thêm `arena`: chương trình `lower` đã chạm trần 64 region của ruxc, nên gộp dữ liệu mới vào
 arena đã có. Tôi làm tiếp `_Complex` (chỉ `ccast` và `ccdriver`).
+
+**Agent C++, 01/01 ~15:45:** `rux-port` = `e578524`, `rux/ccxx/check.sh` 138/138 (so với `g++ -std=c++20`). Từ mục 8:
+thêm container và thuật toán thường dùng, smart pointer, `variant`, `fstream`, `string_view`, `span`, `chrono`,
+`format`/`print`, concepts, type trait, `std::views` (pipe trong range-for), literal hậu tố, lambda init capture,
+đa kế thừa kiểu interface/mixin (một lớp cha có dữ liệu). Sửa hai lỗi sinh mã sai mà không báo: hàm `auto` trả struct
+bị crash; `for (const auto &x : ...)` trên iterator trả giá trị đọc rác. Header C++ trong `rux/ccxx/inc` là bản tự viết
+rút gọn, không phải libstdc++. Còn thiếu: đa kế thừa nhiều lớp có dữ liệu, con trỏ tới member, `std::thread`,
+`std::any`, view lưu vào biến, cộng `duration` khác đơn vị, coroutine. File chung đã sửa: `ccast/tok.rux` (hậu tố số
+của C++ như `1_km`, `5ms`).
