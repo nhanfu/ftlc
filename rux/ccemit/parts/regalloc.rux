@@ -53,7 +53,7 @@ fn alloc_begin(gs: arena i64, vloc: arena i64, vstart: arena i64, vend: arena i6
 fn scan_add_use(vty: arena i64, vstart: arena i64, vend: arena i64, vuses: arena u8, v: i64, pos: i64, maxid: i64) -> i64 {
   if 0 <= v && v <= maxid {
     let vi = v & 262143
-    if base::is_int_ty(vty[vi]) == 1 {
+    if base::is_ra(vty, vi) == 1 {
       if vstart[vi] < 0 || pos < vstart[vi] {
         vstart[vi] = pos
       }
@@ -144,7 +144,7 @@ fn alloc_scan(vty: arena i64, alloff: arena i64, meta_gl: arena i64, vstart: are
             let di = id & 262143
             vdefii[di] = ii
             vdefblk[di] = b
-            if base::is_int_ty(ty) == 1 {
+            if base::is_ra(vty, di) == 1 {
               if vstart[di] < 0 || pos < vstart[di] {
                 vstart[di] = pos
               }
@@ -182,7 +182,7 @@ fn alloc_scan(vty: arena i64, alloff: arena i64, meta_gl: arena i64, vstart: are
             let v = ir::op_get(oi, ir::OP_VAL)
             if 0 <= v && v <= maxid {
               let vi = v & 262143
-              if base::is_int_ty(vty[vi]) == 1 {
+              if base::is_ra(vty, vi) == 1 {
                 let pred = ir::op_get(oi, ir::OP_PRED)
                 let use_pos = bhead[pred & 32767]
                 if vstart[vi] < 0 || use_pos < vstart[vi] {
@@ -446,6 +446,126 @@ fn alloc_pick(vloc: arena i64, rstate: arena i64, cur: i64, end: i64, cross: i64
   return 0 - 1
 }
 
+# the float registers xmm10..xmm15 (xmm8 and xmm9 hold the block's cache, parts.fp): words 0..5 where each one's
+# value ends, 8..13 the value. No xmm register is preserved by a call.
+arena fpool: i64 len 16
+
+fn float_reset() -> i64 {
+  var r = 0
+  while r < 8 {
+    fpool[r & 15] = 0 - 1
+    fpool[(8 + r) & 15] = 0 - 1
+    r = r + 1
+  }
+  return 0
+}
+
+fn float_assign(v: i64, cur: i64, end: i64, cross: i64) -> i64 {
+  if cross != 0 {
+    return 0
+  }
+  var best = 0 - 1
+  var r = 0
+  while r < 6 && best < 0 {
+    if fpool[r & 15] <= cur {
+      best = r
+    }
+    r = r + 1
+  }
+  if best < 0 {
+    # the value that costs least in memory goes there
+    var q = 0
+    var low = vwt[v & 262143]
+    while q < 6 {
+      let o = fpool[(8 + q) & 15]
+      if 0 <= o && vwt[o & 262143] < low {
+        low = vwt[o & 262143]
+        best = q
+      }
+      q = q + 1
+    }
+    if best < 0 {
+      return 0
+    }
+    let old = fpool[(8 + best) & 15]
+    base::fx_set(old, 1)
+  }
+  fpool[best & 15] = end
+  fpool[(8 + best) & 15] = v
+  base::fx_set(v, 12 + best)
+  return 0
+}
+
+# whether operand k of instruction ii is read through parts.fp's load_fop, which knows the float registers
+fn float_use(ii: i64, k: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op >= defs::O_FADD && op <= defs::O_FGE {
+    return 1
+  }
+  if op == defs::O_FMIN || op == defs::O_FMAX || op == defs::O_FTOSI || op == defs::O_FROUND32 || op == defs::O_FEXT || op == defs::O_FTRUNC || op == defs::O_BITCAST {
+    return 1
+  }
+  if op == defs::O_COPY || op == defs::O_RET || op == defs::O_CALL || op == defs::O_PHI {
+    return 1
+  }
+  if op == defs::O_SELECT {
+    return i64(k != 0)
+  }
+  if op == defs::O_STORE {
+    return i64(k == 1 && base::is_float_ty(ir::inst_get(ii, ir::IN_MEM_TY)) == 1)
+  }
+  return 0
+}
+
+# the float values that may be kept in a register: every use reads it through load_fop
+fn mark_floats(vty: arena i64, fi: i64, maxid: i64) -> i64 {
+  var v = 0
+  while v <= maxid {
+    base::fx_set(v, 0)
+    v = v + 1
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var pass = 0
+  while pass < 2 {
+    var b = 0
+    while b < nb {
+      let bi = ir::fn_block(fi, b)
+      let ni = ir::blk_get(bi, ir::BK_NINSTS)
+      var j = 0
+      while j < ni {
+        let ii = ir::blk_inst(bi, j)
+        if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+          if pass == 0 {
+            let ty = ir::inst_get(ii, ir::IN_TY)
+            let id = ir::inst_get(ii, ir::IN_ID)
+            if 0 < ty && base::is_float_ty(ty) == 1 && 0 <= id && id <= maxid {
+              base::fx_set(id, 1)
+            }
+          } else {
+            let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+            let nops = ir::inst_get(ii, ir::IN_NOPS)
+            var k = 0
+            while k < nops {
+              let oi = ob + k
+              if ir::op_get(oi, ir::OP_KIND) == defs::K_REF {
+                let u = ir::op_get(oi, ir::OP_VAL)
+                if 0 <= u && u <= maxid && float_use(ii, k) == 0 {
+                  base::fx_set(u, 0)
+                }
+              }
+              k = k + 1
+            }
+          }
+        }
+        j = j + 1
+      }
+      b = b + 1
+    }
+    pass = pass + 1
+  }
+  return 0
+}
+
 fn alloc_assign(gs: arena i64, vty: arena i64, vloc: arena i64, vstart: arena i64, vend: arena i64, vdefii: arena i64, vdefblk: arena i64, cnext: arena i64, bhead: arena i64, bnext: arena i64, rstate: arena i64, vdhint: arena i64, vahint: arena i64, fi: i64, maxid: i64, npos: i64) -> i64 {
   var p = 0
   while p < npos {
@@ -456,7 +576,7 @@ fn alloc_assign(gs: arena i64, vty: arena i64, vloc: arena i64, vstart: arena i6
   while id <= maxid {
     let vi = id & 262143
     let st = vstart[vi]
-    if 0 <= st && st < npos && base::is_int_ty(vty[vi]) == 1 && vdefii[vi] >= 0 {
+    if 0 <= st && st < npos && base::is_ra(vty, vi) == 1 && vdefii[vi] >= 0 {
       bnext[vi] = bhead[st & 262143]
       bhead[st & 262143] = id
     }
@@ -478,6 +598,11 @@ fn alloc_assign(gs: arena i64, vty: arena i64, vloc: arena i64, vstart: arena i6
         if nc < en {
           cross = 1
         }
+      }
+      if base::fx_get(vi) == 1 {
+        float_assign(vi, cur, en, cross)
+        vid = bnext[vi]
+        continue
       }
       let vi2 = vid & 262143
       let pk = vdefblk[vi2]
@@ -511,6 +636,8 @@ fn alloc_assign(gs: arena i64, vty: arena i64, vloc: arena i64, vstart: arena i6
 
 fn alloc_function(gs: arena i64, vty: arena i64, alloff: arena i64, meta_gl: arena i64, vloc: arena i64, vstart: arena i64, vend: arena i64, vuses: arena u8, vdefii: arena i64, vdefblk: arena i64, vfused: arena u8, cnext: arena i64, bhead: arena i64, bnext: arena i64, rstate: arena i64, bstart: arena i64, bend: arena i64, bidv: arena i64, lstack: arena i64, lbit: arena i64, foldkind: arena u8, vdhint: arena i64, vahint: arena i64, fi: i64, maxid: i64) -> i64 {
   alloc_begin(gs, vloc, vstart, vend, vuses, vdefii, vdefblk, vfused, vdhint, vahint, rstate, maxid)
+  mark_floats(vty, fi, maxid)
+  float_reset()
   let npos = alloc_scan(vty, alloff, meta_gl, vstart, vend, vuses, vdefii, vdefblk, vahint, cnext, bhead, bstart, bend, bidv, foldkind, fi, maxid)
   alloc_fuse(vty, vstart, vend, vuses, vdefii, vdefblk, vfused, fi, maxid)
   liveness::alloc_liveness(vty, alloff, meta_gl, vstart, vend, vdefii, vdefblk, bstart, bend, bidv, lstack, lbit, foldkind, fi, maxid)
