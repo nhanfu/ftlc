@@ -13,6 +13,12 @@ data d0 {
   S_JTAB = "\tje  \tjne \tjl  \tjle \tjg  \tjge \tjb  \tjbe \tja  \tjae "
   S_JINV = "1054329876"
   S_COLON_NL = ":\n"
+  S_JT_SUB = "\tsubq %r11, %rax\n"
+  S_JT_JA = "\tja "
+  S_JT_LEA = "\tleaq .Ljt"
+  S_JT_JMP = "(%rip), %r11\n\tjmp *(%r11,%rax,8)\n\t.section .rodata\n\t.align 8\n.Ljt"
+  S_JT_QUAD = "\t.quad "
+  S_JT_TEXT = "\t.text\n"
   S_NL = "\n"
   S_RBP_COMMA = "(%rbp), "
   S_SLOT_ST = "\tmovq %rax, -"
@@ -174,7 +180,7 @@ fn float_phi_store(outb: arena u8, gs: arena i64, id: i64) -> i64 {
   if gs[defs::GS_REGALLOC] == 1 && x >= 2 {
     fp::xmm_move(outb, gs, 0, x - 2)
   } else {
-    abi::store_xmm_slot(outb, gs, 0, 8 * (id + 1))
+    abi::store_xmm_slot(outb, gs, 0, out::vdisp(id))
   }
   return 0
 }
@@ -200,17 +206,17 @@ fn emit_phi_move(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64,
     if 1000 <= ss && ss < 2000 {
       out::do_reg_move(outb, gs, ss - 1000, dr)
     } else if 2000 <= ss {
-      base::do_disp_load(outb, gs, 8 * ((ss - 2000) + 1), dr)
+      base::do_disp_load(outb, gs, out::vdisp(ss - 2000), dr)
     } else {
       let v = base::parse_dec(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
       out::do_imm_reg(outb, gs, v, dr)
     }
   } else {
-    let disp = 8 * (id + 1)
+    let disp = out::vdisp(id)
     if 1000 <= ss && ss < 2000 {
       do_disp_store_reg(outb, gs, ss - 1000, disp)
     } else if 2000 <= ss {
-      base::do_disp_load(outb, gs, 8 * ((ss - 2000) + 1), 0)
+      base::do_disp_load(outb, gs, out::vdisp(ss - 2000), 0)
       do_disp_store_rax(outb, gs, disp)
     } else {
       let v = base::parse_dec(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
@@ -355,7 +361,7 @@ fn emit_edge_copies(outb: arena u8, gs: arena i64, vty: arena i64, alloff: arena
                     base::do_disp_load(outb, gs, scr, ph)
                   } else {
                     base::do_disp_load(outb, gs, scr, 0)
-                    do_disp_store_rax(outb, gs, 8 * (id + 1))
+                    do_disp_store_rax(outb, gs, out::vdisp(id))
                   }
                 }
                 vfused[id & 262143] = u8(1)
@@ -552,6 +558,65 @@ fn switch_is_wide(ob: i64, cb: i64, nc: i64) -> i64 {
   return 0
 }
 
+# a dense switch of 8 cases or more as a jump table
+fn emit_jump_table(outb: arena u8, gs: arena i64, vloc: arena i64, ii: i64) -> i64 {
+  let cb = ir::inst_get(ii, ir::IN_SW_BEGIN)
+  let nc = ir::inst_get(ii, ir::IN_NCASE)
+  if nc < 8 {
+    return 0
+  }
+  var lo = ir::case_get(cb, ir::CS_LO)
+  var hi = ir::case_get(cb, ir::CS_HI)
+  var j = 0
+  while j < nc {
+    let a = ir::case_get(cb + j, ir::CS_LO)
+    let b = ir::case_get(cb + j, ir::CS_HI)
+    if a < 0 || b < a || b > 4294967295 {
+      return 0
+    }
+    if a < lo {
+      lo = a
+    }
+    if b > hi {
+      hi = b
+    }
+    j = j + 1
+  }
+  let n = hi - lo + 1
+  if n > 1024 || n > nc * 4 {
+    return 0
+  }
+  if lo != 0 {
+    out::do_imm_reg(outb, gs, lo, 1)
+    out::ob_str(outb, gs, "S_JT_SUB.off", "S_JT_SUB.len")
+  }
+  out::do_imm_reg(outb, gs, n - 1, 1)
+  out::str_str(outb, gs, "S_CMPQ.off", "S_CMPQ.len", "S_JT_JA.off", "S_JT_JA.len")
+  emit_succ_lbl(outb, gs, vloc, gs[defs::GS_FI], ir::inst_get(ii, ir::IN_SW_DEFAULT))
+  out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+  out::str_num(outb, gs, "S_JT_LEA.off", "S_JT_LEA.len", ii)
+  out::str_num(outb, gs, "S_JT_JMP.off", "S_JT_JMP.len", ii)
+  out::ob_str(outb, gs, "S_COLON_NL.off", "S_COLON_NL.len")
+  var v = lo
+  while v <= hi {
+    var succ = ir::inst_get(ii, ir::IN_SW_DEFAULT)
+    j = 0
+    while j < nc {
+      if v >= ir::case_get(cb + j, ir::CS_LO) && v <= ir::case_get(cb + j, ir::CS_HI) {
+        succ = ir::case_get(cb + j, ir::CS_SUCC)
+        j = nc
+      }
+      j = j + 1
+    }
+    out::ob_str(outb, gs, "S_JT_QUAD.off", "S_JT_QUAD.len")
+    emit_succ_lbl(outb, gs, vloc, gs[defs::GS_FI], succ)
+    out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+    v = v + 1
+  }
+  out::ob_str(outb, gs, "S_JT_TEXT.off", "S_JT_TEXT.len")
+  return 1
+}
+
 fn emit_switch(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: i64) -> i64 {
   let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
   base::load_op(outb, gs, vloc, ob, 0)
@@ -563,6 +628,9 @@ fn emit_switch(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, i
     bits = 64
   }
   base::zero_extend_bits(outb, gs, 0, bits)
+  if emit_jump_table(outb, gs, vloc, ii) == 1 {
+    return 0
+  }
   var j = 0
   while j < nc {
     let ci = cb + j

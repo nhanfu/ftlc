@@ -84,6 +84,9 @@ data d0 {
   S_LEA_POS = "\tleaq "
   S_TO_RAX = "(%rbp), %rax\n"
   S_NEG = "\tmovq -"
+  # fstpt (%rcx) and fldt (%rax), as bytes: not every assembler here knows x87
+  S_FSTPT_RCX = "\t.byte 219, 57\n"
+  S_FLDT_RAX = "\t.byte 219, 40\n"
   S_NEGSD = "\tmovsd -"
   S_TO_RDX = "(%rbp), %rdx\n"
   S_TO_XMM0 = "(%rbp), %xmm0\n"
@@ -155,7 +158,11 @@ fn is_fmt_digit(c: i64) -> i64 {
   return 0
 }
 
-# 1 double, 0 integer/pointer, -1 unknown: the type of the k-th extra printf argument
+# the argument type of a long double named by a printf format: the operand is the address of its 16 bytes, which go
+# on the stack, aligned to 16
+const TY_LDBL = 100
+
+# 2 long double, 1 double, 0 integer/pointer, -1 unknown: the type of the k-th extra printf argument
 fn printf_arg_float(gs: arena i64, meta_st: arena i64, k: i64) -> i64 {
   let si = printf_str_id(gs)
   if si < 0 || k <= 0 {
@@ -212,8 +219,12 @@ fn printf_arg_float(gs: arena i64, meta_st: arena i64, k: i64) -> i64 {
         }
       }
     }
+    var ldb = 0
     if i < n {
       let h = fmt_ch(meta_st, si, i)
+      if h == 76 {
+        ldb = 1
+      }
       if h == 104 || h == 108 || h == 106 || h == 122 || h == 116 || h == 76 {
         i = i + 1
         if i < n && (fmt_ch(meta_st, si, i) == h) && (h == 104 || h == 108) {
@@ -227,7 +238,7 @@ fn printf_arg_float(gs: arena i64, meta_st: arena i64, k: i64) -> i64 {
       cnt = cnt + 1
       if cnt == k {
         if cv == 102 || cv == 70 || cv == 101 || cv == 69 || cv == 103 || cv == 71 || cv == 97 || cv == 65 {
-          return 1
+          return 1 + ldb
         }
         return 0
       }
@@ -252,6 +263,9 @@ fn call_arg_type(gs: arena i64, vty: arena i64, meta_st: arena i64, meta_fs: are
       return defs::TY_I64
     }
     let fl = printf_arg_float(gs, meta_st, k)
+    if fl == 2 {
+      return TY_LDBL
+    }
     if fl == 1 {
       return defs::TY_F64
     }
@@ -312,7 +326,9 @@ fn call_stack_slots(gs: arena i64, vty: arena i64, meta_st: arena i64, meta_fs: 
   var k = 0
   while k < n {
     let ty = call_arg_type(gs, vty, meta_st, meta_fs, co, cl, k, ob + k)
-    if base::is_float_ty(ty) == 1 {
+    if ty == TY_LDBL {
+      si = si + (si & 1) + 2
+    } else if base::is_float_ty(ty) == 1 {
       if fi < 8 {
         fi = fi + 1
       } else {
@@ -397,7 +413,15 @@ fn emit_call_stack_args(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: 
   while k < n {
     let ty = call_arg_type(gs, vty, meta_st, meta_fs, co, cl, k, ob + k)
     var on_stack = 0
-    if base::is_float_ty(ty) == 1 {
+    if ty == TY_LDBL {
+      si = si + (si & 1)
+      base::load_op(outb, gs, vloc, ob + k, 0)
+      load_piece(outb, gs, 0, 8)
+      to_rsp(outb, gs, 1, 8 * si)
+      load_piece(outb, gs, 8, 8)
+      to_rsp(outb, gs, 1, 8 * si + 8)
+      si = si + 2
+    } else if base::is_float_ty(ty) == 1 {
       if fi < 8 {
         fi = fi + 1
       } else {
@@ -436,7 +460,8 @@ fn emit_call_reg_args(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: ar
   let vai = va_list_index(co, cl)
   var kt = 0
   while kt < n {
-    if base::is_float_ty(call_arg_type(gs, vty, meta_st, meta_fs, co, cl, kt, ob + kt)) == 0 && total_i < 6 {
+    let tyt = call_arg_type(gs, vty, meta_st, meta_fs, co, cl, kt, ob + kt)
+    if tyt != TY_LDBL && base::is_float_ty(tyt) == 0 && total_i < 6 {
       total_i = total_i + 1
     }
     kt = kt + 1
@@ -448,13 +473,13 @@ fn emit_call_reg_args(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: ar
     var k0 = 0
     while k0 < n {
       let ty0 = call_arg_type(gs, vty, meta_st, meta_fs, co, cl, k0, ob + k0)
-      if base::is_float_ty(ty0) == 0 && gi0 < 6 {
+      if ty0 != TY_LDBL && base::is_float_ty(ty0) == 0 && gi0 < 6 {
         let oi0 = ob + k0
         if ir::op_get(oi0, ir::OP_KIND) == defs::K_REF {
           let v0 = ir::op_get(oi0, ir::OP_VAL)
           let ph0 = base::val_phys(vloc, v0)
           if gs[defs::GS_REGALLOC] == 1 && (ph0 == 6 || ph0 == 7) {
-            out::do_slot_store_phys(outb, gs, ph0, 8 * (v0 + 1))
+            out::do_slot_store_phys(outb, gs, ph0, out::vdisp(v0))
           }
         }
         gi0 = gi0 + 1
@@ -468,7 +493,9 @@ fn emit_call_reg_args(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: ar
   var k = 0
   while k < n {
     let ty = call_arg_type(gs, vty, meta_st, meta_fs, co, cl, k, ob + k)
-    if base::is_float_ty(ty) == 1 {
+    if ty == TY_LDBL {
+      si = si + 2
+    } else if base::is_float_ty(ty) == 1 {
       if fi < 8 {
         emit_fp_arg(outb, gs, vty, ob + k, ty, fi)
         fi = fi + 1
@@ -528,9 +555,14 @@ fn tok_memory(t: i64) -> i64 {
   return (t >> 36) & 1
 }
 
+# long double: passed in memory like any struct of the M class, but returned in st0
+fn tok_x87(t: i64) -> i64 {
+  return (t >> 38) & 1
+}
+
 # 1 when the result token r comes back in registers, so that the hidden pointer is not passed
 fn ret_in_regs(r: i64) -> i64 {
-  if r < 0 || tok_memory(r) == 1 {
+  if r < 0 || (tok_memory(r) == 1 && tok_x87(r) == 0) {
     return 0
   }
   return 1
@@ -789,6 +821,9 @@ fn emit_abi_call(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: arena i
     let size = tok_size(r)
     out::str_num(outb, gs, "S_LD_Q.off", "S_LD_Q.len", sret)
     out::ob_str(outb, gs, "S_TO_RCX.off", "S_TO_RCX.len")
+    if tok_x87(r) == 1 {
+      out::ob_str(outb, gs, "S_FSTPT_RCX.off", "S_FSTPT_RCX.len")
+    }
     var ni = 0
     var ns = 0
     var i = 0
@@ -958,6 +993,11 @@ fn emit_save_abi_params(outb: arena u8, gs: arena i64, meta_fs: arena i64, fi: i
 fn emit_abi_ret(outb: arena u8, gs: arena i64) -> i64 {
   let r = gs[defs::GS_ABI_RET]
   if r < 0 {
+    return 0
+  }
+  if tok_x87(r) == 1 {
+    out::str_num(outb, gs, "S_LEA_NEG.off", "S_LEA_NEG.len", gs[defs::GS_ABI_RBUF])
+    out::str_str(outb, gs, "S_TO_RAX.off", "S_TO_RAX.len", "S_FLDT_RAX.off", "S_FLDT_RAX.len")
     return 0
   }
   if tok_memory(r) == 1 {
