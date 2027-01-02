@@ -6,6 +6,7 @@
 #    same input gives the same bytes. Inputs the parser does not cover (status 3) are counted as unsupported.
 # 2. A few inputs the parser must reject: status 3 and nothing printed.
 # 3. selftest.rux: the symbol, scope and constructor functions give the values worked out by hand.
+# 4. ldouble/*.c, preprocessed with rux/pp and lowered: the IR equals ldouble/NAME.expected.
 #
 # usage: check.sh            (RUXC is the ruxc to build with; TMPDIR is a private scratch directory)
 here=$(cd "$(dirname "$0")" && pwd)
@@ -70,5 +71,22 @@ else
   bad=$((bad + 1)); echo "FAIL selftest (status $rc)"; diff "$scratch/self.want" "$scratch/self.out" | head
 fi
 
-echo "ccsema: $ok passed (corpus trees, a second run, selftest), $rejected inputs rejected, $unsupported corpus files unsupported (status 3), $bad failed"
+# long double: rux/ccast/inc/ldouble.h declares it as a 16-byte struct and the operators as calls to __ftl_ld_*.
+# The IR of each rux/ccsema/ldouble/*.c equals NAME.expected (constants there were checked against gcc, and the call
+# sequences against FTLC).
+timeout 900 "$ruxc" --lib="$rux" "$rux/pp/pp.rux" "$scratch/pp" > "$scratch/build.log" 2>&1 || { echo "FAIL build pp.rux"; cat "$scratch/build.log"; exit 2; }
+timeout 900 "$ruxc" --lib="$rux" "$here/lower/lower.rux" "$scratch/lower" > "$scratch/build.log" 2>&1 || { echo "FAIL build lower.rux"; cat "$scratch/build.log"; exit 2; }
+for src in "$here"/ldouble/*.c; do
+  [ -f "$src" ] || continue
+  name=$(basename "$src" .c)
+  if "$scratch/pp" --predef "$rux/ccast/inc/predef-c.txt" -I "$rux/ccast/inc" "$src" > "$scratch/ld.pp" 2> "$scratch/err" && sed '/^#/d' "$scratch/ld.pp" > "$scratch/ld.i" &&
+     timeout 30 "$scratch/lower" < "$scratch/ld.i" > "$scratch/ld.ir" 2> "$scratch/err" &&
+     cmp -s "$scratch/ld.ir" "$here/ldouble/$name.expected"; then
+    ok=$((ok + 1))
+  else
+    bad=$((bad + 1)); echo "FAIL long double: $name"; head -3 "$scratch/err"
+  fi
+done
+
+echo "ccsema: $ok passed (corpus trees, a second run, selftest, long double IR), $rejected inputs rejected, $unsupported corpus files unsupported (status 3), $bad failed"
 [ "$bad" -eq 0 ]
