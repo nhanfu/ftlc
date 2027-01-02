@@ -121,6 +121,7 @@ with_prog() {
     irprep) "$action" irprep "$ROOT/rux/ccdriver/irprep.rux" "$ROOT/rux/ccdriver/irprep.rux" ;;
     irfin) "$action" irfin "$ROOT/rux/ccdriver/irfin.rux" "$ROOT/rux/ccdriver/irfin.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
+    zerofill) "$action" zerofill "$ROOT/rux/ccfn-merge_zero_fills/merge_zero_fills.rux" "$ROOT/rux/ccfn-merge_zero_fills" ;;
     condfold) "$action" condfold "$ROOT/rux/ccfn-fold_constant_conditions/fold_constant_conditions.rux" "$ROOT/rux/ccfn-fold_constant_conditions" ;;
     live) "$action" live "$ROOT/rux/ccfn-drop_uncalled_functions/drop_uncalled_functions.rux" "$ROOT/rux/ccfn-drop_uncalled_functions" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
@@ -403,7 +404,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep irfin condfold live ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin condfold live zerofill ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -448,7 +449,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep irfin condfold live ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin condfold live zerofill ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ] && [ -z "${FTLC_RUX_PASSES+x}" ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   else
@@ -735,6 +736,10 @@ compile_to_asm() {
   # constant switches with negative cases, and one of them folds a 64-bit one wrongly
   if "$BUILD/condfold" < "$U/raw.ir" > "$U/folded.ir"; then mv "$U/folded.ir" "$U/raw.ir" || return 2; fi
   drop_uncalled raw || return $?
+  # FTLC runs merge_zero_fills on unoptimized code only
+  if [ "$OPT_LEVEL" -eq 0 ] && "$BUILD/zerofill" < "$U/raw.ir" > "$U/filled.ir"; then
+    mv "$U/filled.ir" "$U/raw.ir" || return 2
+  fi
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
   if [ "$OPT_LEVEL" -ge 1 ]; then
