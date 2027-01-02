@@ -1,0 +1,532 @@
+# instrument_profile: FTLC's instrument_profile (src/ir/profile.cpp), for -fprofile-generate. Every block of every
+# function of the unit gets a counter, and every function entry registers the unit's counters with the runtime
+# (rux/ccdriver/rt/profile.c), which writes the profile when the program ends.
+#
+#   instrument_profile PROFILE-PATH < metadata+IR > IR 2> new-metadata-lines
+#
+# The input is the module's `;` lines followed by the IR text; the new `; global` and `; string` lines go to standard
+# error, for the caller to append to the metadata. An empty path leaves the choice to the runtime.
+cap STDIO|DIVERGE
+
+const INMAX = 4194304
+const INMASK = 4194303
+const OUTMAX = 8388608
+const OUTMASK = 8388607
+const SIDEMAX = 65536
+const SIDEMASK = 65535
+
+# 0 input length, 1 output length, 2 side length, 3 next global, 4 next string, 5 functions, 6 blocks, 7 hash,
+# 8 next value id, 9 path length, 10 the counter of the next block, 11 write the error stream instead
+arena inp: u8 slot 0 len 4194304
+arena outp: u8 slot 1 len 8388608
+arena side: u8 slot 2 len 65536
+arena st: i64 slot 3 len 16
+arena path: u8 slot 4 len 4096
+
+const S_IN = 0
+const S_OUT = 1
+const S_SIDE = 2
+const S_GLOB = 3
+const S_STR = 4
+const S_NFN = 5
+const S_NBLK = 6
+const S_HASH = 7
+const S_ID = 8
+const S_PATH = 9
+const S_K = 10
+const S_META = 11
+
+data d0 {
+  W_GLOBAL = "; global "
+  W_STRING = "; string "
+  W_FUNC = "func "
+  W_PHI = " = Phi "
+  W_ALLOCA = " = Alloca "
+  W_ARG = " = Arg "
+  W_RUX = "__rux"
+  W_FTL = "__ftl"
+  W_USERMAIN = "__rux_user_main("
+  W_MAIN = "main("
+  G_NAME = " name=__rux_prof_counts size="
+  G_TAIL = " align=8 zero=0 tls=0 lazy_guard=0 readonly=0 written=? taken=? undef=0 local=1\n"
+  S_USED = " used=1 len="
+  S_HEX = " hex="
+  D_HEAD = "FTLPROF1 rux "
+  I_PRE = "  %"
+  I_ADDR = ":i64 = GlobalAddr #"
+  I_STR = ":i64 = StrAddr #"
+  I_ADD = ":i64 = Add %"
+  I_LOAD = ":i64 = Load.i64 %"
+  I_STORE = "  Store.i64 %"
+  I_CALL = "  Call @__rux_prof_enter %"
+  I_COMMA = ", "
+  I_PCT = ", %"
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn sget(i: i64) -> i64 {
+  return st[i & 15]
+}
+
+fn sset(i: i64, v: i64) -> i64 {
+  st[i & 15] = v
+  return 0
+}
+
+fn ig(i: i64) -> i64 {
+  if 0 <= i && i < sget(S_IN) && i < INMAX {
+    return i64(inp[i & INMASK])
+  }
+  return 0
+}
+
+# appends to the output, or to the metadata lines for the error stream
+fn put(c: i64) -> i64 {
+  if sget(S_META) == 1 {
+    let m = sget(S_SIDE)
+    if m < 0 || SIDEMAX <= m {
+      sys_exit(4)
+    }
+    side[m & SIDEMASK] = u8(c & 255)
+    sset(S_SIDE, m + 1)
+    return 0
+  }
+  let n = sget(S_OUT)
+  if n < 0 || OUTMAX <= n {
+    sys_exit(4)
+  }
+  outp[n & OUTMASK] = u8(c & 255)
+  sset(S_OUT, n + 1)
+  return 0
+}
+
+fn lit(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n && i < 256 @bound(256) {
+    put(dch(off + i))
+    i += 1
+  }
+  return 0
+}
+
+fn num(v: i64) -> i64 {
+  var x = v
+  if x < 0 || 1000000000000 <= x {
+    sys_exit(3)
+  }
+  var p = 100000000000
+  var k = 0
+  var started = 0
+  while k < 12 @bound(12) {
+    if 0 < p {
+      let d = (x / p) % 10
+      if d != 0 || started == 1 || k == 11 {
+        put(48 + d)
+        started = 1
+      }
+    }
+    p = p / 10
+    k += 1
+  }
+  return 0
+}
+
+fn copy(s: i64, e: i64) -> i64 {
+  var i = s
+  while i < e && i < INMAX {
+    put(ig(i))
+    i += 1
+  }
+  return 0
+}
+
+# the index of the newline that ends the line at i, or the end of the input
+fn eol(i: i64) -> i64 {
+  var p = i
+  while p < sget(S_IN) && p < INMAX && ig(p) != 10 {
+    p += 1
+  }
+  return p
+}
+
+fn starts(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  if e - s < n {
+    return 0
+  }
+  var i = 0
+  while i < n && i < 256 @bound(256) {
+    if ig(s + i) != dch(off + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn holds(s: i64, e: i64, off: i64, n: i64) -> i64 {
+  var i = s
+  while i < e && i < INMAX {
+    if starts(i, e, off, n) == 1 {
+      return 1
+    }
+    i += 1
+  }
+  return 0
+}
+
+fn number_at(s: i64, e: i64) -> i64 {
+  var v = 0
+  var i = s
+  while i < e && i < INMAX && 48 <= ig(i) && ig(i) <= 57 {
+    if v < 100000000 {
+      v = v * 10 + ig(i) - 48
+    }
+    i += 1
+  }
+  return v
+}
+
+# a block label line: `b` digits `:`, with a comment of the predecessors after it
+fn is_label(s: i64, e: i64) -> i64 {
+  if e - s < 3 || ig(s) != 98 || ig(s + 1) < 48 || 57 < ig(s + 1) {
+    return 0
+  }
+  var p = s + 2
+  while p < e && p < INMAX && 48 <= ig(p) && ig(p) <= 57 {
+    p += 1
+  }
+  return i64(ig(p) == 58)
+}
+
+# 1 when the function whose `func ` line is at [s, e) is one of the program's
+fn counted(s: i64, e: i64) -> i64 {
+  if starts(s, e, "W_FUNC.off", "W_FUNC.len") == 0 {
+    return 0
+  }
+  if starts(s + 5, e, "W_USERMAIN.off", "W_USERMAIN.len") == 1 {
+    return 1
+  }
+  # the user's main is __rux_user_main here; a function named main is the front end's stand-in, which is dropped later
+  if starts(s + 5, e, "W_MAIN.off", "W_MAIN.len") == 1 {
+    return 0
+  }
+  if starts(s + 5, e, "W_RUX.off", "W_RUX.len") == 1 || starts(s + 5, e, "W_FTL.off", "W_FTL.len") == 1 {
+    return 0
+  }
+  return 1
+}
+
+# the next global and string numbers, the functions, the blocks and a hash of the counted functions
+fn survey() -> i64 {
+  var i = 0
+  var inside = 0
+  var h = 1469598103934665603
+  let n = sget(S_IN)
+  while i < n && i < INMAX {
+    let e = eol(i)
+    if starts(i, e, "W_GLOBAL.off", "W_GLOBAL.len") == 1 {
+      let g = number_at(i + 9, e) + 1
+      if g > sget(S_GLOB) {
+        sset(S_GLOB, g)
+      }
+    } else if starts(i, e, "W_STRING.off", "W_STRING.len") == 1 {
+      let k = number_at(i + 9, e) + 1
+      if k > sget(S_STR) {
+        sset(S_STR, k)
+      }
+    } else if ig(i) != 59 {
+      if starts(i, e, "W_FUNC.off", "W_FUNC.len") == 1 {
+        inside = counted(i, e)
+        if inside == 1 {
+          sset(S_NFN, sget(S_NFN) + 1)
+        }
+      }
+      if inside == 1 {
+        if is_label(i, e) == 1 {
+          sset(S_NBLK, sget(S_NBLK) + 1)
+        }
+        var j = i
+        while j < e && j < INMAX {
+          h = wrapping_mul(h ^ ig(j), 1099511628211)
+          j += 1
+        }
+      }
+      if ig(i) == 125 {
+        inside = 0
+      }
+    }
+    i = e + 1
+  }
+  sset(S_HASH, h)
+  return 0
+}
+
+fn hex(v: i64) -> i64 {
+  if v < 10 {
+    put(48 + v)
+  } else {
+    put(87 + v)
+  }
+  return 0
+}
+
+# the description the runtime writes ahead of the counters, its length a multiple of 8
+fn describe() -> i64 {
+  lit("D_HEAD.off", "D_HEAD.len")
+  let h = sget(S_HASH)
+  var k = 60
+  while k >= 0 @bound(16) {
+    hex((h >> (k & 63)) & 15)
+    k += -4
+  }
+  put(32)
+  num(sget(S_NFN))
+  put(32)
+  num(sget(S_NBLK))
+  put(10)
+  return 0
+}
+
+# the `; string` line of the bytes in outp from `from` on, which are taken out of the output again
+fn string_line(id: i64, from: i64, pad: i64) -> i64 {
+  var n = sget(S_OUT) - from
+  while pad == 1 && (n & 7) != 0 && n < 4096 {
+    put(32)
+    n = sget(S_OUT) - from
+  }
+  sset(S_META, 1)
+  lit("W_STRING.off", "W_STRING.len")
+  num(id)
+  lit("S_USED.off", "S_USED.len")
+  num(n)
+  lit("S_HEX.off", "S_HEX.len")
+  var i = 0
+  while i < n && i < 8192 {
+    let c = i64(outp[(from + i) & OUTMASK])
+    hex(c >> 4)
+    hex(c & 15)
+    i += 1
+  }
+  put(10)
+  sset(S_META, 0)
+  sset(S_OUT, from)
+  return 0
+}
+
+fn new_lines() -> i64 {
+  sset(S_META, 1)
+  lit("W_GLOBAL.off", "W_GLOBAL.len")
+  num(sget(S_GLOB))
+  lit("G_NAME.off", "G_NAME.len")
+  num((sget(S_NBLK) & 1048575) * 8 + 8)
+  lit("G_TAIL.off", "G_TAIL.len")
+  sset(S_META, 0)
+  let from = sget(S_OUT)
+  describe()
+  string_line(sget(S_STR), from, 1)
+  var i = 0
+  let n = sget(S_PATH)
+  while i < n && i < 4095 {
+    put(i64(path[i & 4095]))
+    i += 1
+  }
+  string_line(sget(S_STR) + 1, from, 0)
+  return 0
+}
+
+fn new_id() -> i64 {
+  let v = sget(S_ID)
+  sset(S_ID, v + 1)
+  return v
+}
+
+fn def_start(id: i64, off: i64, n: i64) -> i64 {
+  lit("I_PRE.off", "I_PRE.len")
+  num(id)
+  lit(off, n)
+  return 0
+}
+
+# the registration, at a function's entry
+fn enter() -> i64 {
+  let c = new_id()
+  let d = new_id()
+  let p = new_id()
+  def_start(c, "I_ADDR.off", "I_ADDR.len")
+  num(sget(S_GLOB))
+  put(10)
+  def_start(d, "I_STR.off", "I_STR.len")
+  num(sget(S_STR))
+  put(10)
+  def_start(p, "I_STR.off", "I_STR.len")
+  num(sget(S_STR) + 1)
+  put(10)
+  lit("I_CALL.off", "I_CALL.len")
+  num(c)
+  lit("I_COMMA.off", "I_COMMA.len")
+  num(sget(S_NBLK))
+  lit("I_PCT.off", "I_PCT.len")
+  num(d)
+  lit("I_PCT.off", "I_PCT.len")
+  num(p)
+  put(10)
+  return 0
+}
+
+fn count_block() -> i64 {
+  let a = new_id()
+  let at = new_id()
+  let v = new_id()
+  let w = new_id()
+  def_start(a, "I_ADDR.off", "I_ADDR.len")
+  num(sget(S_GLOB))
+  put(10)
+  def_start(at, "I_ADD.off", "I_ADD.len")
+  num(a)
+  lit("I_COMMA.off", "I_COMMA.len")
+  num((sget(S_K) & 1048575) * 8)
+  put(10)
+  def_start(v, "I_LOAD.off", "I_LOAD.len")
+  num(at)
+  put(10)
+  def_start(w, "I_ADD.off", "I_ADD.len")
+  num(v)
+  lit("I_COMMA.off", "I_COMMA.len")
+  num(1)
+  put(10)
+  lit("I_STORE.off", "I_STORE.len")
+  num(at)
+  lit("I_PCT.off", "I_PCT.len")
+  num(w)
+  put(10)
+  sset(S_K, sget(S_K) + 1)
+  return 0
+}
+
+# one more than the largest value id of the function that starts at s
+fn first_free(s: i64) -> i64 {
+  var i = s
+  var top = 0
+  var more = 1
+  while more == 1 && i < sget(S_IN) && i < INMAX {
+    if ig(i) == 37 && 48 <= ig(i + 1) && ig(i + 1) <= 57 {
+      let v = number_at(i + 1, sget(S_IN)) + 1
+      if v > top {
+        top = v
+      }
+    }
+    if ig(i) == 10 && ig(i + 1) == 125 {
+      more = 0
+    }
+    i += 1
+  }
+  return top
+}
+
+fn rewrite() -> i64 {
+  var i = 0
+  var inside = 0
+  # a block whose counter is still to be written, and whether it is the entry
+  var pending = 0
+  var entry_block = 0
+  var blocks = 0
+  let n = sget(S_IN)
+  while i < n && i < INMAX {
+    let e = eol(i)
+    if ig(i) != 59 {
+      if pending == 1 {
+        var lead = 0
+        if holds(i, e, "W_PHI.off", "W_PHI.len") == 1 || holds(i, e, "W_ALLOCA.off", "W_ALLOCA.len") == 1 {
+          lead = 1
+        } else if holds(i, e, "W_ARG.off", "W_ARG.len") == 1 {
+          lead = 1
+        }
+        if lead == 0 {
+          if entry_block == 1 {
+            enter()
+          }
+          count_block()
+          pending = 0
+        }
+      }
+      copy(i, e)
+      put(10)
+      if starts(i, e, "W_FUNC.off", "W_FUNC.len") == 1 {
+        inside = counted(i, e)
+        blocks = 0
+        if inside == 1 {
+          sset(S_ID, first_free(i))
+        }
+      }
+      if inside == 1 && is_label(i, e) == 1 {
+        pending = 1
+        entry_block = i64(blocks == 0)
+        blocks = 1
+      }
+      if ig(i) == 125 {
+        inside = 0
+      }
+    }
+    i = e + 1
+  }
+  return 0
+}
+
+fn read_input() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= INMAX - 65536 {
+      let got = sys_read(0, inp, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      sys_exit(4)
+    }
+  }
+  sset(S_IN, n)
+  return 0
+}
+
+entry fn main() -> i64 {
+  sset(S_PATH, 0)
+  if sys_argc() >= 1 {
+    let pn = sys_argv(0, path, 0, 4096)
+    if pn < 0 || pn >= 4096 {
+      sys_exit(2)
+    }
+    sset(S_PATH, pn)
+  }
+  read_input()
+  survey()
+  if sget(S_NBLK) == 0 {
+    sys_exit(1)
+  }
+  rewrite()
+  new_lines()
+  let o = sget(S_OUT)
+  if 0 < o && o <= OUTMAX {
+    let w = sys_write(1, outp, 0, o)
+    if w < 0 {
+      sys_exit(2)
+    }
+  }
+  let m = sget(S_SIDE)
+  if 0 < m && m <= SIDEMAX {
+    let w = sys_write(2, side, 0, m)
+    if w < 0 {
+      sys_exit(2)
+    }
+  }
+  sys_exit(0)
+  return 0
+}

@@ -20,7 +20,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `lower_target_ops` | not run on x86-64, which has all the target operations |
 | `identical_functions` | a compile-time shortcut: identical functions get a copy of the code already made for the first, so the output is the same either way |
 
-## Ported since (11)
+## Ported since (12)
 
 | step | where |
 | --- | --- |
@@ -35,12 +35,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `branch_loaded_steps` | `ccfn-branch_loaded_steps`, after `ccfn-merge_select_diamonds` |
 | `branch_recurrent_selects` | `ccfn-branch_recurrent_selects`, after it; the port has no cold blocks |
 | `reload_constant_loads` | `ccfn-reload_constant_loads`, before `ccfn-sink_into_arms`; only read-only and static globals, as the driver records no written globals |
-
-## Missing, changes what builds (1)
-
-| step | effect |
-| --- | --- |
-| `instrument_profile` | `-fprofile-generate` is not supported by the driver |
+| `instrument_profile` | `ccfn-instrument_profile`, for `-fprofile-generate` |
 
 ## Missing, speed only (5)
 
