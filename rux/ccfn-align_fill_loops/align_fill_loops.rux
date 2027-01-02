@@ -1,0 +1,409 @@
+# rux/ccfn-align_fill_loops: FTLC's align_fill_loops (src/ir/vectorize.cpp) on irlib.ir.
+#   align_fill_loops < IR.txt > IR.txt        (run simplify after it, as FTLC does)
+#
+# A vector loop that only stores one value to a long array first stores one vector at its start and then goes on from
+# the next aligned address. The port has no vector-loop mark, so any one-block loop that stores vectors qualifies.
+# A base that is a local (Alloca) is left as it is: FTLC also moves an unaligned one.
+#
+# Exit status: 0 done; 3 the input is not IR in the supported format; 4 an arena is too small.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.cfg
+use irlib.values
+
+const O_ALLOCA = 3
+const O_STORE = 7
+const O_COPY = 8
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_SHL = 19
+const O_SHR = 21
+const O_EQ = 31
+const O_SLT = 33
+const O_ULT = 37
+const O_UGE = 40
+const O_SEXT = 59
+const O_TRUNC = 61
+const O_GLOBALADDR = 4
+const O_SELECT = 73
+const O_PHI = 76
+const O_CONDBR = 90
+
+# the loop being rewritten: see the constants below
+arena sh: i64 slot 0 len 24
+
+const SH_J = 0
+const SH_PRE = 1
+const SH_STORE = 2
+const SH_BYTES = 3
+const SH_A = 4
+const SH_K = 5
+const SH_CMP = 6
+const SH_START = 7
+const SH_BOUND = 8
+
+fn opnd(ii: i64, m: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+}
+
+fn def_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+fn is_num(oi: i64) -> i64 {
+  return i64(ir::op_get(oi, ir::OP_KIND) == ir::K_NUM)
+}
+
+fn num(oi: i64) -> i64 {
+  return ir::span_int(ir::op_get(oi, ir::OP_OFF), ir::op_get(oi, ir::OP_LEN))
+}
+
+# 1 when two operands name the same value or the same number
+fn same(x: i64, y: i64) -> i64 {
+  if is_num(x) == 1 && is_num(y) == 1 {
+    return i64(num(x) == num(y))
+  }
+  return i64(ir::op_get(x, ir::OP_KIND) == ir::K_REF && ir::op_get(y, ir::OP_KIND) == ir::K_REF && ir::op_get(x, ir::OP_VAL) == ir::op_get(y, ir::OP_VAL))
+}
+
+# 1 when operand oi is not computed in block bi
+fn outside(oi: i64, bi: i64) -> i64 {
+  let d = def_op(oi)
+  if d < 0 {
+    return 1
+  }
+  return i64(ir::inst_get(d, ir::IN_BLK) != bi)
+}
+
+# instruction ii when it is an `op` of block bi, else -1
+fn here(ii: i64, bi: i64, op: i64) -> i64 {
+  if ii >= 0 && ir::inst_get(ii, ir::IN_OP) == op && ir::inst_get(ii, ir::IN_BLK) == bi {
+    return ii
+  }
+  return 0 - 1
+}
+
+# bytes of a vector memory type, 0 for the others
+fn vec_bytes(t: i64) -> i64 {
+  if t == 8 || t == 6 {
+    return 16
+  }
+  if t == 9 {
+    return 32
+  }
+  if t == 10 {
+    return 64
+  }
+  return 0
+}
+
+# the instructions the loop may hold besides its stores, phi and branch: no memory, no effect
+fn plain(op: i64) -> i64 {
+  return i64(op == O_ADD || op == O_SUB || op == O_MUL || op == O_AND || op == O_SHL || op == O_SHR || op == O_COPY || op == O_GLOBALADDR || (O_EQ <= op && op <= O_UGE) || (O_SEXT <= op && op <= O_TRUNC))
+}
+
+# the operand of phi ii that comes from block position p, or -1
+fn incoming(ii: i64, p: i64) -> i64 {
+  var m = 0
+  while m < ir::inst_get(ii, ir::IN_NOPS) {
+    let o = opnd(ii, m)
+    if ir::op_get(o, ir::OP_PRED) == p {
+      return o
+    }
+    m += 1
+  }
+  return 0 - 1
+}
+
+# the first vector store of the block, -1 when it holds anything else but the counter's phi and plain values
+fn first_store(bi: i64, j: i64) -> i64 {
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  var store = 0 - 1
+  var k = 0
+  while k < n - 1 {
+    let ii = b0 + k
+    let op = ir::inst_get(ii, ir::IN_OP)
+    if op == O_STORE {
+      if store < 0 {
+        store = ii
+      }
+    } else if op == O_PHI {
+      if ii != j {
+        return 0 - 1
+      }
+    } else if plain(op) == 0 {
+      return 0 - 1
+    }
+    k += 1
+  }
+  return store
+}
+
+# 1 when operand x is the address a, or the same sum again
+fn is_a(x: i64, a: i64, aop: i64) -> i64 {
+  if same(x, aop) == 1 {
+    return 1
+  }
+  let d = def_op(x)
+  if d < 0 || ir::inst_get(d, ir::IN_OP) != O_ADD {
+    return 0
+  }
+  return i64(same(opnd(d, 0), opnd(a, 0)) == 1 && same(opnd(d, 1), opnd(a, 1)) == 1)
+}
+
+# the number of stores when they write the same value to a, a + bytes, a + 2*bytes, ... in order, else 0
+fn copies(bi: i64, store: i64, a: i64) -> i64 {
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let bytes = sh[SH_BYTES]
+  var c = 0
+  var k = 0
+  while k < n {
+    let ii = b0 + k
+    if ir::inst_get(ii, ir::IN_OP) == O_STORE {
+      if ir::inst_get(ii, ir::IN_MEM_TY) != ir::inst_get(store, ir::IN_MEM_TY) || same(opnd(ii, 1), opnd(store, 1)) == 0 {
+        return 0
+      }
+      let x = opnd(ii, 0)
+      if c == 0 {
+        if same(x, opnd(store, 0)) == 0 {
+          return 0
+        }
+      } else {
+        let d = def_op(x)
+        if d < 0 || ir::inst_get(d, ir::IN_OP) != O_ADD || is_a(opnd(d, 0), a, opnd(store, 0)) == 0 || is_num(opnd(d, 1)) == 0 || num(opnd(d, 1)) != c * bytes {
+          return 0
+        }
+      }
+      c += 1
+    }
+    k += 1
+  }
+  return c
+}
+
+# 1 when the block at position b is a loop this pass rewrites; fills sh
+fn matches(fi: i64, b: i64) -> i64 {
+  let bi = ir::fn_block(fi, b)
+  let t = cfg::terminator(fi, b)
+  if ir::blk_get(bi, ir::BK_NPREDS) != 2 || t < 0 || ir::inst_get(t, ir::IN_OP) != O_CONDBR || ir::blk_get(bi, ir::BK_NINSTS) > 10 {
+    return 0
+  }
+  let out = ir::inst_get(t, ir::IN_TARGET1)
+  if ir::inst_get(t, ir::IN_TARGET0) != b || out == b {
+    return 0
+  }
+  var pre = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN))
+  if pre == b {
+    pre = ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + 1)
+  }
+  if pre == b {
+    return 0
+  }
+  let cmp = def_op(opnd(t, 0))
+  if cmp < 0 || ir::inst_get(cmp, ir::IN_BLK) != bi {
+    return 0
+  }
+  let cop = ir::inst_get(cmp, ir::IN_OP)
+  if (cop != O_SLT && cop != O_ULT) || outside(opnd(cmp, 1), bi) == 0 {
+    return 0
+  }
+  let next = here(def_op(opnd(cmp, 0)), bi, O_ADD)
+  if next < 0 || is_num(opnd(next, 1)) == 0 {
+    return 0
+  }
+  let j = here(def_op(opnd(next, 0)), bi, O_PHI)
+  if j < 0 || ir::inst_get(j, ir::IN_TY) != ir::TY_I64 {
+    return 0
+  }
+  let back = incoming(j, b)
+  let start = incoming(j, pre)
+  if back < 0 || start < 0 || ir::op_get(back, ir::OP_KIND) != ir::K_REF || ir::op_get(back, ir::OP_VAL) != ir::inst_get(next, ir::IN_ID) || is_num(start) == 0 {
+    return 0
+  }
+  let store = first_store(bi, j)
+  if store < 0 || vec_bytes(ir::inst_get(store, ir::IN_MEM_TY)) == 0 || outside(opnd(store, 1), bi) == 0 {
+    return 0
+  }
+  sh[SH_BYTES] = vec_bytes(ir::inst_get(store, ir::IN_MEM_TY))
+  let a = here(def_op(opnd(store, 0)), bi, O_ADD)
+  if a < 0 || outside(opnd(a, 0), bi) == 0 {
+    return 0
+  }
+  let nc = copies(bi, store, a)
+  if nc == 0 {
+    return 0
+  }
+  var k = 0
+  let idx = def_op(opnd(a, 1))
+  if here(idx, bi, O_SHL) >= 0 && same(opnd(idx, 0), opnd(next, 0)) == 1 && is_num(opnd(idx, 1)) == 1 {
+    k = num(opnd(idx, 1))
+  } else if same(opnd(a, 1), opnd(next, 0)) == 0 {
+    return 0
+  }
+  let step = num(opnd(next, 1))
+  if k < 0 || k > 3 || step <= 0 || step > 4096 || (step << k) != nc * sh[SH_BYTES] {
+    return 0
+  }
+  # the block after the loop goes on with the same counter up to a constant
+  let r = cfg::terminator(fi, out)
+  if r < 0 || ir::inst_get(r, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  let rc = def_op(opnd(r, 0))
+  if rc < 0 || ir::inst_get(rc, ir::IN_OP) != cop || same(opnd(rc, 0), opnd(cmp, 0)) == 0 || is_num(opnd(rc, 1)) == 0 {
+    return 0
+  }
+  let n = num(opnd(rc, 1))
+  let l = opnd(cmp, 1)
+  var in_range = 0
+  if is_num(l) == 1 {
+    in_range = i64(num(l) <= n - (step - 1))
+  } else {
+    let d = def_op(l)
+    if d >= 0 && ir::inst_get(d, ir::IN_OP) == O_ADD && same(opnd(d, 0), opnd(rc, 1)) == 1 && is_num(opnd(d, 1)) == 1 {
+      in_range = i64(num(opnd(d, 1)) <= 0 - (step - 1))
+    }
+  }
+  # short arrays are not worth the extra store; the bounds keep the subtraction from wrapping
+  let s0 = num(start)
+  if in_range == 0 || s0 < 0 - 1000000000000 || s0 > 1000000000000 || n < 0 - 1000000000000 || n > 1000000000000 {
+    return 0
+  }
+  if n - s0 < ((64 * sh[SH_BYTES]) >> k) {
+    return 0
+  }
+  let base = def_op(opnd(a, 0))
+  if base >= 0 && ir::inst_get(base, ir::IN_OP) == O_ALLOCA {
+    return 0
+  }
+  sh[SH_J] = j
+  sh[SH_PRE] = pre
+  sh[SH_STORE] = store
+  sh[SH_A] = a
+  sh[SH_K] = k
+  sh[SH_CMP] = cmp
+  sh[SH_START] = start
+  sh[SH_BOUND] = l
+  return 1
+}
+
+# a new instruction in the run with one value operand and one number
+fn with_num(fi: i64, op: i64, x: i64, v: i64) -> i64 {
+  let i = edit::run_new(fi, op, ir::TY_I64)
+  ir::op_add_ref(i, x)
+  values::op_add_int(i, v)
+  return ir::inst_get(i, ir::IN_ID)
+}
+
+# store one vector at the start of the loop in sh and let the loop begin at the next aligned address
+fn align(fi: i64, b: i64) -> i64 {
+  var ph = sh[SH_PRE]
+  if cfg::succs(fi, ph) != 1 {
+    var i = 0
+    while i < cfg::succs(fi, sh[SH_PRE]) && cfg::succ_at(i) != b {
+      i += 1
+    }
+    ph = edit::split_edge(fi, sh[SH_PRE], i)
+  }
+  let bytes = sh[SH_BYTES]
+  let k = sh[SH_K]
+  let start = sh[SH_START]
+  let bi = ir::fn_block(fi, ph)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  edit::run_begin()
+  var q = 0
+  while q < n - 1 {
+    edit::run_copy(b0 + q)
+    q += 1
+  }
+  var shifted = 0 - 1
+  if k != 0 {
+    let s = edit::run_new(fi, O_SHL, ir::TY_I64)
+    edit::op_add_copy(s, start)
+    values::op_add_int(s, k)
+    shifted = ir::inst_get(s, ir::IN_ID)
+  }
+  let f = edit::run_new(fi, O_ADD, ir::TY_I64)
+  edit::op_add_copy(f, opnd(sh[SH_A], 0))
+  if k != 0 {
+    ir::op_add_ref(f, shifted)
+  } else {
+    edit::op_add_copy(f, start)
+  }
+  let first = ir::inst_get(f, ir::IN_ID)
+  let st = edit::run_copy(sh[SH_STORE])
+  let value = opnd(sh[SH_STORE], 1)
+  edit::ops_begin(st)
+  ir::op_add_ref(st, first)
+  edit::op_add_copy(st, value)
+  let low = with_num(fi, O_AND, first, bytes - 1)
+  let sk = edit::run_new(fi, O_SUB, ir::TY_I64)
+  values::op_add_int(sk, bytes)
+  ir::op_add_ref(sk, low)
+  var skip = ir::inst_get(sk, ir::IN_ID)
+  if k != 0 {
+    skip = with_num(fi, O_SHR, skip, k)
+  }
+  let jn = edit::run_new(fi, O_ADD, ir::TY_I64)
+  edit::op_add_copy(jn, start)
+  ir::op_add_ref(jn, skip)
+  let j0 = ir::inst_get(jn, ir::IN_ID)
+  let c = edit::run_new(fi, ir::inst_get(sh[SH_CMP], ir::IN_OP), ir::TY_I32)
+  ir::op_add_ref(c, j0)
+  edit::op_add_copy(c, sh[SH_BOUND])
+  let cid = ir::inst_get(c, ir::IN_ID)
+  let sel = edit::run_new(fi, O_SELECT, ir::TY_I64)
+  ir::op_add_ref(sel, cid)
+  ir::op_add_ref(sel, j0)
+  edit::op_add_copy(sel, start)
+  let sid = ir::inst_get(sel, ir::IN_ID)
+  edit::run_copy(b0 + n - 1)
+  edit::run_end(fi, ph)
+  # the counter's entry value: the loop's phi was not moved by the run above
+  let o = incoming(sh[SH_J], ph)
+  if o < 0 {
+    ir::fail(3)
+  }
+  ir::op_set(o, ir::OP_KIND, ir::K_REF)
+  ir::op_set(o, ir::OP_VAL, sid)
+  ir::op_set(o, ir::OP_CST, 0)
+  ir::op_set(o, ir::OP_DEF, 0 - 1)
+  return 0
+}
+
+fn function(fi: i64) -> i64 {
+  values::build_defs(fi)
+  var b = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  while b < nb {
+    if matches(fi, b) == 1 {
+      align(fi, b)
+      values::build_defs(fi)
+    }
+    b += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

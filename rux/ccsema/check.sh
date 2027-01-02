@@ -107,6 +107,19 @@ else
   bad=$((bad + 1)); echo "FAIL many types"; head -3 "$scratch/err"
 fi
 
+# a unit of 1900 functions lowers: its tokens, parser nodes, symbols and types are more than the old tables held
+awk 'BEGIN { print "struct s { int a; int (*f)(struct s *, const char *); };"
+             for (i = 0; i < 1900; i++) printf "static int f%d(struct s *p, int x) { const char *msg = \"f%d\"; int i, u0, u1, u2, u3, t = %d; for (i = 0; i < x; i++) t += p->a * i + msg[0]; if (p->f) t += p->f(p, msg); return t; }\n", i, i, i
+             printf "int main(void) { struct s v = { 1, 0 }; int t = 0;"
+             for (i = 0; i < 1900; i++) printf " t += f%d(&v, 2);", i
+             print " return t; }" }' > "$scratch/funcs.c"
+if timeout 300 "$scratch/lower" < "$scratch/funcs.c" > "$scratch/funcs.ir" 2> "$scratch/err" &&
+   [ "$(grep -c '^func ' "$scratch/funcs.ir")" = 1901 ]; then
+  ok=$((ok + 1))
+else
+  bad=$((bad + 1)); echo "FAIL many functions"; head -3 "$scratch/err"
+fi
+
 # a unit with thousands of struct members (more than fit the old member tables) lowers
 awk 'BEGIN { for (s = 0; s < 4; s++) { printf "struct s%d {", s; for (i = 0; i < 1900; i++) printf " int m%d;", i; printf " } v%d;\n", s }
              print "int main(void) { v3.m1899 = 1; return v0.m0 + v3.m1899; }" }' > "$scratch/many.c"

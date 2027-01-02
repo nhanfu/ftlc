@@ -598,6 +598,8 @@ ccfn-vectorize_loops
 ccfn-simplify
 ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
+ccfn-align_fill_loops
+ccfn-simplify
 ccfn-reciprocal_invariant_divisions
 ccfn-simplify
 ccfn-eliminate_dead_code
