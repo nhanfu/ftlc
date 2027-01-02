@@ -39,6 +39,10 @@ arena sbases: i64 slot 11 len 4096
 arena red: i64 slot 12 len 64
 # per address instruction of a reversed access, the value id of the address its lane of iteration 0 has
 arena revp: i64 slot 13 len 262144
+# per instruction record of a flattened loop: its flattening's tag * 4 + the arm it came from
+arena armv: i64 slot 14 len 131072
+# the instruction runs of the header, arms and join before flattening: first and count for each
+arena fsave: i64 slot 15 len 8
 
 const K_REF = 0
 const K_NUM = 1
@@ -154,9 +158,26 @@ const S_CINV = 57
 # the two elements of a saturating add or subtract
 const S_SX = 58
 const S_SY = 59
+# a loop with a branch in its body, flattened into its header while it is matched (FTLC flatten_loop): 1 while it is,
+# the two arms and the join (-1: none), the tag of this flattening, the branch condition's value id
+const S_ARMS = 60
+const S_FT = 61
+const S_FE = 62
+const S_FJ = 63
+const S_FGEN = 95
+const S_FCOND = 96
+const S_MASK1 = 97
+const S_MASK2 = 98
+const S_FEXIT = 99
 const S_DIR = 46
 const O_ALLOCA = 3
 const O_CALL = 74
+const O_MEMCOPY = 77
+const O_VMEM = 84
+const O_SDIV = 12
+const O_UDIV = 13
+const O_SREM = 14
+const O_UREM = 15
 const O_SYSCALL = 75
 const O_VTOINT = 83
 const O_NEG = 29
@@ -2425,7 +2446,7 @@ fn match_elem(k: i64) -> i64 {
         cgen[iid & 262143] = gen
         cmap[iid & 262143] = V_LANE
         st[S_NIND] = st[S_NIND] + 1
-      } else if lane == TY_I32 && (is_compare(op) == 1 || is_unsigned_compare(op) == 1) && inst_ty(i) == TY_I32 && ir::inst_get(i, IN_NOPS) == 2 {
+      } else if (lane == TY_I32 || (lane == TY_I64 && st[S_ARMS] == 1)) && (is_compare(op) == 1 || is_unsigned_compare(op) == 1) && inst_ty(i) == TY_I32 && ir::inst_get(i, IN_NOPS) == 2 {
         let x = lane_operand(k, oi_of(i, 0), gen)
         let y = lane_operand(k, oi_of(i, 1), gen)
         if x == 0 || y == 0 || (x != 1 && y != 1) {
@@ -2527,6 +2548,10 @@ fn match_elem(k: i64) -> i64 {
     return 0
   }
   st[S_NSTORES] = nstores
+  # a branch is kept only with forward accesses and a condition computed lane by lane
+  if st[S_ARMS] == 1 && (st[S_NRED] != 0 || st[S_NREV] != 0 || mask_value(st[S_FCOND], gen) == 0) {
+    return 0
+  }
   # lanes are put in order only when directions differ, which needs 32 or 64 bit lanes
   st[S_MIX] = i64(st[S_NREV] > 0 && (st[S_NFWD] > 0 || st[S_NIND] > 0))
   if st[S_MIX] == 1 && lane != TY_I32 && lane != TY_I64 {
@@ -3249,6 +3274,337 @@ fn sat_part(i: i64, k: i64, lane: i64) -> i64 {
   return i64(uses > 0)
 }
 
+# ---- loops with a branch in the body (FTLC flatten_loop): an if with or without else around loads and stores. The
+# arms and the join are copied into the header for matching, and the four blocks get their own runs back afterwards;
+# the scalar loop stays as it was
+
+# 1 when block x is an arm of header h: entered only from it, one way out, and only pure instructions, loads and stores
+fn is_arm(x: i64, h: i64) -> i64 {
+  if x == h || pred_count(x) != 1 || pred_at(x, 0) != block_id(h) {
+    return 0
+  }
+  let b = ir::fn_block(st[S_FI], x)
+  let n = ir::blk_get(b, BK_NINSTS)
+  if n < 1 || n > 16 || ir::inst_get(ir::blk_inst(b, n - 1), IN_OP) != O_BR {
+    return 0
+  }
+  if ir::inst_get(ir::blk_inst(b, n - 1), IN_TARGET0) == block_id(h) {
+    return 0
+  }
+  var j = 0
+  while j < n - 1 {
+    let i = ir::blk_inst(b, j)
+    let op = ir::inst_get(i, IN_OP)
+    if ir::is_live(i) == 1 && (op == O_PHI || op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VOP
+       || op == O_VMEM || op == O_ALLOCA || op == O_SDIV || op == O_UDIV || op == O_SREM || op == O_UREM) {
+      return 0
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+fn arm_target(x: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], x)
+  return ir::inst_get(ir::blk_inst(b, ir::blk_get(b, BK_NINSTS) - 1), IN_TARGET0)
+}
+
+# 1 when every load and store of block x moves elements of one type (kept in ptb[0]); counts those of arms in ptb[1]
+fn arm_memory(x: i64, arm: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], x)
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    let op = ir::inst_get(i, IN_OP)
+    if ir::is_live(i) == 1 && (op == O_LOAD || op == O_STORE) {
+      let m = ir::inst_get(i, IN_MEM_TY)
+      if (m != TY_I32 && m != TY_I64) || (ptb[0] != 0 && ptb[0] != m) {
+        return 0
+      }
+      ptb[0] = m
+      if arm == 1 {
+        ptb[1] = ptb[1] + 1
+      }
+    } else if ir::is_live(i) == 1 && (op == O_CALL || op == O_SYSCALL || op == O_MEMCOPY || op == O_VMEM) {
+      return 0
+    }
+    j = j + 1
+  }
+  return 1
+}
+
+# finds the arms and join of header k: S_FT, S_FE, S_FJ and S_FCOND
+fn branch_shape(k: i64) -> i64 {
+  let fi = st[S_FI]
+  if pred_count(k) != 2 {
+    return 0
+  }
+  let hid = block_id(k)
+  let br = cfg::terminator(fi, k)
+  if br < 0 || ir::inst_get(br, IN_OP) != O_CONDBR {
+    return 0
+  }
+  let c = body_def(oi_of(br, 0), k)
+  # like FTLC, no unsigned condition
+  if c < 0 || is_cmp_op(ir::inst_get(c, IN_OP)) == 0 || ir::inst_get(c, IN_OP) >= O_ULT || inst_ty(c) != TY_I32
+     || ir::inst_get(c, IN_NOPS) != 2 {
+    return 0
+  }
+  let s0 = ir::inst_get(br, IN_TARGET0)
+  let s1 = ir::inst_get(br, IN_TARGET1)
+  if s0 == s1 || s0 == hid || s1 == hid || s0 < 0 || s1 < 0 {
+    return 0
+  }
+  let a0 = is_arm(s0, k)
+  let a1 = is_arm(s1, k)
+  var t = 0 - 1
+  var e = 0 - 1
+  var j = 0 - 1
+  if a0 == 1 && a1 == 1 && arm_target(s0) == arm_target(s1) {
+    t = s0
+    e = s1
+    j = arm_target(s0)
+  } else if a0 == 1 && arm_target(s0) == s1 {
+    t = s0
+    j = s1
+  } else if a1 == 1 && arm_target(s1) == s0 {
+    e = s1
+    j = s0
+  } else {
+    return 0
+  }
+  if j == k || pred_count(j) != 2 || pred_at(k, 0) != j && pred_at(k, 1) != j {
+    return 0
+  }
+  let jt = cfg::terminator(fi, j)
+  if jt < 0 || ir::inst_get(jt, IN_OP) != O_CONDBR || ir::inst_get(jt, IN_TARGET0) != hid
+     || ir::inst_get(jt, IN_TARGET1) == j || ir::inst_get(jt, IN_TARGET1) == hid {
+    return 0
+  }
+  ptb[0] = 0
+  ptb[1] = 0
+  if arm_memory(k, 0) == 0 || arm_memory(j, 0) == 0 {
+    return 0
+  }
+  if t >= 0 && arm_memory(t, 1) == 0 {
+    return 0
+  }
+  if e >= 0 && arm_memory(e, 1) == 0 {
+    return 0
+  }
+  if ptb[1] == 0 {
+    return 0
+  }
+  st[S_FT] = t
+  st[S_FE] = e
+  st[S_FJ] = j
+  st[S_FCOND] = inst_id(c)
+  return 1
+}
+
+fn save_run(slot: i64, x: i64) -> i64 {
+  if x >= 0 {
+    let b = ir::fn_block(st[S_FI], x)
+    fsave[(slot * 2) & 7] = ir::blk_get(b, BK_INST_BEGIN)
+    fsave[(slot * 2 + 1) & 7] = ir::blk_get(b, BK_NINSTS)
+  }
+  return 0
+}
+
+fn restore_run(slot: i64, x: i64) -> i64 {
+  if x >= 0 {
+    let b = ir::fn_block(st[S_FI], x)
+    ir::blk_set(b, BK_INST_BEGIN, fsave[(slot * 2) & 7])
+    ir::blk_set(b, BK_NINSTS, fsave[(slot * 2 + 1) & 7])
+  }
+  return 0
+}
+
+# copy the run in save slot into the open run, without its last `drop` instructions, marked as arm
+fn copy_saved(slot: i64, drop: i64, arm: i64) -> i64 {
+  let first = fsave[(slot * 2) & 7]
+  let n = fsave[(slot * 2 + 1) & 7]
+  var j = 0
+  while j < n - drop {
+    if ir::is_live(first + j) == 1 {
+      let ii = edit::run_copy(first + j)
+      armv[ii & 131071] = st[S_FGEN] * 4 + arm
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+# every reference to predecessor `from` in the phis and predecessor list of block k becomes `to`, once in the list
+fn move_edge(k: i64, from: i64, to: i64) -> i64 {
+  let n = pred_count(k)
+  var j = 0
+  while j < n {
+    if pred_at(k, j) == from {
+      pred_set_at(k, j, to)
+      j = n
+    }
+    j = j + 1
+  }
+  retarget_phis(k, from, to)
+  return 0
+}
+
+fn flatten_branch(k: i64) -> i64 {
+  if branch_shape(k) != 1 {
+    return 0
+  }
+  let fi = st[S_FI]
+  let t = st[S_FT]
+  let e = st[S_FE]
+  let j = st[S_FJ]
+  let hid = block_id(k)
+  let jb = ir::fn_block(fi, j)
+  let jt = cfg::terminator(fi, j)
+  let exit = ir::inst_get(jt, IN_TARGET1)
+  save_run(0, k)
+  save_run(1, t)
+  save_run(2, e)
+  save_run(3, j)
+  st[S_FGEN] = st[S_FGEN] + 1
+  st[S_ARMS] = 1
+  var tp = hid
+  if t >= 0 {
+    tp = block_id(t)
+  }
+  var ep = hid
+  if e >= 0 {
+    ep = block_id(e)
+  }
+  let cond = st[S_FCOND]
+  edit::run_begin()
+  copy_saved(0, 1, 0)
+  if t >= 0 {
+    copy_saved(1, 1, 1)
+  }
+  if e >= 0 {
+    copy_saved(2, 1, 2)
+  }
+  # the join's phis choose between the arms by the condition
+  let first = fsave[6]
+  var m = 0
+  while m < fsave[7] && ir::inst_get(first + m, IN_OP) == O_PHI {
+    let sel = edit::run_copy(first + m)
+    armv[sel & 131071] = st[S_FGEN] * 4
+    let ob = ir::inst_get(sel, IN_OP_BEGIN)
+    var qt = ob
+    var qe = ob + 1
+    if ir::op_get(ob, OP_PRED) == ep {
+      qt = ob + 1
+      qe = ob
+    }
+    ir::inst_set(sel, IN_OP, O_SELECT)
+    edit::ops_begin(sel)
+    add_ref(sel, cond)
+    add_clone(sel, qt)
+    add_clone(sel, qe)
+    m = m + 1
+  }
+  while m < fsave[7] {
+    if ir::is_live(first + m) == 1 {
+      let ii = edit::run_copy(first + m)
+      armv[ii & 131071] = st[S_FGEN] * 4
+    }
+    m = m + 1
+  }
+  edit::run_end(fi, k)
+  if t >= 0 {
+    ir::blk_set(ir::fn_block(fi, t), BK_NINSTS, 0)
+  }
+  if e >= 0 {
+    ir::blk_set(ir::fn_block(fi, e), BK_NINSTS, 0)
+  }
+  ir::blk_set(jb, BK_NINSTS, 0)
+  move_edge(k, block_id(j), hid)
+  move_edge(exit, block_id(j), hid)
+  st[S_FEXIT] = exit
+  return 1
+}
+
+# give the four blocks their runs back; what the transform changed in the header's phis is kept
+fn unflatten_branch(k: i64) -> i64 {
+  let fi = st[S_FI]
+  let j = st[S_FJ]
+  let hid = block_id(k)
+  let jid = block_id(j)
+  let exit = st[S_FEXIT]
+  let bi = ir::fn_block(fi, k)
+  let flat = ir::blk_get(bi, BK_INST_BEGIN)
+  let nflat = ir::blk_get(bi, BK_NINSTS)
+  restore_run(0, k)
+  restore_run(1, st[S_FT])
+  restore_run(2, st[S_FE])
+  restore_run(3, j)
+  var a = 0
+  while a < ir::blk_get(bi, BK_NINSTS) {
+    let p = ir::blk_inst(bi, a)
+    if ir::inst_get(p, IN_OP) == O_PHI {
+      var b = 0
+      while b < nflat {
+        if ir::inst_get(flat + b, IN_OP) == O_PHI && inst_id(flat + b) == inst_id(p) {
+          ir::inst_set(p, IN_OP_BEGIN, ir::inst_get(flat + b, IN_OP_BEGIN))
+          ir::inst_set(p, IN_NOPS, ir::inst_get(flat + b, IN_NOPS))
+        }
+        b = b + 1
+      }
+    }
+    a = a + 1
+  }
+  move_edge(k, hid, jid)
+  move_edge(exit, hid, jid)
+  st[S_ARMS] = 0
+  return 0
+}
+
+fn arm_of(i: i64) -> i64 {
+  if st[S_ARMS] == 0 || armv[i & 131071] / 4 != st[S_FGEN] {
+    return 0
+  }
+  return armv[i & 131071] % 4
+}
+
+# the lanes whose iteration runs arm (1: the condition holds, 2: it does not), in the vector loop v
+fn arm_mask(v: i64, g: i64, arm: i64, cg: i64) -> i64 {
+  if arm == 1 && st[S_MASK1] >= 0 {
+    return st[S_MASK1]
+  }
+  if arm == 2 && st[S_MASK2] >= 0 {
+    return st[S_MASK2]
+  }
+  let c = values::def(st[S_FCOND])
+  let like = signed_compare(ir::inst_get(c, IN_OP))
+  var mask = cmap[st[S_FCOND] & 262143]
+  # these compares are emitted as their opposite
+  let inverse = i64(like == O_SGE || like == O_SLE || like == O_NE)
+  if inverse != i64(arm == 2) {
+    let ones = fresh_splat(g, 0 - 1)
+    mask = new_bin(v, O_XOR + TY_V256 * 256, mask, ones)
+  }
+  if arm == 1 {
+    st[S_MASK1] = mask
+  } else {
+    st[S_MASK2] = mask
+  }
+  return mask
+}
+
+# x86_vop_maskmov(false, q), vpmaskmovd or vpmaskmovq ymm
+fn maskmov_imm() -> i64 {
+  if st[S_LANE] == TY_I64 {
+    return 268468364
+  }
+  return 32908
+}
+
+fn mask_value(id: i64, gen: i64) -> i64 {
+  return i64(cgen[id & 262143] == gen && cmap[id & 262143] == V_MASK)
+}
+
 fn transform_elem() -> i64 {
   let fi = st[S_FI]
   let body = st[S_BODY]
@@ -3477,6 +3833,8 @@ fn transform_elem() -> i64 {
   while u < copies {
     let cg = st[S_GEN] + 1
     st[S_GEN] = cg
+    st[S_MASK1] = 0 - 1
+    st[S_MASK2] = 0 - 1
     var jj = 0
     while jj < ir::blk_get(bib, BK_NINSTS) {
       let i = ir::blk_inst(bib, jj)
@@ -3497,10 +3855,21 @@ fn transform_elem() -> i64 {
             } else {
               addr = fwd_address(v, st[S_A_BASE], off_id, u)
             }
-            let ld = mk_inst(v, 6, vt)
-            set_mem(ld, vt)
-            add_ref(ld, addr)
-            var got = inst_id(ld)
+            var got = 0
+            let arm = arm_of(i)
+            if arm != 0 {
+              let mask = arm_mask(v, g, arm, cg)
+              let ld = mk_inst(v, O_VMEM, vt)
+              add_ref(ld, addr)
+              add_ref(ld, mask)
+              ir::inst_set(ld, ir::IN_HEXIMM, maskmov_imm())
+              got = inst_id(ld)
+            } else {
+              let ld = mk_inst(v, 6, vt)
+              set_mem(ld, vt)
+              add_ref(ld, addr)
+              got = inst_id(ld)
+            }
             if rev == 1 && st[S_MIX] == 1 {
               got = lane_reverse(v, got)
             }
@@ -3522,10 +3891,20 @@ fn transform_elem() -> i64 {
             } else {
               addr = fwd_address(v, boi, off_id, u)
             }
-            let stv = mk_inst(v, 7, 0 - 1)
-            set_mem(stv, vt)
-            add_ref(stv, addr)
-            add_ref(stv, vv)
+            let arm = arm_of(i)
+            if arm != 0 {
+              let mask = arm_mask(v, g, arm, cg)
+              let stv = mk_inst(v, O_VMEM, 0 - 1)
+              add_ref(stv, addr)
+              add_ref(stv, mask)
+              add_ref(stv, vv)
+              ir::inst_set(stv, ir::IN_HEXIMM, maskmov_imm())
+            } else {
+              let stv = mk_inst(v, 7, 0 - 1)
+              set_mem(stv, vt)
+              add_ref(stv, addr)
+              add_ref(stv, vv)
+            }
           } else if sat_part(i, body, lane) == 1 {
             # no code of its own
           } else if sat_of(i, body, lane) != 0 {
@@ -3558,7 +3937,11 @@ fn transform_elem() -> i64 {
             var x = get_vec(g, body, oi_of(i, 0), cg)
             var y = get_vec(g, body, oi_of(i, 1), cg)
             if is_unsigned_compare(op) == 1 {
-              let sign = fresh_splat(g, 0 - 2147483648)
+              var bit = 0 - 2147483648
+              if lane == TY_I64 {
+                bit = 0 - 9223372036854775807 - 1
+              }
+              let sign = fresh_splat(g, bit)
               x = new_bin(v, O_XOR + TY_V256 * 256, x, sign)
               y = new_bin(v, O_XOR + TY_V256 * 256, y, sign)
             }
@@ -3574,7 +3957,14 @@ fn transform_elem() -> i64 {
             add_ref(ni, first)
             add_ref(ni, second)
             # x86_vop_pcmpd(eq, ymm)
-            if op == O_EQ || op == O_NE {
+            if lane == TY_I64 {
+              # vpcmpeqq and vpcmpgtq ymm
+              if op == O_EQ || op == O_NE {
+                ir::inst_set(ni, 8, 3758129449)
+              } else {
+                ir::inst_set(ni, 8, 12348064055)
+              }
+            } else if op == O_EQ || op == O_NE {
               ir::inst_set(ni, 8, 3758129270)
             } else {
               ir::inst_set(ni, 8, 3758129254)
@@ -6546,6 +6936,13 @@ entry fn main() -> i64 {
             values::build_defs(fi)
           } else if match_search(k) == 1 {
             transform_search()
+            values::build_defs(fi)
+          } else if flatten_branch(k) == 1 {
+            values::build_defs(fi)
+            if match_elem(k) == 1 {
+              transform_elem()
+            }
+            unflatten_branch(k)
             values::build_defs(fi)
           }
         }

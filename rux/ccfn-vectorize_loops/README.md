@@ -71,10 +71,17 @@ The element-wise form also takes:
 The reductions also take conditional sums into 64 bits and dot products of
 signed 16-bit elements.
 
+## Branches in the body
+
+An `if`, with or without `else`, around loads and stores of 32 or 64 bit
+elements: the arms' loads and stores become AVX2 masked moves (`VMem`), and
+values joined after the `if` are blended. As in FTLC the condition is a signed
+or equality compare, and reductions, reversed walks and floating lanes are left
+out here.
+
 ## Not ported
 
-Loops with branches left in the body (masked loads and stores: `rux/ccemit`
-refuses FTLC's `VMem` masked moves), narrowing from 64-bit elements, and FTLC's
+Narrowing from 64-bit elements, and FTLC's
 other rewrites and vectorizers (down-counted and constant-bound `int` counters,
 nest collapsing, interleave, byte rows and byte records, fill alignment).
 
