@@ -136,13 +136,12 @@ Pass programs not in the optimized pipeline are deliberately absent:
 optimized `ccfn-lower_builtin_calls` contains the bit/memory/pow lowering),
 `ccfn-expand_ovf` only runs when the target lacks overflow flags (x86-64 has
 them), and `ccfn-forward_invariant_locals` only runs after coroutine
-splitting. Two passes are excluded because they miscompile on the driver's
-metadata: `ccfn-hoist_loop_invariants` treats calls and loads as invariant
-when the full-format memory/alias and callee facts are absent, and
-`ccfn-fold_unwritten_globals` (the full-format port) still changes test
+splitting. One pass is excluded because it miscompiles on the driver's
+metadata: `ccfn-fold_unwritten_globals` (the full-format port) changes test
 results; `ccir-constants` supplies the safe plain-format
-`fold_unwritten_globals` instead. Details and failing cases are in
-`PASS-BUGS.md`.
+`fold_unwritten_globals` instead. `ccfn-hoist_loop_invariants` runs in its
+no-facts mode, where only addresses and arithmetic leave a loop. Details and
+failing cases are in `PASS-BUGS.md`.
 
 Before the pass loop, `irprep.rux` strips the synthetic main and renames the
 printf stubs in one process and prints feature flags for the pass list.
