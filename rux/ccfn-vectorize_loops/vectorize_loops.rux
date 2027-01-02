@@ -55,6 +55,19 @@ const TY_V256 = 9
 const O_VOP = 82
 const O_SEXT = 59
 const O_VTOINT = 83
+const O_EQ = 31
+const O_NE = 32
+const O_SLE = 34
+const O_SGT = 35
+const O_UGT = 39
+const O_UGE = 40
+const O_ULE = 38
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SELECT = 73
+const O_VSAD = 79
+const TY_I8 = 1
+const TY_I16 = 2
 const TY_V128 = 8
 const IN_ID = 0
 const IN_TY = 1
@@ -146,6 +159,17 @@ const S_JV2 = 52
 const S_OK = 53
 const S_IDENT = 54
 const S_ROOM_ID = 55
+const S_KIND = 56
+const S_RCMP = 57
+const S_RTY = 58
+const S_CCMP = 59
+const S_CEXT = 60
+const S_DIR = 61
+const S_FOLD = 62
+const KIND_OP = 0
+const KIND_MINMAX = 1
+const KIND_COUNT = 2
+const KIND_SAD = 3
 
 fn fail(code: i64) -> i64 {
   sys_exit(code)
@@ -1099,6 +1123,12 @@ fn transform_fill() -> i64 {
 # ---- generic integer elementwise loops (IntVectorizer subset)
 
 fn lane_shift_of(t: i64) -> i64 {
+  if t == TY_I8 {
+    return 0
+  }
+  if t == TY_I16 {
+    return 1
+  }
   if t == TY_I32 {
     return 2
   }
@@ -1116,6 +1146,17 @@ fn decompose_addr(addr: i64, iv: i64, body: i64) -> i64 {
   var s = 0
   while s < 2 {
     let oi = oi_of(addr, s)
+    if op_kind(oi) == K_REF && op_val(oi) == iv {
+      let boi = oi_of(addr, 1 - s)
+      if op_kind(boi) == K_REF {
+        let bd = values::def(op_val(boi))
+        if bd >= 0 && block_of_inst(bd) != body {
+          st[S_A_BASE] = boi
+          st[S_A_SHIFT] = 0
+          return 1
+        }
+      }
+    }
     if op_kind(oi) == K_REF {
       let di = values::def(op_val(oi))
       if di >= 0 && ir::inst_get(di, IN_OP) == O_SHL && inst_ty(di) == TY_I64
@@ -1982,24 +2023,41 @@ fn transform_elem() -> i64 {
 # the lanes folded to one and joined with the start value; the scalar loop runs what is left. Loads of i32 summed into
 # an i64 are sign-extended four at a time (vpmovsxdq).
 
-fn red_op_ok(op: i64) -> i64 {
-  return i64(op == O_ADD || op == O_AND || op == O_OR || op == O_XOR)
+fn elem_size(t: i64) -> i64 {
+  if t == TY_I8 {
+    return 1
+  }
+  if t == TY_I16 {
+    return 2
+  }
+  if t == TY_I32 {
+    return 4
+  }
+  return 8
 }
 
-# 1 when ii is the SExt to i64 of an i32 load of the body that cgen marks
-fn widened_load(ii: i64, k: i64, gen: i64) -> i64 {
-  if ir::inst_get(ii, IN_OP) != O_SEXT || inst_ty(ii) != TY_I64 || ir::inst_get(ii, IN_NOPS) != 1 {
-    return 0
+fn narrow_ty(t: i64) -> i64 {
+  return i64(t == TY_I8 || t == TY_I16)
+}
+
+fn is_cmp_op(op: i64) -> i64 {
+  return i64(op >= O_EQ && op <= O_UGE)
+}
+
+fn is_ext_op(op: i64) -> i64 {
+  return i64(op == O_SEXT || op == O_ZEXT)
+}
+
+# the instruction of block k that operand o names, or -1
+fn body_def(o: i64, k: i64) -> i64 {
+  if op_kind(o) != K_REF {
+    return 0 - 1
   }
-  let a = oi_of(ii, 0)
-  if op_is_ref(a) == 0 {
-    return 0
+  let d = values::def(op_val(o))
+  if d < 0 || block_of_inst(d) != k {
+    return 0 - 1
   }
-  let d = values::def(op_val(a))
-  if d < 0 || block_of_inst(d) != k || ir::inst_get(d, IN_OP) != O_LOAD {
-    return 0
-  }
-  return i64(cgen[op_val(a) & 262143] == gen)
+  return d
 }
 
 # an operand of a vector op: a vectorised value of the body, a constant, or an invariant of the lane type
@@ -2021,14 +2079,39 @@ fn lane_operand(o: i64, k: i64, gen: i64) -> i64 {
 }
 
 fn is_body_value(o: i64, k: i64) -> i64 {
-  if op_kind(o) != K_REF {
-    return 0
-  }
-  let d = values::def(op_val(o))
-  return i64(d >= 0 && block_of_inst(d) == k)
+  return i64(body_def(o, k) >= 0)
 }
 
-# the accumulator phi of block k and its update, into S_RPHI, S_RUPD and S_ROP
+# Select(cmp(x, y), x, y) or its swap: 1 signed max, -1 signed min, 2 unsigned max, -2 unsigned min, 0 neither
+fn select_minmax(upd: i64, k: i64) -> i64 {
+  let c = body_def(oi_of(upd, 0), k)
+  if c < 0 || ir::inst_get(c, IN_NOPS) != 2 {
+    return 0
+  }
+  let same = i64(same_operand(oi_of(c, 0), oi_of(upd, 1)) == 1 && same_operand(oi_of(c, 1), oi_of(upd, 2)) == 1)
+  let swapped = i64(same_operand(oi_of(c, 0), oi_of(upd, 2)) == 1 && same_operand(oi_of(c, 1), oi_of(upd, 1)) == 1)
+  if same == 0 && swapped == 0 {
+    return 0
+  }
+  let op = ir::inst_get(c, IN_OP)
+  var d = 0
+  if op == O_SGT || op == O_SGE {
+    d = 1
+  } else if op == O_SLT || op == O_SLE {
+    d = 0 - 1
+  } else if op == O_UGT || op == O_UGE {
+    d = 2
+  } else if op == O_ULT || op == O_ULE {
+    d = 0 - 2
+  }
+  st[S_RCMP] = c
+  if same == 1 {
+    return d
+  }
+  return 0 - d
+}
+
+# the accumulator phi of block k and its update, into S_RPHI, S_RUPD, S_ROP, S_RTY and S_KIND
 fn match_acc(k: i64) -> i64 {
   let fi = st[S_FI]
   let b = ir::fn_block(fi, k)
@@ -2062,13 +2145,49 @@ fn match_acc(k: i64) -> i64 {
   }
   let upd = values::def(op_val(ob + q))
   let op = ir::inst_get(upd, IN_OP)
-  if red_op_ok(op) == 0 || inst_ty(upd) != ty || ir::inst_get(upd, IN_NOPS) != 2 {
+  if inst_ty(upd) != ty {
     return 0
   }
   st[S_RPHI] = phi
   st[S_RUPD] = upd
   st[S_ROP] = op
-  st[S_VLANE] = ty
+  st[S_RTY] = ty
+  st[S_KIND] = KIND_OP
+  st[S_RCMP] = 0 - 1
+  st[S_CCMP] = 0 - 1
+  st[S_CEXT] = 0 - 1
+  if op == O_SELECT && ir::inst_get(upd, IN_NOPS) == 3 {
+    let id = ir::inst_get(phi, IN_ID)
+    let x = oi_of(upd, 1)
+    let y = oi_of(upd, 2)
+    let xp = i64(op_kind(x) == K_REF && op_val(x) == id)
+    let yp = i64(op_kind(y) == K_REF && op_val(y) == id)
+    if xp + yp != 1 {
+      return 0
+    }
+    st[S_DIR] = select_minmax(upd, k)
+    st[S_KIND] = KIND_MINMAX
+    return i64(st[S_DIR] != 0)
+  }
+  if (op != O_ADD && op != O_AND && op != O_OR && op != O_XOR) || ir::inst_get(upd, IN_NOPS) != 2 {
+    return 0
+  }
+  # a count: the term is a compare, or a compare widened to the accumulator's type
+  let x = acc_term()
+  if op == O_ADD && x >= 0 {
+    let d = body_def(x, k)
+    if d >= 0 && is_cmp_op(ir::inst_get(d, IN_OP)) == 1 {
+      st[S_CCMP] = d
+      st[S_KIND] = KIND_COUNT
+    } else if d >= 0 && is_ext_op(ir::inst_get(d, IN_OP)) == 1 {
+      let c = body_def(oi_of(d, 0), k)
+      if c >= 0 && is_cmp_op(ir::inst_get(c, IN_OP)) == 1 {
+        st[S_CCMP] = c
+        st[S_CEXT] = d
+        st[S_KIND] = KIND_COUNT
+      }
+    }
+  }
   return 1
 }
 
@@ -2076,8 +2195,12 @@ fn match_acc(k: i64) -> i64 {
 fn acc_term() -> i64 {
   let upd = st[S_RUPD]
   let id = ir::inst_get(st[S_RPHI], IN_ID)
-  let a = oi_of(upd, 0)
-  let b = oi_of(upd, 1)
+  var first = 0
+  if ir::inst_get(upd, IN_OP) == O_SELECT {
+    first = 1
+  }
+  let a = oi_of(upd, first)
+  let b = oi_of(upd, first + 1)
   if op_kind(a) == K_REF && op_val(a) == id {
     return b
   }
@@ -2121,51 +2244,117 @@ fn red_uses_ok(k: i64) -> i64 {
   return 1
 }
 
+# the memory type of the loads of block k, or -1 when there is none or they differ
+fn load_type(k: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], k)
+  var t = 0 - 1
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 1 && ir::inst_get(i, IN_OP) == O_LOAD {
+      let m = ir::inst_get(i, IN_MEM_TY)
+      if m != TY_I8 && m != TY_I16 && m != TY_I32 && m != TY_I64 {
+        return 0 - 1
+      }
+      if t >= 0 && t != m {
+        return 0 - 1
+      }
+      t = m
+    }
+    j = j + 1
+  }
+  return t
+}
+
+# the vector lane type: S_VLANE from the accumulator and the element type S_LTY; 1 when the pair is supported
+fn red_lanes() -> i64 {
+  let rty = st[S_RTY]
+  let lty = st[S_LTY]
+  st[S_VLANE] = rty
+  if st[S_KIND] == KIND_COUNT {
+    # i32 lanes count into an i64 accumulator through a widening at the end
+    if lty == TY_I64 {
+      return i64(rty == TY_I64 && st[S_CEXT] >= 0)
+    }
+    st[S_VLANE] = TY_I32
+    return i64((rty == TY_I32 && st[S_CEXT] < 0) || (rty == TY_I64 && st[S_CEXT] >= 0))
+  }
+  if rty == TY_I32 {
+    return i64(lty != TY_I64)
+  }
+  if lty == TY_I8 {
+    return i64(st[S_ROP] == O_ADD && st[S_KIND] == KIND_OP)
+  }
+  return i64(lty == TY_I64 || (lty == TY_I32 && st[S_KIND] == KIND_OP))
+}
+
 # the loads and ops of the body; 1 when every instruction is one the vector loop can repeat
 fn match_terms(k: i64) -> i64 {
   let fi = st[S_FI]
   let b = ir::fn_block(fi, k)
   let iv = st[S_IV]
   let ivid = ir::inst_get(iv, IN_ID)
+  let lty = load_type(k)
+  if lty < 0 {
+    return 0
+  }
+  st[S_LTY] = lty
+  if red_lanes() == 0 {
+    return 0
+  }
   let ty = st[S_VLANE]
+  let wide = i64(ty == TY_I64 && lty != TY_I64)
   let gen = st[S_GEN] + 1
   st[S_GEN] = gen
   var nloads = 0
-  var load_ty = ty
-  if ty == TY_I64 {
-    let x = acc_term()
-    if is_body_value(x, k) == 1 && ir::inst_get(values::def(op_val(x)), IN_OP) == O_SEXT {
-      load_ty = TY_I32
-    }
-  }
-  st[S_LTY] = load_ty
+  var nops = 0
+  var unsigned_load = 0
   var j = 0
   while j < ir::blk_get(b, BK_NINSTS) {
     let i = ir::blk_inst(b, j)
-    if ir::is_live(i) == 1 && i != iv && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] {
+    if ir::is_live(i) == 1 && i != iv && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != st[S_RCMP] {
       let op = ir::inst_get(i, IN_OP)
       let iid = ir::inst_get(i, IN_ID)
       if is_addr_shl(i, ivid, k) == 1 {
         # an address shift
       } else if is_addr_add(i, ivid, k) == 1 {
-        if st[S_A_SHIFT] != lane_shift_of(load_ty) {
+        if st[S_A_SHIFT] != lane_shift_of(lty) {
           return 0
         }
       } else if op == O_LOAD && ir::inst_get(i, IN_NOPS) == 1 {
-        if ir::inst_get(i, IN_MEM_TY) != load_ty || inst_ty(i) != load_ty {
+        var want = lty
+        if narrow_ty(lty) == 1 {
+          want = TY_I32
+        }
+        if inst_ty(i) != want {
           return 0
         }
         let ai = oi_of(i, 0)
         if is_body_value(ai, k) == 0 || decompose_addr(values::def(op_val(ai)), ivid, k) == 0 {
           return 0
         }
-        if st[S_A_SHIFT] != lane_shift_of(load_ty) {
+        if st[S_A_SHIFT] != lane_shift_of(lty) {
           return 0
         }
         cgen[iid & 262143] = gen
         nloads = nloads + 1
-      } else if load_ty != ty {
-        if widened_load(i, k, gen) == 0 {
+        unsigned_load = i64(ir::inst_get(i, IN_MEM_SIGNED) == 0)
+      } else if i == st[S_CCMP] {
+        if ir::inst_get(i, IN_NOPS) != 2 || lane_operand(oi_of(i, 0), k, gen) == 0 || lane_operand(oi_of(i, 1), k, gen) == 0 {
+          return 0
+        }
+        # no unsigned compare of 64-bit lanes: its sign constant is not written here
+        if ty == TY_I64 && op >= O_ULT {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        nops = nops + 1
+      } else if i == st[S_CEXT] {
+        cgen[iid & 262143] = gen
+      } else if wide == 1 {
+        # only the widening of an i32 load
+        let d = body_def(oi_of(i, 0), k)
+        if is_ext_op(op) == 0 || inst_ty(i) != TY_I64 || d < 0 || ir::inst_get(d, IN_OP) != O_LOAD {
           return 0
         }
         cgen[iid & 262143] = gen
@@ -2174,6 +2363,7 @@ fn match_terms(k: i64) -> i64 {
           return 0
         }
         cgen[iid & 262143] = gen
+        nops = nops + 1
       } else if (op == O_ADD || op == O_SUB || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR)
                  && inst_ty(i) == ty && ir::inst_get(i, IN_NOPS) == 2 {
         if op == O_MUL && ty != TY_I32 {
@@ -2183,6 +2373,7 @@ fn match_terms(k: i64) -> i64 {
           return 0
         }
         cgen[iid & 262143] = gen
+        nops = nops + 1
       } else {
         return 0
       }
@@ -2193,7 +2384,17 @@ fn match_terms(k: i64) -> i64 {
     return 0
   }
   let x = acc_term()
-  return i64(is_body_value(x, k) == 1 && cgen[op_val(x) & 262143] == gen)
+  if x < 0 || is_body_value(x, k) == 0 || cgen[op_val(x) & 262143] != gen {
+    return 0
+  }
+  # a plain sum of unsigned bytes is FTLC's sum of absolute differences against zero
+  if st[S_KIND] == KIND_OP && st[S_ROP] == O_ADD && lty == TY_I8 && nloads == 1 && nops == 0 && unsigned_load == 1 {
+    st[S_KIND] = KIND_SAD
+    st[S_VLANE] = TY_I64
+  } else if st[S_RTY] == TY_I64 && lty == TY_I8 && st[S_KIND] != KIND_COUNT {
+    return 0
+  }
+  return 1
 }
 
 fn match_red(k: i64) -> i64 {
@@ -2203,9 +2404,16 @@ fn match_red(k: i64) -> i64 {
   if match_terms(k) != 1 || red_uses_ok(k) != 1 {
     return 0
   }
+  # unsigned 64-bit min and max need a sign constant that is not written here
+  if st[S_KIND] == KIND_MINMAX && st[S_VLANE] == TY_I64 && (st[S_DIR] == 2 || st[S_DIR] == 0 - 2) {
+    return 0
+  }
   var step = 16
   if st[S_VLANE] == TY_I64 {
     step = 8
+  }
+  if st[S_KIND] == KIND_SAD {
+    step = 32
   }
   if o_const(st[S_START]) == 1 && o_const(st[S_BOUND]) == 1 && o_int(st[S_BOUND]) - o_int(st[S_START]) < step {
     return 0
@@ -2213,22 +2421,6 @@ fn match_red(k: i64) -> i64 {
   st[S_STEP] = step
   st[S_BODY] = k
   return 1
-}
-
-# a binary vector or scalar instruction op(a, b) of type ty at the end of block n
-fn red_bin(n: i64, op: i64, ty: i64) -> i64 {
-  let ni = mk_inst(n, op, ty)
-  if ty == TY_V128 || ty == TY_V256 {
-    set_mem(ni, st[S_VLANE])
-  }
-  return ni
-}
-
-fn red_join(n: i64, ty: i64, a: i64) -> i64 {
-  let ni = red_bin(n, st[S_ROP], ty)
-  add_ref(ni, a)
-  add_ref(ni, st[S_RB])
-  return inst_id(ni)
 }
 
 # VOp a [imm] of type ty at the end of block n
@@ -2239,64 +2431,275 @@ fn red_vop(n: i64, ty: i64, imm: i64, a: i64) -> i64 {
   return inst_id(ni)
 }
 
+fn red_vop2(n: i64, imm: i64, a: i64, b: i64) -> i64 {
+  var ty = TY_V256
+  if st[S_FOLD] == 1 {
+    ty = TY_V128
+  }
+  let ni = mk_inst(n, O_VOP, ty)
+  ir::inst_set(ni, ir::IN_HEXIMM, imm)
+  add_ref(ni, a)
+  add_ref(ni, b)
+  return inst_id(ni)
+}
+
+# a lane op a op b of the loop's lane type, in ymm, or in xmm once the fold has split the halves
+fn red_bin(n: i64, op: i64, a: i64, b: i64) -> i64 {
+  var ty = TY_V256
+  if st[S_FOLD] == 1 {
+    ty = TY_V128
+  }
+  let ni = mk_inst(n, op, ty)
+  set_mem(ni, st[S_VLANE])
+  add_ref(ni, a)
+  add_ref(ni, b)
+  return inst_id(ni)
+}
+
+# the larger (S_DIR > 0) or smaller of the accumulator a and x, lane by lane
+fn red_minmax(n: i64, a: i64, x: i64) -> i64 {
+  let dir = st[S_DIR]
+  let xmm = st[S_FOLD]
+  if st[S_VLANE] == TY_I64 {
+    # vpcmpgtq and vpblendvb
+    var gt = 12348064055
+    var blend = 20937998924
+    if xmm == 1 {
+      gt = 8589934903
+      blend = 25769804364
+    }
+    var mask = 0
+    if dir > 0 {
+      mask = red_vop2(n, gt, x, a)
+    } else {
+      mask = red_vop2(n, gt, a, x)
+    }
+    var ty = TY_V256
+    if xmm == 1 {
+      ty = TY_V128
+    }
+    let r = mk_inst(n, O_VOP, ty)
+    ir::inst_set(r, ir::IN_HEXIMM, blend)
+    add_ref(r, a)
+    add_ref(r, x)
+    add_ref(r, mask)
+    return inst_id(r)
+  }
+  # vpmaxsd, vpminsd, vpmaxud, vpminud
+  var imm = 12348064061
+  if dir == 0 - 1 {
+    imm = 12348064057
+  } else if dir == 2 {
+    imm = 12348064063
+  } else if dir == 0 - 2 {
+    imm = 12348064059
+  }
+  if xmm == 1 {
+    # the VEX.128 form: without the 256-bit bits
+    imm = imm - 3758129152
+  }
+  return red_vop2(n, imm, a, x)
+}
+
+# join two partial results
+fn red_combine(n: i64, a: i64, b: i64) -> i64 {
+  if st[S_KIND] == KIND_MINMAX {
+    return red_minmax(n, a, b)
+  }
+  var op = st[S_ROP]
+  if st[S_KIND] != KIND_OP {
+    op = O_ADD
+  }
+  return red_bin(n, op, a, b)
+}
+
+# a splat of the number v in the lane type, made in the guard block
+fn splat_num(v: i64) -> i64 {
+  let sp = mk_inst(st[S_G], O_SPLAT, TY_V256)
+  set_mem(sp, st[S_VLANE])
+  add_const(sp, v)
+  return inst_id(sp)
+}
+
+# operand o of an unsigned compare as a signed vector: its sign bit flipped (i32 lanes)
+fn flipped(o: i64, cg: i64) -> i64 {
+  let sign = 0 - 2147483647 - 1
+  if op_kind(o) == K_NUM {
+    var c = o_int(o)
+    if c > 2147483647 {
+      c = c - 4294967296
+    }
+    if c < 0 {
+      return splat_num(c + 2147483648)
+    }
+    return splat_num(c - 2147483648)
+  }
+  let d = body_def(o, st[S_BODY])
+  if d >= 0 {
+    let s = splat_num(sign)
+    return red_bin(st[S_V], O_XOR, cmap[op_val(o) & 262143], s)
+  }
+  let x = mk_inst(st[S_G], O_XOR, TY_I32)
+  add_ref(x, op_val(o))
+  add_const(x, sign)
+  let xid = inst_id(x)
+  let sp = mk_inst(st[S_G], O_SPLAT, TY_V256)
+  set_mem(sp, st[S_VLANE])
+  add_ref(sp, xid)
+  return inst_id(sp)
+}
+
+# the compare c as a lane mask: pcmpeq and pcmpgt, with swaps and a complement for the other predicates
+fn red_mask(c: i64, cg: i64) -> i64 {
+  let v = st[S_V]
+  let body = st[S_BODY]
+  var op = ir::inst_get(c, IN_OP)
+  var l = 0
+  var r = 0
+  if op >= O_ULT {
+    l = flipped(oi_of(c, 0), cg)
+    r = flipped(oi_of(c, 1), cg)
+    if op == O_ULT {
+      op = O_SLT
+    } else if op == O_ULE {
+      op = O_SLE
+    } else if op == O_UGT {
+      op = O_SGT
+    } else {
+      op = O_SGE
+    }
+  } else {
+    l = get_vec(st[S_G], body, oi_of(c, 0), cg)
+    r = get_vec(st[S_G], body, oi_of(c, 1), cg)
+  }
+  var mk = 0
+  if op == O_EQ || op == O_NE {
+    mk = red_bin(v, O_EQ, l, r)
+  } else if op == O_SLT || op == O_SGE {
+    mk = red_bin(v, O_SGT, r, l)
+  } else {
+    mk = red_bin(v, O_SGT, l, r)
+  }
+  if op == O_NE || op == O_SGE || op == O_SLE {
+    let ones = splat_num(0 - 1)
+    mk = red_bin(v, O_XOR, mk, ones)
+  }
+  return mk
+}
+
+# the load i of copy u: elements the size of a lane are read as they are, narrower ones are extended to the lanes
+fn red_load(i: i64, u: i64) -> i64 {
+  let v = st[S_V]
+  let lty = st[S_LTY]
+  let lane = st[S_VLANE]
+  decompose_addr(values::def(op_val(oi_of(i, 0))), ir::inst_get(st[S_IV], IN_ID), st[S_BODY])
+  var bytes = 32
+  if st[S_KIND] != KIND_SAD {
+    var lanes = 8
+    if lane == TY_I64 {
+      lanes = 4
+    }
+    bytes = lanes * elem_size(lty)
+  }
+  let p = mk_inst(v, O_ADD, TY_I64)
+  add_ref(p, op_val(st[S_A_BASE]))
+  add_ref(p, st[S_OFF])
+  var addr = inst_id(p)
+  if u > 0 {
+    let p2 = mk_inst(v, O_ADD, TY_I64)
+    add_ref(p2, addr)
+    add_const(p2, bytes * u)
+    addr = inst_id(p2)
+  }
+  var x = 0
+  if bytes == 8 {
+    # movq, then the quadword as the low half of an xmm
+    let q = mk_inst(v, O_LOAD, TY_I64)
+    set_mem(q, TY_I64)
+    add_ref(q, addr)
+    let qid = inst_id(q)
+    let sp = mk_inst(v, O_SPLAT, TY_V128)
+    set_mem(sp, TY_I64)
+    add_ref(sp, qid)
+    ir::inst_imm(sp, 1)
+    x = inst_id(sp)
+  } else {
+    var t = TY_V256
+    if bytes == 16 {
+      t = TY_V128
+    }
+    let ld = mk_inst(v, O_LOAD, t)
+    set_mem(ld, t)
+    add_ref(ld, addr)
+    x = inst_id(ld)
+  }
+  if narrow_ty(lty) == 0 || st[S_KIND] == KIND_SAD {
+    return x
+  }
+  # vpmovsxbd, vpmovsxwd, vpmovzxbd, vpmovzxwd
+  var imm = 536920353
+  if lty == TY_I16 {
+    imm = 536920355
+  }
+  if ir::inst_get(i, IN_MEM_SIGNED) == 0 {
+    imm = imm + 16
+  }
+  return red_vop(v, TY_V256, imm, x)
+}
+
 # the value of one body instruction in the vector loop v, copy u
 fn red_emit(i: i64, cg: i64, u: i64) -> i64 {
-  let g = st[S_G]
   let v = st[S_V]
   let body = st[S_BODY]
   let op = ir::inst_get(i, IN_OP)
   let iid = ir::inst_get(i, IN_ID)
-  let widen = i64(st[S_LTY] != st[S_VLANE])
+  var out = 0
   if op == O_LOAD {
-    decompose_addr(values::def(op_val(oi_of(i, 0))), ir::inst_get(st[S_IV], IN_ID), body)
-    let p = mk_inst(v, O_ADD, TY_I64)
-    add_ref(p, op_val(st[S_A_BASE]))
-    add_ref(p, st[S_OFF])
-    var addr = inst_id(p)
-    if u > 0 {
-      let p2 = mk_inst(v, O_ADD, TY_I64)
-      add_ref(p2, addr)
-      add_const(p2, (32 - 16 * widen) * u)
-      addr = inst_id(p2)
+    out = red_load(i, u)
+    if st[S_KIND] == KIND_SAD {
+      let zero = splat_num(0)
+      let sad = mk_inst(v, O_VSAD, TY_V256)
+      set_mem(sad, TY_I8)
+      add_ref(sad, out)
+      add_ref(sad, zero)
+      out = inst_id(sad)
     }
-    var lt = TY_V256
-    if widen == 1 {
-      lt = TY_V128
+  } else if i == st[S_CCMP] {
+    out = red_mask(i, cg)
+  } else if i == st[S_CEXT] || (st[S_KIND] == KIND_SAD && is_ext_op(op) == 1) {
+    out = cmap[op_val(oi_of(i, 0)) & 262143]
+  } else if is_ext_op(op) == 1 {
+    # vpmovsxdq and vpmovzxdq
+    var imm = 536920357
+    if op == O_ZEXT {
+      imm = 536920373
     }
-    let ld = mk_inst(v, O_LOAD, lt)
-    set_mem(ld, lt)
-    add_ref(ld, addr)
-    cgen[iid & 262143] = cg
-    cmap[iid & 262143] = inst_id(ld)
-    return 0
-  }
-  if op == O_SEXT {
-    # vpmovsxdq ymm
-    let w = red_vop(v, TY_V256, 536920357, cmap[op_val(oi_of(i, 0)) & 262143])
-    cgen[iid & 262143] = cg
-    cmap[iid & 262143] = w
-    return 0
-  }
-  let va = get_vec(g, body, oi_of(i, 0), cg)
-  var ni = 0
-  if op == O_SHL {
-    ni = red_bin(v, op, TY_V256)
-    add_ref(ni, va)
-    add_const(ni, o_int(oi_of(i, 1)))
+    out = red_vop(v, TY_V256, imm, cmap[op_val(oi_of(i, 0)) & 262143])
   } else {
-    let vb = get_vec(g, body, oi_of(i, 1), cg)
-    if op == O_MUL {
-      ni = mk_inst(v, O_VOP, TY_V256)
-      set_mem(ni, TY_I32)
-      ir::inst_set(ni, ir::IN_HEXIMM, 3758129472)
+    let va = get_vec(st[S_G], body, oi_of(i, 0), cg)
+    var ni = 0
+    if op == O_SHL {
+      ni = mk_inst(v, op, TY_V256)
+      set_mem(ni, st[S_VLANE])
+      add_ref(ni, va)
+      add_const(ni, o_int(oi_of(i, 1)))
     } else {
-      ni = red_bin(v, op, TY_V256)
+      let vb = get_vec(st[S_G], body, oi_of(i, 1), cg)
+      if op == O_MUL {
+        ni = mk_inst(v, O_VOP, TY_V256)
+        set_mem(ni, TY_I32)
+        ir::inst_set(ni, ir::IN_HEXIMM, 3758129472)
+      } else {
+        ni = mk_inst(v, op, TY_V256)
+        set_mem(ni, st[S_VLANE])
+      }
+      add_ref(ni, va)
+      add_ref(ni, vb)
     }
-    add_ref(ni, va)
-    add_ref(ni, vb)
+    out = inst_id(ni)
   }
   cgen[iid & 262143] = cg
-  cmap[iid & 262143] = inst_id(ni)
+  cmap[iid & 262143] = out
   return 0
 }
 
@@ -2310,7 +2713,7 @@ fn red_copy(u: i64) -> i64 {
   var j = 0
   while j < ir::blk_get(bib, BK_NINSTS) {
     let i = ir::blk_inst(bib, j)
-    if ir::is_live(i) == 1 && i != st[S_IV] && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] {
+    if ir::is_live(i) == 1 && i != st[S_IV] && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != st[S_RCMP] {
       if is_addr_shl(i, ivid, st[S_BODY]) == 0 && is_addr_add(i, ivid, st[S_BODY]) == 0 {
         red_emit(i, cg, u)
       }
@@ -2318,6 +2721,17 @@ fn red_copy(u: i64) -> i64 {
     j = j + 1
   }
   return cmap[op_val(acc_term()) & 262143]
+}
+
+# the value the accumulator phi has before the loop
+fn red_start() -> i64 {
+  let phi = st[S_RPHI]
+  let bid = block_id(st[S_BODY])
+  let ob = ir::inst_get(phi, IN_OP_BEGIN)
+  if ir::op_get(ob, OP_PRED) == bid {
+    return ob + 1
+  }
+  return ob
 }
 
 # the guard: g runs the vector loop when at least one step is left
@@ -2328,22 +2742,40 @@ fn red_guard() -> i64 {
   let trip = mk_inst(g, O_SUB, TY_I64)
   make_operand_from(trip, bound_oi)
   make_operand_from(trip, start_oi)
+  let trip_id = inst_id(trip)
   let sge = mk_inst(g, O_SGE, TY_I32)
-  add_ref(sge, inst_id(trip))
+  add_ref(sge, trip_id)
   add_const(sge, st[S_STEP])
-  var ok = guard_ok(g, sge, start_oi, bound_oi)
+  var ok = sge
+  if st[S_KIND] == KIND_COUNT && st[S_VLANE] != st[S_RTY] {
+    # keeps every i32 lane from wrapping before it is widened
+    let lim = mk_inst(g, O_SLT, TY_I32)
+    add_ref(lim, trip_id)
+    add_const(lim, 8589934592)
+    let lim_id = inst_id(lim)
+    let sge_id = inst_id(sge)
+    ok = mk_inst(g, O_AND, TY_I32)
+    add_ref(ok, sge_id)
+    add_ref(ok, lim_id)
+  }
+  ok = guard_ok(g, ok, start_oi, bound_oi)
   if st[S_UNSIGN] == 1 {
     ok = and_nonnegative(g, ok, start_oi, bound_oi)
   }
   st[S_OK] = inst_id(ok)
-  var identity = 0
-  if st[S_ROP] == O_AND {
-    identity = 0 - 1
+  if st[S_KIND] == KIND_MINMAX {
+    # min and max are idempotent: every lane starts at the start value
+    let sp = mk_inst(g, O_SPLAT, TY_V256)
+    set_mem(sp, st[S_VLANE])
+    make_operand_from(sp, red_start())
+    st[S_IDENT] = inst_id(sp)
+  } else {
+    var identity = 0
+    if st[S_ROP] == O_AND && st[S_KIND] == KIND_OP {
+      identity = 0 - 1
+    }
+    st[S_IDENT] = splat_num(identity)
   }
-  let sp = mk_inst(g, O_SPLAT, TY_V256)
-  set_mem(sp, st[S_VLANE])
-  add_const(sp, identity)
-  st[S_IDENT] = inst_id(sp)
   let sub = mk_inst(g, O_SUB, TY_I64)
   make_operand_from(sub, bound_oi)
   add_const(sub, st[S_STEP] - 1)
@@ -2363,11 +2795,25 @@ fn red_phi_set(phi_id: i64, init_id: i64, latch: i64) -> i64 {
   return 0
 }
 
+# the accumulator acc after the term x
+fn red_update(acc: i64, x: i64) -> i64 {
+  if st[S_KIND] == KIND_COUNT {
+    # a true lane is -1
+    return red_bin(st[S_V], O_SUB, acc, x)
+  }
+  return red_combine(st[S_V], acc, x)
+}
+
+# the vector loop: two accumulators (one for a byte sum)
 fn red_loop() -> i64 {
   let g = st[S_G]
   let v = st[S_V]
+  let two = i64(st[S_KIND] != KIND_SAD)
   let jv = inst_id(mk_inst(v, O_PHI, TY_I64))
-  let a2 = inst_id(mk_inst(v, O_PHI, TY_V256))
+  var a2 = 0
+  if two == 1 {
+    a2 = inst_id(mk_inst(v, O_PHI, TY_V256))
+  }
   let a1 = inst_id(mk_inst(v, O_PHI, TY_V256))
   pred_append(v, g)
   pred_append(v, v)
@@ -2375,10 +2821,13 @@ fn red_loop() -> i64 {
   add_ref(off, jv)
   add_const(off, lane_shift_of(st[S_LTY]))
   st[S_OFF] = inst_id(off)
-  st[S_RB] = red_copy(0)
-  let u1 = red_join(v, TY_V256, a1)
-  st[S_RB] = red_copy(1)
-  let u2 = red_join(v, TY_V256, a2)
+  let x1 = red_copy(0)
+  let u1 = red_update(a1, x1)
+  var u2 = 0
+  if two == 1 {
+    let x2 = red_copy(1)
+    u2 = red_update(a2, x2)
+  }
   let jv2 = mk_inst(v, O_ADD, TY_I64)
   add_ref(jv2, jv)
   add_const(jv2, st[S_STEP])
@@ -2391,7 +2840,9 @@ fn red_loop() -> i64 {
   add_ref(br, more_id)
   ir::inst_set(br, IN_TARGET0, block_id(v))
   ir::inst_set(br, IN_TARGET1, block_id(st[S_M]))
-  red_phi_set(a2, st[S_IDENT], u2)
+  if two == 1 {
+    red_phi_set(a2, st[S_IDENT], u2)
+  }
   red_phi_set(a1, st[S_IDENT], u1)
   let p = find_inst_in(st[S_FI], v, jv)
   clear_ops(p)
@@ -2405,22 +2856,46 @@ fn red_loop() -> i64 {
   return 0
 }
 
-# fold the two accumulators to one lane and join the start value; returns the result
+# an operand of the scalar compare or select that ends a min or max: the accumulator reads the start value
+fn red_mirror(ii: i64, o: i64, low: i64) -> i64 {
+  if op_kind(o) == K_REF && op_val(o) == ir::inst_get(st[S_RPHI], IN_ID) {
+    make_operand_from(ii, red_start())
+  } else {
+    add_ref(ii, low)
+  }
+  return 0
+}
+
+# fold the accumulators to one lane and join the start value; returns the result
 fn red_fold() -> i64 {
   let m = st[S_M]
+  var sum = st[S_RSUM]
+  if st[S_KIND] != KIND_SAD {
+    sum = red_combine(m, sum, st[S_RB])
+  }
+  if st[S_KIND] == KIND_COUNT && st[S_VLANE] != st[S_RTY] {
+    # the i32 counts, halves widened to i64 and added (vpaddq)
+    let hi = red_vop(m, TY_V128, 13958763065, sum)
+    let whi = red_vop(m, TY_V256, 536920373, hi)
+    let lo = red_vop(m, TY_V128, 9663692911, sum)
+    let wlo = red_vop(m, TY_V256, 536920373, lo)
+    sum = red_vop2(m, 3758129364, wlo, whi)
+    st[S_VLANE] = TY_I64
+  }
   let ty = st[S_VLANE]
-  let sum = red_join(m, TY_V256, st[S_RSUM])
   # the low and high halves of the ymm
   let lo = red_vop(m, TY_V128, 9663692911, sum)
-  st[S_RB] = red_vop(m, TY_V128, 13958763065, sum)
-  var x = red_join(m, TY_V128, lo)
+  let hi = red_vop(m, TY_V128, 13958763065, sum)
+  st[S_FOLD] = 1
+  var x = red_combine(m, lo, hi)
   # pshufd: the high quadword, then for i32 lanes the second dword
-  st[S_RB] = red_vop(m, TY_V128, 5132400, x)
-  x = red_join(m, TY_V128, x)
+  let s1 = red_vop(m, TY_V128, 5132400, x)
+  x = red_combine(m, x, s1)
   if ty == TY_I32 {
-    st[S_RB] = red_vop(m, TY_V128, 11620464, x)
-    x = red_join(m, TY_V128, x)
+    let s2 = red_vop(m, TY_V128, 11620464, x)
+    x = red_combine(m, x, s2)
   }
+  st[S_FOLD] = 0
   let t = mk_inst(m, O_VTOINT, ty)
   add_ref(t, x)
   # VToIntKind: Low64 = 3, Low32 = 4 (without it ccemit takes 0, a byte movemask)
@@ -2429,17 +2904,32 @@ fn red_fold() -> i64 {
     kind = 3
   }
   ir::inst_imm(t, kind)
-  let low = inst_id(t)
-  # the start value
-  let phi = st[S_RPHI]
-  let bid = block_id(st[S_BODY])
-  let ob = ir::inst_get(phi, IN_OP_BEGIN)
-  var q = 0
-  if ir::op_get(ob, OP_PRED) == bid {
-    q = 1
+  var low = inst_id(t)
+  let rty = st[S_RTY]
+  if rty == TY_I32 && ty == TY_I64 {
+    let tr = mk_inst(m, O_TRUNC, TY_I32)
+    add_ref(tr, low)
+    low = inst_id(tr)
   }
-  let res = mk_inst(m, st[S_ROP], ty)
-  make_operand_from(res, ob + q)
+  if st[S_KIND] == KIND_MINMAX {
+    let c = st[S_RCMP]
+    let upd = st[S_RUPD]
+    let pick = mk_inst(m, ir::inst_get(c, IN_OP), TY_I32)
+    red_mirror(pick, oi_of(c, 0), low)
+    red_mirror(pick, oi_of(c, 1), low)
+    let pick_id = inst_id(pick)
+    let sel = mk_inst(m, O_SELECT, rty)
+    add_ref(sel, pick_id)
+    red_mirror(sel, oi_of(upd, 1), low)
+    red_mirror(sel, oi_of(upd, 2), low)
+    return inst_id(sel)
+  }
+  var op = st[S_ROP]
+  if st[S_KIND] != KIND_OP {
+    op = O_ADD
+  }
+  let res = mk_inst(m, op, rty)
+  make_operand_from(res, red_start())
   add_ref(res, low)
   return inst_id(res)
 }
@@ -2513,6 +3003,7 @@ fn transform_red() -> i64 {
   vec_gen_reset()
   st[S_LANE] = st[S_VLANE]
   st[S_VT] = TY_V256
+  st[S_FOLD] = 0
   red_guard()
   red_loop()
   let gbr = mk_inst(g, O_CONDBR, 0 - 1)
