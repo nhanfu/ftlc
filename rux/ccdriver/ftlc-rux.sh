@@ -1160,6 +1160,14 @@ while IFS= read -r src; do
     *.o)
       printf '%s\n' "$src" >> "$WORK/objects"
       ;;
+    *.bin)
+      # raw data, which ccelf names after the file
+      if [ "$ASLD" = 1 ]; then
+        echo "ftlc-rux.sh: $src needs ccelf" >&2
+        exit 2
+      fi
+      printf '%s\n' "$src" >> "$WORK/objects"
+      ;;
     *)
       echo "ftlc-rux.sh: cannot link $src" >&2
       exit 2

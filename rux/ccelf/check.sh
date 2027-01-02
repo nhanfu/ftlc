@@ -110,6 +110,17 @@ undefined_test() {
   return 0
 }
 
+# a .bin input is its bytes and a NUL, under the file's name
+blob_test() {
+  printf 'hello, blob' > "$WORK/greeting.bin"
+  printf '.text\n.globl _start\n_start:\n  movl $1, %%eax\n  movl $1, %%edi\n  leaq greeting(%%rip), %%rsi\n  movl $11, %%edx\n  syscall\n  movzbl greeting+11(%%rip), %%edi\n  movl $60, %%eax\n  syscall\n' > "$WORK/b.s"
+  as -o "$WORK/b.o" "$WORK/b.s" || return 1
+  "$WORK/ccelf" -static -o "$WORK/b.exe" "$WORK/b.o" "$WORK/greeting.bin" || return 1
+  out=$("$WORK/b.exe") || { echo "FAIL blob: no NUL after the bytes"; return 1; }
+  [ "$out" = "hello, blob" ] || { echo "FAIL blob: $out"; return 1; }
+  return 0
+}
+
 static_multi_test() {
   cat > "$WORK/m1.s" <<'EOF'
 .text
@@ -352,6 +363,13 @@ fi
 if ccasm_input_test; then
   pass=$((pass + 1))
   echo "ok ccasm input"
+else
+  fail=$((fail + 1))
+fi
+
+if blob_test; then
+  pass=$((pass + 1))
+  echo "ok raw data"
 else
   fail=$((fail + 1))
 fi

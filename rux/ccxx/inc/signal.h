@@ -65,8 +65,9 @@ inline int __sigaction(int sig, const struct sigaction *act, struct sigaction *o
 }
 // a macro, as the function and the struct share the name
 #define sigaction(sig, act, old) __sigaction(sig, act, old)
-namespace std {
-inline sighandler_t signal(int sig, sighandler_t h) { return ::signal(sig, h); }
-inline int raise(int sig) { return ::raise(sig); }
-}
+// std::name and the plain name are one function, so both work with and without `using namespace std`
+inline sighandler_t __signal_t(int sig, sighandler_t h) { return signal(sig, h); }
+#define signal(sig, h) __signal_t(sig, h)
+inline int __raise_t(int sig) { return raise(sig); }
+#define raise(sig) __raise_t(sig)
 #endif

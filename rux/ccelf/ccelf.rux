@@ -65,6 +65,8 @@ arena htail: i64 slot 28 len 262144
 arena hnext: i64 slot 29 len 262144
 # exported[d]: 1 when a system library defines the dynamic symbol d
 arena exported: i64 slot 30 len 4096
+# raw data inputs, 4 words each: the argument (offset, length), the size, and the offset after .rodata
+arena blobs: i64 slot 31 len 256
 
 # data strings (all literals in one table, addressed by compile-time offsets)
 data tbl {
@@ -107,6 +109,8 @@ data tbl {
   P_LDSO = "/lib64/ld-linux-x86-64.so.2"
   S_LIBC = "libc.so.6"
   S_LIBM = "libm.so.6"
+  S_ENVIRON = "environ"
+  S_UENVIRON = "__environ"
   S_CCASM = "ccasm 1"
   S_SECTION = "section "
   S_BYTES = "bytes "
@@ -165,6 +169,11 @@ const K_RO = 2
 const K_DATA = 3
 const K_BSS = 4
 const K_ABS = 5
+# raw data: a second part of .rodata, copied from its file when the output is written, so no arena bounds it
+const K_BLOB = 6
+const NBLOBMAX = 64
+const ST_NBLOB = 65
+const ST_BLOBN = 66
 
 # x86-64 relocations
 const R_NONE = 0
@@ -1576,6 +1585,95 @@ fn parse_object(off: i64, n: i64) -> i64 {
   return 0
 }
 
+# ---- raw data input ----
+
+# the argument names a file of raw bytes: it ends in ".bin"
+fn is_blob(off: i64, n: i64) -> i64 {
+  if n < 5 {
+    return 0
+  }
+  if ar_get(off + n - 4) == 46 && ar_get(off + n - 3) == 98 && ar_get(off + n - 2) == 105 && ar_get(off + n - 1) == 110 {
+    return 1
+  }
+  return 0
+}
+
+# The file becomes a global object after .rodata, followed by a NUL, under its name without ".bin". Only its size is
+# taken now; write_elf copies the bytes.
+fn parse_blob(off: i64, n: i64, got: i64) -> i64 {
+  var from = 0
+  var i = 0
+  while i < n {
+    if ar_get(off + i) == 47 {
+      from = i + 1
+    }
+    i += 1
+  }
+  let nlen = n - 4 - from
+  let nstart = names_used()
+  let k = st[ST_NBLOB]
+  if nlen <= 0 || nlen > 4096 || nstart < 0 || nstart + nlen > NAMEMAX || k < 0 || k >= NBLOBMAX {
+    die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
+    return 0
+  }
+  var c = 0
+  while c < nlen {
+    put8(mut names, nstart + c, ar_get(off + from + c))
+    c += 1
+  }
+  names_used_set(nstart + nlen)
+  # an object read before may have named it already
+  let idx = find_global(nstart, nlen)
+  if idx >= 0 && sym_get(idx, SF_KIND) != K_UNDEF {
+    die_name(idx, 1)
+  }
+  let at = align_up(st[ST_BLOBN], 16)
+  blobs[4 * k] = off
+  blobs[4 * k + 1] = n
+  blobs[4 * k + 2] = got
+  blobs[4 * k + 3] = at
+  st[ST_NBLOB] = k + 1
+  st[ST_BLOBN] = at + got + 1
+  if idx >= 0 {
+    sym_set(idx, SF_KIND, K_BLOB)
+    sym_set(idx, SF_OFF, at)
+    sym_set(idx, SF_SIZE, got + 1)
+    sym_set(idx, SF_TYPE, 1)
+    sym_set(idx, SF_WEAK, 0)
+  } else {
+    sym_make4(nstart, nlen, K_BLOB, at)
+    sym_make4b(got + 1, 1, 1, 0)
+  }
+  return 0
+}
+
+# .rodata, with the raw data after it
+fn ro_size() -> i64 {
+  if st[ST_NBLOB] == 0 {
+    return st[ST_RON]
+  }
+  return align_up(st[ST_RON], 16) + st[ST_BLOBN]
+}
+
+fn emit_blobs() -> i64 {
+  var k = 0
+  while k < st[ST_NBLOB] && k < NBLOBMAX {
+    let size = blobs[4 * k + 2]
+    if read_input(blobs[4 * k], blobs[4 * k + 1]) != size {
+      die_t("M_READ.off", "M_READ.len", 1)
+    }
+    emit_pad_to(st[ST_RO_OFF] + align_up(st[ST_RON], 16) + blobs[4 * k + 3])
+    var i = 0
+    while i < size {
+      emit8(get8(objb, i))
+      i += 1
+    }
+    emit8(0)
+    k += 1
+  }
+  return 0
+}
+
 # ---- symbol addresses / relocations ----
 
 fn kind_base(kind: i64) -> i64 {
@@ -1590,6 +1688,9 @@ fn kind_base(kind: i64) -> i64 {
   }
   if kind == K_BSS {
     return st[ST_BSS_ADDR]
+  }
+  if kind == K_BLOB {
+    return st[ST_RO_ADDR] + align_up(st[ST_RON], 16)
   }
   return 0
 }
@@ -1976,7 +2077,7 @@ fn plan_dynamic() -> i64 {
     i += 1
   }
   # a PLT function also needs a GOT slot
-  let n = st[ST_NSYM]
+  var n = st[ST_NSYM]
   i = 0
   while i < n {
     let used = sym_get(i, SF_USED)
@@ -1984,6 +2085,12 @@ fn plan_dynamic() -> i64 {
       sym_set(i, SF_USED, used | 4)
     }
     i += 1
+  }
+  let env = copied_environ()
+  var alias = 0 - 1
+  if env >= 0 {
+    alias = environ_alias()
+    n = st[ST_NSYM]
   }
   # assign dynamic symbol indices to referenced undefined symbols
   var nd = 1
@@ -2050,6 +2157,9 @@ fn plan_dynamic() -> i64 {
     }
     i += 1
   }
+  if env >= 0 && alias >= 0 {
+    sym_set(alias, SF_OFF, sym_get(env, SF_OFF))
+  }
   if nd > 1 {
     st[ST_DYNAMIC] = 1
     st[ST_NEEDLIBC] = 1
@@ -2099,6 +2209,43 @@ fn plan_dynamic() -> i64 {
   return 0
 }
 
+# the undefined `environ` that gets a copy here, or -1
+fn copied_environ() -> i64 {
+  var i = 0
+  let n = st[ST_NSYM]
+  while i < n {
+    if (sym_get(i, SF_USED) & 2) != 0 && sym_get(i, SF_KIND) == K_UNDEF && sym_name_eq(i, "S_ENVIRON.off", "S_ENVIRON.len") == 1 {
+      return i
+    }
+    i += 1
+  }
+  return 0 - 1
+}
+
+# The C library reads and writes `environ` as `__environ`, another name of the same object: a copy of it must carry
+# both names, or the library goes on using its own and the program's stays empty.
+fn environ_alias() -> i64 {
+  let nstart = names_used()
+  let nlen = "S_UENVIRON.len"
+  if nstart < 0 || nstart + nlen > NAMEMAX {
+    die_t("M_SPACE.off", "M_SPACE.len", 4)
+    return 0 - 1
+  }
+  var k = 0
+  while k < nlen {
+    put8(mut names, nstart + k, tbl_get("S_UENVIRON.off" + k))
+    k += 1
+  }
+  if find_global(nstart, nlen) >= 0 {
+    return 0 - 1
+  }
+  names_used_set(nstart + nlen)
+  sym_make4(nstart, nlen, K_UNDEF, 0)
+  let idx = sym_make4b(8, 1, 1, 0)
+  use_copy(idx)
+  return idx
+}
+
 fn use_copy(sy: i64) -> i64 {
   var used = sym_get(sy, SF_USED)
   used = used | 2
@@ -2120,7 +2267,7 @@ fn layout() -> i64 {
   }
   let roff = align_up(exec_end, ELF_PAGE)
   let raddr = ELF_BASE + roff
-  let rn = st[ST_RON]
+  let rn = ro_size()
   let dyn = st[ST_DYNAMIC]
   let dynstr_off = roff + rn
   let dynsym_off = align_up(dynstr_off + st[ST_DYNSTRN], 8)
@@ -2544,6 +2691,7 @@ fn write_elf() -> i64 {
   }
   emit_pad_to(st[ST_RO_OFF])
   emit_arena(rob, 0, st[ST_RON])
+  emit_blobs()
   if dynamic == 1 {
     emit_pad_to(st[ST_DYNSTR_OFF])
     emit_arena(dstrb, 0, st[ST_DYNSTRN])
@@ -2584,7 +2732,7 @@ fn write_shdrs() -> i64 {
   emit_shdr_b(st[ST_TEXT_OFF], st[ST_TEXTN], 0, 0)
   emit_shdr_c(16, 0)
   emit_shdr_a(7, SHT_PROGBITS, 2, st[ST_RO_ADDR])
-  emit_shdr_b(st[ST_RO_OFF], st[ST_RON], 0, 0)
+  emit_shdr_b(st[ST_RO_OFF], ro_size(), 0, 0)
   emit_shdr_c(8, 0)
   emit_shdr_a(15, SHT_PROGBITS, 3, st[ST_DATA_ADDR])
   emit_shdr_b(st[ST_DATA_OFF], st[ST_DATAN], 0, 0)
@@ -2802,6 +2950,8 @@ fn init_state() -> i64 {
   st[ST_ERR] = 0
   st[ST_PLTN] = 0
   st[ST_GOTN] = 0
+  st[ST_NBLOB] = 0
+  st[ST_BLOBN] = 0
   return 0
 }
 
@@ -2820,7 +2970,9 @@ entry fn main() -> i64 {
     if got < 0 {
       die_t("M_READ.off", "M_READ.len", 1)
     }
-    if got >= 4 && get8(objb, 0) == 127 && get8(objb, 1) == 69 && get8(objb, 2) == 76 && get8(objb, 3) == 70 {
+    if is_blob(off, n) == 1 {
+      parse_blob(off, n, got)
+    } else if got >= 4 && get8(objb, 0) == 127 && get8(objb, 1) == 69 && get8(objb, 2) == 76 && get8(objb, 3) == 70 {
       parse_object(off, got)
     } else {
       parse_ccasm(got)
