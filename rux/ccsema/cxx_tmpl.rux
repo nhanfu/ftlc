@@ -93,6 +93,8 @@ const TK_ALIAS = 4
 const TK_PARTIAL = 5
 # a function template declared in a class: T_OWNER is the token of the class's name
 const TK_MEMFN = 6
+# `template<...> constexpr T name = expr;`: a use is replaced by the parenthesized expression
+const TK_VAR = 7
 # the class's name as text (the token stream is rewritten before calls are parsed)
 const T_CNAME = 27
 const T_CLEN = 31
@@ -329,13 +331,50 @@ fn template_at(i: i64) -> i64 {
   let n = get(W_NT)
   var t = 0
   while t < n {
-    if (tg(t, T_KIND) == TK_CLASS || tg(t, T_KIND) == TK_FUNC || tg(t, T_KIND) == TK_ALIAS)
+    if (tg(t, T_KIND) == TK_CLASS || tg(t, T_KIND) == TK_FUNC || tg(t, T_KIND) == TK_ALIAS || tg(t, T_KIND) == TK_VAR)
         && same_text(tok::tv_get(i), tok::tl_get(i), tg(t, T_NAME), tg(t, T_LEN)) == 1 {
+      # a variable can share a function template's name: `end < s.size()` is a comparison
+      if tg(t, T_KIND) == TK_FUNC && kind(i + 1) == tok::K_LT && closes_as_list(i + 1) == 0 {
+        return -1
+      }
       return t
     }
     t = wrapping_add(t, 1)
   }
   return -1
+}
+
+# 1 when the '<' at i has a '>' that can close a template argument list: nothing that ends an expression first
+fn closes_as_list(i: i64) -> i64 {
+  var d = 0
+  var j = i
+  while j < i + 256 {
+    let k = kind(j)
+    if k == tok::K_EOF || k == tok::K_LBRACE || k == tok::K_RBRACE || k == tok::K_SEMI || k == tok::K_RP
+        || k == tok::K_RBRACKET {
+      return 0
+    }
+    if (k == tok::K_ANDAND || k == tok::K_OROR) && kind(j + 1) != tok::K_GT && kind(j + 1) != tok::K_COMMA
+        && kind(j + 1) != tok::K_SHR {
+      return 0
+    }
+    if k == tok::K_LT {
+      d = wrapping_add(d, 1)
+    } else if k == tok::K_GT {
+      d = wrapping_sub(d, 1)
+    } else if k == tok::K_SHR {
+      d = wrapping_sub(d, 2)
+    } else if k == tok::K_LP {
+      j = matching(j, tok::K_LP, tok::K_RP) - 1
+    } else if k == tok::K_LBRACKET {
+      j = matching(j, tok::K_LBRACKET, tok::K_RBRACKET) - 1
+    }
+    if d <= 0 {
+      return 1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
 }
 
 # the token after the bracket that matches the one at i (parentheses or braces)
@@ -622,6 +661,21 @@ fn read_patterns(t: i64, i: i64) -> i64 {
 }
 
 # record the template declaration that starts at token i (`template`); returns the index after it
+# the '=' of a variable template `... name = expr;` at s..e, or -1
+fn variable_value(s: i64, e: i64) -> i64 {
+  var j = s
+  while j < e && kind(j) != tok::K_LP && kind(j) != tok::K_LBRACE && kind(j) != tok::K_LT {
+    if kind(j) == tok::K_ASSIGN {
+      if j - 2 >= s && kind(j - 1) == tok::K_ID && is_word(j - 2, "OPERATOR.off", "OPERATOR.len") == 0 {
+        return j
+      }
+      return -1
+    }
+    j = wrapping_add(j, 1)
+  }
+  return -1
+}
+
 fn add_template(i: i64) -> i64 {
   let t = get(W_NT)
   if t >= 511 {
@@ -691,6 +745,18 @@ fn add_template(i: i64) -> i64 {
     tp(t, T_KIND, TK_CLASS)
     tp(t, T_NAME, tok::tv_get(s + 1))
     tp(t, T_LEN, tok::tl_get(s + 1))
+    return e
+  }
+  let eq = variable_value(s, e)
+  if eq >= 0 {
+    if tg(t, T_NP) == 0 || kind(e - 1) != tok::K_SEMI {
+      fail()
+    }
+    tp(t, T_KIND, TK_VAR)
+    tp(t, T_NAME, tok::tv_get(eq - 1))
+    tp(t, T_LEN, tok::tl_get(eq - 1))
+    tp(t, T_START, eq + 1)
+    tp(t, T_END, e - 1)
     return e
   }
   # an out-of-class member `R X<T>::f(...)`, or a function `R f(...)`
@@ -1887,16 +1953,29 @@ fn expand_alias(t: i64, i: i64, mode: i64) -> i64 {
   let closed = get(W_CLOSE)
   let saved = get(W_FRAME)
   put(W_FRAME, fr)
+  let value = i64(tg(t, T_KIND) == TK_VAR)
   if mode == AL_PUSH {
     let mid = get(W_NB)
+    if value == 1 {
+      push(tok::K_LP, 0, 1, source_word(tg(t, T_START)))
+    }
     var k = tg(t, T_START)
     while k < tg(t, T_END) {
       put(W_CLOSE, 0)
       k = push_argument_token(k)
     }
+    if value == 1 {
+      push(tok::K_RP, 0, 1, source_word(tg(t, T_START)))
+    }
     drop_below(mark, mid)
   } else if mode == AL_EMIT {
+    if value == 1 {
+      emit(tok::K_LP, 0, 1, source_word(tg(t, T_START)))
+    }
     rewrite(tg(t, T_START), tg(t, T_END), -1, -1)
+    if value == 1 {
+      emit(tok::K_RP, 0, 1, source_word(tg(t, T_START)))
+    }
   } else {
     discover(tg(t, T_START), tg(t, T_END))
   }
@@ -1907,6 +1986,93 @@ fn expand_alias(t: i64, i: i64, mode: i64) -> i64 {
   }
   put(W_CLOSE, closed)
   return j
+}
+
+# ---- types of a namespace named in a template argument
+# An instance is written in its template's namespace, where an unqualified name of the using namespace would not be
+# found. The classes and enums declared in a namespace are noted (name token, the two namespace name tokens), and an
+# argument that names one the template cannot see is pushed qualified.
+arena tyn: i64 len 4096
+const W_NTY = 12319
+const W_ARGT = 12320 # 1 + the template whose arguments are being read
+
+fn record_type(i: i64) -> i64 {
+  if get(W_NS1) == 0 {
+    return 0
+  }
+  var j = -1
+  if kind(i) == tok::K_KW && (tok::tv_get(i) == 24 || tok::tv_get(i) == 36) {
+    j = i + 1
+  } else if kind(i) == tok::K_KW && tok::tv_get(i) == 35 {
+    j = i + 1
+    if is_word(j, "CLASS.off", "CLASS.len") == 1 || (kind(j) == tok::K_KW && tok::tv_get(j) == 24) {
+      j = j + 1
+    }
+  } else if is_word(i, "CLASS.off", "CLASS.len") == 1 {
+    j = i + 1
+  } else if is_word(i, "USING.off", "USING.len") == 1 && kind(i + 2) == tok::K_ASSIGN {
+    j = i + 1
+  }
+  let n = get(W_NTY)
+  if j < 0 || kind(j) != tok::K_ID || n >= 1365 {
+    return 0
+  }
+  tyn[(3 * n) & 4095] = j
+  tyn[(3 * n + 1) & 4095] = get(W_NS1)
+  tyn[(3 * n + 2) & 4095] = get(W_NS2)
+  put(W_NTY, n + 1)
+  return 0
+}
+
+# 1 when the namespace path (a, b) of name tokens begins with the path (n1, n2)
+fn ns_within(a: i64, b: i64, n1: i64, n2: i64) -> i64 {
+  if n1 == 0 {
+    return 1
+  }
+  if a == 0 || same_text(tok::tv_get(a), tok::tl_get(a), tok::tv_get(n1), tok::tl_get(n1)) == 0 {
+    return 0
+  }
+  if n2 == 0 {
+    return 1
+  }
+  return i64(b != 0 && same_text(tok::tv_get(b), tok::tl_get(b), tok::tv_get(n2), tok::tl_get(n2)) == 1)
+}
+
+# push `n1::n2::` in front of a name of that namespace when the template being filled does not see it
+fn push_qualifier(n1: i64, n2: i64, i: i64) -> i64 {
+  let t = get(W_ARGT) - 1
+  if t < 0 || n1 == 0 || (i > 0 && (kind(i - 1) == tok::K_DCOLON || kind(i - 1) == tok::K_DOT)) {
+    return 0
+  }
+  if ns_within(tg(t, T_NS1), tg(t, T_NS2), n1, n2) == 1 {
+    return 0
+  }
+  push(tok::K_ID, tok::tv_get(n1), tok::tl_get(n1), source_word(n1))
+  push(tok::K_DCOLON, 0, 1, source_word(i))
+  if n2 != 0 {
+    push(tok::K_ID, tok::tv_get(n2), tok::tl_get(n2), source_word(n2))
+    push(tok::K_DCOLON, 0, 1, source_word(i))
+  }
+  return 0
+}
+
+fn qualify_type_name(i: i64) -> i64 {
+  if kind(i) != tok::K_ID || kind(i + 1) == tok::K_DCOLON {
+    return 0
+  }
+  let n = get(W_NTY)
+  var e = 0
+  while e < n {
+    let j = tyn[(3 * e) & 4095]
+    let n1 = tyn[(3 * e + 1) & 4095]
+    let n2 = tyn[(3 * e + 2) & 4095]
+    if same_text(tok::tv_get(j), tok::tl_get(j), tok::tv_get(i), tok::tl_get(i)) == 1
+        && ns_within(get(W_NS1), get(W_NS2), n1, n2) == 1 {
+      return push_qualifier(n1, n2, i)
+    }
+    e = wrapping_add(e, 1)
+  }
+  return 0
 }
 
 # push the token i of an argument with the current bindings; returns the next token index
@@ -1937,14 +2103,16 @@ fn push_argument_token(i: i64) -> i64 {
   }
   let t = template_at(i)
   if t >= 0 && kind(i + 1) == tok::K_LT {
-    if tg(t, T_KIND) == TK_ALIAS {
+    if tg(t, T_KIND) == TK_ALIAS || tg(t, T_KIND) == TK_VAR {
       return expand_alias(t, i + 1, AL_PUSH)
     }
     let j = use_template(t, i + 1)
     let n = get(W_CUR_I)
+    push_qualifier(tg(t, T_NS1), tg(t, T_NS2), i)
     push(tok::K_ID, ig(n, I_NAME), ig(n, I_LEN), source_word(i))
     return j
   }
+  qualify_type_name(i)
   # keywords keep the offset of their spelling, which the mangled name copies
   if kind(i) == tok::K_KW {
     push(tok::K_KW, tok::tv_get(i), tok::tl_get(i), source_word(i))
@@ -1957,6 +2125,14 @@ fn push_argument_token(i: i64) -> i64 {
 # read the argument list that starts with '<' at i into a new frame for template t; returns the index after '>'.
 # W_CLOSE is 1 when a '>>' also closed the surrounding list.
 fn read_args(t: i64, i: i64, fr: i64) -> i64 {
+  let outer = get(W_ARGT)
+  put(W_ARGT, t + 1)
+  let j = read_args_of(t, i, fr)
+  put(W_ARGT, outer)
+  return j
+}
+
+fn read_args_of(t: i64, i: i64, fr: i64) -> i64 {
   var j = i + 1
   var na = 0
   var more = 1
@@ -2888,7 +3064,7 @@ fn discover_pass(s: i64, e: i64, requests: i64) -> i64 {
       }
       i = angle_end(i + 1)
     } else if t >= 0 && kind(i + 1) == tok::K_LT && param_of(i) < 0 {
-      if tg(t, T_KIND) == TK_ALIAS {
+      if tg(t, T_KIND) == TK_ALIAS || tg(t, T_KIND) == TK_VAR {
         i = expand_alias(t, i + 1, AL_FIND)
       } else if names_pack(i + 1) == 1 {
         # `f<A>(a)...`: one instance per element, none when the pack is empty
@@ -3229,6 +3405,44 @@ fn defines_plain_class(a: i64) -> i64 {
   return 0
 }
 
+# 1 when the recorded name at token j is a class being defined (`struct T {`), not an enum or an alias
+fn defines_noted(j: i64) -> i64 {
+  if kind(j + 1) != tok::K_LBRACE && kind(j + 1) != tok::K_COLON {
+    return 0
+  }
+  if kind(j - 1) == tok::K_KW && tok::tv_get(j - 1) == 24 {
+    return i64(j < 2 || kind(j - 2) != tok::K_KW || tok::tv_get(j - 2) != 35)
+  }
+  return i64(is_word(j - 1, "CLASS.off", "CLASS.len") == 1 && (j < 2 || kind(j - 2) != tok::K_KW || tok::tv_get(j - 2) != 35))
+}
+
+# the entry of the type that the argument token at n, k tokens into its argument, names with its whole namespace
+# path (`a::T` or `a::b::T`); -1 none
+fn qualified_type(n: i64, k: i64) -> i64 {
+  var e = 0
+  while e < get(W_NTY) {
+    let j = tyn[(3 * e) & 4095]
+    let n1 = tyn[(3 * e + 1) & 4095]
+    let n2 = tyn[(3 * e + 2) & 4095]
+    if n1 != 0 && same_text(tok::tv_get(j), tok::tl_get(j), bv(n), bl(n)) == 1 {
+      var at = n - 2
+      var left = k - 2
+      var ok = 1
+      if n2 != 0 {
+        ok = i64(left >= 0 && same_text(tok::tv_get(n2), tok::tl_get(n2), bv(at), bl(at)) == 1)
+        at = at - 2
+        left = left - 2
+      }
+      if ok == 1 && left >= 0 && same_text(tok::tv_get(n1), tok::tl_get(n1), bv(at), bl(at)) == 1
+          && (left == 0 || bk(at - 1) != tok::K_DCOLON) {
+        return e
+      }
+    }
+    e = wrapping_add(e, 1)
+  }
+  return -1
+}
+
 # the instance of function template that request r asks for may be written before a class it names is
 # defined: declare those in front
 fn forward_plain(r: i64) -> i64 {
@@ -3243,11 +3457,20 @@ fn forward_plain(r: i64) -> i64 {
         if k > 0 {
           qualified = i64(bk(a + k - 1) == tok::K_DCOLON)
         }
-        if qualified == 0 {
-          if defines_plain_class(a + k) == 1 {
+        # the recorded namespace type that a qualified name spells, or -1
+        var e = -1
+        if qualified == 1 {
+          e = qualified_type(a + k, k)
+        }
+        if qualified == 0 || e >= 0 {
+          if (e >= 0 && defines_noted(tyn[(3 * e) & 4095]) == 1) || (e < 0 && defines_plain_class(a + k) == 1) {
             let c1 = get(W_NS1)
             let c2 = get(W_NS2)
-            ns_switch(0, 0)
+            if e >= 0 {
+              ns_switch(tyn[(3 * e + 1) & 4095], tyn[(3 * e + 2) & 4095])
+            } else {
+              ns_switch(0, 0)
+            }
             forward_class(a + k)
             ns_switch(c1, c2)
           }
@@ -3833,7 +4056,7 @@ fn rewrite(s: i64, e: i64, t: i64, inst: i64) -> i64 {
       }
     } else if is_word(i, "TYPENAME.off", "TYPENAME.len") == 1 {
       i = wrapping_add(i, 1)
-    } else if u >= 0 && kind(i + 1) == tok::K_LT && tg(u, T_KIND) == TK_ALIAS {
+    } else if u >= 0 && kind(i + 1) == tok::K_LT && (tg(u, T_KIND) == TK_ALIAS || tg(u, T_KIND) == TK_VAR) {
       i = expand_alias(u, i + 1, AL_EMIT)
       put(W_CLOSE, 0)
     } else if partial_call(i) >= 0 {
@@ -7643,6 +7866,7 @@ fn expand() -> i64 {
       i = add_template(i)
     } else {
       record_constant(i)
+      record_type(i)
       add_member_templates(i)
       i = decl_end(i)
     }

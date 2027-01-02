@@ -1,7 +1,7 @@
 #!/bin/sh
 # ftlc-rux-cxx.sh: compiles one C++ file to a program with the Rux pipeline.
 #
-#   RUL_LANG=<rul-lang> sh rux/ccxx/ftlc-rux-cxx.sh [-I DIR] [-D NAME[=V]] -o OUT FILE.cpp
+#   RUL_LANG=<rul-lang> sh rux/ccxx/ftlc-rux-cxx.sh [-I DIR] [-D NAME[=V]] [--intrinsics FILE] -o OUT FILE.cpp
 #
 # Exit status 3: the C++ front end does not cover the input.
 set -u
@@ -19,6 +19,7 @@ OPTS=
 while [ $# -gt 0 ]; do
   case $1 in
     -o) OUT=$2; shift 2 ;;
+    --intrinsics) OPTS="$OPTS --intrinsics $2"; shift 2 ;;
     -I|-D) OPTS="$OPTS $1$2"; shift 2 ;;
     -I*|-D*) OPTS="$OPTS $1"; shift ;;
     -*) shift ;;
@@ -48,9 +49,11 @@ case $SRC in */*) srcdir=${SRC%/*} ;; *) srcdir=. ;; esac
 # a call that needs a new instance of a function template ends the front end with status 10 and the request on its
 # output; it runs again with every request in front of the unit
 : > "$WORK/inst"
+int128=
+if grep -qwE '__int128|__uint128_t' "$WORK/unit.ii"; then int128=$ROOT/rux/ccxx/rt/int128.hpp; fi
 round=0
 while :; do
-  cat "$ROOT/rux/ccxx/rt/predef.hpp" "$WORK/inst" "$WORK/unit.ii" | "$BUILD/ccxx" > "$WORK/unit.raw"
+  cat "$ROOT/rux/ccxx/rt/predef.hpp" ${int128:+"$int128"} "$WORK/inst" "$WORK/unit.ii" | "$BUILD/ccxx" > "$WORK/unit.raw"
   rc=$?
   [ "$rc" -eq 10 ] || break
   round=$((round + 1))

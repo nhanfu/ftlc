@@ -17,6 +17,33 @@ fn stmt_new(k: i64) -> i64 {
   return ast::new(k, model::TK_VOID)
 }
 
+# 1 when the tokens at a are `(...)` or `{...}` followed by `.`, `->` or `<<`: after a type name that is an object
+# being made and used, which no declarator can be
+fn made_and_used(a: i64) -> i64 {
+  let open = tok::tk_get(a)
+  if open != tok::K_LP && open != tok::K_LBRACE {
+    return 0
+  }
+  var j = a
+  var depth = 0
+  var more = 1
+  while more == 1 {
+    let k = tok::tk_get(j)
+    if k == tok::K_EOF {
+      return 0
+    }
+    if k == tok::K_LP || k == tok::K_LBRACE || k == tok::K_LBRACKET {
+      depth = wrapping_add(depth, 1)
+    } else if k == tok::K_RP || k == tok::K_RBRACE || k == tok::K_RBRACKET {
+      depth = wrapping_sub(depth, 1)
+    }
+    j = wrapping_add(j, 1)
+    more = i64(depth > 0)
+  }
+  let k = tok::tk_get(j)
+  return i64(k == tok::K_DOT || k == tok::K_ARROW || k == tok::K_SHL)
+}
+
 fn is_decl_start() -> i64 {
   let p = tok::st_get(tok::S_POS)
   let k = tok::tk_get(p)
@@ -28,14 +55,22 @@ fn is_decl_start() -> i64 {
   }
   if k == tok::K_ID {
     let cw = state::word_at(p)
-    if cw == state::CW_CLASS || cw == state::CW_CONSTEXPR || cw == state::CW_DECLTYPE {
+    if cw == state::CW_CLASS || cw == state::CW_CONSTEXPR || cw == state::CW_DECLTYPE
+        || cw == state::CW_CONSTINIT || cw == state::CW_ALIGNAS {
       return 1
     }
     # `A::b` starts a declaration only when it names a type
     if tok::tk_get(p + 1) == tok::K_DCOLON {
-      return i64(typ::qual_type(p, 0) >= 0)
+      var q = p
+      while tok::tk_get(q + 1) == tok::K_DCOLON && tok::tk_get(q + 2) == tok::K_ID {
+        q = wrapping_add(q, 2)
+      }
+      return i64(typ::qual_type(p, 0) >= 0 && made_and_used(q + 1) == 0)
     }
     if typ::is_type_at(p) == 1 {
+      if made_and_used(p + 1) == 1 {
+        return 0
+      }
       # `T(5);` and `T();` are expressions: what follows the parenthesis cannot be a declarator
       if tok::tk_get(p + 1) == tok::K_LP {
         let q = tok::tk_get(p + 2)
@@ -55,6 +90,20 @@ fn element_of(ms: i64, ty: i64, k: i64) -> i64 {
   let off = expr::mk_int(k * model::ty_size(et), model::TK_LONG)
   let base_p = expr::decay(expr::var_node(ms, ty))
   return ast::un(model::NK_DEREF, et, ast::bin(model::NK_ADD, state::ty_ptr(et), base_p, off))
+}
+
+# the default constructor calls of elements lo up to hi of the array variable ms, first first. The tree of commas is
+# balanced, so that a long array does not nest deeply
+fn construct_elements(ms: i64, ty: i64, lo: i64, hi: i64) -> i64 {
+  if hi - lo < 1 {
+    return -1
+  }
+  if hi - lo == 1 {
+    return ops::construct_object(model::ty_base(ty), element_of(ms, ty, lo), -1)
+  }
+  let mid = lo + (hi - lo) / 2
+  let first = construct_elements(ms, ty, lo, mid)
+  return ops::comma_join(first, construct_elements(ms, ty, mid, hi))
 }
 
 # the elements die last first
@@ -144,21 +193,20 @@ fn construct_array(ms: i64, ty0: i64) -> i64 {
     tok::advance()
   }
   let n = model::ty_count_of(ty)
-  if n < 0 || n > 64 || listed > n {
+  if n < 0 || n > 1024 || listed > n {
     state::fail()
   }
   var init = -1
   var k = 0
-  while k < n {
-    if k < listed {
-      init = ops::comma_join(init, ops::element_value(et, element_of(ms, ty, k)))
-      if tok::peek_kind() == tok::K_COMMA {
-        tok::advance()
-      }
-    } else if ops::class_needs_ctor(et) == 1 || ops::find_user_ctor(et) >= 0 {
-      init = ops::comma_join(init, ops::construct_object(et, element_of(ms, ty, k), -1))
+  while k < listed {
+    init = ops::comma_join(init, ops::element_value(et, element_of(ms, ty, k)))
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
     }
     k = wrapping_add(k, 1)
+  }
+  if ops::class_needs_ctor(et) == 1 || ops::find_user_ctor(et) >= 0 {
+    init = ops::comma_join(init, construct_elements(ms, ty, listed, n))
   }
   if has_list == 1 {
     if tok::peek_kind() != tok::K_RBRACE {
@@ -775,7 +823,8 @@ fn parse_static_local(base: i64) -> i64 {
 # local declaration statement(s)
 fn parse_local_decl() -> i64 {
   let base = typ::spec_parse()
-  if state::g(state::W_SPEC_EXTERN) == 1 {
+  # `alignas` on a local is not covered
+  if state::g(state::W_SPEC_EXTERN) == 1 || state::g(state::W_SPEC_ALIGN) > 0 {
     state::fail()
   }
   if state::g(state::W_SPEC_STATIC) == 1 {
@@ -900,17 +949,10 @@ fn parse_local_decl() -> i64 {
           state::fail()
         }
         if ops::class_needs_ctor(et) == 1 || ops::find_user_ctor(et) >= 0 {
-          if model::ty_count_of(ty) > 64 {
+          if model::ty_count_of(ty) > 1024 {
             state::fail()
           }
-          var k = 0
-          while k < model::ty_count_of(ty) {
-            let off = expr::mk_int(k * model::ty_size(et), model::TK_LONG)
-            let base_p = expr::decay(expr::var_node(ms, ty))
-            let obj = ast::un(model::NK_DEREF, et, ast::bin(model::NK_ADD, state::ty_ptr(et), base_p, off))
-            init = ops::comma_join(init, ops::construct_object(et, obj, -1))
-            k = wrapping_add(k, 1)
-          }
+          init = ops::comma_join(init, construct_elements(ms, ty, 0, model::ty_count_of(ty)))
         }
       }
     } else if state::is_ref(ty) == 1 {
@@ -1792,6 +1834,11 @@ fn parse_auto_decl() -> i64 {
   if tok::peek_kind() == tok::K_LBRACKET {
     return parse_binding(isref)
   }
+  return parse_auto_declarator(isref)
+}
+
+# `x = e` of an `auto` declaration, then the declarators after it
+fn parse_auto_declarator(isref: i64) -> i64 {
   if tok::peek_kind() != tok::K_ID {
     state::fail()
   }
@@ -1819,11 +1866,12 @@ fn parse_auto_decl() -> i64 {
     ty = state::ty_ref(ty)
   }
   let ends_condition = i64(state::g(state::W_CONDDECL) == 1 && tok::peek_kind() == tok::K_RP)
-  if tok::peek_kind() != tok::K_SEMI && ends_condition != 1 {
+  let more = i64(tok::peek_kind() == tok::K_COMMA && state::g(state::W_CONDDECL) != 1)
+  if tok::peek_kind() != tok::K_SEMI && ends_condition != 1 && more != 1 {
     state::fail()
   }
   tok::advance()
-  if isref == 0 && state::g(state::W_NRTOK) != 0 && state::is_struct(ty) == 1 {
+  if more == 0 && isref == 0 && state::g(state::W_NRTOK) != 0 && state::is_struct(ty) == 1 {
     state::s(state::W_DNAME_OFF, tok::tv_get(p))
     state::s(state::W_DNAME_LEN, tok::tl_get(p))
     if declares_result(ty) == 1 {
@@ -1866,7 +1914,27 @@ fn parse_auto_decl() -> i64 {
   if state::is_struct(ty) == 1 && ops::class_has_dtor(ty) == 1 {
     state::live_push(ms, ty, ty, state::depth())
   }
-  return n
+  if more == 0 {
+    return n
+  }
+  var next_ref = 0
+  while tok::peek_kind() == tok::K_STAR || tok::peek_kind() == tok::K_AMP {
+    if tok::peek_kind() == tok::K_AMP {
+      next_ref = 1
+    }
+    tok::advance()
+  }
+  # a later initializer that needs statements of its own would run them ahead of the earlier variables
+  let pm = expr::pending_mark()
+  let rest = parse_auto_declarator(next_ref)
+  if expr::pending_mark() != pm {
+    state::fail()
+  }
+  ast::set_next(n, rest)
+  ast::set_next(rest, -1)
+  let both = stmt_new(model::NK_BLOCK)
+  ast::set_a(both, n)
+  return both
 }
 
 # `auto x = e;` for the variable the function returns: the caller's object, as result_init does
@@ -1959,9 +2027,6 @@ fn iterator_of(obj: i64, begin: i64) -> i64 {
   if state::is_ref(t) == 1 || (state::is_struct(t) == 0 && state::is_ptr(t) == 0) {
     state::fail()
   }
-  if state::is_struct(t) == 1 && state::cls_has_dtor(t) == 1 {
-    state::fail()
-  }
   let ms = state::msym_new(0, 0, model::SYK_VAR, t)
   model::sy_set(ms, model::SY_GLOBAL, 0)
   let d = stmt_new(model::NK_DECL)
@@ -1988,11 +2053,20 @@ fn range_over_class(obj: i64) -> i64 {
     state::fail()
   }
   tok::advance()
+  let live_mark = state::live_count()
   let b = iterator_of(obj, 1)
   let e = iterator_of(obj, 0)
   let bms = ast::sym(b)
   let ems = ast::sym(e)
   let it = model::sy_get(bms, model::SY_TY)
+  # iterators that own something die when the loop is done
+  if state::is_struct(it) == 1 && ops::class_has_dtor(it) == 1 {
+    state::live_push(bms, it, it, state::depth())
+  }
+  let et = model::sy_get(ems, model::SY_TY)
+  if state::is_struct(et) == 1 && ops::class_has_dtor(et) == 1 {
+    state::live_push(ems, et, et, state::depth())
+  }
   var cond = -1
   var step = -1
   var elem = -1
@@ -2063,6 +2137,13 @@ fn range_over_class(obj: i64) -> i64 {
   ast::set_b(n, init)
   state::s(state::W_NSYM, rf_get(d, 0))
   state::s(state::W_DEPTH, rf_get(d, 1))
+  if state::live_count() > live_mark {
+    ast::set_next(n, -1)
+    destroy_down_to(live_mark, n)
+    let out = stmt_new(model::NK_BLOCK)
+    ast::set_a(out, n)
+    return out
+  }
   return n
 }
 
@@ -2490,7 +2571,7 @@ fn find_captures(i: i64, s: i64, b: i64, be: i64) -> i64 {
         add_capture(i, si, mode)
       } else if si < 0 && state::g(state::W_CURCLS) >= 0 && named_in(j, s, b) == 0 {
         let cls = state::g(state::W_CURCLS)
-        if expr::field_find_tok(cls, tok::tv_get(j), tok::tl_get(j)) >= 0
+        if expr::has_field(cls, tok::tv_get(j), tok::tl_get(j)) == 1
             || (tok::tk_get(j + 1) == tok::K_LP && expr::has_method(cls, tok::tv_get(j), tok::tl_get(j)) == 1) {
           state::lam_set(i, state::LA_THIS, 1)
         }
@@ -2841,6 +2922,72 @@ fn spelled(p: i64, off: i64, n: i64) -> i64 {
   return 1
 }
 
+# 1 when the name token at j is a class of any scope, or an alias of one seen from here
+fn names_class(j: i64) -> i64 {
+  let off = tok::tv_get(j)
+  let len = tok::tl_get(j)
+  let named = state::find_named(off, len, state::SK_TYPE)
+  if named >= 0 && state::is_struct(state::syg(named, state::S_TY)) == 1 {
+    return 1
+  }
+  var c = 0
+  while c < state::g(state::W_NCLS) {
+    if state::name_tok_eq(off, len, state::clg(c, state::C_NAME_OFF), state::clg(c, state::C_NAME_LEN)) == 1 {
+      return 1
+    }
+    c = wrapping_add(c, 1)
+  }
+  return 0
+}
+
+# 1 when `return x;` at token r returns a local the body between b and r declares with a class type: `T x`
+fn returns_class_local(b: i64, r: i64) -> i64 {
+  let off = tok::tv_get(r + 1)
+  let len = tok::tl_get(r + 1)
+  var j = b + 2
+  while j < r {
+    if tok::tk_get(j) == tok::K_ID && tok::tl_get(j) == len && tok::tk_get(j - 1) == tok::K_ID
+        && names_class(j - 1) == 1 {
+      var k = 0
+      while k < len && tok::src_get(tok::tv_get(j) + k) == tok::src_get(off + k) {
+        k = wrapping_add(k, 1)
+      }
+      if k == len {
+        return 1
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
+}
+
+# 1 when the returned expression from token j on makes a class object: `T(`, `T{` for a class or an alias of one,
+# or a call of a function that returns one
+fn builds_object(j0: i64, end: i64) -> i64 {
+  var j = j0
+  while j < end && tok::tk_get(j) != tok::K_SEMI {
+    let next = tok::tk_get(j + 1)
+    if tok::tk_get(j) == tok::K_ID && (next == tok::K_LP || next == tok::K_LBRACE)
+        && tok::tk_get(j - 1) != tok::K_DOT && tok::tk_get(j - 1) != tok::K_ARROW {
+      let off = tok::tv_get(j)
+      let len = tok::tl_get(j)
+      if names_class(j) == 1 {
+        return 1
+      }
+      var f = 0
+      while f < state::g(state::W_NFN) {
+        if state::fng(f, state::F_KIND) == state::FK_FREE && state::is_struct(state::fng(f, state::F_RTY)) == 1
+            && state::name_tok_eq(off, len, state::fng(f, state::F_ALIAS_OFF), state::fng(f, state::F_ALIAS_LEN)) == 1 {
+          return 1
+        }
+        f = wrapping_add(f, 1)
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
+}
+
 # 1 when the body at token b seems to return a class object: `return std::...`, a class name, or a name in a body
 # that uses std or string
 fn returns_object(b: i64) -> i64 {
@@ -2865,7 +3012,13 @@ fn returns_object(b: i64) -> i64 {
         }
         if tok::tk_get(j + 2) == tok::K_SEMI {
           named = 1
+          if returns_class_local(b, j) == 1 {
+            return 1
+          }
         }
+      }
+      if builds_object(j + 1, e) == 1 {
+        return 1
       }
     }
     j = wrapping_add(j, 1)
