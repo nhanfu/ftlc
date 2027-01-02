@@ -73,3 +73,12 @@ constant. `rux/ccdriver/tests/60_float_prec.c` covers the `-O0`/`-O1` match.
 `switch ((x, -3LL)) { case -3: ... }` ran the default, and it took
 `Eq -1, 4294967295` to be true. Fixed in b9c07fbc; its `BUGS.md` records the
 one case still guessed. Test: `ccfn-thread_decided_branches/tests/st_33_switch_long_negative.c`.
+
+## Open: block labels with gaps in `irlib`
+
+`irlib`'s reader takes a block's label for its position, and lowering leaves
+labels out (`b33` followed by `b37`). A pass that follows branches on such text
+can read the wrong block: `ccfn-order_blocks` run by hand on the `irprep`
+output of `tests/204_statement_expr.c` prints branches to `b-1`. No driver test
+fails from it. `ccfn-infer_noreturn` numbers the blocks by position first;
+doing that in `irlib`'s reader would cover every pass.

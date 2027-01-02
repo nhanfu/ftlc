@@ -122,7 +122,9 @@ with_prog() {
     irfin) "$action" irfin "$ROOT/rux/ccdriver/irfin.rux" "$ROOT/rux/ccdriver/irfin.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
     zerofill) "$action" zerofill "$ROOT/rux/ccfn-merge_zero_fills/merge_zero_fills.rux" "$ROOT/rux/ccfn-merge_zero_fills" ;;
+    negfold) "$action" negfold "$ROOT/rux/ccfn-fold_double_negations/fold_double_negations.rux" "$ROOT/rux/ccfn-fold_double_negations" ;;
     condfold) "$action" condfold "$ROOT/rux/ccfn-fold_constant_conditions/fold_constant_conditions.rux" "$ROOT/rux/ccfn-fold_constant_conditions" ;;
+    noreturn) "$action" noreturn "$ROOT/rux/ccfn-infer_noreturn/infer_noreturn.rux" "$ROOT/rux/ccfn-infer_noreturn" "$ROOT/rux/irlib" ;;
     live) "$action" live "$ROOT/rux/ccfn-drop_uncalled_functions/drop_uncalled_functions.rux" "$ROOT/rux/ccfn-drop_uncalled_functions" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
@@ -404,7 +406,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep irfin condfold live zerofill ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -449,7 +451,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep irfin condfold live zerofill ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ] && [ -z "${FTLC_RUX_PASSES+x}" ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   else
@@ -735,10 +737,16 @@ compile_to_asm() {
   # FTLC's fold_constant_conditions. At every level: the passes below leave some
   # constant switches with negative cases, and one of them folds a 64-bit one wrongly
   if "$BUILD/condfold" < "$U/raw.ir" > "$U/folded.ir"; then mv "$U/folded.ir" "$U/raw.ir" || return 2; fi
+  # FTLC's infer_noreturn, on optimized code only: nothing runs after a call that never returns, so a function
+  # used only there is dropped below, defined or not
+  if [ "$OPT_LEVEL" -gt 0 ] && "$BUILD/noreturn" < "$U/raw.ir" > "$U/ended.ir"; then
+    mv "$U/ended.ir" "$U/raw.ir" || return 2
+  fi
   drop_uncalled raw || return $?
-  # FTLC runs merge_zero_fills on unoptimized code only
-  if [ "$OPT_LEVEL" -eq 0 ] && "$BUILD/zerofill" < "$U/raw.ir" > "$U/filled.ir"; then
-    mv "$U/filled.ir" "$U/raw.ir" || return 2
+  # FTLC runs merge_zero_fills and fold_double_negations on unoptimized code only
+  if [ "$OPT_LEVEL" -eq 0 ]; then
+    if "$BUILD/zerofill" < "$U/raw.ir" > "$U/filled.ir"; then mv "$U/filled.ir" "$U/raw.ir" || return 2; fi
+    if "$BUILD/negfold" < "$U/raw.ir" > "$U/negated.ir"; then mv "$U/negated.ir" "$U/raw.ir" || return 2; fi
   fi
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
