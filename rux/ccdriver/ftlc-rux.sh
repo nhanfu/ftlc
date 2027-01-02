@@ -121,6 +121,7 @@ with_prog() {
     irprep) "$action" irprep "$ROOT/rux/ccdriver/irprep.rux" "$ROOT/rux/ccdriver/irprep.rux" ;;
     irfin) "$action" irfin "$ROOT/rux/ccdriver/irfin.rux" "$ROOT/rux/ccdriver/irfin.rux" ;;
     va) "$action" va "$ROOT/rux/ccdriver/va.rux" "$ROOT/rux/ccdriver/va.rux" ;;
+    live) "$action" live "$ROOT/rux/ccfn-drop_uncalled_functions/drop_uncalled_functions.rux" "$ROOT/rux/ccfn-drop_uncalled_functions" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
     ccasm) "$action" ccasm "$ROOT/rux/ccasm/ccasm.rux" "$ROOT/rux/ccasm" ;;
     ccelf) "$action" ccelf "$ROOT/rux/ccelf/ccelf.rux" "$ROOT/rux/ccelf" ;;
@@ -401,7 +402,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep irfin ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin live ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -446,7 +447,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep irfin ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin live ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ] && [ -z "${FTLC_RUX_PASSES+x}" ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   else
@@ -659,6 +660,26 @@ run_pp() {
 UNIT_N=0
 U=
 
+# FTLC's drop_uncalled_functions: leave out the static functions that nothing
+# reaches. `raw` works on unit.meta with raw.ir, `fin` on unit.fin.ir. A unit
+# with a `used` or `alias` attribute keeps them all, and so does a refusal.
+drop_uncalled() {
+  local n
+  if grep -qE '[^a-z_]used[^a-z_]|__used__|[^a-z]alias *\(|__alias__' "$U/unit.c"; then
+    return 0
+  fi
+  if [ "$1" = raw ]; then
+    n=$(wc -l < "$U/unit.meta") || return 2
+    cat "$U/unit.meta" "$U/raw.ir" | "$BUILD/live" raw "$U/asm.s" > "$U/unit.live" || return 0
+    head -n "$n" "$U/unit.live" > "$U/unit.meta" || return 2
+    tail -n "+$((n + 1))" "$U/unit.live" > "$U/raw.ir" || return 2
+  else
+    "$BUILD/live" fin "$U/asm.s" < "$U/unit.fin.ir" > "$U/unit.live" || return 0
+    mv "$U/unit.live" "$U/unit.fin.ir" || return 2
+  fi
+  return 0
+}
+
 compile_to_asm() {
   local src asm_out np st name CEMIT_FLAGS IR IRN tmp rc p tag
   src=$1
@@ -698,6 +719,7 @@ compile_to_asm() {
   while read -r name; do
     sed -i -E "s/Call @$name( |\$)/Call @__rux_weakref_$name\1/g" "$U/raw.ir"
   done < "$U/weak"
+  drop_uncalled raw || return $?
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
   if [ "$OPT_LEVEL" -ge 1 ]; then
@@ -795,6 +817,7 @@ compile_to_asm() {
   fi
   : > "$U/unit.ftypes" || return 2
   "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$IR" > "$U/unit.fin.ir" || return $?
+  if [ "$OPT_LEVEL" -ge 1 ]; then drop_uncalled fin || return $?; fi
   if ! "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" 2>/dev/null; then
     # the fallback hides a broken pass: FTLC_RUX_STRICT=1 makes it an error
     if [ -n "${FTLC_RUX_STRICT:-}" ]; then
@@ -804,6 +827,7 @@ compile_to_asm() {
     if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
       : > "$U/unit.ftypes" || return 2
       "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$U/unit.orig.ir" > "$U/unit.fin.ir" || return $?
+      drop_uncalled fin || return $?
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
     else
       "$BUILD/ccemit" $CEMIT_FLAGS < "$U/unit.fin.ir" > "$asm_out" || return $?
