@@ -2910,6 +2910,122 @@ fn transform_elem() -> i64 {
   return 1
 }
 
+# ---- int counters (FTLC widen_constant_counter and index_counted_loop): an i32 counter of a self-loop that the body
+# only sign-extends becomes an i64 counter, so the shapes below see it
+
+# 1 when every use of value id `id` is in block k by instruction a or b, or by a SExt to i64 when sext is 1
+fn counter_uses_ok(k: i64, id: i64, allowed: i64) -> i64 {
+  let fi = st[S_FI]
+  let a = allowed / 131072
+  let b = allowed % 131072
+  var bi = 0
+  while bi < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let blk = ir::fn_block(fi, bi)
+    var j = 0
+    while j < ir::blk_get(blk, BK_NINSTS) {
+      let u = ir::blk_inst(blk, j)
+      var m = 0
+      while m < ir::inst_get(u, IN_NOPS) && ir::is_live(u) == 1 {
+        let o = ir::inst_get(u, IN_OP_BEGIN) + m
+        if op_kind(o) == K_REF && op_val(o) == id {
+          let sext = i64(bi == k && ir::inst_get(u, IN_OP) == O_SEXT && inst_ty(u) == TY_I64)
+          if u != a && u != b && sext == 0 {
+            return 0
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  return 1
+}
+
+# operand o of instruction ii, an i32 value, becomes its sign extension made at the end of block pre
+fn widen_operand(o: i64, pre: i64) -> i64 {
+  if op_kind(o) != K_REF {
+    return 0
+  }
+  let x = mk_before_term(pre, O_SEXT, TY_I64)
+  add_ref(x, op_val(o))
+  ir::op_set(o, OP_VAL, inst_id(x))
+  ir::op_set(o, OP_DEF, 0 - 1)
+  return 0
+}
+
+fn widen_counter(k: i64) -> i64 {
+  let fi = st[S_FI]
+  let b = ir::fn_block(fi, k)
+  if ir::blk_get(b, BK_NPREDS) != 2 {
+    return 0
+  }
+  let t = cfg::terminator(fi, k)
+  let id = block_id(k)
+  if t < 0 || ir::inst_get(t, IN_OP) != O_CONDBR || ir::inst_get(t, IN_TARGET0) != id || ir::inst_get(t, IN_TARGET1) == id {
+    return 0
+  }
+  var pre = pred_at(k, 0)
+  if pre == id {
+    pre = pred_at(k, 1)
+  }
+  if pre == id || pre < 0 {
+    return 0
+  }
+  let pt = cfg::terminator(fi, pre)
+  if pt < 0 || ir::inst_get(pt, IN_OP) != O_BR {
+    return 0
+  }
+  let cmp = body_def(oi_of(t, 0), k)
+  if cmp < 0 || ir::inst_get(cmp, IN_OP) != O_SLT || ir::inst_get(cmp, IN_NOPS) != 2 {
+    return 0
+  }
+  let next = body_def(oi_of(cmp, 0), k)
+  if next < 0 || ir::inst_get(next, IN_OP) != O_ADD || inst_ty(next) != TY_I32 || ir::inst_get(next, IN_NOPS) != 2 {
+    return 0
+  }
+  if o_const(oi_of(next, 1)) == 0 || o_int(oi_of(next, 1)) != 1 || is_body_value(oi_of(cmp, 1), k) == 1 {
+    return 0
+  }
+  let iv = body_def(oi_of(next, 0), k)
+  if iv < 0 || ir::inst_get(iv, IN_OP) != O_PHI || inst_ty(iv) != TY_I32 || ir::inst_get(iv, IN_NOPS) != 2 {
+    return 0
+  }
+  let ob = ir::inst_get(iv, IN_OP_BEGIN)
+  var q = 0
+  if ir::op_get(ob + 1, OP_PRED) == id {
+    q = 1
+  }
+  if ir::op_get(ob + q, OP_PRED) != id || same_operand_ref(ob + q, next) == 0 {
+    return 0
+  }
+  let iv_id = inst_id(iv)
+  if counter_uses_ok(k, iv_id, next * 131072 + next) != 1 || counter_uses_ok(k, inst_id(next), cmp * 131072 + iv) != 1 {
+    return 0
+  }
+  # something in the body must index with it
+  var extends = 0
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 1 && ir::inst_get(i, IN_OP) == O_SEXT && same_operand_ref(oi_of(i, 0), iv) == 1 {
+      ir::replace_uses(fi, inst_id(i), iv_id)
+      ir::kill_inst(i)
+      extends = extends + 1
+    }
+    j = j + 1
+  }
+  if extends == 0 {
+    return 0
+  }
+  widen_operand(ob + 1 - q, pre)
+  widen_operand(oi_of(cmp, 1), pre)
+  ir::inst_set(iv, IN_TY, TY_I64)
+  ir::inst_set(next, IN_TY, TY_I64)
+  edit::compact(fi, k)
+  return 1
+}
+
 # ---- reductions and search loops the elementwise form above does not take: widening sums and counts, byte sums,
 # 64-bit min and max, unsigned compare counts, and search loops; also loops entered from a guard
 
@@ -4575,6 +4691,9 @@ entry fn main() -> i64 {
       values::build_defs(fi)
       var k = 0
       while k < nb0 {
+        if widen_counter(k) == 1 {
+          values::build_defs(fi)
+        }
         let r = match_block(k)
         if r == 1 {
           transform_fill()

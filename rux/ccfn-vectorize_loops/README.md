@@ -22,6 +22,11 @@ Over 32 bit lanes, compares and selects (with absolute value, min and max
 forms), signed and unsigned min and max reductions, conditional sums and counts
 are handled too.
 
+## Int counters
+
+A `for (int i ...)` loop whose body only sign-extends `i` gets a 64-bit counter
+first, so every shape here applies to it.
+
 ## Reductions and search loops
 
 At the end of the file, for the loops the form above leaves alone:
