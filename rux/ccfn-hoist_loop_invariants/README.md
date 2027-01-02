@@ -19,6 +19,13 @@ format. The helpers it ports are from `alias.cpp` (classes, roots, arg-based off
   and rpo, and the unplaced block at the end when nothing changed.
 - Switches (successors are the default and then the case targets, in printed order).
 
+## Input without facts
+
+A `; facts none` line before the functions (the driver adds it) says the IR
+carries no alias or callee facts. Then only global and string addresses and
+non-trapping arithmetic are hoisted; loads, calls, divisions and vector ops
+stay, and neither reassociation nor hoisting into a guard runs.
+
 ## Refused (exit 3)
 
 - A profiled function, an RPO mismatch, an unreachable block, a CondBr with equal targets.
