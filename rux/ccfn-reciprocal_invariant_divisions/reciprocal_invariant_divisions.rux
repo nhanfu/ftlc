@@ -1,0 +1,460 @@
+# reciprocal_invariant_divisions: FTLC's pass of the same name (src/ir/constants.cpp) on irlib.ir. In a loop, a
+# 32-bit division or remainder by a value the loop does not change becomes a multiplication by a reciprocal that is
+# computed once before the loop. A signed one is rewritten only in a loop of at most 20 instructions for each signed
+# division in it.
+#
+#   reciprocal_invariant_divisions < IR.txt > IR.txt
+#
+# Differences from FTLC: blocks are not marked cold, so cold loops are rewritten too, and the divisions of a loop
+# are taken in block order.
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.values
+use irlib.edit
+use irlib.cfg
+
+const OP_COPY = 8
+const OP_ADD = 9
+const OP_MUL = 11
+const OP_SDIV = 12
+const OP_UDIV = 13
+const OP_SREM = 14
+const OP_UREM = 15
+const OP_AND = 16
+const OP_OR = 17
+const OP_XOR = 18
+const OP_MULHU = 23
+const OP_NEG = 29
+const OP_EQ = 31
+const OP_SLT = 33
+const OP_ZEXT = 60
+const OP_TRUNC = 61
+const OP_SELECT = 73
+const OP_PHI = 76
+
+const MAXUSE = 4096
+const UMASK = 4095
+
+# one division to rewrite: its value id, its block, the loop header, the block that enters the loop
+const U_ID = 0
+const U_BLK = 1
+const U_HEAD = 2
+const U_OUT = 3
+# one reciprocal: header, divisor id, signed, its block, |d| as i64, the multiplier, the mask for a divisor of 1
+const R_HEAD = 0
+const R_D = 1
+const R_SGN = 2
+const R_PRE = 3
+const R_D64 = 4
+const R_M = 5
+const R_ONE = 6
+
+const S_NUSE = 0
+const S_NREC = 1
+const S_FN = 2
+
+arena uses: i64 slot 0 len 16384
+arena recs: i64 slot 1 len 32768
+arena taken: i64 slot 2 len 262144
+arena inner_size: i64 slot 3 len 32768
+arena inner_divs: i64 slot 4 len 32768
+arena preh: i64 slot 5 len 32768
+arena g: i64 slot 6 len 16
+
+fn uget(u: i64, f: i64) -> i64 {
+  return uses[(u * 4 + f) & 16383]
+}
+
+fn uset(u: i64, f: i64, v: i64) -> i64 {
+  uses[(u * 4 + f) & 16383] = v
+  return 0
+}
+
+fn rget(r: i64, f: i64) -> i64 {
+  return recs[(r * 8 + f) & 32767]
+}
+
+fn rset(r: i64, f: i64, v: i64) -> i64 {
+  recs[(r * 8 + f) & 32767] = v
+  return 0
+}
+
+fn is_signed(op: i64) -> i64 {
+  return i64(op == OP_SDIV || op == OP_SREM)
+}
+
+# a 32-bit division or remainder by a value that is no constant
+fn candidate(i: i64) -> i64 {
+  if ir::is_live(i) != 1 {
+    return 0
+  }
+  let op = ir::inst_get(i, ir::IN_OP)
+  if op < OP_SDIV || op > OP_UREM || ir::inst_get(i, ir::IN_TY) != ir::TY_I32 || ir::inst_get(i, ir::IN_NOPS) != 2 {
+    return 0
+  }
+  let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+  if ir::op_get(ob + 1, ir::OP_KIND) != ir::K_REF {
+    return 0
+  }
+  let d = values::def(ir::op_get(ob + 1, ir::OP_VAL))
+  return i64(d < 0 || ir::inst_get(d, ir::IN_OP) != ir::O_CONST)
+}
+
+fn preds_of(fi: i64, h: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fi, h), ir::BK_NPREDS)
+}
+
+fn pred_of(fi: i64, h: i64, j: i64) -> i64 {
+  let bi = ir::fn_block(fi, h)
+  return ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + j)
+}
+
+# the only predecessor from outside the loop of h when h has back edges, else -1
+fn loop_entry(fi: i64, h: i64) -> i64 {
+  var latches = 0
+  var outside = 0
+  var from = -1
+  var j = 0
+  while j < preds_of(fi, h) {
+    let p = pred_of(fi, h, j)
+    if p >= 0 && cfg::back_edge(p, h) == 1 {
+      latches += 1
+    } else {
+      outside += 1
+      from = p
+    }
+    j += 1
+  }
+  if latches > 0 && outside == 1 {
+    return from
+  }
+  return -1
+}
+
+# the divisions of the loop headed by h that are invariant in it
+fn take_loop(fi: i64, h: i64, from: i64) -> i64 {
+  if cfg::loop_mark(fi, h) == 0 {
+    return 0
+  }
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var size = 0
+  var sdivs = 0
+  var k = 0
+  while k < nb {
+    if cfg::in_loop(k) == 1 {
+      let bi = ir::fn_block(fi, k)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let i = ir::blk_inst(bi, j)
+        let op = ir::inst_get(i, ir::IN_OP)
+        size += i64(op != OP_PHI)
+        sdivs += is_signed(op)
+        j += 1
+      }
+    }
+    k += 1
+  }
+  k = 0
+  while k < nb {
+    if cfg::in_loop(k) == 1 {
+      inner_size[k & 32767] = size
+      inner_divs[k & 32767] = sdivs
+      let bi = ir::fn_block(fi, k)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let i = ir::blk_inst(bi, j)
+        let id = ir::inst_get(i, ir::IN_ID)
+        if candidate(i) == 1 && taken[id & 262143] != g[S_FN] && g[S_NUSE] < MAXUSE {
+          let d = values::def(ir::op_get(ir::inst_get(i, ir::IN_OP_BEGIN) + 1, ir::OP_VAL))
+          var inside = 0
+          if d >= 0 {
+            inside = cfg::in_loop(ir::blk_get(ir::inst_get(d, ir::IN_BLK), ir::BK_ID))
+          }
+          if inside == 0 {
+            taken[id & 262143] = g[S_FN]
+            let u = g[S_NUSE]
+            uset(u, U_ID, id)
+            uset(u, U_BLK, k)
+            uset(u, U_HEAD, h)
+            uset(u, U_OUT, from)
+            g[S_NUSE] = u + 1
+          }
+        }
+        j += 1
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+# ---- new instructions, appended to the open run
+
+fn one(fi: i64, op: i64, ty: i64, a: i64) -> i64 {
+  let ii = edit::run_new(fi, op, ty)
+  ir::op_add_ref(ii, a)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn two(fi: i64, opty: i64, a: i64, b: i64) -> i64 {
+  let ii = edit::run_new(fi, opty / 256, opty % 256)
+  ir::op_add_ref(ii, a)
+  ir::op_add_ref(ii, b)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn with_num(fi: i64, opty: i64, a: i64, c: i64) -> i64 {
+  let ii = edit::run_new(fi, opty / 256, opty % 256)
+  ir::op_add_ref(ii, a)
+  values::op_add_int(ii, c)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn select(fi: i64, c: i64, a: i64, b: i64) -> i64 {
+  let ii = edit::run_new(fi, OP_SELECT, ir::TY_I32)
+  ir::op_add_ref(ii, c)
+  ir::op_add_ref(ii, a)
+  ir::op_add_ref(ii, b)
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+fn i32op(op: i64) -> i64 {
+  return op * 256 + ir::TY_I32
+}
+
+fn i64op(op: i64) -> i64 {
+  return op * 256 + ir::TY_I64
+}
+
+# the block the loop of h is entered through: the entering block itself when it only jumps to h
+fn preheader(fi: i64, h: i64, from: i64) -> i64 {
+  if preh[h & 32767] > 0 {
+    return preh[h & 32767] - 1
+  }
+  var at = from
+  let n = cfg::succs(fi, from)
+  if n != 1 {
+    var i = 0
+    while i < n && at == from {
+      if cfg::succ_at(i) == h {
+        at = edit::split_edge(fi, from, i)
+      } else {
+        i += 1
+      }
+    }
+  }
+  preh[h & 32767] = at + 1
+  return at
+}
+
+fn copy_range(fi: i64, k: i64, range: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  var j = range / 65536
+  while j < range % 65536 {
+    if ir::is_live(b0 + j) == 1 {
+      edit::run_copy(b0 + j)
+    }
+    j += 1
+  }
+  return 0
+}
+
+# |d|, its 64-bit form and the multiplier, before the terminator of the preheader of reciprocal r
+fn build_reciprocal(fi: i64, r: i64) -> i64 {
+  let k = rget(r, R_PRE)
+  let n = ir::blk_get(ir::fn_block(fi, k), ir::BK_NINSTS)
+  let d = rget(r, R_D)
+  edit::run_begin()
+  copy_range(fi, k, n - 1)
+  var ad = d
+  if rget(r, R_SGN) == 1 {
+    let neg = with_num(fi, i32op(OP_SLT), d, 0)
+    let minus = one(fi, OP_NEG, ir::TY_I32, d)
+    ad = select(fi, neg, minus, d)
+  }
+  let d64 = one(fi, OP_ZEXT, ir::TY_I64, ad)
+  let zero = with_num(fi, i32op(OP_EQ), ad, 0)
+  let zero64 = one(fi, OP_ZEXT, ir::TY_I64, zero)
+  let safe = two(fi, i64op(OP_OR), d64, zero64)
+  let div = edit::run_new(fi, OP_UDIV, ir::TY_I64)
+  values::op_add_int(div, -1)
+  ir::op_add_ref(div, safe)
+  let m = with_num(fi, i64op(OP_ADD), ir::inst_get(div, ir::IN_ID), 1)
+  let is_one = with_num(fi, i32op(OP_EQ), d64, 1)
+  let mask = one(fi, OP_NEG, ir::TY_I32, is_one)
+  copy_range(fi, k, (n - 1) * 65536 + n)
+  edit::run_end(fi, k)
+  rset(r, R_D64, d64)
+  rset(r, R_M, m)
+  rset(r, R_ONE, mask)
+  return 0
+}
+
+fn position(fi: i64, k: i64, id: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let i = ir::blk_inst(bi, j)
+    if ir::is_live(i) == 1 && ir::inst_get(i, ir::IN_TY) >= 0 && ir::inst_get(i, ir::IN_ID) == id {
+      return j
+    }
+    j += 1
+  }
+  return -1
+}
+
+# rewrite the division of use u with reciprocal r
+fn rewrite(fi: i64, u: i64, r: i64) -> i64 {
+  let k = uget(u, U_BLK)
+  let at = position(fi, k, uget(u, U_ID))
+  if at < 0 {
+    ir::fail(3)
+  }
+  let bi = ir::fn_block(fi, k)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let i = ir::blk_inst(bi, at)
+  let op = ir::inst_get(i, ir::IN_OP)
+  let sgn = is_signed(op)
+  let quot = i64(op == OP_UDIV || op == OP_SDIV)
+  let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+  let d = rget(r, R_D)
+  edit::run_begin()
+  copy_range(fi, k, at)
+  var x = 0
+  if ir::op_get(ob, ir::OP_KIND) == ir::K_REF {
+    x = ir::op_get(ob, ir::OP_VAL)
+  } else {
+    # a constant dividend gets a value of its own, so that the widening below sees its type
+    let c = edit::run_new(fi, OP_COPY, ir::TY_I32)
+    edit::op_add_copy(c, ob)
+    x = ir::inst_get(c, ir::IN_ID)
+  }
+  var xneg = 0
+  var ax = x
+  if sgn == 1 {
+    xneg = with_num(fi, i32op(OP_SLT), x, 0)
+    let minus = one(fi, OP_NEG, ir::TY_I32, x)
+    ax = select(fi, xneg, minus, x)
+  }
+  let x64 = one(fi, OP_ZEXT, ir::TY_I64, ax)
+  var v = 0
+  if quot == 1 {
+    let high = two(fi, i64op(OP_MULHU), rget(r, R_M), x64)
+    let hi = one(fi, OP_TRUNC, ir::TY_I32, high)
+    let extra = two(fi, i32op(OP_AND), ax, rget(r, R_ONE))
+    v = two(fi, i32op(OP_ADD), hi, extra)
+    if sgn == 1 {
+      let signs = two(fi, i32op(OP_XOR), x, d)
+      xneg = with_num(fi, i32op(OP_SLT), signs, 0)
+    }
+  } else {
+    let lo = two(fi, i64op(OP_MUL), rget(r, R_M), x64)
+    let high = two(fi, i64op(OP_MULHU), lo, rget(r, R_D64))
+    v = one(fi, OP_TRUNC, ir::TY_I32, high)
+  }
+  var minus = 0
+  if sgn == 1 {
+    minus = one(fi, OP_NEG, ir::TY_I32, v)
+  }
+  let last = edit::run_copy(i)
+  edit::ops_begin(last)
+  if sgn == 1 {
+    ir::inst_set(last, ir::IN_OP, OP_SELECT)
+    ir::op_add_ref(last, xneg)
+    ir::op_add_ref(last, minus)
+    ir::op_add_ref(last, v)
+  } else {
+    ir::inst_set(last, ir::IN_OP, OP_ADD)
+    ir::op_add_ref(last, v)
+    values::op_add_int(last, 0)
+  }
+  copy_range(fi, k, (at + 1) * 65536 + n)
+  edit::run_end(fi, k)
+  return 0
+}
+
+fn reciprocal_for(fi: i64, u: i64) -> i64 {
+  let bi = ir::fn_block(fi, uget(u, U_BLK))
+  let i = ir::blk_inst(bi, position(fi, uget(u, U_BLK), uget(u, U_ID)))
+  let sgn = is_signed(ir::inst_get(i, ir::IN_OP))
+  let d = ir::op_get(ir::inst_get(i, ir::IN_OP_BEGIN) + 1, ir::OP_VAL)
+  var r = 0
+  while r < g[S_NREC] {
+    if rget(r, R_HEAD) == uget(u, U_HEAD) && rget(r, R_D) == d && rget(r, R_SGN) == sgn {
+      return r
+    }
+    r += 1
+  }
+  rset(r, R_HEAD, uget(u, U_HEAD))
+  rset(r, R_D, d)
+  rset(r, R_SGN, sgn)
+  rset(r, R_PRE, preheader(fi, uget(u, U_HEAD), uget(u, U_OUT)))
+  build_reciprocal(fi, r)
+  g[S_NREC] = r + 1
+  return r
+}
+
+fn has_candidate(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      if candidate(ir::blk_inst(bi, j)) == 1 {
+        return 1
+      }
+      j += 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn function(fi: i64) -> i64 {
+  if ir::fn_get(fi, ir::FN_NBLOCKS) == 0 {
+    return 0
+  }
+  values::build_defs(fi)
+  if has_candidate(fi) == 0 {
+    return 0
+  }
+  cfg::dominators(fi)
+  g[S_FN] = fi + 1
+  g[S_NUSE] = 0
+  g[S_NREC] = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var h = 0
+  while h < nb {
+    preh[h & 32767] = 0
+    let from = loop_entry(fi, h)
+    if from >= 0 {
+      take_loop(fi, h, from)
+    }
+    h += 1
+  }
+  var u = 0
+  while u < g[S_NUSE] {
+    let k = uget(u, U_BLK)
+    let i = ir::blk_inst(ir::fn_block(fi, k), position(fi, k, uget(u, U_ID)))
+    let op = ir::inst_get(i, ir::IN_OP)
+    if is_signed(op) == 0 || inner_size[k & 32767] <= 20 * inner_divs[k & 32767] {
+      rewrite(fi, u, reciprocal_for(fi, u))
+    }
+    u += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
