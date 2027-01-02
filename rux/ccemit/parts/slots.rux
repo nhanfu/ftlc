@@ -1,0 +1,418 @@
+# rux/ccemit/parts/slots.rux: the module parts.slots of ccemit.
+# Stack slots of scalar values. Values whose live ranges do not overlap share a slot, so the frame of a function grows
+# with the number of values live at once and not with the number of values. A live range is the hull, over the blocks
+# in layout order, of the places where the value is live.
+
+use parts.defs
+use irlib.ir
+use parts.out
+
+data d0 {
+}
+
+# The working arrays are parts of three arenas, since a program may declare only so many. Per block, in sb:
+# block id -> block index, the first and last instruction position, the head of the predecessor list, the last value + 1
+# whose liveness walk reached the block, and that walk's stack.
+const BMAP = 0
+const BLO = 32768
+const BHI = 65536
+const PHEAD = 98304
+const SEEN = 131072
+const WALK = 163840
+arena sb: i64 len 196608
+# Per value, in sv: the defining block index + 1 (0: none), the first and last position where it is live (-1: none), the
+# head of the list of blocks that read it without defining it, the next range that starts or ends at the same position,
+# and the free slots.
+const VBK = 0
+const VLO = 262144
+const VHI = 524288
+const UHEAD = 786432
+const SNEXT = 1048576
+const ENEXT = 1310720
+const FREEL = 1572864
+arena sv: i64 len 1835008
+# In sl: the predecessor entries, the entries of the read lists, the ranges that start and end at each position, and
+# the counters: 0 predecessor entries, 1 read entries, 2 positions.
+const PPRED = 0
+const PNEXT = 262144
+const UBLK = 524288
+const UNEXT = 1048576
+const SHEAD = 1572864
+const EHEAD = 1703936
+const CNT = 1835008
+arena sl: i64 len 1835016
+
+fn touch(v: i64, pos: i64) -> i64 {
+  let i = v & 262143
+  if sv[VLO + (i)] < 0 || pos < sv[VLO + (i)] {
+    sv[VLO + (i)] = pos
+  }
+  if pos > sv[VHI + (i)] {
+    sv[VHI + (i)] = pos
+  }
+  return 0
+}
+
+# block k reads value v at position pos
+fn use_at(v: i64, k: i64, pos: i64, maxid: i64) -> i64 {
+  if v < 0 || v > maxid {
+    return 0
+  }
+  let i = v & 262143
+  touch(v, pos)
+  if sv[VBK + (i)] != k + 1 {
+    let h = sv[UHEAD + (i)]
+    if h >= 0 && sl[UBLK + (h & 524287)] == k {
+      return 0
+    }
+    let n = sl[CNT + (1)]
+    if n >= 524288 {
+      out::fail(4)
+    }
+    sl[UBLK + (n & 524287)] = k
+    sl[UNEXT + (n & 524287)] = h
+    sv[UHEAD + (i)] = n
+    sl[CNT + (1)] = n + 1
+  }
+  return 0
+}
+
+fn block_of(bid: i64) -> i64 {
+  let k = sb[BMAP + (bid & 32767)]
+  if k < 0 {
+    out::fail(3)
+  }
+  return k
+}
+
+fn pred_add(succ: i64, pred: i64) -> i64 {
+  let k = sb[BMAP + (succ & 32767)]
+  if k < 0 {
+    return 0
+  }
+  let h = sb[PHEAD + (k & 32767)]
+  if h >= 0 && sl[PPRED + (h & 262143)] == pred {
+    return 0
+  }
+  let n = sl[CNT + (0)]
+  if n >= 262144 {
+    out::fail(4)
+  }
+  sl[PPRED + (n & 262143)] = pred
+  sl[PNEXT + (n & 262143)] = h
+  sb[PHEAD + (k & 32767)] = n
+  sl[CNT + (0)] = n + 1
+  return 0
+}
+
+# numbers the instructions, and records the block and the definition of each value
+fn number(fi: i64, maxid: i64) -> i64 {
+  var i = 0
+  while i <= maxid {
+    let v = i & 262143
+    sv[VBK + (v)] = 0
+    sv[VLO + (v)] = 0 - 1
+    sv[VHI + (v)] = 0 - 1
+    sv[UHEAD + (v)] = 0 - 1
+    i = i + 1
+  }
+  var z = 0
+  while z < 32768 {
+    sb[BMAP + (z & 32767)] = 0 - 1
+    z = z + 1
+  }
+  sl[CNT + (0)] = 0
+  sl[CNT + (1)] = 0
+  var pos = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  if nb > 32768 {
+    out::fail(4)
+  }
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    sb[BMAP + (ir::blk_get(bi, ir::BK_ID) & 32767)] = k
+    sb[PHEAD + (k & 32767)] = 0 - 1
+    sb[SEEN + (k & 32767)] = 0
+    sb[BLO + (k & 32767)] = pos
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        if 0 < ir::inst_get(ii, ir::IN_TY) {
+          let id = ir::inst_get(ii, ir::IN_ID)
+          if 0 <= id && id <= maxid {
+            sv[VBK + (id & 262143)] = k + 1
+            touch(id, pos)
+          }
+        }
+        pos = pos + 1
+      }
+      j = j + 1
+    }
+    sb[BHI + (k & 32767)] = pos - 1
+    k = k + 1
+  }
+  if pos >= 131072 {
+    out::fail(4)
+  }
+  sl[CNT + (2)] = pos
+  return 0
+}
+
+fn preds(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    if ni > 0 {
+      let ti = ir::blk_inst(bi, ni - 1)
+      let op = ir::inst_get(ti, ir::IN_OP)
+      if op == defs::O_BR {
+        pred_add(ir::inst_get(ti, ir::IN_TARGET0), k)
+      } else if op == defs::O_CONDBR {
+        pred_add(ir::inst_get(ti, ir::IN_TARGET0), k)
+        pred_add(ir::inst_get(ti, ir::IN_TARGET1), k)
+      } else if op == defs::O_SWITCH {
+        pred_add(ir::inst_get(ti, ir::IN_SW_DEFAULT), k)
+        let cb = ir::inst_get(ti, ir::IN_SW_BEGIN)
+        let nc = ir::inst_get(ti, ir::IN_NCASE)
+        var j = 0
+        while j < nc {
+          pred_add(ir::case_get(cb + j, ir::CS_SUCC), k)
+          j = j + 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# what instruction ii of block k reads, including the operands ccemit reads late: the base and index of a folded
+# address at its load or store, and the operands of a compare at the branch or select that may be fused with it
+fn uses_of(alloff: arena i64, foldkind: arena u8, vdefii: arena i64, ii: i64, k: i64, pos: i64, maxid: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let ob = ir::inst_get(ii, ir::IN_OP_BEGIN)
+  let nops = ir::inst_get(ii, ir::IN_NOPS)
+  var o = 0
+  while o < nops {
+    let oi = ob + o
+    if op == defs::O_PHI {
+      # a phi operand is read, and the phi written, at the end of the predecessor; a constant operand writes the phi
+      # there as well
+      let pk = block_of(ir::op_get(oi, ir::OP_PRED))
+      if ir::op_get(oi, ir::OP_KIND) == defs::K_REF {
+        use_at(ir::op_get(oi, ir::OP_VAL), pk, sb[BHI + (pk & 32767)], maxid)
+      }
+      let d = ir::inst_get(ii, ir::IN_ID)
+      if 0 <= d && d <= maxid {
+        touch(d, sb[BHI + (pk & 32767)])
+      }
+    } else if ir::op_get(oi, ir::OP_KIND) == defs::K_REF {
+      let v = ir::op_get(oi, ir::OP_VAL)
+      if 0 <= v && v <= maxid {
+        use_at(v, k, pos, maxid)
+        if (op == defs::O_LOAD || op == defs::O_STORE) && o == 0 && i64(foldkind[v & 262143]) == 1 {
+          let ai = alloff[v & 262143]
+          if 0 <= ai {
+            use_at(ir::inst_get(ai, ir::IN_TBAA), k, pos, maxid)
+            use_at(ir::inst_get(ai, ir::IN_IMM), k, pos, maxid)
+          }
+        }
+        if (op == defs::O_CONDBR || op == defs::O_SELECT) && o == 0 {
+          let ci = vdefii[v & 262143]
+          if 0 <= ci && sv[VBK + (v & 262143)] > 0 {
+            let cop = ir::inst_get(ci, ir::IN_OP)
+            if defs::O_EQ <= cop && cop <= defs::O_UGE {
+              let cb = ir::inst_get(ci, ir::IN_OP_BEGIN)
+              let cn = ir::inst_get(ci, ir::IN_NOPS)
+              var c = 0
+              while c < cn {
+                if ir::op_get(cb + c, ir::OP_KIND) == defs::K_REF {
+                  use_at(ir::op_get(cb + c, ir::OP_VAL), k, pos, maxid)
+                }
+                c = c + 1
+              }
+            }
+          }
+        }
+      }
+    }
+    o = o + 1
+  }
+  return 0
+}
+
+fn uses(alloff: arena i64, foldkind: arena u8, vdefii: arena i64, fi: i64, maxid: i64) -> i64 {
+  var pos = 0
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 {
+        uses_of(alloff, foldkind, vdefii, ii, k, pos, maxid)
+        pos = pos + 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn walk_push(k: i64, stamp: i64, top: i64) -> i64 {
+  if sb[SEEN + (k & 32767)] == stamp || top >= 32768 {
+    return top
+  }
+  sb[SEEN + (k & 32767)] = stamp
+  sb[WALK + (top & 32767)] = k
+  return top + 1
+}
+
+# extends each range over the blocks between the definition and the reads
+fn spread(maxid: i64) -> i64 {
+  var v = 0
+  while v <= maxid {
+    let i = v & 262143
+    var u = sv[UHEAD + (i)]
+    if u >= 0 && sv[VBK + (i)] > 0 {
+      let stamp = v + 1
+      var top = 0
+      while u >= 0 {
+        top = walk_push(sl[UBLK + (u & 524287)], stamp, top)
+        u = sl[UNEXT + (u & 524287)]
+      }
+      while top > 0 {
+        top = top - 1
+        let b = sb[WALK + (top & 32767)]
+        # live into b, so live out of each predecessor
+        touch(v, sb[BLO + (b & 32767)])
+        var p = sb[PHEAD + (b & 32767)]
+        while p >= 0 {
+          let pk = sl[PPRED + (p & 262143)]
+          touch(v, sb[BHI + (pk & 32767)])
+          if sv[VBK + (i)] != pk + 1 {
+            top = walk_push(pk, stamp, top)
+          }
+          p = sl[PNEXT + (p & 262143)]
+        }
+      }
+    }
+    v = v + 1
+  }
+  return 0
+}
+
+# gives ranges that do not overlap the same slot, in order of their start; slot 0 takes the values never live
+fn colour(maxid: i64) -> i64 {
+  let npos = sl[CNT + (2)]
+  var p = 0
+  while p < npos {
+    sl[SHEAD + (p & 131071)] = 0 - 1
+    sl[EHEAD + (p & 131071)] = 0 - 1
+    p = p + 1
+  }
+  var v = maxid
+  while v >= 0 {
+    let i = v & 262143
+    out::slot_set(v, 0)
+    if sv[VLO + (i)] >= 0 {
+      sv[SNEXT + (i)] = sl[SHEAD + (sv[VLO + (i)] & 131071)]
+      sl[SHEAD + (sv[VLO + (i)] & 131071)] = v
+    }
+    v = v - 1
+  }
+  var ns = 1
+  var nfree = 0
+  p = 0
+  while p < npos {
+    if p > 0 {
+      var e = sl[EHEAD + ((p - 1) & 131071)]
+      while e >= 0 {
+        sv[FREEL + (nfree & 262143)] = out::slot_get(e)
+        nfree = nfree + 1
+        e = sv[ENEXT + (e & 262143)]
+      }
+    }
+    var s = sl[SHEAD + (p & 131071)]
+    while s >= 0 {
+      let i = s & 262143
+      if nfree > 0 {
+        nfree = nfree - 1
+        out::slot_set(s, sv[FREEL + (nfree & 262143)])
+      } else {
+        out::slot_set(s, ns)
+        ns = ns + 1
+      }
+      sv[ENEXT + (i)] = sl[EHEAD + (sv[VHI + (i)] & 131071)]
+      sl[EHEAD + (sv[VHI + (i)] & 131071)] = s
+      s = sv[SNEXT + (i)]
+    }
+    p = p + 1
+  }
+  return ns
+}
+
+# whether the callee name at off has "setjmp" in it, or is "vfork": the code after such a call can run a second time,
+# so a value it reads must keep its slot to itself
+fn returns_twice(off: i64, n: i64) -> i64 {
+  if n == 5 && ir::inb(off) == 118 && ir::inb(off + 1) == 102 && ir::inb(off + 2) == 111 && ir::inb(off + 3) == 114 && ir::inb(off + 4) == 107 {
+    return 1
+  }
+  var i = 0
+  while i + 6 <= n {
+    if ir::inb(off + i) == 115 && ir::inb(off + i + 1) == 101 && ir::inb(off + i + 2) == 116 && ir::inb(off + i + 3) == 106 && ir::inb(off + i + 4) == 109 && ir::inb(off + i + 5) == 112 {
+      return 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
+fn calls_returns_twice(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var k = 0
+  while k < nb {
+    let bi = ir::fn_block(fi, k)
+    let ni = ir::blk_get(bi, ir::BK_NINSTS)
+    var j = 0
+    while j < ni {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_DEAD) == 0 && ir::inst_get(ii, ir::IN_OP) == defs::O_CALL {
+        if returns_twice(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN)) == 1 {
+          return 1
+        }
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# sets the slot of every value 0..maxid of function fi and returns the number of slots
+fn assign_slots(alloff: arena i64, foldkind: arena u8, vdefii: arena i64, fi: i64, maxid: i64) -> i64 {
+  if maxid < 0 {
+    return 0
+  }
+  if calls_returns_twice(fi) == 1 {
+    var v = 0
+    while v <= maxid {
+      out::slot_set(v, v)
+      v = v + 1
+    }
+    return maxid + 1
+  }
+  number(fi, maxid)
+  preds(fi)
+  uses(alloff, foldkind, vdefii, fi, maxid)
+  spread(maxid)
+  return colour(maxid)
+}
