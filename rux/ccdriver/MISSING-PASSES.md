@@ -20,7 +20,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `lower_target_ops` | not run on x86-64, which has all the target operations |
 | `identical_functions` | a compile-time shortcut: identical functions get a copy of the code already made for the first, so the output is the same either way |
 
-## Ported since (11)
+## Ported since (12)
 
 | step | where |
 | --- | --- |
@@ -35,6 +35,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `branch_loaded_steps` | `ccfn-branch_loaded_steps`, after `ccfn-merge_select_diamonds` |
 | `branch_recurrent_selects` | `ccfn-branch_recurrent_selects`, after it; the port has no cold blocks |
 | `reload_constant_loads` | `ccfn-reload_constant_loads`, before `ccfn-sink_into_arms`; only read-only and static globals, as the driver records no written globals |
+| `align_fill_loops` | `ccfn-align_fill_loops`, after vectorization; a fill of a local array is left as it is |
 
 ## Missing, changes what builds (1)
 
@@ -42,11 +43,15 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | --- | --- |
 | `instrument_profile` | `-fprofile-generate` is not supported by the driver |
 
-## Missing, speed only (5)
+## Missing, speed only (4)
 
-| area | steps |
+None of these can take effect until another step, not listed before, is ported.
+
+| step | needs first |
 | --- | --- |
-| loops and vectors | `align_fill_loops`, `collapse_nests`, `vectorize_byte_row`, `vector_from_lane_loads`, `promote_vector_buffers` |
+| `collapse_nests` | `unroll_nested_constant_loops`, which FTLC runs right after it |
+| `vectorize_byte_row` | `unroll_nested_constant_loops`, its only caller |
+| `vector_from_lane_loads` | `vector_lane_accesses`, which makes the lane loads it joins |
+| `promote_vector_buffers` | FTLC's vector runtime marks (`vec_alloc`, `__ftl_vec_free`), which the port does not emit |
 
-`align_fill_loops` and `collapse_nests` are also named as not ported in
-`ccfn-vectorize/README.md`.
+`unroll_local_loops` is not ported either (see `irunroll/full.rux`).
