@@ -26,6 +26,8 @@ data d0 {
   S_CMPQ = "\tcmpq %r11, %rax\n"
   S_JMP = "\tjmp "
   S_JNE = "\tjne "
+  S_JE = "\tje "
+  S_RIP_R11 = "(%rip), %r11\n"
   S_CALL = "\tcall "
   S_ZEROAL = "\txorl %eax, %eax\n"
   S_PLUS = " + "
@@ -54,6 +56,38 @@ data d0 {
   S_ADDQ_RSP = "\taddq $"
   S_CALL_IND = "\tcall *%r11\n"
   S_ARGREG = "453267"
+  S_RAX_TO = "\tmovq %rax, "
+  S_R11_TO = "\tmovq %r11, "
+  S_TO_R11 = "(%rax), %r11\n"
+  S_TO_R11D = "(%rax), %r11d\n"
+  S_TO_R11B = "(%rax), %r11b\n"
+  S_LD_Q = "\tmovq "
+  S_LD_L = "\tmovl "
+  S_LD_W = "\tmovzwl "
+  S_LD_B = "\tmovzbl "
+  S_LD_BYTE = "\tmovb "
+  S_ZERO_R11 = "\txorl %r11d, %r11d\n"
+  S_SHL8 = "\tshlq $8, %r11\n"
+  S_SHR8 = "\tshrq $8, %r11\n"
+  S_RSP_REG = "(%rsp), "
+  S_ST_Q_RCX = "\tmovq %r11, "
+  S_ST_L_RCX = "\tmovl %r11d, "
+  S_ST_W_RCX = "\tmovw %r11w, "
+  S_ST_B_RCX = "\tmovb %r11b, "
+  S_RCX_NL = "(%rcx)\n"
+  S_TO_RCX = "(%rsp), %rcx\n"
+  S_RAX_R11 = "\tmovq %rax, %r11\n"
+  S_RDX_R11 = "\tmovq %rdx, %r11\n"
+  S_XMM0_R11 = "\tmovq %xmm0, %r11\n"
+  S_XMM1_R11 = "\tmovq %xmm1, %r11\n"
+  S_LEA_NEG = "\tleaq -"
+  S_LEA_POS = "\tleaq "
+  S_TO_RAX = "(%rbp), %rax\n"
+  S_NEG = "\tmovq -"
+  S_NEGSD = "\tmovsd -"
+  S_TO_RDX = "(%rbp), %rdx\n"
+  S_TO_XMM0 = "(%rbp), %xmm0\n"
+  S_TO_XMM1 = "(%rbp), %xmm1\n"
 }
 
 fn arg_reg_code(k: i64) -> i64 {
@@ -475,6 +509,492 @@ fn do_fp_lbl(outb: arena u8, gs: arena i64, ii: i64, t: i64) -> i64 {
   return 0
 }
 
+# ---- structs by value, as the System V ABI passes them
+#
+# The IR passes a struct as the address of a copy, and a struct result through a hidden first argument. For a function
+# with an abi key (meta::abi_find) the call loads the struct's eightbytes into registers, or copies it to the stack, and
+# a result of at most two eightbytes comes back in rax/rdx and xmm0/xmm1 instead of through the hidden pointer. The
+# function itself rebuilds that picture in its prologue and returns the same way.
+
+fn tok_size(t: i64) -> i64 {
+  return t & 4294967295
+}
+
+fn tok_class(t: i64, j: i64) -> i64 {
+  return (t >> (32 + 2 * j)) & 3
+}
+
+fn tok_memory(t: i64) -> i64 {
+  return (t >> 36) & 1
+}
+
+# 1 when the result token r comes back in registers, so that the hidden pointer is not passed
+fn ret_in_regs(r: i64) -> i64 {
+  if r < 0 || tok_memory(r) == 1 {
+    return 0
+  }
+  return 1
+}
+
+# the integer (want 2) or SSE (want 1) registers a struct token takes
+fn tok_regs(t: i64, want: i64) -> i64 {
+  var n = i64(tok_class(t, 0) == want)
+  if tok_size(t) > 8 {
+    n = n + i64(tok_class(t, 1) == want)
+  }
+  return n
+}
+
+fn tok_fits(t: i64, gi: i64, xfi: i64) -> i64 {
+  if tok_memory(t) == 1 || gi + tok_regs(t, 2) > 6 || xfi + tok_regs(t, 1) > 8 {
+    return 0
+  }
+  return 1
+}
+
+# the bytes of eightbyte j of a struct of size bytes
+fn piece_len(size: i64, j: i64) -> i64 {
+  if size - 8 * j >= 8 {
+    return 8
+  }
+  return size - 8 * j
+}
+
+# r11 = the n bytes at d(%rax), n from 1 to 8
+fn load_piece(outb: arena u8, gs: arena i64, d: i64, n: i64) -> i64 {
+  if n == 8 {
+    out::str_num(outb, gs, "S_LD_Q.off", "S_LD_Q.len", d)
+    out::ob_str(outb, gs, "S_TO_R11.off", "S_TO_R11.len")
+  } else if n == 4 {
+    out::str_num(outb, gs, "S_LD_L.off", "S_LD_L.len", d)
+    out::ob_str(outb, gs, "S_TO_R11D.off", "S_TO_R11D.len")
+  } else if n == 2 {
+    out::str_num(outb, gs, "S_LD_W.off", "S_LD_W.len", d)
+    out::ob_str(outb, gs, "S_TO_R11D.off", "S_TO_R11D.len")
+  } else if n == 1 {
+    out::str_num(outb, gs, "S_LD_B.off", "S_LD_B.len", d)
+    out::ob_str(outb, gs, "S_TO_R11D.off", "S_TO_R11D.len")
+  } else {
+    out::ob_str(outb, gs, "S_ZERO_R11.off", "S_ZERO_R11.len")
+    var b = n - 1
+    while 0 <= b {
+      out::ob_str(outb, gs, "S_SHL8.off", "S_SHL8.len")
+      out::str_num(outb, gs, "S_LD_BYTE.off", "S_LD_BYTE.len", d + b)
+      out::ob_str(outb, gs, "S_TO_R11B.off", "S_TO_R11B.len")
+      b = b - 1
+    }
+  }
+  return 0
+}
+
+# the low n bytes of r11 stored at d(%rcx)
+fn store_piece(outb: arena u8, gs: arena i64, d: i64, n: i64) -> i64 {
+  if n == 8 {
+    out::str_num(outb, gs, "S_ST_Q_RCX.off", "S_ST_Q_RCX.len", d)
+  } else if n == 4 {
+    out::str_num(outb, gs, "S_ST_L_RCX.off", "S_ST_L_RCX.len", d)
+  } else if n == 2 {
+    out::str_num(outb, gs, "S_ST_W_RCX.off", "S_ST_W_RCX.len", d)
+  } else if n == 1 {
+    out::str_num(outb, gs, "S_ST_B_RCX.off", "S_ST_B_RCX.len", d)
+  } else {
+    var b = 0
+    while b < n {
+      out::str_num(outb, gs, "S_ST_B_RCX.off", "S_ST_B_RCX.len", d + b)
+      out::ob_str(outb, gs, "S_RCX_NL.off", "S_RCX_NL.len")
+      out::ob_str(outb, gs, "S_SHR8.off", "S_SHR8.len")
+      b = b + 1
+    }
+    return 0
+  }
+  out::ob_str(outb, gs, "S_RCX_NL.off", "S_RCX_NL.len")
+  return 0
+}
+
+# the stack words of the arguments of a call with the abi record rec
+fn abi_stack_words(gs: arena i64, vty: arena i64, meta_st: arena i64, meta_fs: arena i64, co: i64, cl: i64, ob: i64, n: i64) -> i64 {
+  let rec = meta::abi_find(gs, meta_fs, co, cl)
+  let r = meta::abi_token(meta_fs, rec, 0)
+  let hidden = i64(r >= 0)
+  var gi = 0
+  var xfi = 0
+  var si = 0
+  var k = ret_in_regs(r)
+  while k < n {
+    var t = 0 - 1
+    if k >= hidden && k - hidden < meta::abi_nparams(meta_fs, rec) {
+      t = meta::abi_token(meta_fs, rec, k - hidden + 1)
+    }
+    if t >= 0 {
+      if tok_fits(t, gi, xfi) == 1 {
+        gi = gi + tok_regs(t, 2)
+        xfi = xfi + tok_regs(t, 1)
+      } else {
+        if ((t >> 37) & 1) == 1 {
+          si = si + (si & 1)
+        }
+        si = si + (tok_size(t) + 7) / 8
+      }
+    } else if base::is_float_ty(call_arg_type(gs, vty, meta_st, meta_fs, co, cl, k, ob + k)) == 1 {
+      if xfi < 8 {
+        xfi = xfi + 1
+      } else {
+        si = si + 1
+      }
+    } else {
+      if gi < 6 {
+        gi = gi + 1
+      } else {
+        si = si + 1
+      }
+    }
+    k = k + 1
+  }
+  return si
+}
+
+# movq %r11 (from == 1) or %rax (0) to off(%rsp)
+fn to_rsp(outb: arena u8, gs: arena i64, from: i64, off: i64) -> i64 {
+  if from == 1 {
+    out::ob_str(outb, gs, "S_R11_TO.off", "S_R11_TO.len")
+  } else {
+    out::ob_str(outb, gs, "S_RAX_TO.off", "S_RAX_TO.len")
+  }
+  out::num_str(outb, gs, off, "S_RPAREN_RSP.off", "S_RPAREN_RSP.len")
+  return 0
+}
+
+# a call of a function with an abi record: to (co, cl), or through the pointer operand GS_ABI_PTR when it is set.
+# Every argument is first written to the outgoing area (the stack words, then six integer and eight SSE words for the
+# registers, then the hidden pointer), so that loading one register cannot clobber a value still needed.
+fn emit_abi_call(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: arena i64, meta_fs: arena i64, vloc: arena i64, co: i64, cl: i64, ob: i64, n: i64) -> i64 {
+  let rec = meta::abi_find(gs, meta_fs, co, cl)
+  let ptr = gs[defs::GS_ABI_PTR]
+  let indirect = i64(0 <= ptr)
+  let r = meta::abi_token(meta_fs, rec, 0)
+  let hidden = i64(r >= 0)
+  let nst = abi_stack_words(gs, vty, meta_st, meta_fs, co, cl, ob, n)
+  let sret = 8 * (nst + 14)
+  let area = ((8 * (nst + 15) + 15) / 16) * 16
+  out::str_num(outb, gs, "S_SUB.off", "S_SUB.len", area)
+  out::ob_str(outb, gs, "S_RSP_END.off", "S_RSP_END.len")
+  if ret_in_regs(r) == 1 && 0 < n {
+    base::load_op(outb, gs, vloc, ob, 0)
+    to_rsp(outb, gs, 0, sret)
+  }
+  var gi = 0
+  var xfi = 0
+  var si = 0
+  var k = ret_in_regs(r)
+  while k < n {
+    var t = 0 - 1
+    if k >= hidden && k - hidden < meta::abi_nparams(meta_fs, rec) {
+      t = meta::abi_token(meta_fs, rec, k - hidden + 1)
+    }
+    if t >= 0 {
+      let size = tok_size(t)
+      base::load_op(outb, gs, vloc, ob + k, 0)
+      if tok_fits(t, gi, xfi) == 1 {
+        var j = 0
+        while j < 2 && 8 * j < size {
+          let c = tok_class(t, j)
+          if c != 0 {
+            load_piece(outb, gs, 8 * j, piece_len(size, j))
+            if c == 2 {
+              to_rsp(outb, gs, 1, 8 * (nst + gi))
+              gi = gi + 1
+            } else {
+              to_rsp(outb, gs, 1, 8 * (nst + 6 + xfi))
+              xfi = xfi + 1
+            }
+          }
+          j = j + 1
+        }
+      } else {
+        if ((t >> 37) & 1) == 1 {
+          si = si + (si & 1)
+        }
+        var j = 0
+        while 8 * j < size {
+          load_piece(outb, gs, 8 * j, piece_len(size, j))
+          to_rsp(outb, gs, 1, 8 * si)
+          si = si + 1
+          j = j + 1
+        }
+      }
+    } else {
+      let ty = call_arg_type(gs, vty, meta_st, meta_fs, co, cl, k, ob + k)
+      if base::is_float_ty(ty) == 1 {
+        fp::load_fop(outb, gs, vty, ob + k, 0, ty)
+        if ty == defs::TY_F32 {
+          out::ob_str(outb, gs, "S_CVTSD2SS0.off", "S_CVTSD2SS0.len")
+        }
+        var at = 8 * si
+        if xfi < 8 {
+          at = 8 * (nst + 6 + xfi)
+          xfi = xfi + 1
+        } else {
+          si = si + 1
+        }
+        out::ob_str(outb, gs, "S_ST_RSP_XMM.off", "S_ST_RSP_XMM.len")
+        out::num_str(outb, gs, at, "S_RPAREN_RSP.off", "S_RPAREN_RSP.len")
+      } else {
+        base::load_op(outb, gs, vloc, ob + k, 0)
+        var at = 8 * si
+        if gi < 6 {
+          at = 8 * (nst + gi)
+          gi = gi + 1
+        } else {
+          si = si + 1
+        }
+        to_rsp(outb, gs, 0, at)
+      }
+    }
+    k = k + 1
+  }
+  # the pointer is read before the argument registers are written: its home may be one of them
+  if indirect == 1 {
+    base::load_op(outb, gs, vloc, ptr, 1)
+  }
+  var j = 0
+  while j < gi {
+    out::str_num(outb, gs, "S_LD_Q.off", "S_LD_Q.len", 8 * (nst + j))
+    out::str_qreg(outb, gs, "S_RSP_REG.off", "S_RSP_REG.len", arg_reg_code(j))
+    out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+    j = j + 1
+  }
+  j = 0
+  while j < xfi {
+    out::str_num(outb, gs, "S_MOVSD.off", "S_MOVSD.len", 8 * (nst + 6 + j))
+    out::ob_str(outb, gs, "S_RSP_REG.off", "S_RSP_REG.len")
+    fp::ob_xmm(outb, gs, j)
+    out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+    j = j + 1
+  }
+  out::str_num(outb, gs, "S_IMM32.off", "S_IMM32.len", xfi)
+  out::str_dreg(outb, gs, "S_COMMA.off", "S_COMMA.len", 0)
+  out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+  if indirect == 1 {
+    out::ob_str(outb, gs, "S_CALL_IND.off", "S_CALL_IND.len")
+  } else if ptr == 0 - 2 {
+    # a target of a pointer call that is not a function of this unit, named in hex
+    out::ob_str(outb, gs, "S_CALL.off", "S_CALL.len")
+    ob_hexname(outb, gs, gs[defs::GS_FN_NOFF], gs[defs::GS_FN_NLEN])
+    out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+  } else {
+    out::str_in(outb, gs, "S_CALL.off", "S_CALL.len", co, cl)
+    out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+  }
+  if ret_in_regs(r) == 1 && 0 < n {
+    let size = tok_size(r)
+    out::str_num(outb, gs, "S_LD_Q.off", "S_LD_Q.len", sret)
+    out::ob_str(outb, gs, "S_TO_RCX.off", "S_TO_RCX.len")
+    var ni = 0
+    var ns = 0
+    var i = 0
+    while i < 2 && 8 * i < size {
+      let c = tok_class(r, i)
+      if c != 0 {
+        if c == 2 {
+          if ni == 0 {
+            out::ob_str(outb, gs, "S_RAX_R11.off", "S_RAX_R11.len")
+          } else {
+            out::ob_str(outb, gs, "S_RDX_R11.off", "S_RDX_R11.len")
+          }
+          ni = ni + 1
+        } else {
+          if ns == 0 {
+            out::ob_str(outb, gs, "S_XMM0_R11.off", "S_XMM0_R11.len")
+          } else {
+            out::ob_str(outb, gs, "S_XMM1_R11.off", "S_XMM1_R11.len")
+          }
+          ns = ns + 1
+        }
+        store_piece(outb, gs, 8 * i, piece_len(size, i))
+      }
+      i = i + 1
+    }
+  }
+  out::str_num(outb, gs, "S_ADDQ_RSP.off", "S_ADDQ_RSP.len", area)
+  out::ob_str(outb, gs, "S_RSP_END.off", "S_RSP_END.len")
+  return 0
+}
+
+# the bytes the frame of function fi grows by for its abi buffers; sets GS_ABI_RET and GS_ABI_RBUF for its returns
+fn abi_frame(gs: arena i64, meta_fs: arena i64, fi: i64) -> i64 {
+  gs[defs::GS_ABI_RET] = 0 - 1
+  gs[defs::GS_ABI_RBUF] = 0
+  let rec = meta::abi_find(gs, meta_fs, ir::fn_get(fi, ir::FN_NAME_OFF), ir::fn_get(fi, ir::FN_NAME_LEN))
+  if rec < 0 {
+    return 0
+  }
+  let r = meta::abi_token(meta_fs, rec, 0)
+  gs[defs::GS_ABI_RET] = r
+  var extra = 0
+  if ret_in_regs(r) == 1 {
+    extra = 16
+    gs[defs::GS_ABI_RBUF] = gs[defs::GS_FRAME] + extra
+  }
+  let np = meta::abi_nparams(meta_fs, rec)
+  var k = 1
+  while k <= np {
+    let t = meta::abi_token(meta_fs, rec, k)
+    if t >= 0 && tok_memory(t) == 0 {
+      extra = extra + 16
+    }
+    k = k + 1
+  }
+  return extra
+}
+
+# leaq of disp(%rbp) into rax (below rbp when neg is 1), stored into the slot at sd
+fn lea_slot(outb: arena u8, gs: arena i64, neg: i64, disp: i64, sd: i64) -> i64 {
+  if neg == 1 {
+    out::str_num(outb, gs, "S_LEA_NEG.off", "S_LEA_NEG.len", disp)
+  } else {
+    out::str_num(outb, gs, "S_LEA_POS.off", "S_LEA_POS.len", disp)
+  }
+  out::ob_str(outb, gs, "S_TO_RAX.off", "S_TO_RAX.len")
+  out::ob_str(outb, gs, "S_SLOT_ST.off", "S_SLOT_ST.len")
+  out::num_str(outb, gs, sd, "S_RBP_NL.off", "S_RBP_NL.len")
+  return 0
+}
+
+# the prologue of a function with the abi record rec: each parameter slot gets its value, and a struct parameter the
+# address of its copy (built from its registers below the frame, or the caller's copy on the stack)
+fn emit_save_abi_params(outb: arena u8, gs: arena i64, meta_fs: arena i64, fi: i64, rec: i64) -> i64 {
+  let np = ir::fn_get(fi, ir::FN_NPARAMS)
+  let pb = ir::fn_get(fi, ir::FN_PARAM_BEGIN)
+  let ab = gs[defs::GS_ARGBASE]
+  let r = meta::abi_token(meta_fs, rec, 0)
+  let hidden = i64(r >= 0)
+  var buf = gs[defs::GS_FRAME]
+  if ret_in_regs(r) == 1 {
+    buf = buf + 16
+  }
+  var gi = 0
+  var xfi = 0
+  var si = 0
+  var k = 0
+  while k < np {
+    let disp = ab + 8 * (k + 1)
+    var t = 0 - 1
+    if k >= hidden && k - hidden < meta::abi_nparams(meta_fs, rec) {
+      t = meta::abi_token(meta_fs, rec, k - hidden + 1)
+    }
+    if k == 0 && ret_in_regs(r) == 1 {
+      lea_slot(outb, gs, 1, gs[defs::GS_ABI_RBUF], disp)
+    } else if t >= 0 {
+      let size = tok_size(t)
+      if tok_fits(t, gi, xfi) == 1 {
+        buf = buf + 16
+        var j = 0
+        while j < 2 && 8 * j < size {
+          let c = tok_class(t, j)
+          if c == 2 {
+            out::str_qreg(outb, gs, "S_SAVE_ARG.off", "S_SAVE_ARG.len", arg_reg_code(gi))
+            out::str_num(outb, gs, "S_COMMA_DASH.off", "S_COMMA_DASH.len", buf - 8 * j)
+            out::ob_str(outb, gs, "S_RBP_NL.off", "S_RBP_NL.len")
+            gi = gi + 1
+          } else if c == 1 {
+            store_xmm_slot(outb, gs, xfi, buf - 8 * j)
+            xfi = xfi + 1
+          }
+          j = j + 1
+        }
+        lea_slot(outb, gs, 1, buf, disp)
+      } else {
+        if ((t >> 37) & 1) == 1 {
+          si = si + (si & 1)
+        }
+        lea_slot(outb, gs, 0, 16 + 8 * si, disp)
+        si = si + (size + 7) / 8
+      }
+    } else {
+      let pty = ir::param_get(pb + k)
+      if base::is_float_ty(pty) == 1 {
+        var isf32 = 0
+        if pty == defs::TY_F32 {
+          isf32 = 1
+        }
+        if xfi < 8 {
+          save_float_param(outb, gs, xfi, isf32, disp)
+          xfi = xfi + 1
+        } else {
+          let off = 16 + 8 * si
+          if isf32 == 1 {
+            out::ob_str(outb, gs, "S_MOVSS.off", "S_MOVSS.len")
+          } else {
+            out::ob_str(outb, gs, "S_MOVSD.off", "S_MOVSD.len")
+          }
+          out::num_str(outb, gs, off, "S_RBP_COMMA.off", "S_RBP_COMMA.len")
+          fp::ob_xmm(outb, gs, 15)
+          out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+          save_float_param(outb, gs, 15, isf32, disp)
+          si = si + 1
+        }
+      } else {
+        if gi < 6 {
+          out::str_qreg(outb, gs, "S_SAVE_ARG.off", "S_SAVE_ARG.len", arg_reg_code(gi))
+          out::str_num(outb, gs, "S_COMMA_DASH.off", "S_COMMA_DASH.len", disp)
+          out::ob_str(outb, gs, "S_RBP_NL.off", "S_RBP_NL.len")
+          gi = gi + 1
+        } else {
+          let off = 16 + 8 * si
+          out::str_num(outb, gs, "S_MOVQ.off", "S_MOVQ.len", off)
+          out::str_qreg(outb, gs, "S_RBP_COMMA.off", "S_RBP_COMMA.len", 0)
+          out::str_str(outb, gs, "S_NL.off", "S_NL.len", "S_SLOT_ST.off", "S_SLOT_ST.len")
+          out::num_str(outb, gs, disp, "S_RBP_NL.off", "S_RBP_NL.len")
+          si = si + 1
+        }
+      }
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the result registers at a return of a function whose struct result has an abi token
+fn emit_abi_ret(outb: arena u8, gs: arena i64) -> i64 {
+  let r = gs[defs::GS_ABI_RET]
+  if r < 0 {
+    return 0
+  }
+  if tok_memory(r) == 1 {
+    # the ABI also returns the hidden pointer in rax; it is the first parameter
+    out::str_num(outb, gs, "S_NEG.off", "S_NEG.len", gs[defs::GS_ARGBASE] + 8)
+    out::ob_str(outb, gs, "S_TO_RAX.off", "S_TO_RAX.len")
+    return 0
+  }
+  let buf = gs[defs::GS_ABI_RBUF]
+  let size = tok_size(r)
+  var ni = 0
+  var ns = 0
+  var i = 0
+  while i < 2 && 8 * i < size {
+    let c = tok_class(r, i)
+    if c == 2 {
+      out::str_num(outb, gs, "S_NEG.off", "S_NEG.len", buf - 8 * i)
+      if ni == 0 {
+        out::ob_str(outb, gs, "S_TO_RAX.off", "S_TO_RAX.len")
+      } else {
+        out::ob_str(outb, gs, "S_TO_RDX.off", "S_TO_RDX.len")
+      }
+      ni = ni + 1
+    } else if c == 1 {
+      out::str_num(outb, gs, "S_NEGSD.off", "S_NEGSD.len", buf - 8 * i)
+      if ns == 0 {
+        out::ob_str(outb, gs, "S_TO_XMM0.off", "S_TO_XMM0.len")
+      } else {
+        out::ob_str(outb, gs, "S_TO_XMM1.off", "S_TO_XMM1.len")
+      }
+      ns = ns + 1
+    }
+    i = i + 1
+  }
+  return 0
+}
+
 fn emit_fnptr_target(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: arena i64, meta_fs: arena i64, vloc: arena i64, ob: i64, nargs: i64, tf: i64) -> i64 {
   var co = gs[defs::GS_CALL_CO]
   var cl = gs[defs::GS_CALL_CL]
@@ -483,6 +1003,16 @@ fn emit_fnptr_target(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: are
     cl = ir::fn_get(tf, ir::FN_NAME_LEN)
   } else if tf == 0 - 2 {
     base::load_op(outb, gs, vloc, ob + nargs, 1)
+  }
+  if 0 <= meta::abi_find(gs, meta_fs, co, cl) {
+    gs[defs::GS_ABI_PTR] = 0 - 1
+    if tf == 0 - 2 {
+      gs[defs::GS_ABI_PTR] = ob + nargs
+    } else if tf < 0 {
+      gs[defs::GS_ABI_PTR] = 0 - 2
+    }
+    emit_abi_call(outb, gs, vty, meta_st, meta_fs, vloc, co, cl, ob, nargs)
+    return 0
   }
   let slots = call_stack_slots(gs, vty, meta_st, meta_fs, co, cl, ob, nargs)
   var area = ((8 * slots + 15) / 16) * 16
@@ -552,6 +1082,35 @@ fn ob_hexname(outb: arena u8, gs: arena i64, hoff: i64, hlen: i64) -> i64 {
   return 0
 }
 
+# jumps past this candidate unless %rax is its id. A function the abi path knows may also be held as its real address
+# (irfin's GlobalAddr). The mangled pointer type says nothing of struct types, so the address is tested too.
+fn emit_fnptr_test(outb: arena u8, gs: arena i64, meta_fs: arena i64, ii: i64, ti: i64, tf: i64) -> i64 {
+  var real = 0
+  if 0 < tf {
+    if 0 <= meta::abi_find(gs, meta_fs, ir::fn_get(tf - 1, ir::FN_NAME_OFF), ir::fn_get(tf - 1, ir::FN_NAME_LEN)) {
+      real = 1
+    }
+  }
+  if real == 0 {
+    out::str_str(outb, gs, "S_CMPQ.off", "S_CMPQ.len", "S_JNE.off", "S_JNE.len")
+    do_fp_lbl(outb, gs, ii, ti)
+    out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+    return 0
+  }
+  out::str_str(outb, gs, "S_CMPQ.off", "S_CMPQ.len", "S_JE.off", "S_JE.len")
+  do_fp_lbl(outb, gs, ii, defs::FP_BODY + ti)
+  out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+  out::ob_str(outb, gs, "S_LEA_RIP.off", "S_LEA_RIP.len")
+  out::ob_in(outb, gs, ir::fn_get(tf - 1, ir::FN_NAME_OFF), ir::fn_get(tf - 1, ir::FN_NAME_LEN))
+  out::ob_str(outb, gs, "S_RIP_R11.off", "S_RIP_R11.len")
+  out::str_str(outb, gs, "S_CMPQ.off", "S_CMPQ.len", "S_JNE.off", "S_JNE.len")
+  do_fp_lbl(outb, gs, ii, ti)
+  out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+  do_fp_lbl(outb, gs, ii, defs::FP_BODY + ti)
+  out::ob_str(outb, gs, "S_COLON_NL.off", "S_COLON_NL.len")
+  return 0
+}
+
 fn emit_fnptr_call(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: arena i64, meta_fn: arena i64, meta_fs: arena i64, vloc: arena i64, ii: i64) -> i64 {
   let ob = gs[defs::GS_CALL_OB]
   let n = gs[defs::GS_CALL_N]
@@ -569,9 +1128,7 @@ fn emit_fnptr_call(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: arena
     if tf != 0 {
       let b = ti * defs::MFS
       out::do_imm_reg(outb, gs, meta_fn[(b + defs::MF_ID) & 4095], 1)
-      out::str_str(outb, gs, "S_CMPQ.off", "S_CMPQ.len", "S_JNE.off", "S_JNE.len")
-      do_fp_lbl(outb, gs, ii, ti)
-      out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+      emit_fnptr_test(outb, gs, meta_fs, ii, ti, tf)
       if tf > 0 {
         emit_fnptr_target(outb, gs, vty, meta_st, meta_fs, vloc, ob, nargs, tf - 1)
       } else {
@@ -612,6 +1169,14 @@ fn emit_call(outb: arena u8, gs: arena i64, vty: arena i64, meta_st: arena i64, 
   gs[defs::GS_CALL_CL] = cl
   if scan::is_fnptr_call_name(co, cl) == 1 && base::find_fn_by_name(co, cl) < 0 {
     emit_fnptr_call(outb, gs, vty, meta_st, meta_fn, meta_fs, vloc, ii)
+    return 0
+  }
+  if 0 <= meta::abi_find(gs, meta_fs, co, cl) {
+    gs[defs::GS_ABI_PTR] = 0 - 1
+    emit_abi_call(outb, gs, vty, meta_st, meta_fs, vloc, co, cl, ob, n)
+    if ir::inst_get(ii, ir::IN_TY) == defs::TY_F32 {
+      out::ob_str(outb, gs, "S_CVTSS2SD0.off", "S_CVTSS2SD0.len")
+    }
     return 0
   }
   let slots = call_stack_slots(gs, vty, meta_st, meta_fs, co, cl, ob, n)
@@ -665,6 +1230,7 @@ fn emit_ret(outb: arena u8, gs: arena i64, vty: arena i64, vloc: arena i64, ii: 
       }
     }
   }
+  emit_abi_ret(outb, gs)
   if gs[defs::GS_REGALLOC] == 1 {
     emit_restore_callee(outb, gs)
   }

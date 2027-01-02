@@ -52,20 +52,26 @@ for f in "$@"; do
 done
 echo "same: $same, different: $differ"
 
-# refuse/*.c: an attribute that changes a layout or a type (packed, aligned, vector_size) is refused with status 3 and no
-# output, when the predefined GNU attribute macro is in effect; the other attributes are dropped by it, with status 0
+# refuse/*.c, with the predefined GNU attribute macro in effect:
+#   kept_*.c  packed and aligned change a layout: status 0 and the marker named by the `WANT:` line is in the output
+#   ok_*.c    the other attributes are dropped by the macro, with status 0
+#   the rest  an attribute the port cannot keep (vector_size): status 3 and no output
 rbad=0
 for f in "$D"/refuse/*.c; do
   [ -f "$f" ] || continue
   case $(basename "$f") in
-    ok_*) want=0 ;;
+    ok_* | kept_*) want=0 ;;
     *) want=3 ;;
   esac
+  mark=$(sed -n 's|.*WANT: *||p' "$f")
   "$P" --predef "$D/../ccast/inc/predef-c.txt" "$f" > "$W/rout" 2> "$W/rerr"
   rc=$?
   if [ "$rc" -ne "$want" ] || { [ "$want" -eq 3 ] && [ -s "$W/rout" ]; }; then
     rbad=$((rbad + 1))
     echo "FAIL attribute $(basename "$f"): status $rc, want $want"
+  elif [ -n "$mark" ] && ! grep -q -- "$mark" "$W/rout"; then
+    rbad=$((rbad + 1))
+    echo "FAIL attribute $(basename "$f"): no $mark in the output"
   fi
 done
 echo "attributes: $rbad failed"
