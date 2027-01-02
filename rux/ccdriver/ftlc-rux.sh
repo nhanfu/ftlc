@@ -682,7 +682,7 @@ run_pp() {
   if [ "$rename" = 1 ]; then
     set -- "$@" "-Dmain=__rux_user_main"
   fi
-  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
+  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" --intrinsics "$ROOT/rux/ccast/inc/x86-macros.h" \
     -I "$srcdir" "$@" \
     -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
     -I /usr/include/x86_64-linux-gnu -I /usr/include \
@@ -763,6 +763,12 @@ compile_to_asm() {
     return "$rc"
   }
   "$BUILD/pf" "$U/synth.c" < "$U/unit.c" | "$BUILD/lower" > "$U/raw.ir" || return $?
+  # a weak name this unit does not define may have the address 0, and the passes take the address of a function or
+  # a global for non-zero: such a unit is not optimised
+  local weak_undef=0
+  while read -r name; do
+    grep -qE "^func $name\(" "$U/raw.ir" || grep -qE "name=$name .*undef=0" "$U/unit.meta" || weak_undef=1
+  done < "$U/weak"
   # a call of a weak function must not be bound to this unit's body: the optimizer sees an unknown function
   while read -r name; do
     sed -i -E "s/Call @$name( |\$)/Call @__rux_weakref_$name\1/g" "$U/raw.ir"
@@ -798,7 +804,7 @@ compile_to_asm() {
   # large is compiled as at -O0, and its registers are still allocated (the code is a third the size, and ccasm
   # reads at most 16M of it)
   local unit_opt=$OPT_LEVEL big=0
-  if [ "$(wc -l < "$U/raw.ir")" -gt 100000 ]; then
+  if [ "$weak_undef" -eq 1 ] || [ "$(wc -l < "$U/raw.ir")" -gt 100000 ]; then
     big=1
     unit_opt=0
   fi

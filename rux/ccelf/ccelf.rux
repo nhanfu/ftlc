@@ -42,7 +42,7 @@ arena names: u8 slot 5 len NAMEMAX
 arena ob: u8 slot 6 len OBM
 arena eb: u8 slot 7 len 512
 arena dstrb: u8 slot 9 len DSTRMAX
-arena symf: i64 slot 10 len 3145728
+arena symf: i64 slot 10 len 4194304
 arena relf: i64 slot 11 len 2621440
 arena symmap: i64 slot 12 len 262144
 arena secmap: i64 slot 13 len 2048
@@ -111,6 +111,7 @@ data tbl {
   S_DOT_DATA = ".data"
   S_DOT_RO = ".rodata"
   S_DOT_BSS = ".bss"
+  S_DOT_UNDEF = ".undef"
   S_LOCAL = "local"
   S_GLOBAL = "global"
   S_WEAK = "weak"
@@ -136,7 +137,9 @@ const SF_USED = 8
 const SF_DYN = 9
 const SF_PLTI = 10
 const SF_GOTI = 11
-const N_SF = 12
+# the object (its first symbol) that declared a weak undefined symbol, for the references of that object
+const SF_WOBJ = 12
+const N_SF = 13
 
 # relocation fields
 const RF_KIND = 0
@@ -829,6 +832,7 @@ fn sym_new_tmp() -> i64 {
   sym_set(idx, SF_GLOBAL, tmpf[5])
   sym_set(idx, SF_TYPE, tmpf[6])
   sym_set(idx, SF_WEAK, tmpf[7])
+  sym_set(idx, SF_WOBJ, 0 - 1)
   sym_set(idx, SF_USED, 0)
   sym_set(idx, SF_DYN, 0)
   sym_set(idx, SF_PLTI, 0 - 1)
@@ -1015,6 +1019,9 @@ fn parse_symbols(shoff: i64, shent: i64, shnum: i64, symsec: i64) -> i64 {
       var idx = 0 - 1
       if glob == 1 && nlen > 0 && typ != 3 {
         idx = find_global(noff, nlen)
+        if idx >= 0 && kind == K_UNDEF && weak == 0 && sym_get(idx, SF_KIND) == K_UNDEF {
+          sym_set(idx, SF_WEAK, 0)
+        }
         if idx >= 0 && kind != K_UNDEF {
           let oldk = sym_get(idx, SF_KIND)
           if oldk == K_UNDEF {
@@ -1267,6 +1274,15 @@ fn ccasm_symbol(ls: i64, le: i64, symbase: i64) -> i64 {
     kind = K_RO
   } else if tok_eq(p, se, "S_DOT_BSS.off", "S_DOT_BSS.len") == 1 {
     kind = K_BSS
+  } else if tok_eq(p, se, "S_DOT_UNDEF.off", "S_DOT_UNDEF.len") == 1 {
+    let uoff = ccasm_name_copy(nm_s, nm_l)
+    var u = ccasm_find_global(uoff, nm_l)
+    if u < 0 {
+      sym_make4(uoff, nm_l, K_UNDEF, 0)
+      u = sym_make4b(0, 1, 0, 1)
+    }
+    sym_set(u, SF_WOBJ, symbase)
+    return u
   } else {
     die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
   }
@@ -1413,6 +1429,9 @@ fn ccasm_reloc(ls: i64, le: i64, symbase: i64) -> i64 {
   if sy < 0 {
     sym_make4(noff, nm_l, K_UNDEF, 0)
     sy = sym_make4b(0, 1, 0, 0)
+  } else if sym_get(sy, SF_KIND) == K_UNDEF && sym_get(sy, SF_WEAK) == 1 && sym_get(sy, SF_WOBJ) != symbase {
+    # an object that does not declare the name weak needs it
+    sym_set(sy, SF_WEAK, 0)
   }
   let n = st[ST_NREL]
   if n >= NRELMAX {
@@ -1762,7 +1781,39 @@ fn build_dynstr(nd: i64) -> i64 {
   return pos
 }
 
+# an undefined weak symbol must compare equal to 0 when nothing defines it. In a static link it is the absolute
+# address 0. In a dynamic one `lea sym(%rip), R` becomes `mov GOT(sym), R`, which the loader fills with the address
+# or 0; a PLT entry or a copy in .bss would have an address either way.
+fn weak_undefined() -> i64 {
+  var i = 0
+  while i < st[ST_NSYM] {
+    if st[ST_STATIC] == 1 && sym_get(i, SF_KIND) == K_UNDEF && sym_get(i, SF_WEAK) == 1 {
+      sym_set(i, SF_KIND, K_ABS)
+      sym_set(i, SF_OFF, 0)
+    }
+    i += 1
+  }
+  i = 0
+  while i < st[ST_NREL] {
+    let sy = rel_get(i, RF_SYM)
+    let off = rel_get(i, RF_OFF)
+    let rt = rel_get(i, RF_TYPE)
+    if (rt == R_PC32 || rt == R_PLT32) && rel_get(i, RF_KIND) == K_TEXT && sym_get(sy, SF_KIND) == K_UNDEF &&
+       sym_get(sy, SF_WEAK) == 1 && off >= 2 {
+      let opc = get8(tb, off - 2)
+      let modrm = get8(tb, off - 1)
+      if opc == 141 && (modrm & 199) == 5 {
+        put8(mut tb, off - 2, 139)
+        rel_set(i, RF_TYPE, R_GOTPCREL)
+      }
+    }
+    i += 1
+  }
+  return 0
+}
+
 fn plan_dynamic() -> i64 {
+  weak_undefined()
   var i = 0
   let nrel = st[ST_NREL]
   while i < nrel {
@@ -2166,7 +2217,11 @@ fn emit_dynsyms() -> i64 {
         typ = 2
       }
       emit32(dy_get(k))
-      emit8(16 | (typ & 15))
+      var bind = 16
+      if sym_get(sy, SF_KIND) == K_UNDEF && sym_get(sy, SF_WEAK) == 1 {
+        bind = 32
+      }
+      emit8(bind | (typ & 15))
       emit8(0)
       emit16(shndx)
       emit64(value)
