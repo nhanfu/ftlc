@@ -720,9 +720,25 @@ compile_to_asm() {
     mv "$U/unit.w.i" "$U/unit.i" || return 2
   fi
 
+  long_double=0
+  # one that uses long double, by name or by a constant such as 1.5L, gets the struct that stands for it and the
+  # functions its operators call; ccemit gives a unit its own copies of those it calls
+  if grep -qwE 'long[[:space:]]+double|double[[:space:]]+long' "$U/unit.i" ||
+     grep -qE '(^|[^A-Za-z0-9_])([0-9]+\.[0-9]*|\.[0-9]+|[0-9]+[eE][-+]?[0-9]+)([eE][-+]?[0-9]+)?[lL]([^A-Za-z0-9_]|$)' "$U/unit.i"; then
+    cat "$ROOT/rux/ccast/inc/ldouble.h" "$U/unit.i" > "$U/unit.w.i" || return 2
+    mv "$U/unit.w.i" "$U/unit.i" || return 2
+    long_double=1
+  fi
+
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
   : > "$U/weak"
   if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c" "$U/weak"; fi
+  # the back end types the arguments of printf only: fprintf and the others that print a long double are called
+  # through a pointer of their format's types
+  if [ "$long_double" -eq 1 ]; then
+    "$BUILD/pf" -casts < "$U/unit.c" > "$U/unit.w.c" || return 2
+    mv "$U/unit.w.c" "$U/unit.c" || return 2
+  fi
   # meta also writes the functions of the unit's inline assembly on standard error
   "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" 2> "$U/asm.s" || {
     rc=$?
