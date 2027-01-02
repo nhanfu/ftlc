@@ -1,0 +1,435 @@
+# fold_double_negations: FTLC's step of the same name (src/ir/pipeline.cpp), run at -O0. A compare with zero of
+# a compare with zero of an int compare, `Eq (Eq c, 0), 0`, and `Ne (ZExt c), 0`, become the compare c; the
+# values then unused between them are dropped.
+#
+#   fold_double_negations < IR.txt > IR.txt
+#
+# A text filter on the plain format: everything else is copied. Exit 1 means the input is too large.
+cap STDIO|DIVERGE
+
+const SRCMAX = 8388608
+const SRCMASK = 8388607
+const OUTMAX = 8388608
+const NREG = 1048576
+const RMASK = 1048575
+const NL = 65536
+const LMASK = 65535
+
+const K_OTHER = 0
+const K_EQ = 1
+const K_NE = 2
+const K_ORDER = 3
+const K_ZEXT = 4
+
+const S_N = 0
+const S_OUT = 1
+const S_EPOCH = 2
+const S_NLINE = 3
+const S_TOP = 4
+
+arena src: u8 slot 0 len 8388608
+arena outp: u8 slot 1 len 8388608
+# of register r, when stamp[r] is the function's number: its line, the line whose text after `= ` it now has,
+# and its uses
+arena stamp: i64 slot 2 len 1048576
+arena defl: i64 slot 3 len 1048576
+arena body: i64 slot 4 len 1048576
+arena uses: i64 slot 5 len 1048576
+# of line k of the function: where it starts, its register or -1, and whether it goes
+arena lines: i64 slot 6 len 65536
+arena reg_of: i64 slot 7 len 65536
+arena gone: i64 slot 8 len 65536
+arena todo: i64 slot 9 len 65536
+arena st: i64 slot 10 len 16
+
+data d0 {
+  D_FUNC = "func "
+  D_EQSIGN = " = "
+  D_EQ = "Eq "
+  D_NE = "Ne "
+  D_SLT = "Slt "
+  D_SLE = "Sle "
+  D_SGT = "Sgt "
+  D_SGE = "Sge "
+  D_ULT = "Ult "
+  D_ULE = "Ule "
+  D_UGT = "Ugt "
+  D_UGE = "Uge "
+  D_ZEXT = "ZExt "
+  D_ZERO = ", 0"
+}
+
+fn sget(i: i64) -> i64 {
+  return st[i & 15]
+}
+
+fn sset(i: i64, v: i64) -> i64 {
+  st[i & 15] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i & 255])
+  }
+  return 0
+}
+
+fn ig(i: i64) -> i64 {
+  if 0 <= i && i < SRCMAX && i < sget(S_N) {
+    return i64(src[i & SRCMASK])
+  }
+  return 0
+}
+
+fn starts(p: i64, off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    if ig(p + i) != dch(off + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+fn line_end(p: i64) -> i64 {
+  let n = sget(S_N)
+  var e = p
+  while e < n && ig(e) != 10 {
+    e += 1
+  }
+  return e
+}
+
+fn is_digit(c: i64) -> i64 {
+  return i64(48 <= c && c <= 57)
+}
+
+fn digits_end(p: i64) -> i64 {
+  var i = p
+  while is_digit(ig(i)) == 1 {
+    i += 1
+  }
+  return i
+}
+
+# the register `%N` at p, or -1
+fn reg_at(p: i64) -> i64 {
+  if ig(p) != 37 || is_digit(ig(p + 1)) == 0 {
+    return -1
+  }
+  var i = p + 1
+  var v = 0
+  while is_digit(ig(i)) == 1 && v < NREG {
+    v = v * 10 + ig(i) - 48
+    i += 1
+  }
+  if v >= NREG {
+    sys_exit(1)
+  }
+  return v
+}
+
+fn known(r: i64) -> i64 {
+  return i64(r >= 0 && stamp[r & RMASK] == sget(S_EPOCH))
+}
+
+# the start of the text after `= ` on line p, or -1
+fn rhs(p: i64) -> i64 {
+  let e = line_end(p)
+  var i = p
+  while i + 3 <= e {
+    if starts(i, "D_EQSIGN.off", "D_EQSIGN.len") == 1 {
+      return i + 3
+    }
+    i += 1
+  }
+  return -1
+}
+
+fn is_order(o: i64) -> i64 {
+  if starts(o, "D_SLT.off", "D_SLT.len") == 1 || starts(o, "D_SLE.off", "D_SLE.len") == 1 {
+    return 1
+  }
+  if starts(o, "D_SGT.off", "D_SGT.len") == 1 || starts(o, "D_SGE.off", "D_SGE.len") == 1 {
+    return 1
+  }
+  if starts(o, "D_ULT.off", "D_ULT.len") == 1 || starts(o, "D_ULE.off", "D_ULE.len") == 1 {
+    return 1
+  }
+  return i64(starts(o, "D_UGT.off", "D_UGT.len") == 1 || starts(o, "D_UGE.off", "D_UGE.len") == 1)
+}
+
+# what register r computes now
+fn kind(r: i64) -> i64 {
+  if known(r) == 0 {
+    return K_OTHER
+  }
+  let o = rhs(body[r & RMASK])
+  if starts(o, "D_EQ.off", "D_EQ.len") == 1 {
+    return K_EQ
+  }
+  if starts(o, "D_NE.off", "D_NE.len") == 1 {
+    return K_NE
+  }
+  if starts(o, "D_ZEXT.off", "D_ZEXT.len") == 1 {
+    return K_ZEXT
+  }
+  if is_order(o) == 1 {
+    return K_ORDER
+  }
+  return K_OTHER
+}
+
+fn is_compare(k: i64) -> i64 {
+  return i64(k == K_EQ || k == K_NE || k == K_ORDER)
+}
+
+# the first operand of register r when it is a register, or -1
+fn first(r: i64) -> i64 {
+  var i = rhs(body[r & RMASK])
+  let e = line_end(i)
+  while i < e && ig(i) != 32 {
+    i += 1
+  }
+  return reg_at(i + 1)
+}
+
+# 1 when register r's text ends in `, 0`
+fn against_zero(r: i64) -> i64 {
+  let e = line_end(body[r & RMASK])
+  return starts(e - 3, "D_ZERO.off", "D_ZERO.len")
+}
+
+# the compare that r is a double negation of, or -1
+fn inner(r: i64) -> i64 {
+  let k = kind(r)
+  if (k != K_EQ && k != K_NE) || against_zero(r) == 0 {
+    return -1
+  }
+  let x = first(r)
+  let want = kind(x)
+  if k == K_EQ && (want != K_EQ || against_zero(x) == 0) {
+    return -1
+  }
+  if k == K_NE && want != K_ZEXT {
+    return -1
+  }
+  let c = first(x)
+  if is_compare(kind(c)) == 0 {
+    return -1
+  }
+  return c
+}
+
+# add d to the uses of every register the text [i, e) names; the ones that fall to none go on the stack
+fn count(i: i64, e: i64, d: i64) -> i64 {
+  var p = i
+  while p < e {
+    let r = reg_at(p)
+    if known(r) == 1 {
+      uses[r & RMASK] = uses[r & RMASK] + d
+      if d < 0 && uses[r & RMASK] == 0 {
+        push(r)
+      }
+    }
+    p += 1
+  }
+  return 0
+}
+
+fn push(r: i64) -> i64 {
+  let t = sget(S_TOP)
+  if t < 0 || t >= NL {
+    sys_exit(1)
+  }
+  todo[t & LMASK] = r
+  sset(S_TOP, t + 1)
+  return 0
+}
+
+# where the text of line k starts to be read: after `= ` for a definition, else the whole line
+fn text_of(k: i64) -> i64 {
+  let r = reg_of[k & LMASK]
+  if r >= 0 {
+    return rhs(body[r & RMASK])
+  }
+  return lines[k & LMASK]
+}
+
+fn put(c: i64) -> i64 {
+  let n = sget(S_OUT)
+  if n < 0 || OUTMAX <= n {
+    sys_exit(1)
+  }
+  outp[n] = u8(c & 255)
+  sset(S_OUT, n + 1)
+  return 0
+}
+
+fn copy(from: i64, to: i64) -> i64 {
+  var i = from
+  while i < to {
+    put(ig(i))
+    i += 1
+  }
+  return 0
+}
+
+fn emit_line(k: i64) -> i64 {
+  let p = lines[k & LMASK]
+  if reg_of[k & LMASK] >= 0 {
+    copy(p, rhs(p))
+    let t = text_of(k)
+    copy(t, line_end(t))
+  } else {
+    copy(p, line_end(p))
+  }
+  put(10)
+  return 0
+}
+
+# fold the instruction lines gathered for one function
+fn flush_function() -> i64 {
+  let n = sget(S_NLINE)
+  var k = 0
+  while k < n {
+    gone[k & LMASK] = 0
+    k += 1
+  }
+  sset(S_TOP, 0)
+  # the values between a double negation and its compare, which may now be unused
+  k = 0
+  while k < n {
+    let r = reg_of[k & LMASK]
+    if r >= 0 {
+      let c = inner(r)
+      if c >= 0 {
+        push(first(r))
+        body[r & RMASK] = body[c & RMASK]
+      }
+    }
+    k += 1
+  }
+  if sget(S_TOP) > 0 {
+    k = 0
+    while k < n {
+      let t = text_of(k)
+      count(t, line_end(t), 1)
+      k += 1
+    }
+    drop_unused()
+  }
+  k = 0
+  while k < n {
+    if gone[k & LMASK] == 0 {
+      emit_line(k)
+    }
+    k += 1
+  }
+  sset(S_NLINE, 0)
+  sset(S_EPOCH, sget(S_EPOCH) + 1)
+  return 0
+}
+
+fn drop_unused() -> i64 {
+  while sget(S_TOP) > 0 {
+    sset(S_TOP, sget(S_TOP) - 1)
+    let x = todo[sget(S_TOP) & LMASK]
+    let w = kind(x)
+    let k = defl[x & RMASK]
+    if gone[k & LMASK] == 0 && uses[x & RMASK] == 0 && (is_compare(w) == 1 || w == K_ZEXT) {
+      gone[k & LMASK] = 1
+      let t = text_of(k)
+      count(t, line_end(t), -1)
+    }
+  }
+  return 0
+}
+
+fn add_line(p: i64) -> i64 {
+  let k = sget(S_NLINE)
+  if k < 0 || k >= NL {
+    sys_exit(1)
+  }
+  lines[k & LMASK] = p
+  var r = -1
+  if ig(p) == 32 && ig(p + 1) == 32 {
+    r = reg_at(p + 2)
+  }
+  if r >= 0 && rhs(p) >= 0 {
+    stamp[r & RMASK] = sget(S_EPOCH)
+    defl[r & RMASK] = k
+    body[r & RMASK] = p
+    uses[r & RMASK] = 0
+  } else {
+    r = -1
+  }
+  reg_of[k & LMASK] = r
+  sset(S_NLINE, k + 1)
+  return 0
+}
+
+fn run() -> i64 {
+  let n = sget(S_N)
+  var p = 0
+  var inside = 0
+  while p < n {
+    let e = line_end(p)
+    if inside == 1 && ig(p) != 125 {
+      add_line(p)
+    } else {
+      if inside == 1 {
+        flush_function()
+        inside = 0
+      }
+      copy(p, e)
+      if e < n {
+        put(10)
+      }
+      if starts(p, "D_FUNC.off", "D_FUNC.len") == 1 {
+        inside = 1
+      }
+    }
+    p = e + 1
+  }
+  flush_function()
+  return 0
+}
+
+fn read_all() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= SRCMAX - 65536 {
+      let got = sys_read(0, src, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n += got
+      }
+    } else {
+      sys_exit(1)
+    }
+  }
+  sset(S_N, n)
+  return 0
+}
+
+entry fn main() -> i64 {
+  read_all()
+  sset(S_OUT, 0)
+  sset(S_EPOCH, 1)
+  sset(S_NLINE, 0)
+  run()
+  let o = sget(S_OUT)
+  if 0 < o && o <= OUTMAX {
+    let w = sys_write(1, outp, 0, o)
+    if w != o {
+      sys_exit(1)
+    }
+  }
+  sys_exit(0)
+  return 0
+}

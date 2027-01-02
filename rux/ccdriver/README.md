@@ -5,8 +5,9 @@
 ```
 C sources -> rux/pp -> minify.rux -> rux/ccdriver/meta.rux (data model + synth.c)
           -> rux/ccdriver/pf.rux + rux/ccsema/lower/lower.rux
-          -> rux/ccfn-fold_constant_conditions -> rux/ccfn-drop_uncalled_functions
-          -> (-O0: rux/ccfn-merge_zero_fills)
+          -> rux/ccfn-fold_constant_conditions -> (-O1: rux/ccfn-infer_noreturn)
+          -> rux/ccfn-drop_uncalled_functions
+          -> (-O0: rux/ccfn-merge_zero_fills, rux/ccfn-fold_double_negations)
           -> (-O1: irprep.rux, IR passes, inline.rux) -> irfin.rux
           -> (-O1: rux/ccfn-drop_uncalled_functions again)
           -> rux/ccemit -> rux/ccasm -> rux/ccelf
@@ -85,8 +86,9 @@ the oldest job, not for the whole batch. The compiler stamp also depends on
 `ftlc-rux.sh` itself, so changing the pass list refreshes `pass.tags`.
 
 Branches on constants are folded and the dead blocks removed right after
-lowering (`rux/ccfn-fold_constant_conditions`), at every level. Static
-functions that nothing reaches are dropped
+lowering (`rux/ccfn-fold_constant_conditions`), at every level. At `-O1` and up
+the code after a call that never returns goes too (`rux/ccfn-infer_noreturn`).
+Static functions that nothing reaches are dropped
 (`rux/ccfn-drop_uncalled_functions`). `MISSING-PASSES.md` records which FTLC
 steps still have no Rux port.
 
