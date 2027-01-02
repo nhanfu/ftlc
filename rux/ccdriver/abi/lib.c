@@ -20,3 +20,13 @@ long apply(fnI2 f, fnD g) { struct I2 a = {1,2}; struct D2 b = {3,4}; struct D2 
 long cb_i2(struct I2 a, struct D2 b, int k) { return a.a + a.b*2 + (long)b.a*3 + (long)b.b*4 + k*5; }
 struct D2 cb_d(struct D2 a, double k) { struct D2 r = {a.a * k, a.b * k}; return r; }
 struct Big chain(struct Big b, int n) { if (n == 0) return b; struct Big c = {b.b, b.c, b.a + n}; return chain(c, n - 1); }
+static long one_i2(struct I2 a) { return a.a * 10 + a.b; }
+static long one_d2(struct D2 a) { return (long)(a.a * 100 + a.b); }
+static long one_big(struct Big a) { return a.a * 100 + a.b * 10 + a.c; }
+get3 ptr3(void) { return r3; }
+getn ptrn(void) { return rn; }
+getfi ptrfi(void) { return rfi; }
+getal ptral(void) { return ral; }
+takei2 ptr_i2(void) { return one_i2; }
+taked2 ptr_d2(void) { return one_d2; }
+takebig ptr_big(void) { return one_big; }

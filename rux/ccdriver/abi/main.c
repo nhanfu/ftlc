@@ -25,5 +25,11 @@ int main(void) {
     struct in_addr ia; ia.s_addr = inet_addr("10.1.2.3"); printf("%s\n", inet_ntoa(ia));
     struct in_addr mk = inet_makeaddr(10, 5); printf("%s %u\n", inet_ntoa(mk), inet_netof(mk));
     div_t q = div(47, 5); printf("%d %d\n", q.quot, q.rem);
+    { get3 a = ptr3(); getn b = ptrn(); getfi c = ptrfi(); getal d = ptral();
+      struct C3 q = a(7); struct N n = b(8); struct FI fi = c(9); struct Al al = d(10);
+      printf("ptr %d %d %d %d %d %.2f %.1f %d %ld %ld\n", q.a, q.c, n.p.a, n.p.b, (int)n.d, n.d, fi.f, fi.i, al.lo, al.hi); }
+    { takei2 f = ptr_i2(); taked2 g = ptr_d2(); takebig h = ptr_big();
+      struct I2 i = {3, 4}; struct D2 j = {5, 6}; struct Big k = {1, 2, 3};
+      printf("take %ld %ld %ld\n", f(i), g(j), h(k)); }
     return 0;
 }
