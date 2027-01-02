@@ -27,6 +27,7 @@ data d0 {
   K_MODULE = "module"
   K_FNTOK = "fnid="
   K_FSIG = "fsig="
+  K_ABI = "abi="
   K_GLOBAL = "global"
   K_DATA = "data"
   K_RELOC = "reloc"
@@ -433,6 +434,118 @@ fn parse_fsig(gs: arena i64, meta_fs: arena i64, meta_sf: arena i64, p: i64, e: 
   return q
 }
 
+# ---- `abi=<hex name>:<result>,<param>,...`, the struct results and parameters of a function (ccdriver, emit_abi). The
+# records are kept from the end of meta_fs down.
+
+fn parse_abi(gs: arena i64, meta_fs: arena i64, p: i64, e: i64) -> i64 {
+  var q = p + 4
+  while q < e && ir::inb(q) != 32 {
+    q = q + 1
+  }
+  let n = gs[defs::GS_META_NABI]
+  if n < 0 || n >= 2048 {
+    out::fail(4)
+  }
+  meta_fs[((4095 - n) * 2 + defs::FS_OFF) & 8191] = p + 4
+  meta_fs[((4095 - n) * 2 + defs::FS_LEN) & 8191] = q - (p + 4)
+  gs[defs::GS_META_NABI] = n + 1
+  return q
+}
+
+# the record of the function named at (co, cl), -1 when it has no struct result or parameter
+fn abi_find(gs: arena i64, meta_fs: arena i64, co: i64, cl: i64) -> i64 {
+  let n = gs[defs::GS_META_NABI]
+  var i = 0
+  while i < n {
+    let off = meta_fs[((4095 - i) * 2 + defs::FS_OFF) & 8191]
+    let len = meta_fs[((4095 - i) * 2 + defs::FS_LEN) & 8191]
+    if 2 * cl < len && ir::inb(off + 2 * cl) == 58 {
+      var ok = 1
+      var j = 0
+      while j < cl && ok == 1 {
+        let b = hex_nib(ir::inb(off + 2 * j)) * 16 + hex_nib(ir::inb(off + 2 * j + 1))
+        if b != ir::inb(co + j) {
+          ok = 0
+        }
+        j = j + 1
+      }
+      if ok == 1 {
+        return 4095 - i
+      }
+    }
+    i = i + 1
+  }
+  return 0 - 1
+}
+
+# the number of parameters in the record
+fn abi_nparams(meta_fs: arena i64, rec: i64) -> i64 {
+  let off = meta_fs[(rec * 2 + defs::FS_OFF) & 8191]
+  let len = meta_fs[(rec * 2 + defs::FS_LEN) & 8191]
+  var i = 0
+  var n = 0
+  while i < len {
+    if ir::inb(off + i) == 44 {
+      n = n + 1
+    }
+    i = i + 1
+  }
+  return n
+}
+
+# token k of the record (0 the result, then the parameters): -1 when it is not a struct, else
+# size + (class0 << 32) + (class1 << 34) + (memory << 36) + (aligned to 16 << 37), a class 0 nothing, 1 SSE, 2 integer
+fn abi_token(meta_fs: arena i64, rec: i64, k: i64) -> i64 {
+  let off = meta_fs[(rec * 2 + defs::FS_OFF) & 8191]
+  let end = off + meta_fs[(rec * 2 + defs::FS_LEN) & 8191]
+  var p = off
+  while p < end && ir::inb(p) != 58 {
+    p = p + 1
+  }
+  p = p + 1
+  var n = 0
+  while p < end && n < k {
+    if ir::inb(p) == 44 {
+      n = n + 1
+    }
+    p = p + 1
+  }
+  var size = 0
+  while p < end && 48 <= ir::inb(p) && ir::inb(p) <= 57 && size < 100000000 {
+    size = size * 10 + (ir::inb(p) - 48)
+    p = p + 1
+  }
+  if p >= end || ir::inb(p) != 46 {
+    return 0 - 1
+  }
+  p = p + 1
+  var t = size
+  var j = 0
+  while p < end && ir::inb(p) != 44 {
+    let c = ir::inb(p)
+    if c == 77 {
+      t = t | (1 << 36)
+    } else if c == 97 {
+      t = t | (1 << 37)
+    } else {
+      var cls = 0
+      if c == 83 {
+        cls = 1
+      } else if c == 73 {
+        cls = 2
+      }
+      if j == 0 {
+        t = t | (cls << 32)
+      } else {
+        t = t | (cls << 34)
+      }
+      j = j + 1
+    }
+    p = p + 1
+  }
+  return t
+}
+
 fn meta_fsig_arg(gs: arena i64, meta_fs: arena i64, co: i64, cl: i64, k: i64) -> i64 {
   let n = gs[defs::GS_META_NFS]
   var fi = 0
@@ -489,6 +602,8 @@ fn parse_module_tokens(gs: arena i64, meta_fn: arena i64, meta_fs: arena i64, me
       q = parse_fntok(gs, meta_fn, q, e)
     } else if starts_lit(q, e, "K_FSIG.off", "K_FSIG.len") == 1 {
       q = parse_fsig(gs, meta_fs, meta_sf, q, e)
+    } else if starts_lit(q, e, "K_ABI.off", "K_ABI.len") == 1 {
+      q = parse_abi(gs, meta_fs, q, e)
     } else {
       while q < e && ir::inb(q) != 32 {
         q = q + 1
@@ -540,6 +655,7 @@ fn meta_init(gs: arena i64, meta_gl: arena i64, meta_st: arena i64, meta_rl: are
   gs[defs::GS_META_NSTR] = 0
   gs[defs::GS_META_NFN] = 0
   gs[defs::GS_META_NFS] = 0
+  gs[defs::GS_META_NABI] = 0
   let total = ir::gl_get(ir::G_N)
   var p = 0
   while p < total {
