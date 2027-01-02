@@ -98,7 +98,10 @@ Editing
 - `insert_inst(fi, bi, pos, op) -> ii`: inserts an instruction with operation `op` at position `pos` of block `bi`, with a
   fresh id (`IN_ID`). It has no operands and `IN_TY` -1 (no value); set `IN_TY` for a value. The block's instructions
   move to the end of the instruction arena, which keeps every block's run contiguous. Instructions in other blocks keep
-  their indices. Operands that name an instruction by index (`OP_DEF`) are not updated.
+  their indices. Operands that name an instruction by index (`OP_DEF`) are not updated. Each call copies the block, so
+  many instructions at one place go through `open_slots` instead.
+- `open_slots(bi, pos, count)`, then `take_slot(fi, op) -> ii` up to `count` times: the same result as `count` calls of
+  `insert_inst` at `pos` (the later take stands first), with the block copied once. Take them all before printing.
 - `replace_uses(fi, old, nw)`: every operand of kind `K_REF` in function `fi` whose value is `old` now has value `nw`.
   Its `OP_DEF` becomes -1 (unknown); the printer prints `OP_VAL` only.
 
