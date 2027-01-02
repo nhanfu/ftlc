@@ -7,6 +7,10 @@ with the functions below, and prints it. Its own code is only the pass.
 The reader, the data layout and the printer are those of `rux/ccfull/ccfull.rux`. The full IR format
 (`IRREF_FULL=1 irpass-ref PASS FILE.c --before`) and the plain one are both read.
 
+A block is named by its position in its function. Text whose labels leave numbers out (`b33` then `b37`, as
+straight from lowering) is numbered by position as it is read, in the preds, the phis and the branches, so such a
+function prints with other labels than it came with.
+
 ## Build a pass
 
 ```
