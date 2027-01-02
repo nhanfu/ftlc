@@ -902,16 +902,23 @@ fn in_system_header() -> i64 {
   return 0
 }
 
+# the tokens of argument a of __attribute__(...) with their macros expanded, as the compiler reads them: a macro may name
+# the attribute (`#define CACHE_ALIGNED aligned(64)`) or its value
+fn attr_list(a: i64) -> i64 {
+  pre_expand(a)
+  return arg_exp(a)
+}
+
 # mode(X) changes the size of a type and alias("x") names another function: the port does neither, so a program's own
 # use of them is refused (system headers keep them: register_t, declarations of the C library)
-fn unsupported_attr(t: i64, k: i64, a: i64) -> i64 {
+fn unsupported_attr(t: i64) -> i64 {
   if (tok_is(t, "A_ALIAS.off", "A_ALIAS.len") | tok_is(t, "A_ALIAS2.off", "A_ALIAS2.len")) == 1 {
     return 1 - in_system_header()
   }
   if (tok_is(t, "A_MODE.off", "A_MODE.len") | tok_is(t, "A_MODE2.off", "A_MODE2.len")) == 0 {
     return 0
   }
-  if k + 1 < arg_count(a) && next_of(t) >= 0 {
+  if next_of(t) >= 0 {
     let lp = next_of(t)
     if is_punc(lp, "A_LPAR.off", "A_LPAR.len") == 1 && next_of(lp) >= 0 {
       if (tok_is(next_of(lp), "A_SI.off", "A_SI.len") | tok_is(next_of(lp), "A_SI2.off", "A_SI2.len")) == 1 {
@@ -924,11 +931,11 @@ fn unsupported_attr(t: i64, k: i64, a: i64) -> i64 {
 
 # 1 for `aligned` with no argument in a file under /usr/: pthread.h puts it on the unwind buffer of its cleanup macros,
 # whose size nothing else reads. In the program's own files it changes sizeof, so it stays refused.
-fn system_bare_aligned(t: i64, k: i64, a: i64) -> i64 {
+fn system_bare_aligned(t: i64) -> i64 {
   if tok_is(t, "A_ALIGNED.off", "A_ALIGNED.len") == 0 && tok_is(t, "A_ALIGNED2.off", "A_ALIGNED2.len") == 0 {
     return 0
   }
-  if k + 1 < arg_count(a) && next_of(t) >= 0 {
+  if next_of(t) >= 0 {
     if is_punc(next_of(t), "A_LPAR.off", "A_LPAR.len") == 1 {
       return 0
     }
@@ -936,27 +943,48 @@ fn system_bare_aligned(t: i64, k: i64, a: i64) -> i64 {
   return in_system_header()
 }
 
-# the value of a decimal number token, -1 when it is anything else
-fn attr_number(t: i64) -> i64 {
-  if kind(t) != K_NUM || tlen(t) < 1 || tlen(t) > 5 {
-    return 0 - 1
-  }
-  var v = 0
-  var i = 0
-  while i < tlen(t) {
-    let c = tch(toff(t) + i)
-    if c < 48 || c > 57 {
-      return 0 - 1
+# the value of the constant expression in aligned(...): the tokens from t, the first one after the `(`, up to its `)`,
+# evaluated as a #if line is. -1 when a name is left in it (sizeof, a cast, an enum constant): the port cannot tell
+fn attr_constant(t: i64) -> i64 {
+  let h = g[G_NSEQ]
+  var depth = 0
+  var x = t
+  var closed = 0
+  var k = 0
+  while 0 <= x && closed == 0 && k < 4096 {
+    depth += is_punc(x, "W_LP.off", "W_LP.len")
+    if is_punc(x, "W_RP.off", "W_RP.len") == 1 {
+      if depth == 0 {
+        closed = 1
+      }
+      depth -= 1
     }
-    v = v * 10 + (c - 48)
-    i += 1
+    if closed == 0 {
+      if kind(x) == K_ID {
+        g[G_NSEQ] = h
+        return 0 - 1
+      }
+      seq_push(x)
+    }
+    x = next_of(x)
+    k += 1
   }
+  var v = 0 - 1
+  if closed == 1 && h < g[G_NSEQ] {
+    g[G_EP] = h
+    g[G_QUIET] = 0
+    ternary()
+    if cur_tok() < 0 {
+      v = g[G_EV]
+    }
+  }
+  g[G_NSEQ] = h
   return v
 }
 
-# the alignment asked by the `aligned` token t (argument k of a): 16 with no argument, -1 when not a plain number
-fn attr_alignment(t: i64, k: i64, a: i64) -> i64 {
-  if k + 1 >= arg_count(a) || next_of(t) < 0 {
+# the alignment asked by the `aligned` token t: 16 with no argument, -1 when not a constant
+fn attr_alignment(t: i64) -> i64 {
+  if next_of(t) < 0 {
     return 16
   }
   let lp = next_of(t)
@@ -966,7 +994,7 @@ fn attr_alignment(t: i64, k: i64, a: i64) -> i64 {
   if next_of(lp) < 0 {
     return 0 - 1
   }
-  return attr_number(next_of(lp))
+  return attr_constant(next_of(lp))
 }
 
 # the layout attributes of one __attribute__(...) as packed + 2 * alignment; ends on what the port cannot keep
@@ -975,17 +1003,17 @@ fn attr_layout(abase: i64) -> i64 {
   var packed = 0
   var al = 0
   while a < g[G_NARG] {
-    var t = arg_raw(a)
+    var t = attr_list(a)
     var k = 0
-    while k < arg_count(a) && t >= 0 {
-      if unsupported_attr(t, k, a) == 1 {
+    while k < 65536 && t >= 0 {
+      if unsupported_attr(t) == 1 {
         die_code("E_ATTR.off", "E_ATTR.len", 3)
       }
-      if is_layout_attr(t) == 1 && system_bare_aligned(t, k, a) == 0 {
+      if is_layout_attr(t) == 1 && system_bare_aligned(t) == 0 {
         if (tok_is(t, "A_PACKED.off", "A_PACKED.len") | tok_is(t, "A_PACKED2.off", "A_PACKED2.len")) == 1 {
           packed = 1
         } else if (tok_is(t, "A_ALIGNED.off", "A_ALIGNED.len") | tok_is(t, "A_ALIGNED2.off", "A_ALIGNED2.len")) == 1 {
-          let v = attr_alignment(t, k, a)
+          let v = attr_alignment(t)
           if v < 1 || v > 4096 {
             die_code("E_ATTR.off", "E_ATTR.len", 3)
           }
@@ -1024,9 +1052,9 @@ fn attr_ctor(abase: i64) -> i64 {
   var a = abase
   var r = 0
   while a < g[G_NARG] {
-    var t = arg_raw(a)
+    var t = attr_list(a)
     var k = 0
-    while k < arg_count(a) && t >= 0 {
+    while k < 65536 && t >= 0 {
       if (tok_is(t, "A_CTOR.off", "A_CTOR.len") | tok_is(t, "A_CTOR2.off", "A_CTOR2.len")) == 1 {
         r = 1
       }
@@ -1048,9 +1076,9 @@ fn attr_ctor(abase: i64) -> i64 {
 fn attr_cleanup(abase: i64) -> i64 {
   var a = abase
   while a < g[G_NARG] {
-    var t = arg_raw(a)
+    var t = attr_list(a)
     var k = 0
-    while k < arg_count(a) && t >= 0 {
+    while k < 65536 && t >= 0 {
       if (tok_is(t, "A_CLEAN.off", "A_CLEAN.len") | tok_is(t, "A_CLEAN2.off", "A_CLEAN2.len")) == 1 {
         if next_of(t) < 0 || is_punc(next_of(t), "A_LPAR.off", "A_LPAR.len") == 0 || next_of(next_of(t)) < 0 {
           die_code("E_ATTR.off", "E_ATTR.len", 3)
