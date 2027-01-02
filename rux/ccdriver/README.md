@@ -246,9 +246,10 @@ without the passes so compilation still succeeds with the `-O0` IR.
   routines a unit calls. `pf.rux` types a `%Lf` argument of `printf`; for
   `fprintf`, `sprintf`, `snprintf` and `dprintf` with such a format,
   `pf -casts` (run ahead of `meta`) calls the function through a pointer of the
-  format's types. Not covered: such a format that is not a literal, forwarding
-  through `vprintf` and friends, and arithmetic in a static initializer
-  (`static long double third = 1.0L / 3.0L;`).
+  format's types. Arithmetic and comparisons on constants are folded to the x87
+  value (`ccast/ldouble.rux`), so a static initializer can use them. Not
+  covered: such a format that is not a literal, and forwarding through
+  `vprintf` and friends.
 
 ## Multi-file lowering and symbol visibility
 
