@@ -486,6 +486,13 @@ ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
 ccir-tailrec
 ccfn-order_blocks
+ccfn-expand_small_mem_copies
+ccfn-scalarize_small_locals
+ccfn-order_blocks
+ccir-mem2reg
+ccfn-simplify
+ccfn-eliminate_dead_code
+ccfn-order_blocks
 ccfn-inline_calls
 ccfn-order_blocks
 ccir-mem2reg
