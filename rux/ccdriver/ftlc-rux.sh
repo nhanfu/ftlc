@@ -544,6 +544,10 @@ ccfn-fold_constant_branches
 ccfn-simplify_cfg
 ccfn-eliminate_dead_code
 ccfn-fold_loop_bound_compares
+ccfn-recognize_bit_loops
+ccfn-simplify
+ccfn-simplify_cfg
+ccfn-eliminate_dead_code
 ccfn-merge_equality_chains
 ccfn-fold_branch_conditions
 ccfn-fold_branch_conditions_one_bit
