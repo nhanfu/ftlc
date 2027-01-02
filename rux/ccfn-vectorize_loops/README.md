@@ -51,12 +51,32 @@ One store per iteration, for what the element-wise form leaves alone:
 
 A load that can meet the stored bytes keeps the loop scalar.
 
+## Counters, addresses and directions
+
+Before matching, as FTLC does:
+
+- a second pointer or counter becomes `start + (counter << s)`;
+- a test `i + c <= n` becomes `next < bound`;
+- an invariant offset in an address (`b[i + 1]`, `b[i + off]`,
+  `b[r * 8 + i]`) moves into the base computed before the loop.
+
+The element-wise form also takes:
+
+- arrays walked downwards, alone or against a forward walk (`vpermd` when the
+  directions differ, 32 and 64 bit lanes);
+- the counter truncated to `int` as a lane value;
+- unsigned compares that feed a select;
+- unsigned saturating add and subtract of 8 and 16-bit elements.
+
+The reductions also take conditional sums into 64 bits and dot products of
+signed 16-bit elements.
+
 ## Not ported
 
-Loops with branches left in the body (masked loads and stores), unsigned
-compares that feed a select, narrowing from 64-bit elements, inductions stored
-as values, and FTLC's other vectorizers (16-bit dot, interleave, byte rows,
-fill alignment, nest collapsing).
+Loops with branches left in the body (masked loads and stores: `rux/ccemit`
+refuses FTLC's `VMem` masked moves), narrowing from 64-bit elements, and FTLC's
+other rewrites and vectorizers (down-counted and constant-bound `int` counters,
+nest collapsing, interleave, byte rows and byte records, fill alignment).
 
 The output matches FTLC's shape, not its bytes: value numbers differ.
 
