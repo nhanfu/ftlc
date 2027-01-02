@@ -816,7 +816,8 @@ fn pending_mark() -> i64 {
   return state::g(state::W_PTAIL)
 }
 
-fn pending_wrap(mark: i64, live: i64, e: i64) -> i64 {
+# take the pending calls made after mark out of the list, as one comma expression; -1 none
+fn pending_take(mark: i64) -> i64 {
   var prev = mark
   var p = state::g(state::W_PHEAD)
   if mark >= 0 {
@@ -834,17 +835,27 @@ fn pending_wrap(mark: i64, live: i64, e: i64) -> i64 {
       if nx < 0 {
         state::s(state::W_PTAIL, prev)
       }
-      let x = ast::a(p)
-      if acc < 0 {
-        acc = x
-      } else {
-        acc = ast::bin(model::NK_COMMA, ast::ty(x), acc, x)
-      }
+      acc = comma2(acc, ast::a(p))
     } else {
+      # a declaration that calls something as it declares: the call moves, the variable stays
+      if ast::kind(p) == model::NK_DECL && ast::a(p) >= 0 {
+        var x = ast::a(p)
+        if ast::aux(p) == 1 {
+          x = mk_assign(ast::ty(x), var_node(ast::sym(p), ast::ty(x)), x)
+        }
+        acc = comma2(acc, x)
+        ast::set_a(p, -1)
+        ast::set_aux(p, 0)
+      }
       prev = p
     }
     p = nx
   }
+  return acc
+}
+
+fn pending_wrap(mark: i64, live: i64, e: i64) -> i64 {
+  let acc = pending_take(mark)
   if acc < 0 {
     return e
   }
@@ -857,6 +868,140 @@ fn pending_wrap(mark: i64, live: i64, e: i64) -> i64 {
     state::fail()
   }
   return ast::bin(model::NK_COMMA, ast::ty(v), acc, v)
+}
+
+# the destructor calls of the temporaries built since `live`, last first, which then no longer count as live;
+# -1 when there are none
+fn drop_temps(live: i64) -> i64 {
+  var seq = -1
+  var i = state::live_count()
+  while i > live {
+    i = wrapping_sub(i, 1)
+    let t = state::live_get(i, state::L_TY)
+    let c = state::cls_of_ty(state::live_get(i, state::L_CLS))
+    if c < 0 || state::is_array(t) == 1 || state::clg(c, state::C_DTOR) < 0 {
+      state::fail()
+    }
+    let gone = call_fd(state::clg(c, state::C_DTOR), -1, addr_of(var_node(state::live_get(i, state::L_SYM), t)))
+    seq = comma2(seq, gone)
+  }
+  if state::live_count() > live {
+    state::live_truncate(live)
+  }
+  return seq
+}
+
+# `(before, tmp = value, gone, tmp)`: a number computed by statements that destroy what they built
+fn value_then_drop(before: i64, value: i64, gone: i64, ty: i64) -> i64 {
+  let ms = pending_temp_decl(ty)
+  var seq = comma2(before, mk_assign(ty, var_node(ms, ty), cast_to(value, ty)))
+  seq = comma_then(seq, gone)
+  return comma2(seq, var_node(ms, ty))
+}
+
+# the right operand of `&&` and `||`: the temporaries it builds exist only when it runs, so they are destroyed
+# inside it, as soon as its truth value is known (the standard waits for the end of the full expression)
+fn logical_operand(mark: i64, live: i64, e: i64) -> i64 {
+  if state::live_count() <= live {
+    return pending_wrap(mark, live, e)
+  }
+  let value = to_cond(mat(e))
+  let before = pending_take(mark)
+  return value_then_drop(before, value, drop_temps(live), model::TK_INT)
+}
+
+# `c ? t : f` where a branch builds objects that must be destroyed: each branch builds and destroys its own.
+# A class result is a new object made by the branch taken; otherwise the result is a number (a pointer could
+# point into what is destroyed)
+# `a, b` where there may be no b (comma2 takes a missing a)
+fn comma_then(a: i64, b: i64) -> i64 {
+  if b < 0 {
+    return a
+  }
+  return comma2(a, b)
+}
+
+# a branch as one node: a = its value, b = the statements that build for it, c = the destructor calls
+fn branch_record(value: i64, before: i64, gone: i64) -> i64 {
+  let r = ast::new(model::NK_BLOCK, model::TK_VOID)
+  ast::set_a(r, value)
+  ast::set_b(r, before)
+  ast::set_c(r, gone)
+  return r
+}
+
+# obj made from a branch's value: the branch's statements, what the construction itself needs (a temporary bound
+# to the constructor's parameter), the construction, then the destructors
+fn made_in_branch(obj: i64, branch: i64) -> i64 {
+  let mark = pending_mark()
+  let live = state::live_count()
+  let made = build_from(obj, ast::a(branch), ast::ty(obj))
+  if ast::kind(made) == model::NK_ASSIGN && ops_has_dtor(ast::ty(obj)) == 1 {
+    state::fail()
+  }
+  let more = pending_take(mark)
+  let more_gone = drop_temps(live)
+  var seq = comma_then(ast::b(branch), more)
+  if ast::b(branch) < 0 {
+    seq = more
+  }
+  seq = comma2(seq, ast::un(model::NK_CAST, model::TK_VOID, made))
+  seq = comma_then(comma_then(seq, more_gone), ast::c(branch))
+  return ast::un(model::NK_CAST, model::TK_VOID, seq)
+}
+
+fn choice_with_temps(c: i64, on_true: i64, on_false: i64) -> i64 {
+  let t = ast::a(on_true)
+  let tb = ast::b(on_true)
+  let tg = ast::c(on_true)
+  let f = ast::a(on_false)
+  let fb = ast::b(on_false)
+  let fg = ast::c(on_false)
+  let tt = ast::ty(t)
+  let ft = ast::ty(f)
+  var cls = -1
+  if state::is_struct(tt) == 1 {
+    cls = tt
+  } else if state::is_struct(ft) == 1 {
+    cls = ft
+  }
+  if cls < 0 {
+    if state::is_arith(tt) == 0 || state::is_arith(ft) == 0 {
+      state::fail()
+    }
+    var rt = tt
+    if state::same_type(tt, ft) == 0 {
+      rt = common_type(tt, ft)
+    }
+    let n = ast::new(model::NK_COND, rt)
+    ast::set_a(n, c)
+    ast::set_b(n, value_then_drop(tb, t, tg, rt))
+    ast::set_c(n, value_then_drop(fb, f, fg, rt))
+    return n
+  }
+  # a class with a destructor is made with a constructor: copying its bytes would share what it owns
+  if ops_has_dtor(cls) == 1 && state::has_user_ctor(cls) != 1 {
+    state::fail()
+  }
+  let ms = pending_temp_obj(cls)
+  let bt = made_in_branch(var_node(ms, cls), on_true)
+  let bf = made_in_branch(var_node(ms, cls), on_false)
+  let n = ast::new(model::NK_COND, model::TK_VOID)
+  ast::set_a(n, c)
+  ast::set_b(n, bt)
+  ast::set_c(n, bf)
+  pending_stmt(n)
+  let v = var_node(ms, cls)
+  ast::set_aux(v, 2)
+  return v
+}
+
+fn ops_has_dtor(ty: i64) -> i64 {
+  if state::is_struct(ty) != 1 {
+    return 0
+  }
+  let c = state::cls_of_ty(ty)
+  return i64(c >= 0 && state::clg(c, state::C_DTOR) >= 0)
 }
 
 fn pending_stmt(e: i64) -> i64 {
@@ -1550,7 +1695,17 @@ fn op_try_bin(k: i64, lhs0: i64, rhs0: i64) -> i64 {
     }
   }
   if mfd >= 0 && ffd >= 0 {
-    state::fail()
+    # a member that takes the operands as they are beats a free function that has to convert one, and the
+    # other way round
+    let member_converts = i64(over::rank_fd(mfd, rhs, 1) >= 8)
+    let free_converts = i64(over::rank_fd(ffd, lhs, 0) >= 8)
+    if free_converts > member_converts {
+      ffd = -1
+    } else if member_converts > free_converts {
+      mfd = -1
+    } else {
+      state::fail()
+    }
   }
   if mfd >= 0 {
     ast::set_next(lhs, old_l)
@@ -1933,6 +2088,42 @@ fn field_find_tok(ty: i64, toff: i64, tlen: i64) -> i64 {
     let fl = model::ty_field_name_len(ty, i)
     if fl == tlen && state::name_tok_eq(toff, tlen, model::ty_field_name_off(ty, i), fl) == 1 {
       return i
+    }
+    i = wrapping_add(i, 1)
+  }
+  return -1
+}
+
+# 1 when field i of ty holds an anonymous union or struct
+fn is_anonymous(ty: i64, i: i64) -> i64 {
+  return model::ty_field_get(ty, i, 7) % 2
+}
+
+# 1 when ty has a member of that name, directly or in an anonymous member
+fn has_field(ty: i64, toff: i64, tlen: i64) -> i64 {
+  if field_find_tok(ty, toff, tlen) >= 0 {
+    return 1
+  }
+  var i = 0
+  while i < model::ty_field_count(ty) {
+    if is_anonymous(ty, i) == 1 && has_field(model::ty_field_type(ty, i), toff, tlen) == 1 {
+      return 1
+    }
+    i = wrapping_add(i, 1)
+  }
+  return 0
+}
+
+# the member of that name of the object base (of class ty); -1 when there is none
+fn named_member(base: i64, ty: i64, toff: i64, tlen: i64) -> i64 {
+  let fi = field_find_tok(ty, toff, tlen)
+  if fi >= 0 {
+    return member_expr(base, ty, fi)
+  }
+  var i = 0
+  while i < model::ty_field_count(ty) {
+    if is_anonymous(ty, i) == 1 && has_field(model::ty_field_type(ty, i), toff, tlen) == 1 {
+      return named_member(member_expr(base, ty, i), model::ty_field_type(ty, i), toff, tlen)
     }
     i = wrapping_add(i, 1)
   }
@@ -2635,6 +2826,17 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
       }
     } else {
       e = mat(parse_assign())
+      # a default of another type makes the parameter's class, as an argument does: `StringView s = "x"`
+      var cls = pt
+      if state::is_ref(pt) == 1 {
+        cls = model::ty_base(pt)
+      }
+      if state::is_struct(cls) == 1 {
+        e = converted(e, pt)
+        if state::is_ref(pt) == 0 {
+          e = param_value(e, pt)
+        }
+      }
     }
     state::s(state::W_CURCLS, outer)
     state::s(state::W_CURNS, outerns)
@@ -2848,11 +3050,24 @@ fn member_access(e0: i64, k: i64) -> i64 {
       e = call_method_fd(fd, args, obj)
     }
   } else {
-    let fi = field_find_tok(cls, noff, nlen)
-    if fi < 0 {
-      state::fail()
+    let found = named_member(base, cls, noff, nlen)
+    if found < 0 {
+      # a static member named through an object: `s.npos`. Only a plain object, which need not be evaluated
+      let ns = state::class_ns(cls)
+      if ns < 0 || is_plain_object(base) != 1 {
+        state::fail()
+      }
+      let gv = find_var_qualified(ns, noff, nlen)
+      if gv >= 0 {
+        return var_expr(gv)
+      }
+      let cs = state::find_class_const(ns, noff, nlen)
+      if cs < 0 {
+        state::fail()
+      }
+      return mk_int(state::syg(cs, state::S_AUX), state::syg(cs, state::S_TY))
     }
-    e = member_expr(base, cls, fi)
+    e = found
   }
   return e
 }
@@ -3075,6 +3290,11 @@ fn ctor_expression(cls: i64) -> i64 {
   let args = parse_args()
   let fd = pick_ctor(cls, args)
   if fd < 0 {
+    # `T(x)` where x's own conversion function makes the T
+    if args >= 0 && ast::next(args) < 0 && state::is_struct(ast::ty(args)) == 1
+        && state::class_converts(ast::ty(args), cls) == 1 {
+      return cast_to(args, cls)
+    }
     state::fail()
   }
   let n = ast::new(model::NK_CALL, cls)
@@ -3461,10 +3681,8 @@ fn parse_primary() -> i64 {
     }
     if state::g(state::W_CURCLS) >= 0 {
       let cls = state::g(state::W_CURCLS)
-      let fi = field_find_tok(cls, toff, tlen)
-      if fi >= 0 {
-        let base = ast::un(model::NK_DEREF, cls, this_var())
-        return member_expr(base, cls, fi)
+      if has_field(cls, toff, tlen) == 1 {
+        return named_member(ast::un(model::NK_DEREF, cls, this_var()), cls, toff, tlen)
       }
     }
     let cs = state::find_named(toff, tlen, state::SK_CONST)
@@ -4487,7 +4705,7 @@ fn parse_bin(minp: i64) -> i64 {
       let lm = state::live_count()
       var rhs = parse_bin(p + 1)
       if bk == model::NK_LOGAND || bk == model::NK_LOGOR {
-        rhs = pending_wrap(pm, lm, rhs)
+        rhs = logical_operand(pm, lm, rhs)
       }
       # `cout << a() << b()` runs a() first: a temporary that b() needs is made after the left side
       if k == tok::K_SHL || k == tok::K_SHR {
@@ -4551,7 +4769,21 @@ fn parse_cond() -> i64 {
   let tm = pending_mark()
   let tl = state::live_count()
   var t = parse_expr()
-  t = pending_wrap(tm, tl, t)
+  # a branch that builds objects with destructors keeps its statements and destroys them itself
+  var tb = -1
+  var tg = -1
+  var owns = 0
+  if is_ctor_expr(t) == 1 && ops_has_dtor(ast::ty(t)) == 1 {
+    t = mat(t)
+  }
+  if state::live_count() > tl || (state::is_struct(ast::ty(t)) == 1 && pending_mark() != tm) {
+    t = mat(t)
+    tb = pending_take(tm)
+    tg = drop_temps(tl)
+    owns = 1
+  } else {
+    t = pending_wrap(tm, tl, t)
+  }
   if tok::peek_kind() != tok::K_COLON {
     state::fail()
   }
@@ -4559,7 +4791,25 @@ fn parse_cond() -> i64 {
   let fm = pending_mark()
   let fl = state::live_count()
   var f = parse_cond()
-  f = pending_wrap(fm, fl, f)
+  var fb = -1
+  var fg = -1
+  if is_ctor_expr(f) == 1 && ops_has_dtor(ast::ty(f)) == 1 {
+    f = mat(f)
+  }
+  if state::live_count() > fl || (state::is_struct(ast::ty(f)) == 1 && pending_mark() != fm) {
+    f = mat(f)
+    fb = pending_take(fm)
+    fg = drop_temps(fl)
+    owns = 1
+  } else {
+    f = pending_wrap(fm, fl, f)
+  }
+  if owns == 1 {
+    if tb < 0 {
+      tb = pending_take(tm)
+    }
+    return choice_with_temps(to_cond(c), branch_record(t, tb, tg), branch_record(f, fb, fg))
+  }
   t = mat(t)
   f = mat(f)
   if state::is_array(ast::ty(t)) == 1 {
@@ -4583,7 +4833,8 @@ fn parse_cond() -> i64 {
       }
     }
   }
-  if state::is_arith(rt) == 1 && state::is_arith(ast::ty(f)) == 1 {
+  # two operands of one type keep it: `c ? ch : ' '` is a char
+  if state::is_arith(rt) == 1 && state::is_arith(ast::ty(f)) == 1 && state::same_type(rt, ast::ty(f)) == 0 {
     rt = common_type(rt, ast::ty(f))
   } else if state::is_void(rt) == 1 || state::is_void(ast::ty(f)) == 1 {
     rt = model::TK_VOID
@@ -4698,9 +4949,19 @@ fn parse_assign() -> i64 {
   }
   if op >= 0 {
     tok::advance()
-    var rhs = parse_assign()
-    lhs = mat(lhs)
-    rhs = mat(rhs)
+    var rhs = -1
+    if tok::peek_kind() == tok::K_LBRACE {
+      # `s += {a, b}`: the operator's parameter says what the braces build
+      lhs = mat(lhs)
+      if state::is_struct(ast::ty(lhs)) != 1 {
+        state::fail()
+      }
+      rhs = brace_marker()
+    } else {
+      rhs = parse_assign()
+      lhs = mat(lhs)
+      rhs = mat(rhs)
+    }
     if state::is_struct(ast::ty(lhs)) == 1 {
       let oc = op_try_bin(k, lhs, rhs)
       if oc >= 0 {
