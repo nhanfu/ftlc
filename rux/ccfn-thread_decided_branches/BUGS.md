@@ -52,3 +52,11 @@ blocks (with the use-rewriting that goes with it), splitting an edge when a succ
 predecessors (`split_edge` in FTLC, which creates a new block and shifts later block ids), and the use-count
 bookkeeping for uses in phis and in the successors' successors. That is a new transformation step, not a
 small change to this program, so the port refuses those inputs instead.
+
+## Fixed: 64-bit literals typed as i32
+
+The IR text gives a literal operand no type, and one that fits 32 bits is taken as i32. A switch on a 64-bit
+literal with a negative case then went to the default, and `Eq -1, 4294967295` was true. A switch is now 64-bit
+if a case needs more than 32 bits, and a compare of two literals if one does not print as a signed i32
+(`tests/st_33_switch_long_negative.c`). Still guessed: a 64-bit switch on a negative literal whose cases are all
+below 2^32.
