@@ -25,6 +25,9 @@ ccelf [-static] [-dynamic-linker PATH] [-o OUT] [-lc] [-lm] [-L DIR] OBJ...
 * Several objects can be linked; strong global symbols merge, static/local
   symbols stay per object, common symbols are placed in `.bss`.
 * `.a` archives are not supported. A path is read directly as an input.
+* A path that ends in `.bin` is raw data: its bytes, and one NUL after them,
+  become a global object named after the file without `.bin`, in the read-only
+  segment after `.rodata`. Each is at most 16 MiB.
 
 The interpreter defaults to `/lib64/ld-linux-x86-64.so.2`; the output entry
 is always the symbol `_start`. The output file is created with mode `0755`
@@ -159,8 +162,8 @@ below.)
   `ccdriver -S` (including `start.s`), but it is not a general assembler:
   outside that set it still refuses unsupported instructions, syntax and
   relocations with status 3 rather than guessing.
-* **Limits**: fixed Rux arenas bound each input object to 4 MiB, each output
-  `.text`/`.rodata`/`.data` to 4 MiB, 8192 symbols, 16384 relocations, 1024
+* **Limits**: fixed Rux arenas bound each input object to 16 MiB, the output
+  `.text`/`.rodata`/`.data` to 16 MiB (raw data is not bounded by `.rodata`'s), 8192 symbols, 16384 relocations, 1024
   PLT entries and 4096 dynamic symbols/GOT slots; alignment above 65536 is
   refused. Output is buffered in 64 KiB pieces; the output path is not
   created through a temporary file and no directory is created.
