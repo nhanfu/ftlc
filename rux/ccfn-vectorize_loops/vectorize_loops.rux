@@ -146,6 +146,11 @@ const S_PERM = 52
 # the counter used as an i32 lane value: how many truncations of it the body has, and the vector that counts
 const S_NIND = 53
 const S_IND = 54
+# a conditional sum into a wider accumulator: the add the select chooses (or -1), its compare, and whether a true
+# compare keeps the accumulator
+const S_CADD = 55
+const S_CMASK = 56
+const S_CINV = 57
 const S_DIR = 46
 const O_ALLOCA = 3
 const O_CALL = 74
@@ -4133,6 +4138,42 @@ fn wide_minmax_dir(upd: i64, k: i64) -> i64 {
 }
 
 # the accumulator phi of block k and its update, into S_RPHI, S_RUPD, S_ROP, S_RTY and S_KIND
+# the update is select(c, acc + t, acc), or the other way round
+fn match_cond_add(k: i64) -> i64 {
+  let upd = st[S_RUPD]
+  let id = ir::inst_get(st[S_RPHI], IN_ID)
+  let c = body_def(oi_of(upd, 0), k)
+  if c < 0 || is_cmp_op(ir::inst_get(c, IN_OP)) == 0 || ir::inst_get(c, IN_NOPS) != 2 {
+    return 0
+  }
+  var keep = 0 - 1
+  var m = 1
+  while m < 3 {
+    let o = oi_of(upd, m)
+    if op_kind(o) == K_REF && op_val(o) == id {
+      keep = m
+    }
+    m = m + 1
+  }
+  if keep < 0 {
+    return 0
+  }
+  let add = body_def(oi_of(upd, 3 - keep), k)
+  if add < 0 || ir::inst_get(add, IN_OP) != O_ADD || inst_ty(add) != st[S_RTY] || ir::inst_get(add, IN_NOPS) != 2 {
+    return 0
+  }
+  let a = oi_of(add, 0)
+  let b = oi_of(add, 1)
+  if i64(op_kind(a) == K_REF && op_val(a) == id) + i64(op_kind(b) == K_REF && op_val(b) == id) != 1 {
+    return 0
+  }
+  st[S_CADD] = add
+  st[S_CMASK] = c
+  st[S_CINV] = i64(keep == 1)
+  st[S_ROP] = O_ADD
+  return 1
+}
+
 fn match_acc(k: i64) -> i64 {
   let fi = st[S_FI]
   let b = ir::fn_block(fi, k)
@@ -4178,6 +4219,11 @@ fn match_acc(k: i64) -> i64 {
   st[S_RCMP] = 0 - 1
   st[S_CCMP] = 0 - 1
   st[S_CEXT] = 0 - 1
+  st[S_CADD] = 0 - 1
+  st[S_CMASK] = 0 - 1
+  if op == O_SELECT && ir::inst_get(upd, IN_NOPS) == 3 && match_cond_add(k) == 1 {
+    return 1
+  }
   if op == O_SELECT && ir::inst_get(upd, IN_NOPS) == 3 {
     let id = ir::inst_get(phi, IN_ID)
     let x = oi_of(upd, 1)
@@ -4217,12 +4263,15 @@ fn match_acc(k: i64) -> i64 {
 fn acc_term() -> i64 {
   let upd = st[S_RUPD]
   let id = ir::inst_get(st[S_RPHI], IN_ID)
+  var from = upd
   var first = 0
-  if ir::inst_get(upd, IN_OP) == O_SELECT {
+  if st[S_CADD] >= 0 {
+    from = st[S_CADD]
+  } else if ir::inst_get(upd, IN_OP) == O_SELECT {
     first = 1
   }
-  let a = oi_of(upd, first)
-  let b = oi_of(upd, first + 1)
+  let a = oi_of(from, first)
+  let b = oi_of(from, first + 1)
   if op_kind(a) == K_REF && op_val(a) == id {
     return b
   }
@@ -4289,6 +4338,12 @@ fn load_type(k: i64) -> i64 {
 }
 
 # the vector lane type: S_VLANE from the accumulator and the element type S_LTY; 1 when the pair is supported
+# 1 when operand o is a load of the body
+fn is_body_load(o: i64, k: i64) -> i64 {
+  let d = body_def(o, k)
+  return i64(d >= 0 && ir::inst_get(d, IN_OP) == O_LOAD)
+}
+
 fn red_lanes() -> i64 {
   let rty = st[S_RTY]
   let lty = st[S_LTY]
@@ -4304,7 +4359,7 @@ fn red_lanes() -> i64 {
   if rty == TY_I32 {
     return i64(lty != TY_I64)
   }
-  if lty == TY_I8 {
+  if lty == TY_I8 || lty == TY_I16 {
     return i64(st[S_ROP] == O_ADD && st[S_KIND] == KIND_OP)
   }
   return i64(lty == TY_I64 || (lty == TY_I32 && st[S_KIND] == KIND_OP))
@@ -4396,7 +4451,7 @@ fn match_terms(k: i64) -> i64 {
   var j = 0
   while j < ir::blk_get(b, BK_NINSTS) {
     let i = ir::blk_inst(b, j)
-    if ir::is_live(i) == 1 && i != iv && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != st[S_RCMP] {
+    if ir::is_live(i) == 1 && i != iv && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != st[S_RCMP] && i != st[S_CADD] {
       let op = ir::inst_get(i, IN_OP)
       let iid = ir::inst_get(i, IN_ID)
       if is_addr_shl(i, ivid, k) == 1 {
@@ -4420,6 +4475,9 @@ fn match_terms(k: i64) -> i64 {
         if st[S_A_SHIFT] != lane_shift_of(lty) {
           return 0
         }
+        if wide == 1 && lty == TY_I16 && ir::inst_get(i, IN_MEM_SIGNED) == 0 {
+          return 0
+        }
         cgen[iid & 262143] = gen
         nloads = nloads + 1
         unsigned_load = i64(ir::inst_get(i, IN_MEM_SIGNED) == 0)
@@ -4435,10 +4493,23 @@ fn match_terms(k: i64) -> i64 {
         nops = nops + 1
       } else if i == st[S_CEXT] {
         cgen[iid & 262143] = gen
+      } else if i == st[S_CMASK] {
+        # unsigned compares would need a sign constant per lane size
+        if op >= O_ULT || wide_operand(oi_of(i, 0), k, gen) == 0 || wide_operand(oi_of(i, 1), k, gen) == 0 {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        nops = nops + 1
+      } else if wide == 1 && lty == TY_I16 && op == O_MUL && inst_ty(i) == TY_I32 && ir::inst_get(i, IN_NOPS) == 2
+                && is_body_load(oi_of(i, 0), k) == 1 && is_body_load(oi_of(i, 1), k) == 1 {
+        # a product of two signed 16-bit elements fits in i32, so the 64-bit lanes compute it
+        cgen[iid & 262143] = gen
+        nops = nops + 1
       } else if wide == 1 {
-        # only the widening of an i32 load
+        # only the widening of a load, or of a 16-bit product
         let d = body_def(oi_of(i, 0), k)
-        if is_ext_op(op) == 0 || inst_ty(i) != TY_I64 || d < 0 || ir::inst_get(d, IN_OP) != O_LOAD {
+        if is_ext_op(op) == 0 || inst_ty(i) != TY_I64 || d < 0
+           || (ir::inst_get(d, IN_OP) != O_LOAD && (lty != TY_I16 || ir::inst_get(d, IN_OP) != O_MUL)) {
           return 0
         }
         cgen[iid & 262143] = gen
@@ -4641,6 +4712,16 @@ fn flipped(o: i64, cg: i64) -> i64 {
 }
 
 # the compare c as a lane mask: pcmpeq and pcmpgt, with swaps and a complement for the other predicates
+# an operand of a signed compare in the loop's lanes: a 32-bit load compared in a widening sum is extended first
+fn mask_side(o: i64, cg: i64) -> i64 {
+  let x = get_vec(st[S_G], st[S_BODY], o, cg)
+  if st[S_VLANE] == TY_I64 && st[S_LTY] == TY_I32 && is_body_load(o, st[S_BODY]) == 1 {
+    # vpmovsxdq
+    return red_vop(st[S_V], TY_V256, 536920357, x)
+  }
+  return x
+}
+
 fn red_mask(c: i64, cg: i64) -> i64 {
   let v = st[S_V]
   let body = st[S_BODY]
@@ -4660,8 +4741,8 @@ fn red_mask(c: i64, cg: i64) -> i64 {
       op = O_SGE
     }
   } else {
-    l = get_vec(st[S_G], body, oi_of(c, 0), cg)
-    r = get_vec(st[S_G], body, oi_of(c, 1), cg)
+    l = mask_side(oi_of(c, 0), cg)
+    r = mask_side(oi_of(c, 1), cg)
   }
   var mk = 0
   if op == O_EQ || op == O_NE {
@@ -4731,6 +4812,10 @@ fn red_load(i: i64, u: i64) -> i64 {
   var imm = 536920353
   if lty == TY_I16 {
     imm = 536920355
+    if lane == TY_I64 {
+      # vpmovsxwq
+      imm = 536920356
+    }
   }
   if ir::inst_get(i, IN_MEM_SIGNED) == 0 {
     imm = imm + 16
@@ -4797,9 +4882,10 @@ fn red_emit(i: i64, cg: i64, u: i64) -> i64 {
       add_ref(sad, zero)
       out = inst_id(sad)
     }
-  } else if i == st[S_CCMP] {
+  } else if i == st[S_CCMP] || i == st[S_CMASK] {
     out = red_mask(i, cg)
-  } else if i == st[S_CEXT] || (st[S_KIND] == KIND_SAD && is_ext_op(op) == 1) {
+  } else if i == st[S_CEXT] || (st[S_KIND] == KIND_SAD && is_ext_op(op) == 1)
+            || (is_ext_op(op) == 1 && st[S_LTY] == TY_I16 && st[S_VLANE] == TY_I64) {
     out = cmap[op_val(oi_of(i, 0)) & 262143]
   } else if is_ext_op(op) == 1 {
     # vpmovsxdq and vpmovzxdq
@@ -4852,14 +4938,23 @@ fn red_copy(u: i64) -> i64 {
   var j = 0
   while j < ir::blk_get(bib, BK_NINSTS) {
     let i = ir::blk_inst(bib, j)
-    if ir::is_live(i) == 1 && i != st[S_IV] && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != st[S_RCMP] {
+    if ir::is_live(i) == 1 && i != st[S_IV] && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != st[S_RCMP] && i != st[S_CADD] {
       if is_addr_shl(i, ivid, st[S_BODY]) == 0 && is_addr_add(i, ivid, st[S_BODY]) == 0 {
         red_emit(i, cg, u)
       }
     }
     j = j + 1
   }
-  return cmap[op_val(acc_term()) & 262143]
+  let x = cmap[op_val(acc_term()) & 262143]
+  if st[S_CADD] < 0 {
+    return x
+  }
+  var mask = cmap[inst_id(st[S_CMASK]) & 262143]
+  if st[S_CINV] == 1 {
+    let ones = splat_num(0 - 1)
+    mask = red_bin(st[S_V], O_XOR, mask, ones)
+  }
+  return red_bin(st[S_V], O_AND, x, mask)
 }
 
 # the value the accumulator phi has before the loop
