@@ -224,6 +224,9 @@ data tw {
   PUTS = "puts"
   PUTCHAR = "putchar"
   FREE = "free"
+  UNIQUEPTR = "unique_ptr"
+  SHAREDPTR = "shared_ptr"
+  ELEMTYPE = "element_type"
   USING = "using"
 }
 
@@ -2096,6 +2099,46 @@ fn qualify_type_name(i: i64) -> i64 {
     e = wrapping_add(e, 1)
   }
   return 0
+}
+
+# the `<` of the smart pointer type in a declaration `unique_ptr<X> name` of the name at token `name`; every such
+# declaration of the name has to say the same X
+fn smart_pointer_of(name: i64) -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  var found = -1
+  var j = 0
+  while j + 3 < n {
+    if kind(j) == tok::K_ID && (is_word(j, "UNIQUEPTR.off", "UNIQUEPTR.len") == 1
+        || is_word(j, "SHAREDPTR.off", "SHAREDPTR.len") == 1) && kind(j + 1) == tok::K_LT && closes_as_list(j + 1) == 1 {
+      let e = angle_end(j + 1)
+      let after = kind(e + 1)
+      if kind(e) == tok::K_ID && same_text(tok::tv_get(e), tok::tl_get(e), tok::tv_get(name), tok::tl_get(name)) == 1
+          && (after == tok::K_SEMI || after == tok::K_ASSIGN || after == tok::K_LBRACE || after == tok::K_COMMA
+              || after == tok::K_RP) {
+        if found >= 0 && same_tokens(found + 1, j + 2, e - j - 2) == 0 {
+          fail()
+        }
+        found = j + 1
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return found
+}
+
+# 1 when the n tokens from a spell the same as the ones from b
+fn same_tokens(a: i64, b: i64, n: i64) -> i64 {
+  var k = 0
+  while k < n {
+    if kind(a + k) != kind(b + k) {
+      return 0
+    }
+    if kind(a + k) == tok::K_ID && same_text(tok::tv_get(a + k), tok::tl_get(a + k), tok::tv_get(b + k), tok::tl_get(b + k)) == 0 {
+      return 0
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 1
 }
 
 # push the token i of an argument with the current bindings; returns the next token index
@@ -6813,6 +6856,63 @@ fn lambda_decltypes() -> i64 {
   return 0
 }
 
+# 1 when token i is a name declared `using Name = std::function<S>;`, an alias template of function itself
+fn names_function(i: i64, n: i64) -> i64 {
+  var j = 0
+  while j + 6 < n {
+    if is_word(j, "USING.off", "USING.len") == 1 && kind(j + 2) == tok::K_ASSIGN
+        && same_text(tok::tv_get(j + 1), tok::tl_get(j + 1), tok::tv_get(i), tok::tl_get(i)) == 1 {
+      var k = j + 3
+      if is_word(k, "STD.off", "STD.len") == 1 && kind(k + 1) == tok::K_DCOLON {
+        k = k + 2
+      }
+      if is_function_word(k) == 1 && kind(k + 1) == tok::K_LT && kind(k + 2) == tok::K_ID && kind(k + 3) == tok::K_GT {
+        return 1
+      }
+    }
+    j = wrapping_add(j, 1)
+  }
+  return 0
+}
+
+# `decltype(...name)::element_type` becomes the X of the `unique_ptr<X> name` or `shared_ptr<X> name` declaration
+fn element_types() -> i64 {
+  let n = tok::st_get(tok::S_TN)
+  var changed = 0
+  put(W_NOUT, 0)
+  var i = 0
+  while i < n {
+    var lt = -1
+    var m = 0
+    if is_word(i, "DECLTYPE.off", "DECLTYPE.len") == 1 && kind(i + 1) == tok::K_LP {
+      m = matching(i + 1, tok::K_LP, tok::K_RP)
+      if kind(m) == tok::K_DCOLON && is_word(m + 1, "ELEMTYPE.off", "ELEMTYPE.len") == 1 && kind(m - 2) == tok::K_ID {
+        lt = smart_pointer_of(m - 2)
+      }
+    }
+    if lt >= 0 {
+      let e = angle_end(lt)
+      var k = lt + 1
+      while k < e - 1 {
+        emit_token(k)
+        k = wrapping_add(k, 1)
+      }
+      if kind(e - 1) == tok::K_SHR {
+        emit(tok::K_GT, 0, 1, source_word(e - 1))
+      }
+      i = m + 2
+      changed = 1
+    } else {
+      emit_token(i)
+      i = wrapping_add(i, 1)
+    }
+  }
+  if changed == 1 {
+    commit_output()
+  }
+  return 0
+}
+
 # `function<R(A, B)>` becomes `__ftl_fn2<R, A, B>`
 fn function_types() -> i64 {
   let n = tok::st_get(tok::S_TN)
@@ -6839,8 +6939,11 @@ fn function_types() -> i64 {
       continue
     }
     var lp = -1
-    if is_function_word(i) == 1 && kind(i + 1) == tok::K_LT {
+    if kind(i) == tok::K_ID && kind(i + 1) == tok::K_LT {
       lp = function_paren(i)
+      if lp >= 0 && is_function_word(i) == 0 && names_function(i, n) == 0 {
+        lp = -1
+      }
     }
     if lp >= 0 && marks < 60 {
       let rp = matching(lp, tok::K_LP, tok::K_RP) - 1
@@ -6849,6 +6952,15 @@ fn function_types() -> i64 {
         let arity = function_arity(lp, rp)
         if arity > 4 {
           fail()
+        }
+        # through an alias the name of namespace std has to be said
+        if is_function_word(i) == 0 {
+          let ns = tok::name_begin()
+          tok::name_put(115)
+          tok::name_put(116)
+          tok::name_put(100)
+          emit(tok::K_ID, ns, tok::name_len(ns), source_word(i))
+          emit(tok::K_DCOLON, 0, 1, source_word(i))
         }
         let start = tok::name_begin()
         tok::name_put(95)
@@ -7874,6 +7986,7 @@ fn run() -> i64 {
   strip_concepts()
   abbreviate()
   lambda_decltypes()
+  element_types()
   function_types()
   recursive_functions()
   tuple_words()
