@@ -63,6 +63,8 @@ arena pathb: u8 slot 26 len 4096
 arena hhead: i64 slot 27 len 262144
 arena htail: i64 slot 28 len 262144
 arena hnext: i64 slot 29 len 262144
+# exported[d]: 1 when a system library defines the dynamic symbol d
+arena exported: i64 slot 30 len 4096
 
 # data strings (all literals in one table, addressed by compile-time offsets)
 data tbl {
@@ -100,6 +102,9 @@ data tbl {
   S_DATA = ".data"
   S_BSS = ".bss"
   S_SHSTR = ".shstrtab"
+  P_LIBC = "/lib/x86_64-linux-gnu/libc.so.6"
+  P_LIBM = "/lib/x86_64-linux-gnu/libm.so.6"
+  P_LDSO = "/lib64/ld-linux-x86-64.so.2"
   S_LIBC = "libc.so.6"
   S_LIBM = "libm.so.6"
   S_CCASM = "ccasm 1"
@@ -526,7 +531,11 @@ fn die_t(off: i64, n: i64, code: i64) -> i64 {
 }
 
 fn die_name(sy: i64, code: i64) -> i64 {
-  die_bytes("M_UNDEF.off", "M_UNDEF.len", code)
+  var k = 0
+  while k < "M_UNDEF.len" {
+    wchar(tbl_get("M_UNDEF.off" + k))
+    k += 1
+  }
   var i = 0
   let noff = sym_get(sy, SF_NOFF)
   let nlen = sym_get(sy, SF_NLEN)
@@ -1762,6 +1771,119 @@ fn build_dynstr(nd: i64) -> i64 {
   return pos
 }
 
+# ---- the symbols the system libraries export
+
+fn ob_byte(i: i64) -> i64 {
+  return get8(objb, i)
+}
+
+# marks the dynamic symbol whose name stands at objb[at..at+n)
+fn mark_export(at: i64, n: i64) -> i64 {
+  var h = 0
+  var k = 0
+  while k < n && k < 512 {
+    h = (h * 31 + ob_byte(at + k)) & HMASK
+    k += 1
+  }
+  var c = 0
+  if 0 <= h && h <= HMASK {
+    c = hhead[h]
+  }
+  var left = NSYMMAX
+  while 0 < c && c <= NSYMMAX && left > 0 {
+    let i = c - 1
+    if sym_get(i, SF_NLEN) == n && sym_get(i, SF_KIND) == K_UNDEF {
+      let o = sym_get(i, SF_NOFF)
+      var same = 1
+      var j = 0
+      while j < n && j < 512 && same == 1 {
+        if get8(names, o + j) != ob_byte(at + j) {
+          same = 0
+        }
+        j += 1
+      }
+      if same == 1 {
+        let d = sym_get(i, SF_DYN)
+        if 0 < d && d < NDYNMAX {
+          exported[d & 4095] = 1
+        }
+      }
+    }
+    c = hnext[i]
+    left += -1
+  }
+  return 0
+}
+
+# marks the names the shared library at the path in the data defines; 1 when it was read
+fn read_exports(doff: i64, dn: i64) -> i64 {
+  copy_data_to_argb(doff, dn, 62000)
+  let got = read_input(62000, dn)
+  if got < 64 || ob_byte(0) != 127 || ob_byte(1) != 69 {
+    return 0
+  }
+  let shoff = ld64(objb, 40)
+  let shent = ld16(objb, 58)
+  let shnum = ld16(objb, 60)
+  if shoff <= 0 || got <= shoff || shent < 64 || 256 < shent {
+    return 0
+  }
+  var found = 0
+  var s = 0
+  while s < shnum && s < 65536 {
+    let sh = shoff + s * shent
+    if ld32(objb, sh + 4) == 11 {
+      let off = ld64(objb, sh + 24)
+      let size = ld64(objb, sh + 32)
+      let link = ld32(objb, sh + 40)
+      if 0 <= off && off < got && 0 <= size && size <= got && 0 <= link && link < shnum {
+        let str = ld64(objb, shoff + link * shent + 24)
+        var e = off
+        let end = off + size
+        while e + 24 <= end && e < OBJMAX {
+          if ld16(objb, e + 6) != 0 && 0 <= str && str < got {
+            let at = str + ld32(objb, e)
+            var n = 0
+            while n < 512 && ob_byte(at + n) != 0 {
+              n += 1
+            }
+            mark_export(at, n)
+          }
+          e += 24
+        }
+        found = 1
+      }
+    }
+    s += 1
+  }
+  return found
+}
+
+# a name no object defines must come from the C library, as the link fails with ld: without this the program
+# links and then stops when it is loaded
+fn check_exports(nd: i64) -> i64 {
+  var i = 0
+  while i < 4096 {
+    exported[i] = 0
+    i += 1
+  }
+  # where the libraries cannot be read nothing is checked
+  if read_exports("P_LIBC.off", "P_LIBC.len") == 0 {
+    return 0
+  }
+  read_exports("P_LIBM.off", "P_LIBM.len")
+  read_exports("P_LDSO.off", "P_LDSO.len")
+  var d = 1
+  while d < nd && d < NDYNMAX {
+    let sy = dl_get(d)
+    if exported[d & 4095] == 0 && sym_get(sy, SF_WEAK) == 0 {
+      die_name(sy, 1)
+    }
+    d += 1
+  }
+  return 0
+}
+
 fn plan_dynamic() -> i64 {
   var i = 0
   let nrel = st[ST_NREL]
@@ -1830,6 +1952,9 @@ fn plan_dynamic() -> i64 {
   st[ST_NDYNSYM] = nd
   if st[ST_STATIC] == 1 && nd > 1 {
     die_name(dl_get(1), 1)
+  }
+  if nd > 1 {
+    check_exports(nd)
   }
   # allocate PLT, GOT slots
   i = 0

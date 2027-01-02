@@ -29,7 +29,9 @@ ccelf [-static] [-dynamic-linker PATH] [-o OUT] [-lc] [-lm] [-L DIR] OBJ...
 The interpreter defaults to `/lib64/ld-linux-x86-64.so.2`; the output entry
 is always the symbol `_start`. The output file is created with mode `0755`
 (subject to umask); an existing file is truncated in place, so its old mode
-is kept. Exit status is 0 on success, 1 for bad input/undefined symbol/missing
+is kept. A referenced name that no object defines must be exported by the
+system's `libc.so.6`, `libm.so.6` or dynamic loader, unless it is weak.
+Exit status is 0 on success, 1 for bad input/undefined symbol/missing
 `_start`/I/O, 2 for usage, 3 for TLS or an unsupported relocation, and 4 for
 an arena capacity limit.
 

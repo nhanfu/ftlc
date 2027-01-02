@@ -682,7 +682,9 @@ run_pp() {
   if [ "$rename" = 1 ]; then
     set -- "$@" "-Dmain=__rux_user_main"
   fi
-  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
+  # pp asks for FTLC's intrinsic macros when an x86 header is named anywhere, even in a branch that is not taken. The
+  # port has no intrinsics, so it gets an empty file: a unit that really includes one fails on the missing header
+  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" --intrinsics /dev/null \
     -I "$srcdir" "$@" \
     -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
     -I /usr/include/x86_64-linux-gnu -I /usr/include \
