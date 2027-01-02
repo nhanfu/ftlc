@@ -764,9 +764,17 @@ compile_to_asm() {
     if "$BUILD/zerofill" < "$U/raw.ir" > "$U/filled.ir"; then mv "$U/filled.ir" "$U/raw.ir" || return 2; fi
     if "$BUILD/negfold" < "$U/raw.ir" > "$U/negated.ir"; then mv "$U/negated.ir" "$U/raw.ir" || return 2; fi
   fi
+  # the optimisation passes' per-instruction tables are sized for smaller units than irlib now reads: a unit this
+  # large is compiled as at -O0, and its registers are still allocated (the code is a third the size, and ccasm
+  # reads at most 16M of it)
+  local unit_opt=$OPT_LEVEL big=0
+  if [ "$(wc -l < "$U/raw.ir")" -gt 100000 ]; then
+    big=1
+    unit_opt=0
+  fi
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ]; then
     "$BUILD/irprep" < "$U/raw.ir" > "$U/unit.ir" 2> "$U/irflags" || return 2
     cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
     IR="$U/unit.ir"
@@ -793,7 +801,7 @@ compile_to_asm() {
   fi
   IRN="$U/unit.next.ir"
 
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ]; then
     vector=0
     while read -r p tag; do
       [ -n "$p" ] || continue
@@ -847,7 +855,7 @@ compile_to_asm() {
     done < "$WORK/passes"
   fi
 
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ]; then
     if "$BUILD/inline" < "$IR" > "$IRN"; then
       tmp=$IR
       IR=$IRN
@@ -856,7 +864,7 @@ compile_to_asm() {
   fi
 
   CEMIT_FLAGS=
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ] || [ "$big" -eq 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
   : > "$U/unit.ftypes" || return 2
@@ -868,7 +876,7 @@ compile_to_asm() {
       echo "ftlc-rux: ccemit refused the optimized IR" >&2
       return 1
     fi
-    if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
+    if [ "$unit_opt" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
       : > "$U/unit.ftypes" || return 2
       "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$U/unit.orig.ir" > "$U/unit.fin.ir" || return $?
       drop_uncalled fin || return $?
