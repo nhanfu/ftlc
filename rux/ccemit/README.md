@@ -80,6 +80,9 @@ TMPDIR=/home/nhanjs/projects/ftlc-oc/_run/tmp-w-cg1 \
 sh rux/ccemit/check.sh
 ```
 
+`tests/ir/*.ir` are IR programs that the C tests cannot produce (vector values
+in given address shapes). Each exits 0 when the emitted code is right.
+
 `start.s` calls `exit` instead of making the exit syscall, so the C library
 flushes buffered output before the process exits. Linking uses
 `-dynamic-linker /lib64/ld-linux-x86-64.so.2` and `-lc`. The function text is

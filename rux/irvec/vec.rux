@@ -98,8 +98,17 @@ const G_NEGZ = 51
 const G_CHANGED = 52
 const G_I32OFF = 53
 const G_LIST = 54
+# a loop with a branch in its body, handed over flattened (FTLC FlatArms): 1 while it is, the tag of its arm marks,
+# the condition's value, and the masks of the copy being written
+const G_ARMS = 60
+const G_ARMTAG = 61
+const G_COND = 62
+const G_MASK1 = 63
+const G_MASK2 = 64
 
 arena g: i64 len 128
+# per instruction record of a flattened loop: the tag of its marking * 4 + the arm it came from
+arena armr: i64 len 131072
 
 const L_STORES = 0
 const L_ULOADS = 256
@@ -1635,6 +1644,30 @@ fn push_store(i: i64) -> i64 {
   return 1
 }
 
+# ---- loops with a branch: the caller flattens the branch into the loop's block, marks each instruction with the arm it
+# came from (1: the condition holds, 2: it does not, 0: neither), and hands the block over
+
+fn arms_begin() -> i64 {
+  gs_(G_ARMTAG, gg(G_ARMTAG) + 1)
+  return 0
+}
+
+fn mark_arm(rec: i64, arm: i64) -> i64 {
+  armr[rec & 131071] = gg(G_ARMTAG) * 4 + arm
+  return 0
+}
+
+fn arm_of(i: i64) -> i64 {
+  if gg(G_ARMS) == 0 {
+    return 0
+  }
+  let a = armr[slot(i) & 131071]
+  if a / 4 != gg(G_ARMTAG) {
+    return 0
+  }
+  return a % 4
+}
+
 fn match_float() -> i64 {
   if counted_loop(gg(G_CUR)) == 0 {
     return 0
@@ -1670,7 +1703,7 @@ fn match_float() -> i64 {
     }
     n += 1
   }
-  if floats == 1 {
+  if floats == 1 && gg(G_ARMS) == 0 {
     offset_addresses()
   }
   count_uses()
@@ -1747,6 +1780,10 @@ fn match_float() -> i64 {
     return 0
   }
   if gg(G_REV) == 1 && gg(G_NSUMS) > 0 {
+    return 0
+  }
+  # the masked form takes no reversed walk, count or sum, and needs 256 bit lanes
+  if gg(G_ARMS) == 1 && (gg(G_REV) == 1 || gg(G_NCOUNTS) > 0 || gg(G_NSUMS) > 0 || gg(G_VT) != TY_V256) {
     return 0
   }
   return match_body()
@@ -1828,7 +1865,24 @@ fn match_body() -> i64 {
       }
     }
     if is_fcmp(o) == 1 {
-      return 0
+      if gg(G_ARMS) == 0 || i != gg(G_COND) {
+        return 0
+      }
+      let x = opv(i, 0)
+      let y = opv(i, 1)
+      if ty_of(x) != TY_F64 || vec_or_invariant(x) == 0 || vec_or_invariant(y) == 0
+         || (flag(R_VEC, x) == 0 && flag(R_VEC, y) == 0) {
+        return 0
+      }
+      continue
+    }
+    if o == O_SELECT {
+      if gg(G_ARMS) == 0 || ty_of(i) != TY_F64 || opv(i, 0) != gg(G_COND) || vec_or_invariant(opv(i, 1)) == 0
+         || vec_or_invariant(opv(i, 2)) == 0 {
+        return 0
+      }
+      set_flag(R_VEC, i)
+      continue
     }
     if o == O_PHI {
       return 0
@@ -1925,6 +1979,10 @@ fn match_body() -> i64 {
     }
     if o == O_LOAD {
       let a = opv(i, 0)
+      # a load the condition guards is a masked move of whole lanes
+      if arm_of(i) != 0 && (ty_of(i) != TY_F64 || mem_of(i) != mem) {
+        return 0
+      }
       if f32 == 1 && ty_of(i) == TY_I32 && mem_of(i) == TY_I32 {
         if address(a) != 0 - 1 {
           set_flag(R_I32L, i)
@@ -1948,7 +2006,7 @@ fn match_body() -> i64 {
           continue
         }
       }
-      if ty_of(i) == TY_F64 && mem_of(i) == mem && flag(R_LOCAL, a) == 0 && gg(G_WALK) == 0 && gg(G_REV) == 0 {
+      if ty_of(i) == TY_F64 && mem_of(i) == mem && flag(R_LOCAL, a) == 0 && gg(G_WALK) == 0 && gg(G_REV) == 0 && arm_of(i) == 0 {
         if gg(G_NULOADS) >= 32 {
           return 0
         }
@@ -1968,6 +2026,9 @@ fn match_body() -> i64 {
     if o == O_STORE {
       let a = opv(i, 0)
       let s = opv(i, 1)
+      if arm_of(i) != 0 && mem_of(i) != mem {
+        return 0
+      }
       if f32 == 1 && mem_of(i) == TY_I32 && flag(R_I32L, s) == 1 {
         if address(a) != 0 - 1 {
           push_store(i)
@@ -1983,7 +2044,8 @@ fn match_body() -> i64 {
       if mem_of(i) != mem || address(a) == 0 - 1 || vec_or_invariant(s) == 0 {
         return 0
       }
-      if ty_of(s) != TY_F64 && (f32 == 0 || flag(R_VEC, s) == 0) {
+      # a constant stored to a float element is a float, however it is written
+      if ty_of(s) != TY_F64 && is_kval(s) == 0 && (f32 == 0 || flag(R_VEC, s) == 0) {
         return 0
       }
       push_store(i)
@@ -2058,6 +2120,21 @@ fn match_uses() -> i64 {
       j += 1
     }
     n += 1
+  }
+  # the condition only chooses lanes
+  if gg(G_ARMS) == 1 {
+    n = 0
+    while n < nbody() {
+      let i = bid(n)
+      var j = 0
+      while j < nops_of(i) {
+        if opv(i, j) == gg(G_COND) && (op_of(i) != O_SELECT || j != 0) {
+          return 0
+        }
+        j += 1
+      }
+      n += 1
+    }
   }
   # no value of the body used after the loop, but the updates of sums and counts
   var c = 0
@@ -2497,8 +2574,53 @@ fn sum_i64_lanes(x: i64) -> i64 {
 
 # ---- one unrolled step of the vector body
 
+# FTLC's cmppd predicate of the compare that holds exactly when o does not (unordered operands included)
+fn cmppd_not(o: i64) -> i64 {
+  if o == O_FEQ {
+    return 4
+  }
+  if o == O_FNE {
+    return 0
+  }
+  if o == O_FLT {
+    return 5
+  }
+  if o == O_FLE {
+    return 6
+  }
+  if o == O_FGT {
+    return 10
+  }
+  return 9
+}
+
+# the lanes whose iteration runs arm, made once per unrolled copy
+fn arm_mask(arm: i64) -> i64 {
+  let c = gg(G_COND)
+  if arm == 1 {
+    if gg(G_MASK1) < 0 {
+      gs_(G_MASK1, cmp_mask(c, cmppd_pred(op_of(c))))
+    }
+    return gg(G_MASK1)
+  }
+  if gg(G_MASK2) < 0 {
+    gs_(G_MASK2, cmp_mask(c, cmppd_not(op_of(c))))
+  }
+  return gg(G_MASK2)
+}
+
+# x86_vop_maskmov(true, q): vmaskmovps or vmaskmovpd ymm
+fn maskmov_hex() -> i64 {
+  if gg(G_F32) == 1 {
+    return 44 | VOP_L256
+  }
+  return 45 | VOP_L256
+}
+
 fn lane_step(u: i64, jv: i64, off: i64) -> i64 {
   gs_(G_COPYSTAMP, gg(G_COPYSTAMP) + 1)
+  gs_(G_MASK1, 0 - 1)
+  gs_(G_MASK2, 0 - 1)
   let vb = gg(G_V)
   let b = gg(G_B)
   let f32 = gg(G_F32)
@@ -2507,7 +2629,33 @@ fn lane_step(u: i64, jv: i64, off: i64) -> i64 {
     let i = bid(n)
     n += 1
     let o = op_of(i)
-    if is_half_load(i) == 1 || is_half_store(i) == 1 {
+    if gg(G_ARMS) == 1 && (i == gg(G_COND) || o == O_SELECT || ((o == O_LOAD || o == O_STORE) && arm_of(i) != 0)) {
+      if o == O_SELECT {
+        # vblendvps or vblendvpd: the second source where the mask is set
+        let x = get(opv(i, 2))
+        let y = get(opv(i, 1))
+        var hex = 75
+        if f32 == 1 {
+          hex = 74
+        }
+        put(i, vop3(x, y, arm_mask(1), hex | VOP_MAP3A | VOP_IS4 | ymm3()))
+      } else if o == O_LOAD {
+        let a = addr_lane(opv(i, 0), jv, off, u)
+        let mk = arm_mask(arm_of(i))
+        let l = vec2(vb, O_VMEM, a, mk)
+        set_hex(l, maskmov_hex())
+        put(i, l)
+      } else if o == O_STORE {
+        let a = addr_lane(opv(i, 0), jv, off, u)
+        let mk = arm_mask(arm_of(i))
+        let v = get(opv(i, 1))
+        let st = emit(vb, O_VMEM, 0 - 1)
+        add(st, a)
+        add(st, mk)
+        add(st, v)
+        set_hex(st, maskmov_hex())
+      }
+    } else if is_half_load(i) == 1 || is_half_store(i) == 1 {
       let base = half_address(opv(i, 0))
       if gg(G_I32OFF) == 0 - 1 {
         gs_(G_I32OFF, op2(vb, O_SHL + TY_I64 * 256, jv, kint(2)))
@@ -3300,6 +3448,17 @@ fn try_float(b: i64) -> i64 {
 }
 
 # vectorize the float loops of function f; 1 when it changed
+# vectorize the flattened float loop at block b of function f, whose branch condition is value cond; 1 when done
+fn flat_loop(f: i64, b: i64, cond: i64) -> i64 {
+  begin_fn(f)
+  gs_(G_WIDE, wide_allowed())
+  gs_(G_ARMS, 1)
+  gs_(G_COND, cond)
+  let done = try_float(b)
+  gs_(G_ARMS, 0)
+  return done
+}
+
 fn floats(f: i64) -> i64 {
   if ir::fn_get(f, ir::FN_NBLOCKS) < 2 {
     return 0

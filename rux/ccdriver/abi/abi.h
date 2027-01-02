@@ -28,3 +28,13 @@ long apply(fnI2 f, fnD g);
 long cb_i2(struct I2 a, struct D2 b, int k);
 struct D2 cb_d(struct D2 a, double k);
 struct Big chain(struct Big b, int n);
+/* function pointers into the other file whose types differ only in the struct types */
+typedef struct C3 (*get3)(int);
+typedef struct N (*getn)(int);
+typedef struct FI (*getfi)(int);
+typedef struct Al (*getal)(int);
+typedef long (*takei2)(struct I2);
+typedef long (*taked2)(struct D2);
+typedef long (*takebig)(struct Big);
+get3 ptr3(void); getn ptrn(void); getfi ptrfi(void); getal ptral(void);
+takei2 ptr_i2(void); taked2 ptr_d2(void); takebig ptr_big(void);
