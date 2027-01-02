@@ -42,13 +42,19 @@ size_t strftime(char *s, size_t n, const char *fmt, const tm *t);
 char *asctime(const tm *t);
 char *ctime(const time_t *t);
 }
-namespace std {
-inline double difftime(time_t a, time_t b) { return ::difftime(a, b); }
-inline time_t mktime(tm *t) { return ::mktime(t); }
-inline tm *localtime(const time_t *t) { return ::localtime(t); }
-inline tm *gmtime(const time_t *t) { return ::gmtime(t); }
-inline size_t strftime(char *s, size_t n, const char *fmt, const tm *t) { return ::strftime(s, n, fmt, t); }
-inline char *asctime(const tm *t) { return ::asctime(t); }
-inline char *ctime(const time_t *t) { return ::ctime(t); }
-}
+// std::name and the plain name are one function, so both work with and without `using namespace std`
+inline double __difftime_t(time_t a, time_t b) { return difftime(a, b); }
+#define difftime(a, b) __difftime_t(a, b)
+inline time_t __mktime_t(tm *t) { return mktime(t); }
+#define mktime(t) __mktime_t(t)
+inline tm *__localtime_t(const time_t *t) { return localtime(t); }
+#define localtime(t) __localtime_t(t)
+inline tm *__gmtime_t(const time_t *t) { return gmtime(t); }
+#define gmtime(t) __gmtime_t(t)
+inline size_t __strftime_t(char *s, size_t n, const char *fmt, const tm *t) { return strftime(s, n, fmt, t); }
+#define strftime(s, n, fmt, t) __strftime_t(s, n, fmt, t)
+inline char *__asctime_t(const tm *t) { return asctime(t); }
+#define asctime(t) __asctime_t(t)
+inline char *__ctime_t(const time_t *t) { return ctime(t); }
+#define ctime(t) __ctime_t(t)
 #endif
