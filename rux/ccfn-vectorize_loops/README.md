@@ -14,10 +14,15 @@ Fills of 8, 16 and 64 bit lanes go through the same form.  Sum, and, or and
 xor reductions over 32 and 64 bit lanes are carried in one accumulator per
 unrolled copy and folded after the vector loop.
 
-Not ported: widening and minmax reductions, counts and conditional sums,
-selects, widening or narrowing element loops, inductions stored as values,
-64-bit multiply, and FTLC's other vectorizers (dot, SAD, search, interleave,
-byte rows, fill alignment, nest collapsing).
+Over 32 bit lanes, compares and selects (with absolute value, min and max
+forms), signed and unsigned min and max reductions, conditional sums and counts
+are handled too.
+
+Not ported: loops with branches left in the body (masked loads and stores),
+widening or narrowing lanes (including counts and sums over bytes), unsigned
+element-wise compares, inductions stored as values, 64-bit multiply, and FTLC's
+other vectorizers (16 bit dot, SAD, search, interleave, byte rows, fill
+alignment, nest collapsing).
 
 The driver has no `ccfn-hoist_loop_invariants` step, so most loops over global
 arrays reach this pass with their address still inside the body and stay

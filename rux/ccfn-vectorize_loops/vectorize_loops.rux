@@ -31,9 +31,11 @@ arena pta: i64 slot 8 len 64
 arena ptb: i64 slot 9 len 64
 arena bases: i64 slot 10 len 4096
 arena sbases: i64 slot 11 len 4096
-# the reductions of the loop in hand, 8 words each: phi, update, value operand,
-# the accumulator phi of each copy, the updated value of each copy, and the
-# splat of the identity (later the folded scalar)
+# the reductions of the loop in hand, 16 words each: phi, update, value operand,
+# the accumulator phi of each copy, the updated value of each copy, the splat of
+# the first value (later the folded scalar), the kind, the operation (or the
+# minmax direction), the compare, whether a true compare takes the value, and
+# the inner update of a conditional one
 arena red: i64 slot 12 len 64
 
 const K_REF = 0
@@ -132,8 +134,21 @@ const S_PN = 27
 const S_SGEN = 43
 const S_NRED = 44
 const S_NSTORES = 45
+const S_DIR = 46
 const O_ALLOCA = 3
 const O_VTOINT = 83
+const O_NEG = 29
+const O_EQ = 31
+const O_NE = 32
+const O_SLE = 34
+const O_SGT = 35
+const O_UGT = 39
+const O_SELECT = 73
+# what cmap holds, while matching, for a value of the body: a loaded lane, a
+# computed lane, or the all-ones/zero mask of a compare
+const V_LOAD = 1
+const V_LANE = 2
+const V_MASK = 3
 const TY_V128 = 8
 const S_BN = 28
 const S_SBN = 29
@@ -1363,7 +1378,7 @@ fn shift_elem(i: i64, lane: i64, gen: i64) -> i64 {
     return 0
   }
   let a = oi_of(i, 0)
-  if op_kind(a) != K_REF || cgen[op_val(a) & 262143] != gen {
+  if op_kind(a) != K_REF || cgen[op_val(a) & 262143] != gen || cmap[op_val(a) & 262143] == V_MASK {
     return 0
   }
   return o_const(oi_of(i, 1))
@@ -1381,11 +1396,151 @@ fn phi_from(p: i64, id: i64) -> i64 {
   return 0 - 1
 }
 
-# every phi of the body besides the counter must be a sum, and, or, xor of the
-# lane type: p = phi [pre: init], [body: p op value]
+fn is_compare(op: i64) -> i64 {
+  return i64(op == O_EQ || op == O_NE || (op >= O_SLT && op <= O_SGE))
+}
+
+# 1 max, -1 min, 2 unsigned max, -2 unsigned min, 0 when select i is neither
+fn select_minmax(i: i64) -> i64 {
+  if ir::inst_get(i, IN_OP) != O_SELECT || ir::inst_get(i, IN_NOPS) != 3 {
+    return 0
+  }
+  let c0 = oi_of(i, 0)
+  if op_kind(c0) != K_REF {
+    return 0
+  }
+  let c = values::def(op_val(c0))
+  if c < 0 || ir::inst_get(c, IN_NOPS) != 2 {
+    return 0
+  }
+  let same = i64(same_operand(oi_of(c, 0), oi_of(i, 1)) == 1 && same_operand(oi_of(c, 1), oi_of(i, 2)) == 1)
+  let swapped = i64(same_operand(oi_of(c, 0), oi_of(i, 2)) == 1 && same_operand(oi_of(c, 1), oi_of(i, 1)) == 1)
+  if same == 0 && swapped == 0 {
+    return 0
+  }
+  let op = ir::inst_get(c, IN_OP)
+  var d = 0
+  if op == O_SGT || op == O_SGE {
+    d = 1
+  } else if op == O_SLT || op == O_SLE {
+    d = 0 - 1
+  } else if op == O_UGT || op == O_UGT + 1 {
+    d = 2
+  } else if op == O_ULT || op == O_ULT + 1 {
+    d = 0 - 2
+  } else {
+    return 0
+  }
+  if same == 1 {
+    return d
+  }
+  return 0 - d
+}
+
+# 1 when operand o is the value id
+fn is_value(o: i64, id: i64) -> i64 {
+  return i64(op_kind(o) == K_REF && op_val(o) == id)
+}
+
+# of the two operands of i, the one that is not id (which the other is), or -1
+fn other_operand(i: i64, id: i64) -> i64 {
+  let a = oi_of(i, 0)
+  let c = oi_of(i, 1)
+  if is_value(a, id) == 1 && is_value(c, id) == 0 {
+    return c
+  }
+  if is_value(c, id) == 1 && is_value(a, id) == 0 {
+    return a
+  }
+  return 0 - 1
+}
+
+# fills the update part of reduction slot at: u is the update of the phi pid
+fn match_update(k: i64, u: i64, at: i64) -> i64 {
+  let pid = ir::inst_get(red[at & 63], IN_ID)
+  let op = ir::inst_get(u, IN_OP)
+  if op == O_ADD || op == O_AND || op == O_OR || op == O_XOR {
+    red[(at + 2) & 63] = other_operand(u, pid)
+    red[(at + 8) & 63] = 0
+    red[(at + 9) & 63] = op
+    # s += (x == y) counts: the compare's mask is subtracted
+    let val = red[(at + 2) & 63]
+    if op == O_ADD && st[S_LANE] == TY_I32 && val >= 0 && op_kind(val) == K_REF {
+      let c = values::def(op_val(val))
+      if c >= 0 && block_of_inst(c) == k && is_compare(ir::inst_get(c, IN_OP)) == 1 && uses_in_block(k, op_val(val)) == 1 {
+        red[(at + 8) & 63] = 3
+        red[(at + 10) & 63] = c
+      }
+    }
+    return 1
+  }
+  if op != O_SELECT || ir::inst_get(u, IN_NOPS) != 3 || st[S_LANE] != TY_I32 {
+    return 0
+  }
+  let co = oi_of(u, 0)
+  let ta = oi_of(u, 1)
+  let fa = oi_of(u, 2)
+  if op_kind(co) != K_REF || is_value(ta, pid) == is_value(fa, pid) {
+    return 0
+  }
+  let c = values::def(op_val(co))
+  if c < 0 || block_of_inst(c) != k {
+    return 0
+  }
+  var v = ta
+  if is_value(ta, pid) == 1 {
+    v = fa
+  }
+  red[(at + 10) & 63] = c
+  red[(at + 11) & 63] = is_value(fa, pid)
+  # p = c ? p op x : p
+  if op_kind(v) == K_REF && is_compare(ir::inst_get(c, IN_OP)) == 1 {
+    let w = values::def(op_val(v))
+    if w >= 0 && block_of_inst(w) == k && ir::inst_get(w, IN_NOPS) == 2 && other_operand(w, pid) >= 0 {
+      let wop = ir::inst_get(w, IN_OP)
+      if (wop == O_ADD || wop == O_XOR || wop == O_OR) && is_value(oi_of(c, 0), pid) == 0 && is_value(oi_of(c, 1), pid) == 0
+         && uses_in_block(k, op_val(v)) == 1 {
+        red[(at + 2) & 63] = other_operand(w, pid)
+        red[(at + 8) & 63] = 1
+        red[(at + 9) & 63] = wop
+        red[(at + 12) & 63] = w
+        return 1
+      }
+    }
+  }
+  let d = select_minmax(u)
+  if d == 0 {
+    return 0
+  }
+  red[(at + 2) & 63] = v
+  red[(at + 8) & 63] = 2
+  red[(at + 9) & 63] = d
+  return 1
+}
+
+fn uses_in_block(k: i64, id: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], k)
+  var n = 0
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let u = ir::blk_inst(b, j)
+    var m = 0
+    while m < ir::inst_get(u, IN_NOPS) {
+      n = n + is_value(oi_of(u, m), id)
+      m = m + 1
+    }
+    j = j + 1
+  }
+  return n
+}
+
+# every phi of the body besides the counter must be a reduction of the lane
+# type: a sum, and, or, xor, a conditional sum, xor or or, or a minmax
 fn match_reds(k: i64, iv: i64, lane: i64) -> i64 {
   let b = ir::fn_block(st[S_FI], k)
   let id = block_id(k)
+  st[S_LANE] = lane
+  st[S_NRED] = 0
   var n = 0
   var j = 0
   while j < ir::blk_get(b, BK_NINSTS) {
@@ -1400,29 +1555,21 @@ fn match_reds(k: i64, iv: i64, lane: i64) -> i64 {
         return 0
       }
       let u = values::def(op_val(back))
-      if u < 0 || block_of_inst(u) != k || inst_ty(u) != lane || ir::inst_get(u, IN_NOPS) != 2 {
+      if u < 0 || block_of_inst(u) != k || inst_ty(u) != lane || ir::inst_get(u, IN_NOPS) < 2 {
         return 0
       }
-      let op = ir::inst_get(u, IN_OP)
-      if op != O_ADD && op != O_AND && op != O_OR && op != O_XOR {
+      red[(n * 16) & 63] = p
+      red[(n * 16 + 1) & 63] = u
+      red[(n * 16 + 10) & 63] = 0 - 1
+      red[(n * 16 + 12) & 63] = 0 - 1
+      if match_update(k, u, n * 16) == 0 {
         return 0
-      }
-      let pid = ir::inst_get(p, IN_ID)
-      var val = 0 - 1
-      let a = oi_of(u, 0)
-      let c = oi_of(u, 1)
-      if op_kind(a) == K_REF && op_val(a) == pid {
-        val = c
-      } else if op_kind(c) == K_REF && op_val(c) == pid {
-        val = a
       }
       # a constant here is an induction, which this form does not carry
-      if val < 0 || op_kind(val) != K_REF || op_val(val) == pid {
+      let val = red[(n * 16 + 2) & 63]
+      if val < 0 || op_kind(val) != K_REF {
         return 0
       }
-      red[(n * 8) & 63] = p
-      red[(n * 8 + 1) & 63] = u
-      red[(n * 8 + 2) & 63] = val
       n = n + 1
     }
   }
@@ -1434,12 +1581,26 @@ fn match_reds(k: i64, iv: i64, lane: i64) -> i64 {
 fn red_of_upd(i: i64) -> i64 {
   var r = 0
   while r < st[S_NRED] {
-    if red[(r * 8 + 1) & 63] == i {
+    if red[(r * 16 + 1) & 63] == i {
       return r
     }
     r = r + 1
   }
   return 0 - 1
+}
+
+# 1 when i belongs to a reduction's update: the compare of a minmax or the
+# inner operation of a conditional one
+fn red_part(i: i64) -> i64 {
+  var r = 0
+  while r < st[S_NRED] {
+    let kind = red[(r * 16 + 8) & 63]
+    if ((kind == 2 || kind == 3) && red[(r * 16 + 10) & 63] == i) || (kind == 1 && red[(r * 16 + 12) & 63] == i) {
+      return 1
+    }
+    r = r + 1
+  }
+  return 0
 }
 
 # values of the body used after the loop: 1 when the scalar loop must keep the
@@ -1482,6 +1643,106 @@ fn red_live_out(body: i64, exit: i64) -> i64 {
     return 0 - 1
   }
   return other
+}
+
+# an operand of a lane operation in block k: 1 a vector value of the body,
+# 2 an invariant or a constant, 0 neither
+fn lane_operand(k: i64, o: i64, gen: i64) -> i64 {
+  let lane = st[S_LANE]
+  if op_kind(o) == K_NUM {
+    return 2 * o_const(o)
+  }
+  if op_kind(o) != K_REF {
+    return 0
+  }
+  let vd = values::def(op_val(o))
+  if vd < 0 {
+    return 0
+  }
+  if block_of_inst(vd) == k {
+    return i64(cgen[op_val(o) & 262143] == gen && cmap[op_val(o) & 262143] != V_MASK)
+  }
+  return 2 * scalar_of(inst_ty(vd), lane)
+}
+
+# 1 when o is the mask of a compare of the body
+fn mask_operand(o: i64, gen: i64) -> i64 {
+  return i64(op_kind(o) == K_REF && cgen[op_val(o) & 262143] == gen && cmap[op_val(o) & 262143] == V_MASK)
+}
+
+# 1 when select i is |x| of the x its compare tests
+fn is_abs(i: i64) -> i64 {
+  let co = oi_of(i, 0)
+  if op_kind(co) != K_REF {
+    return 0
+  }
+  let c = values::def(op_val(co))
+  if c < 0 || ir::inst_get(c, IN_NOPS) != 2 {
+    return 0
+  }
+  let op = ir::inst_get(c, IN_OP)
+  let d = oi_of(c, 0)
+  let bound = oi_of(c, 1)
+  if op < O_SLT || op > O_SGE || op_kind(d) != K_REF || op_kind(bound) != K_NUM || o_const(bound) == 0 {
+    return 0
+  }
+  let t = abs_sign(oi_of(i, 1), op_val(d))
+  let f = abs_sign(oi_of(i, 2), op_val(d))
+  var t_neg = 0
+  if t < 0 && f > 0 {
+    t_neg = 1
+  } else if !(t > 0 && f < 0) {
+    return 0
+  }
+  let limit = o_int(bound)
+  var x = 0 - 2
+  while x <= 2 {
+    var held = 0
+    if op == O_SLT {
+      held = i64(x < limit)
+    } else if op == O_SLE {
+      held = i64(x <= limit)
+    } else if op == O_SGT {
+      held = i64(x > limit)
+    } else {
+      held = i64(x >= limit)
+    }
+    var got = x
+    if held == t_neg {
+      got = 0 - x
+    }
+    var want = x
+    if x < 0 {
+      want = 0 - x
+    }
+    if got != want {
+      return 0
+    }
+    x = x + 1
+  }
+  return 1
+}
+
+# 1 when o is value d, -1 when it is -d, else 0
+fn abs_sign(o: i64, d: i64) -> i64 {
+  if op_kind(o) != K_REF {
+    return 0
+  }
+  if op_val(o) == d {
+    return 1
+  }
+  let n = values::def(op_val(o))
+  if n < 0 {
+    return 0
+  }
+  if ir::inst_get(n, IN_OP) == O_NEG && is_value(oi_of(n, 0), d) == 1 {
+    return 0 - 1
+  }
+  if ir::inst_get(n, IN_OP) == O_SUB && ir::inst_get(n, IN_NOPS) == 2 && o_const(oi_of(n, 0)) == 1 && o_int(oi_of(n, 0)) == 0
+     && is_value(oi_of(n, 1), d) == 1 {
+    return 0 - 1
+  }
+  return 0
 }
 
 fn match_elem(k: i64) -> i64 {
@@ -1631,7 +1892,7 @@ fn match_elem(k: i64) -> i64 {
   while j < ir::blk_get(b, BK_NINSTS) {
     let i = ir::blk_inst(b, j)
     if ir::is_live(i) == 1 && i != iv && i != next && i != cmp && i != t && ir::inst_get(i, IN_OP) != O_PHI
-       && red_of_upd(i) < 0 {
+       && red_of_upd(i) < 0 && red_part(i) == 0 {
       let op = ir::inst_get(i, IN_OP)
       let iid = ir::inst_get(i, IN_ID)
       if is_addr_shl(i, op_val(ivn), k) == 1 {
@@ -1684,7 +1945,7 @@ fn match_elem(k: i64) -> i64 {
             return 0
           }
           if block_of_inst(vd) == k {
-            if cgen[op_val(v) & 262143] != gen {
+            if lane_operand(k, v, gen) != 1 {
               return 0
             }
           } else if scalar_of(inst_ty(vd), lane) == 0 {
@@ -1694,13 +1955,36 @@ fn match_elem(k: i64) -> i64 {
           return 0
         }
         nstores = nstores + 1
-      } else if lane_extend(op, lane) == 1 && ir::inst_get(i, IN_NOPS) == 1 {
-        let a = oi_of(i, 0)
-        if op_kind(a) != K_REF || cgen[op_val(a) & 262143] != gen {
+      } else if lane == TY_I32 && is_compare(op) == 1 && inst_ty(i) == TY_I32 && ir::inst_get(i, IN_NOPS) == 2 {
+        let x = lane_operand(k, oi_of(i, 0), gen)
+        let y = lane_operand(k, oi_of(i, 1), gen)
+        if x == 0 || y == 0 || (x != 1 && y != 1) {
           return 0
         }
         cgen[iid & 262143] = gen
-        cmap[iid & 262143] = 2
+        cmap[iid & 262143] = V_MASK
+      } else if lane == TY_I32 && op == O_SELECT && inst_ty(i) == TY_I32 && ir::inst_get(i, IN_NOPS) == 3 {
+        if mask_operand(oi_of(i, 0), gen) == 0 || lane_operand(k, oi_of(i, 1), gen) == 0
+           || lane_operand(k, oi_of(i, 2), gen) == 0 {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        cmap[iid & 262143] = V_LANE
+        nops = nops + 1
+      } else if lane == TY_I32 && op == O_NEG && inst_ty(i) == TY_I32 && ir::inst_get(i, IN_NOPS) == 1 {
+        if lane_operand(k, oi_of(i, 0), gen) != 1 {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        cmap[iid & 262143] = V_LANE
+        nops = nops + 1
+      } else if lane_extend(op, lane) == 1 && ir::inst_get(i, IN_NOPS) == 1 {
+        let a = oi_of(i, 0)
+        if lane_operand(k, a, gen) != 1 {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        cmap[iid & 262143] = V_LANE
       } else if (op == O_SHL || op == O_SAR || op == O_SHR) && ir::inst_get(i, IN_NOPS) == 2 {
         if shift_elem(i, lane, gen) == 0 {
           return 0
@@ -1726,7 +2010,7 @@ fn match_elem(k: i64) -> i64 {
               return 0
             }
             if block_of_inst(vd) == k {
-              if cgen[op_val(o) & 262143] != gen {
+              if lane_operand(k, o, gen) != 1 {
                 return 0
               }
             } else if scalar_of(inst_ty(vd), lane) == 0 {
@@ -1749,9 +2033,22 @@ fn match_elem(k: i64) -> i64 {
   # each reduction takes a vector value of the loop
   var r = 0
   while r < st[S_NRED] {
-    let val = red[(r * 8 + 2) & 63]
-    if cgen[op_val(val) & 262143] != gen {
+    let val = red[(r * 16 + 2) & 63]
+    if red[(r * 16 + 8) & 63] == 3 {
+      let c = red[(r * 16 + 10) & 63]
+      let x = lane_operand(k, oi_of(c, 0), gen)
+      let y = lane_operand(k, oi_of(c, 1), gen)
+      if x == 0 || y == 0 || (x != 1 && y != 1) {
+        return 0
+      }
+    } else if cgen[op_val(val) & 262143] != gen || cmap[op_val(val) & 262143] == V_MASK {
       return 0
+    }
+    if red[(r * 16 + 8) & 63] == 1 {
+      let c = red[(r * 16 + 10) & 63]
+      if cgen[ir::inst_get(c, IN_ID) & 262143] != gen {
+        return 0
+      }
     }
     r = r + 1
   }
@@ -1825,24 +2122,170 @@ fn new_bin(m: i64, opty: i64, x: i64, y: i64) -> i64 {
   return inst_id(h)
 }
 
-# in block m: add the accumulators of reduction r, then its lanes, then the
-# value the scalar loop had on entry
+# a splat FTLC makes of a constant of its own: never shared
+fn fresh_splat(g: i64, val: i64) -> i64 {
+  let sp = mk_inst(g, O_SPLAT, st[S_VT])
+  set_mem(sp, st[S_LANE])
+  add_const(sp, val)
+  return inst_id(sp)
+}
+
+# x86_vop_pmaxminsd/ud(max, ymm); d is 1 max, -1 min, 2 and -2 unsigned
+fn minmax_enc(d: i64, ymm: i64) -> i64 {
+  var op = 57
+  if d == 1 {
+    op = 61
+  } else if d == 2 {
+    op = 63
+  } else if d == 0 - 2 {
+    op = 59
+  }
+  var enc = op + 256 + 8589934592
+  if ymm == 1 {
+    enc = enc + 32768 + 536870912 + 1073741824 + 2147483648
+  }
+  return enc
+}
+
+# the vector form of select i of the body
+fn vec_select(i: i64, body: i64, cg: i64) -> i64 {
+  let g = st[S_G]
+  let v = st[S_V]
+  let vt = st[S_VT]
+  let c = values::def(op_val(oi_of(i, 0)))
+  if is_abs(i) == 1 {
+    let x = get_vec(g, body, oi_of(c, 0), cg)
+    let r = mk_inst(v, O_VOP, vt)
+    add_ref(r, x)
+    # vpabsd ymm
+    ir::inst_set(r, 8, 1610662174)
+    return inst_id(r)
+  }
+  let d = select_minmax(i)
+  if d != 0 {
+    let x = get_vec(g, body, oi_of(i, 1), cg)
+    let y = get_vec(g, body, oi_of(i, 2), cg)
+    let r = mk_inst(v, O_VOP, vt)
+    add_ref(r, x)
+    add_ref(r, y)
+    ir::inst_set(r, 8, minmax_enc(d, 1))
+    return inst_id(r)
+  }
+  let co = ir::inst_get(c, IN_OP)
+  # these compares are emitted as their opposite
+  let inverse = i64(co == O_SGE || co == O_SLE || co == O_NE)
+  let x = get_vec(g, body, oi_of(i, 1 + inverse), cg)
+  let y = get_vec(g, body, oi_of(i, 2 - inverse), cg)
+  let mask = get_vec(g, body, oi_of(i, 0), cg)
+  let other = oi_of(i, 2 - inverse)
+  if op_kind(other) == K_NUM && o_int(other) == 0 {
+    return new_bin(v, O_AND + vt * 256, x, mask)
+  }
+  let r = mk_inst(v, O_VOP, vt)
+  add_ref(r, y)
+  add_ref(r, x)
+  add_ref(r, mask)
+  # x86_vop_pblendvb_ymm
+  ir::inst_set(r, 8, 20937998924)
+  return inst_id(r)
+}
+
+# reduction r takes the value of copy u into its accumulator
+fn red_step(r: i64, u: i64, cg: i64) -> i64 {
+  let g = st[S_G]
+  let v = st[S_V]
+  let vt = st[S_VT]
+  let at = r * 16
+  let acc = red[(at + 3 + u) & 63]
+  let kind = red[(at + 8) & 63]
+  let op = red[(at + 9) & 63]
+  var x = 0
+  if kind != 3 {
+    x = get_vec(g, st[S_BODY], red[(at + 2) & 63], cg)
+  }
+  var next = 0
+  if kind == 3 {
+    let c = red[(at + 10) & 63]
+    let co = ir::inst_get(c, IN_OP)
+    let a = get_vec(g, st[S_BODY], oi_of(c, 0), cg)
+    let b = get_vec(g, st[S_BODY], oi_of(c, 1), cg)
+    let swap = i64(co == O_SLT || co == O_SGE)
+    var first = a
+    var second = b
+    if swap == 1 {
+      first = b
+      second = a
+    }
+    var mop = O_SGT
+    if co == O_EQ || co == O_NE {
+      mop = O_EQ
+    }
+    var mask = new_bin(v, mop + vt * 256, first, second)
+    if co == O_NE || co == O_SGE || co == O_SLE {
+      let ones = fresh_splat(g, 0 - 1)
+      mask = new_bin(v, O_XOR + vt * 256, mask, ones)
+    }
+    next = new_bin(v, O_SUB + vt * 256, acc, mask)
+  } else if kind == 2 {
+    let h = mk_inst(v, O_VOP, vt)
+    add_ref(h, acc)
+    add_ref(h, x)
+    ir::inst_set(h, 8, minmax_enc(op, 1))
+    next = inst_id(h)
+  } else if kind == 1 {
+    let c = red[(at + 10) & 63]
+    let co = ir::inst_get(c, IN_OP)
+    let inverse = i64(i64(co == O_SGE || co == O_SLE || co == O_NE) == red[(at + 11) & 63])
+    let mask = cmap[ir::inst_get(c, IN_ID) & 262143]
+    var kept = new_bin(v, O_AND + vt * 256, x, mask)
+    if inverse == 1 {
+      kept = new_bin(v, O_XOR + vt * 256, kept, x)
+    }
+    next = new_bin(v, op + vt * 256, acc, kept)
+  } else {
+    next = new_bin(v, op + vt * 256, acc, x)
+  }
+  red[(at + 5 + u) & 63] = next
+  return next
+}
+
+# the two values of a reduction's fold, combined
+fn fold_op(m: i64, opty: i64, x: i64, y: i64) -> i64 {
+  let op = opty % 256
+  if op == O_SELECT {
+    let h = mk_inst(m, O_VOP, opty / 256)
+    add_ref(h, x)
+    add_ref(h, y)
+    ir::inst_set(h, 8, minmax_enc(st[S_DIR], i64(opty / 256 == st[S_VT])))
+    return inst_id(h)
+  }
+  return new_bin(m, opty, x, y)
+}
+
+# in block m: combine the accumulators of reduction r, then its lanes, then
+# (unless it is a minmax, which started from it) the value the loop started from
 fn fold_red(m: i64, r: i64, copies: i64, preid: i64) -> i64 {
-  let upd = red[(r * 8 + 1) & 63]
-  let op = ir::inst_get(upd, IN_OP)
+  let at = r * 16
+  var op = red[(at + 9) & 63]
+  var d = 0
+  if red[(at + 8) & 63] == 2 {
+    d = op
+    op = O_SELECT
+    st[S_DIR] = d
+  }
   let lane = st[S_LANE]
-  var vsum = red[(r * 8 + 5) & 63]
+  var vsum = red[(at + 5) & 63]
   if copies == 2 {
-    vsum = new_bin(m, op + st[S_VT] * 256, vsum, red[(r * 8 + 6) & 63])
+    vsum = fold_op(m, op + st[S_VT] * 256, vsum, red[(at + 6) & 63])
   }
   # x86_vop_low128 and x86_vop_high128
   let lo = new_vop(m, vsum, 0 - 1, 9663692911)
   let hi = new_vop(m, vsum, 0 - 1, 13958763065)
-  var h = new_bin(m, op + TY_V128 * 256, lo, hi)
+  var h = fold_op(m, op + TY_V128 * 256, lo, hi)
   # pshufd 0x4E, then 0xB1 for the four i32 lanes
-  h = new_bin(m, op + TY_V128 * 256, h, new_vop(m, h, 0 - 1, 5132400))
+  h = fold_op(m, op + TY_V128 * 256, h, new_vop(m, h, 0 - 1, 5132400))
   if lane == TY_I32 {
-    h = new_bin(m, op + TY_V128 * 256, h, new_vop(m, h, 0 - 1, 11620464))
+    h = fold_op(m, op + TY_V128 * 256, h, new_vop(m, h, 0 - 1, 11620464))
   }
   let e = mk_inst(m, O_VTOINT, lane)
   add_ref(e, h)
@@ -1852,9 +2295,29 @@ fn fold_red(m: i64, r: i64, copies: i64, preid: i64) -> i64 {
     ir::inst_imm(e, 3)
   }
   let eid = inst_id(e)
-  let res = mk_inst(m, op, lane)
-  add_clone(res, phi_from(red[(r * 8) & 63], preid))
+  let init = phi_from(red[at & 63], preid)
+  if d == 0 {
+    let res = mk_inst(m, op, lane)
+    add_clone(res, init)
+    add_ref(res, eid)
+    return inst_id(res)
+  }
+  var pop = O_SGT
+  if d == 0 - 1 {
+    pop = O_SLT
+  } else if d == 2 {
+    pop = O_UGT
+  } else if d == 0 - 2 {
+    pop = O_ULT
+  }
+  let pick = mk_inst(m, pop, TY_I32)
+  add_ref(pick, eid)
+  add_clone(pick, init)
+  let pid = inst_id(pick)
+  let res = mk_inst(m, O_SELECT, lane)
+  add_ref(res, pid)
   add_ref(res, eid)
+  add_clone(res, init)
   return inst_id(res)
 }
 
@@ -1864,7 +2327,7 @@ fn merge_red_uses(body: i64, exit: i64, mid: i64) -> i64 {
   let fi = st[S_FI]
   var r = 0
   while r < st[S_NRED] {
-    let uid = ir::inst_get(red[(r * 8 + 1) & 63], IN_ID)
+    let uid = ir::inst_get(red[(r * 16 + 1) & 63], IN_ID)
     var used = 0
     var pass = 0
     var pid = 0
@@ -1902,7 +2365,7 @@ fn merge_red_uses(body: i64, exit: i64, mid: i64) -> i64 {
         pid = inst_id(ph)
         phi_add_ref(ph, block_id(body), uid)
         let ph2 = find_inst_in(fi, exit, pid)
-        phi_add_ref(ph2, mid, red[(r * 8 + 7) & 63])
+        phi_add_ref(ph2, mid, red[(r * 16 + 7) & 63])
         pass = 1
       } else {
         pass = 2
@@ -2082,14 +2545,17 @@ fn transform_elem() -> i64 {
   }
   var r = 0
   while r < nred {
-    var ident = 0
-    if ir::inst_get(red[(r * 8 + 1) & 63], IN_OP) == O_AND {
-      ident = 0 - 1
-    }
     let sp = mk_inst(g, O_SPLAT, vt)
     set_mem(sp, lane)
-    add_const(sp, ident)
-    red[(r * 8 + 7) & 63] = inst_id(sp)
+    if red[(r * 16 + 8) & 63] == 2 {
+      # a minmax starts from the value the loop started from
+      add_clone(sp, phi_from(red[(r * 16) & 63], preid))
+    } else if red[(r * 16 + 9) & 63] == O_AND {
+      add_const(sp, 0 - 1)
+    } else {
+      add_const(sp, 0)
+    }
+    red[(r * 16 + 7) & 63] = inst_id(sp)
     r = r + 1
   }
   # vector loop
@@ -2106,7 +2572,7 @@ fn transform_elem() -> i64 {
       let ph = ir::insert_inst(fi, ir::fn_block(fi, v), 1, O_PHI)
       ir::inst_set(ph, IN_TY, vt)
       set_mem(ph, lane)
-      red[(r * 8 + 3 + u) & 63] = inst_id(ph)
+      red[(r * 16 + 3 + u) & 63] = inst_id(ph)
       u = u + 1
     }
     r = r + 1
@@ -2124,14 +2590,9 @@ fn transform_elem() -> i64 {
     while jj < ir::blk_get(bib, BK_NINSTS) {
       let i = ir::blk_inst(bib, jj)
       if ir::is_live(i) == 1 && i != iv && i != next && i != cmp && i != term && red_of_upd(i) >= 0 {
-        let ri = red_of_upd(i)
-        let vv = get_vec(g, body, red[(ri * 8 + 2) & 63], cg)
-        let ni = mk_inst(v, ir::inst_get(i, IN_OP), vt)
-        set_mem(ni, lane)
-        add_ref(ni, red[(ri * 8 + 3 + u) & 63])
-        add_ref(ni, vv)
-        red[(ri * 8 + 5 + u) & 63] = inst_id(ni)
-      } else if ir::is_live(i) == 1 && i != iv && i != next && i != cmp && i != term && ir::inst_get(i, IN_OP) != O_PHI {
+        red_step(red_of_upd(i), u, cg)
+      } else if ir::is_live(i) == 1 && i != iv && i != next && i != cmp && i != term && ir::inst_get(i, IN_OP) != O_PHI
+                && red_part(i) == 0 {
         let op = ir::inst_get(i, IN_OP)
         let iid = ir::inst_get(i, IN_ID)
         if is_addr_shl(i, iv_id, body) == 0 && is_addr_add(i, iv_id, body) == 0 {
@@ -2178,6 +2639,36 @@ fn transform_elem() -> i64 {
             set_mem(stv, vt)
             add_ref(stv, addr)
             add_ref(stv, vv)
+          } else if is_compare(op) == 1 {
+            let x = get_vec(g, body, oi_of(i, 0), cg)
+            let y = get_vec(g, body, oi_of(i, 1), cg)
+            let swap = i64(op == O_SLT || op == O_SGE)
+            var first = x
+            var second = y
+            if swap == 1 {
+              first = y
+              second = x
+            }
+            let ni = mk_inst(v, O_VOP, vt)
+            add_ref(ni, first)
+            add_ref(ni, second)
+            # x86_vop_pcmpd(eq, ymm)
+            if op == O_EQ || op == O_NE {
+              ir::inst_set(ni, 8, 3758129270)
+            } else {
+              ir::inst_set(ni, 8, 3758129254)
+            }
+            cgen[iid & 262143] = cg
+            cmap[iid & 262143] = inst_id(ni)
+          } else if op == O_SELECT {
+            let made = vec_select(i, body, cg)
+            cgen[iid & 262143] = cg
+            cmap[iid & 262143] = made
+          } else if op == O_NEG {
+            let zero = fresh_splat(g, 0)
+            let x = get_vec(g, body, oi_of(i, 0), cg)
+            cgen[iid & 262143] = cg
+            cmap[iid & 262143] = new_bin(v, O_SUB + vt * 256, zero, x)
           } else if lane_extend(op, lane) == 1 {
             cgen[iid & 262143] = cg
             cmap[iid & 262143] = cmap[op_val(oi_of(i, 0)) & 262143]
@@ -2224,10 +2715,10 @@ fn transform_elem() -> i64 {
   while r < nred {
     var c = 0
     while c < copies {
-      let ph = find_inst_in(fi, v, red[(r * 8 + 3 + c) & 63])
-      phi_add_ref(ph, gid, red[(r * 8 + 7) & 63])
-      let ph2 = find_inst_in(fi, v, red[(r * 8 + 3 + c) & 63])
-      phi_add_ref(ph2, vid, red[(r * 8 + 5 + c) & 63])
+      let ph = find_inst_in(fi, v, red[(r * 16 + 3 + c) & 63])
+      phi_add_ref(ph, gid, red[(r * 16 + 7) & 63])
+      let ph2 = find_inst_in(fi, v, red[(r * 16 + 3 + c) & 63])
+      phi_add_ref(ph2, vid, red[(r * 16 + 5 + c) & 63])
       c = c + 1
     }
     r = r + 1
@@ -2280,7 +2771,7 @@ fn transform_elem() -> i64 {
   ir::inst_set(gbr, IN_TARGET1, bid)
   r = 0
   while r < nred {
-    red[(r * 8 + 7) & 63] = fold_red(m, r, copies, preid)
+    red[(r * 16 + 7) & 63] = fold_red(m, r, copies, preid)
     r = r + 1
   }
   # continue_scalar
@@ -2318,7 +2809,7 @@ fn transform_elem() -> i64 {
   }
   r = 0
   while r < nred {
-    let p = red[(r * 8) & 63]
+    let p = red[(r * 16) & 63]
     let init = phi_from(p, preid)
     var o = 0
     while o < ir::inst_get(p, IN_NOPS) {
@@ -2328,7 +2819,7 @@ fn transform_elem() -> i64 {
       }
       o = o + 1
     }
-    phi_add_ref(p, mid, red[(r * 8 + 7) & 63])
+    phi_add_ref(p, mid, red[(r * 16 + 7) & 63])
     if tg != g {
       phi_append_clone(p, init, tid)
     }
@@ -2356,7 +2847,7 @@ fn transform_elem() -> i64 {
             if from < 0 {
               phi_append_clone(p, src, mid)
             } else {
-              phi_add_ref(p, mid, red[(from * 8 + 7) & 63])
+              phi_add_ref(p, mid, red[(from * 16 + 7) & 63])
             }
           }
           pj = pj + 1
