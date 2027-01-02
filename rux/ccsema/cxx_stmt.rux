@@ -2187,6 +2187,107 @@ fn range_over_temp(e: i64) -> i64 {
   return out
 }
 
+# a block of the pending statements first..tail followed by st; st itself when there are none
+fn after_pending(first: i64, tail: i64, st: i64) -> i64 {
+  if first < 0 {
+    return st
+  }
+  ast::set_next(tail, st)
+  ast::set_next(st, -1)
+  let blk = stmt_new(model::NK_BLOCK)
+  ast::set_a(blk, first)
+  return blk
+}
+
+# the type an element of `for (x : {a, b})` has for `auto`: the value's, an array as a pointer
+fn listed_type(v: i64) -> i64 {
+  var t = ast::ty(v)
+  if state::is_ref(t) == 1 {
+    t = model::ty_base(t)
+  }
+  if state::is_array(t) == 1 {
+    return state::ty_ptr(model::ty_base(t))
+  }
+  return t
+}
+
+# the array that holds the values of `{a, b, ...}` in a range-for, built in order; returns its declaration. The
+# element type is ety0, or for `auto` the one all the values have
+fn list_array(isauto: i64, ety0: i64) -> i64 {
+  tok::advance()
+  var head = -1
+  var last = -1
+  var count = 0
+  var more = i64(tok::peek_kind() != tok::K_RBRACE)
+  while more == 1 {
+    # a constructor expression stays one: it builds the element in its place
+    let v = expr::parse_assign()
+    ast::set_next(v, -1)
+    if head < 0 {
+      head = v
+    } else {
+      ast::set_next(last, v)
+    }
+    last = v
+    count = wrapping_add(count, 1)
+    more = 0
+    if tok::peek_kind() == tok::K_COMMA {
+      tok::advance()
+      more = i64(tok::peek_kind() != tok::K_RBRACE)
+    }
+  }
+  if tok::peek_kind() != tok::K_RBRACE || count == 0 || count > 1024 {
+    state::fail()
+  }
+  tok::advance()
+  var et = ety0
+  if isauto == 1 {
+    et = listed_type(head)
+  } else if state::is_ref(et) == 1 {
+    et = model::ty_base(et)
+  }
+  if state::is_array(et) == 1 || state::is_ref(et) == 1 {
+    state::fail()
+  }
+  let arrty = state::ty_array(et, count)
+  let ms = state::msym_new(0, 0, model::SYK_VAR, arrty)
+  model::sy_set(ms, model::SY_GLOBAL, 0)
+  var init = -1
+  var v = head
+  var k = 0
+  while v >= 0 {
+    let nxt = ast::next(v)
+    ast::set_next(v, -1)
+    if isauto == 1 && state::same_type(listed_type(v), et) == 0 {
+      state::fail()
+    }
+    let slot = element_of(ms, arrty, k)
+    var one = -1
+    if state::is_struct(et) == 1 {
+      if expr::is_ctor_expr(v) == 1 && state::same_type(ast::ty(v), et) == 1 {
+        one = expr::call_fd(ast::fn_id(v), ast::a(v), expr::addr_of(slot))
+      } else {
+        if state::same_type(ast::ty(v), et) == 1 {
+          expr::take_over(v, et)
+        }
+        one = copy_initialize(et, slot, v)
+      }
+    } else {
+      one = ast::bin(model::NK_ASSIGN, et, slot, expr::cast_to(expr::decay(v), et))
+    }
+    init = ops::comma_join(init, one)
+    v = nxt
+    k = wrapping_add(k, 1)
+  }
+  let hold = stmt_new(model::NK_DECL)
+  ast::set_sym(hold, ms)
+  ast::set_a(hold, init)
+  if state::is_struct(et) == 1 && ops::class_has_dtor(et) == 1 {
+    state::live_push(ms, arrty, et, state::depth())
+  }
+  return hold
+}
+
 fn parse_range_for() -> i64 {
   let sym_mark = state::g(state::W_NSYM)
   let saved_depth = state::depth()
@@ -2228,7 +2329,32 @@ fn parse_range_for() -> i64 {
     state::fail()
   }
   tok::advance()
-  let arr = expr::mat(expr::parse_expr())
+  let live_mark = state::live_count()
+  let pm = expr::pending_mark()
+  var hold = -1
+  var arr = -1
+  if tok::peek_kind() == tok::K_LBRACE {
+    hold = list_array(isauto, ety)
+    let held = ast::sym(hold)
+    arr = expr::var_node(held, model::sy_get(held, model::SY_TY))
+  } else {
+    arr = expr::mat(expr::parse_expr())
+  }
+  # what the header's temporaries need runs in front of the loop, not with the first statement of its body
+  var pre = state::g(state::W_PHEAD)
+  if pm >= 0 {
+    pre = ast::next(pm)
+  }
+  let pre_tail = state::g(state::W_PTAIL)
+  if pre >= 0 {
+    if pm < 0 {
+      state::s(state::W_PHEAD, -1)
+      state::s(state::W_PTAIL, -1)
+    } else {
+      ast::set_next(pm, -1)
+      state::s(state::W_PTAIL, pm)
+    }
+  }
   var aty = ast::ty(arr)
   if state::is_struct(aty) == 1 {
     rf_put(0, sym_mark)
@@ -2239,9 +2365,9 @@ fn parse_range_for() -> i64 {
     rf_put(5, noff)
     rf_put(6, nlen)
     if expr::is_lvalue(arr) == 0 && tok::peek_kind() == tok::K_RP {
-      return range_over_temp(arr)
+      return after_pending(pre, pre_tail, range_over_temp(arr))
     }
-    return range_over_class(arr)
+    return after_pending(pre, pre_tail, range_over_class(arr))
   }
   if state::is_array(aty) == 0 || model::ty_count_of(aty) < 0 {
     state::fail()
@@ -2311,7 +2437,17 @@ fn parse_range_for() -> i64 {
   ast::set_d(n, step)
   state::s(state::W_NSYM, sym_mark)
   state::s(state::W_DEPTH, saved_depth)
-  return n
+  if hold >= 0 {
+    ast::set_next(hold, n)
+    ast::set_next(n, -1)
+    if state::live_count() > live_mark {
+      destroy_down_to(live_mark, n)
+    }
+    let out = stmt_new(model::NK_BLOCK)
+    ast::set_a(out, hold)
+    return after_pending(pre, pre_tail, out)
+  }
+  return after_pending(pre, pre_tail, n)
 }
 
 # ---- lambdas
