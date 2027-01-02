@@ -22,26 +22,30 @@ Over 32 bit lanes, compares and selects (with absolute value, min and max
 forms), signed and unsigned min and max reductions, conditional sums and counts
 are handled too.
 
+## Int counters
+
+A `for (int i ...)` loop whose body only sign-extends `i` gets a 64-bit counter
+first, so every shape here applies to it.
+
 ## Reductions and search loops
 
 At the end of the file, for the loops the form above leaves alone:
 
 - sums of 32-bit elements into a 64-bit accumulator;
 - sums and counts over 8 and 16-bit elements, and unsigned byte sums
-  (`vpsadbw`);
+  (`vpsadbw`), also of `abs(a[i] - b[i])`;
 - counts with unsigned compares, and counts of 64-bit elements or into a
   64-bit accumulator;
-- signed 64-bit min and max;
+- 64-bit min and max;
 - search loops (`if (a[i] == key)` or `!=`) over 16 and 32-bit elements;
 - loops entered from a guard (`if (n > 0)`) instead of a preheader.
 
 ## Not ported
 
 Loops with branches left in the body (masked loads and stores), unsigned
-element-wise compares, unsigned 64-bit min and max, inductions stored as
-values, 64-bit multiply, and FTLC's other vectorizers (16-bit dot, sum of
-absolute differences of two arrays, interleave, byte rows, fill alignment,
-nest collapsing).
+element-wise compares, inductions stored as values, 64-bit multiply, widening
+and narrowing element-wise loops, and FTLC's other vectorizers (16-bit dot,
+interleave, byte rows, fill alignment, nest collapsing).
 
 The output matches FTLC's shape, not its bytes: value numbers differ.
 

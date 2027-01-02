@@ -166,6 +166,9 @@ const S_A_SHIFT = 40
 const S_JVID = 41
 const S_JVCUR = 42
 # constants of the reductions and search loops at the end of this file; their st slots start at 64
+const S_SIGN = 89
+const S_OTHER = 90
+const S_FIRST = 91
 const KIND_COUNT = 2
 const KIND_MINMAX = 1
 const KIND_OP = 0
@@ -2910,6 +2913,122 @@ fn transform_elem() -> i64 {
   return 1
 }
 
+# ---- int counters (FTLC widen_constant_counter and index_counted_loop): an i32 counter of a self-loop that the body
+# only sign-extends becomes an i64 counter, so the shapes below see it
+
+# 1 when every use of value id `id` is in block k by instruction a or b, or by a SExt to i64 when sext is 1
+fn counter_uses_ok(k: i64, id: i64, allowed: i64) -> i64 {
+  let fi = st[S_FI]
+  let a = allowed / 131072
+  let b = allowed % 131072
+  var bi = 0
+  while bi < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let blk = ir::fn_block(fi, bi)
+    var j = 0
+    while j < ir::blk_get(blk, BK_NINSTS) {
+      let u = ir::blk_inst(blk, j)
+      var m = 0
+      while m < ir::inst_get(u, IN_NOPS) && ir::is_live(u) == 1 {
+        let o = ir::inst_get(u, IN_OP_BEGIN) + m
+        if op_kind(o) == K_REF && op_val(o) == id {
+          let sext = i64(bi == k && ir::inst_get(u, IN_OP) == O_SEXT && inst_ty(u) == TY_I64)
+          if u != a && u != b && sext == 0 {
+            return 0
+          }
+        }
+        m = m + 1
+      }
+      j = j + 1
+    }
+    bi = bi + 1
+  }
+  return 1
+}
+
+# operand o of instruction ii, an i32 value, becomes its sign extension made at the end of block pre
+fn widen_operand(o: i64, pre: i64) -> i64 {
+  if op_kind(o) != K_REF {
+    return 0
+  }
+  let x = mk_before_term(pre, O_SEXT, TY_I64)
+  add_ref(x, op_val(o))
+  ir::op_set(o, OP_VAL, inst_id(x))
+  ir::op_set(o, OP_DEF, 0 - 1)
+  return 0
+}
+
+fn widen_counter(k: i64) -> i64 {
+  let fi = st[S_FI]
+  let b = ir::fn_block(fi, k)
+  if ir::blk_get(b, BK_NPREDS) != 2 {
+    return 0
+  }
+  let t = cfg::terminator(fi, k)
+  let id = block_id(k)
+  if t < 0 || ir::inst_get(t, IN_OP) != O_CONDBR || ir::inst_get(t, IN_TARGET0) != id || ir::inst_get(t, IN_TARGET1) == id {
+    return 0
+  }
+  var pre = pred_at(k, 0)
+  if pre == id {
+    pre = pred_at(k, 1)
+  }
+  if pre == id || pre < 0 {
+    return 0
+  }
+  let pt = cfg::terminator(fi, pre)
+  if pt < 0 || ir::inst_get(pt, IN_OP) != O_BR {
+    return 0
+  }
+  let cmp = body_def(oi_of(t, 0), k)
+  if cmp < 0 || ir::inst_get(cmp, IN_OP) != O_SLT || ir::inst_get(cmp, IN_NOPS) != 2 {
+    return 0
+  }
+  let next = body_def(oi_of(cmp, 0), k)
+  if next < 0 || ir::inst_get(next, IN_OP) != O_ADD || inst_ty(next) != TY_I32 || ir::inst_get(next, IN_NOPS) != 2 {
+    return 0
+  }
+  if o_const(oi_of(next, 1)) == 0 || o_int(oi_of(next, 1)) != 1 || is_body_value(oi_of(cmp, 1), k) == 1 {
+    return 0
+  }
+  let iv = body_def(oi_of(next, 0), k)
+  if iv < 0 || ir::inst_get(iv, IN_OP) != O_PHI || inst_ty(iv) != TY_I32 || ir::inst_get(iv, IN_NOPS) != 2 {
+    return 0
+  }
+  let ob = ir::inst_get(iv, IN_OP_BEGIN)
+  var q = 0
+  if ir::op_get(ob + 1, OP_PRED) == id {
+    q = 1
+  }
+  if ir::op_get(ob + q, OP_PRED) != id || same_operand_ref(ob + q, next) == 0 {
+    return 0
+  }
+  let iv_id = inst_id(iv)
+  if counter_uses_ok(k, iv_id, next * 131072 + next) != 1 || counter_uses_ok(k, inst_id(next), cmp * 131072 + iv) != 1 {
+    return 0
+  }
+  # something in the body must index with it
+  var extends = 0
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 1 && ir::inst_get(i, IN_OP) == O_SEXT && same_operand_ref(oi_of(i, 0), iv) == 1 {
+      ir::replace_uses(fi, inst_id(i), iv_id)
+      ir::kill_inst(i)
+      extends = extends + 1
+    }
+    j = j + 1
+  }
+  if extends == 0 {
+    return 0
+  }
+  widen_operand(ob + 1 - q, pre)
+  widen_operand(oi_of(cmp, 1), pre)
+  ir::inst_set(iv, IN_TY, TY_I64)
+  ir::inst_set(next, IN_TY, TY_I64)
+  edit::compact(fi, k)
+  return 1
+}
+
 # ---- reductions and search loops the elementwise form above does not take: widening sums and counts, byte sums,
 # 64-bit min and max, unsigned compare counts, and search loops; also loops entered from a guard
 
@@ -3194,6 +3313,7 @@ fn match_acc(k: i64) -> i64 {
   st[S_ROP] = op
   st[S_RTY] = ty
   st[S_KIND] = KIND_OP
+  st[S_OTHER] = 0 - 1
   st[S_RCMP] = 0 - 1
   st[S_CCMP] = 0 - 1
   st[S_CEXT] = 0 - 1
@@ -3329,6 +3449,65 @@ fn red_lanes() -> i64 {
   return i64(lty == TY_I64 || (lty == TY_I32 && st[S_KIND] == KIND_OP))
 }
 
+# 1 when operand o is an unsigned byte load of the body at base + iv
+fn byte_load(o: i64, k: i64) -> i64 {
+  let d = body_def(o, k)
+  if d < 0 || ir::inst_get(d, IN_OP) != O_LOAD || ir::inst_get(d, IN_MEM_TY) != TY_I8 || ir::inst_get(d, IN_MEM_SIGNED) != 0 || inst_ty(d) != TY_I32 {
+    return 0
+  }
+  let ai = oi_of(d, 0)
+  if is_body_value(ai, k) == 0 || decompose_addr(values::def(op_val(ai)), ir::inst_get(st[S_IV], IN_ID), k) == 0 {
+    return 0
+  }
+  return i64(st[S_A_SHIFT] == 0)
+}
+
+# s += abs(a[i] - b[i]) over unsigned bytes: the term is Select(d < 0, -d, d) with d = a[i] - b[i], and the body holds
+# nothing else. Sets S_KIND, S_FIRST and S_OTHER (the two loads)
+fn match_absdiff(k: i64) -> i64 {
+  if st[S_KIND] != KIND_OP || st[S_ROP] != O_ADD || st[S_RTY] != TY_I32 {
+    return 0
+  }
+  let sel = body_def(acc_term(), k)
+  if sel < 0 || ir::inst_get(sel, IN_OP) != O_SELECT {
+    return 0
+  }
+  let c = body_def(oi_of(sel, 0), k)
+  let neg = body_def(oi_of(sel, 1), k)
+  let d = body_def(oi_of(sel, 2), k)
+  if c < 0 || neg < 0 || d < 0 || ir::inst_get(c, IN_OP) != O_SLT || ir::inst_get(neg, IN_OP) != O_NEG || ir::inst_get(d, IN_OP) != O_SUB {
+    return 0
+  }
+  if same_operand_ref(oi_of(c, 0), d) == 0 || o_const(oi_of(c, 1)) == 0 || o_int(oi_of(c, 1)) != 0 || same_operand_ref(oi_of(neg, 0), d) == 0 {
+    return 0
+  }
+  if byte_load(oi_of(d, 0), k) == 0 || byte_load(oi_of(d, 1), k) == 0 {
+    return 0
+  }
+  let la = body_def(oi_of(d, 0), k)
+  let lb = body_def(oi_of(d, 1), k)
+  if la == lb {
+    return 0
+  }
+  # only the two loads, their addresses and these
+  let b = ir::fn_block(st[S_FI], k)
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    if ir::is_live(i) == 1 && i != st[S_IV] && i != st[S_NEXT] && i != st[S_CMP] && i != st[S_TERM] && i != st[S_RPHI] && i != st[S_RUPD] && i != sel && i != c && i != neg && i != d && i != la && i != lb {
+      if is_addr_add(i, ir::inst_get(st[S_IV], IN_ID), k) == 0 {
+        return 0
+      }
+    }
+    j = j + 1
+  }
+  st[S_KIND] = KIND_SAD
+  st[S_VLANE] = TY_I64
+  st[S_OTHER] = lb
+  st[S_FIRST] = la
+  return 1
+}
+
 # the loads and ops of the body; 1 when every instruction is one the vector loop can repeat
 fn match_terms(k: i64) -> i64 {
   let fi = st[S_FI]
@@ -3340,6 +3519,9 @@ fn match_terms(k: i64) -> i64 {
     return 0
   }
   st[S_LTY] = lty
+  if lty == TY_I8 && match_absdiff(k) == 1 {
+    return 1
+  }
   if red_lanes() == 0 {
     return 0
   }
@@ -3445,10 +3627,6 @@ fn match_red(k: i64) -> i64 {
   if match_terms(k) != 1 || red_uses_ok(k) != 1 {
     return 0
   }
-  # unsigned 64-bit min and max need a sign constant that is not written here
-  if st[S_KIND] == KIND_MINMAX && st[S_VLANE] == TY_I64 && (st[S_WDIR] == 2 || st[S_WDIR] == 0 - 2) {
-    return 0
-  }
   var step = 16
   if st[S_VLANE] == TY_I64 {
     step = 8
@@ -3509,11 +3687,22 @@ fn red_minmax(n: i64, a: i64, x: i64) -> i64 {
       gt = 8589934903
       blend = 25769804364
     }
+    var ca = a
+    var cx = x
+    if dir == 2 || dir == 0 - 2 {
+      # unsigned order is signed order with both sign bits flipped (vpxor)
+      var eor = 3758129391
+      if xmm == 1 {
+        eor = 8589934831
+      }
+      ca = red_vop2(n, eor, a, st[S_SIGN])
+      cx = red_vop2(n, eor, x, st[S_SIGN])
+    }
     var mask = 0
     if dir > 0 {
-      mask = red_vop2(n, gt, x, a)
+      mask = red_vop2(n, gt, cx, ca)
     } else {
-      mask = red_vop2(n, gt, a, x)
+      mask = red_vop2(n, gt, ca, cx)
     }
     var ty = TY_V256
     if xmm == 1 {
@@ -3810,6 +3999,15 @@ fn red_guard() -> i64 {
     set_mem(sp, st[S_VLANE])
     make_operand_from(sp, red_start())
     st[S_IDENT] = inst_id(sp)
+    if st[S_VLANE] == TY_I64 && (st[S_WDIR] == 2 || st[S_WDIR] == 0 - 2) {
+      # every lane INT64_MIN: all ones shifted up
+      let ones = splat_num(0 - 1)
+      let sh = mk_inst(g, O_SHL, TY_V256)
+      set_mem(sh, TY_I64)
+      add_ref(sh, ones)
+      add_const(sh, 63)
+      st[S_SIGN] = inst_id(sh)
+    }
   } else {
     var identity = 0
     if st[S_ROP] == O_AND && st[S_KIND] == KIND_OP {
@@ -3862,7 +4060,18 @@ fn red_loop() -> i64 {
   add_ref(off, jv)
   add_const(off, lane_shift_of(st[S_LTY]))
   st[S_OFF] = inst_id(off)
-  let x1 = red_copy(0)
+  var x1 = 0
+  if st[S_KIND] == KIND_SAD && st[S_OTHER] >= 0 {
+    let pa = red_load(st[S_FIRST], 0)
+    let pb = red_load(st[S_OTHER], 0)
+    let sad = mk_inst(v, O_VSAD, TY_V256)
+    set_mem(sad, TY_I8)
+    add_ref(sad, pa)
+    add_ref(sad, pb)
+    x1 = inst_id(sad)
+  } else {
+    x1 = red_copy(0)
+  }
   let u1 = red_update(a1, x1)
   var u2 = 0
   if two == 1 {
@@ -4575,6 +4784,9 @@ entry fn main() -> i64 {
       values::build_defs(fi)
       var k = 0
       while k < nb0 {
+        if widen_counter(k) == 1 {
+          values::build_defs(fi)
+        }
         let r = match_block(k)
         if r == 1 {
           transform_fill()
