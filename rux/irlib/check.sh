@@ -72,8 +72,11 @@ done
 alias_bad=0
 IRREF_FULL=1 FTLC_NOCACHE=1 timeout 120 "$bin" lvn "$here/tests/alias_facts.c" --before > "$scratch/af1" 2>"$scratch/err" && timeout 60 "$scratch/aliasdump" < "$scratch/af1" > "$scratch/af1.out" 2>"$scratch/err" && cmp -s "$scratch/af1.out" "$here/tests/alias_facts.lvn.facts" || { alias_bad=$((alias_bad + 1)); echo "FAIL alias facts lvn"; }
 IRREF_FULL=1 FTLC_NOCACHE=1 timeout 120 "$bin" fold_unwritten_globals "$here/tests/alias_facts.c" --after > "$scratch/af2" 2>"$scratch/err" && timeout 60 "$scratch/aliasdump" < "$scratch/af2" > "$scratch/af2.out" 2>"$scratch/err" && cmp -s "$scratch/af2.out" "$here/tests/alias_facts.fold.facts" || { alias_bad=$((alias_bad + 1)); echo "FAIL alias facts fold"; }
+# the reader numbers blocks by position when the labels leave numbers out
+gap_bad=0
+timeout 60 "$scratch/irprint" < "$here/tests/label_gaps.ir" > "$scratch/out" 2>"$scratch/err" && cmp -s "$scratch/out" "$here/tests/label_gaps.want" || { gap_bad=1; echo "FAIL label gaps"; }
 echo "irprint: $same same, $diff different, $refbad reference failures (plain input: $plain_same same, $plain_diff different)"
 echo "consts: $con_same same, $con_diff different"
 echo "cfg: $cfg_same same, $cfg_diff different; edit round trips: $edit_same same, $edit_diff different"
 echo "alias facts: $((2 - alias_bad)) of 2 same"
-[ "$diff" -eq 0 ] && [ "$refbad" -eq 0 ] && [ "$plain_diff" -eq 0 ] && [ "$cfg_diff" -eq 0 ] && [ "$edit_diff" -eq 0 ] && [ "$con_diff" -eq 0 ] && [ "$alias_bad" -eq 0 ]
+[ "$diff" -eq 0 ] && [ "$refbad" -eq 0 ] && [ "$plain_diff" -eq 0 ] && [ "$cfg_diff" -eq 0 ] && [ "$edit_diff" -eq 0 ] && [ "$con_diff" -eq 0 ] && [ "$alias_bad" -eq 0 ] && [ "$gap_bad" -eq 0 ]
