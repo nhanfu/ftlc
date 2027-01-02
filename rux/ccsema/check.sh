@@ -88,5 +88,14 @@ for src in "$here"/ldouble/*.c; do
   fi
 done
 
-echo "ccsema: $ok passed (corpus trees, a second run, selftest, long double IR), $rejected inputs rejected, $unsupported corpus files unsupported (status 3), $bad failed"
+# a unit with thousands of struct members (more than fit the old member tables) lowers
+awk 'BEGIN { for (s = 0; s < 4; s++) { printf "struct s%d {", s; for (i = 0; i < 1900; i++) printf " int m%d;", i; printf " } v%d;\n", s }
+             print "int main(void) { v3.m1899 = 1; return v0.m0 + v3.m1899; }" }' > "$scratch/many.c"
+if timeout 60 "$scratch/lower" < "$scratch/many.c" > "$scratch/many.ir" 2> "$scratch/err" && grep -q 'Add .*, 7596$' "$scratch/many.ir"; then
+  ok=$((ok + 1))
+else
+  bad=$((bad + 1)); echo "FAIL many struct members"; head -3 "$scratch/err"; head -20 "$scratch/many.ir"
+fi
+
+echo "ccsema: $ok passed (corpus trees, a second run, selftest, long double IR, many members), $rejected inputs rejected, $unsupported corpus files unsupported (status 3), $bad failed"
 [ "$bad" -eq 0 ]
