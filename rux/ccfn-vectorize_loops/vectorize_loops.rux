@@ -1233,6 +1233,170 @@ fn is_addr_add(ii: i64, iv: i64, body: i64) -> i64 {
   return decompose_addr(ii, iv, body)
 }
 
+# ---- offset addresses (FTLC offset_addresses and index_offsets): an invariant offset inside an address moves into the
+# base, computed before the loop, so that the address is base + (counter << s)
+
+# 1 when operand o is a number or a value made outside block k
+fn is_outside(o: i64, k: i64) -> i64 {
+  if op_kind(o) == K_NUM {
+    return o_const(o)
+  }
+  if op_kind(o) != K_REF {
+    return 0
+  }
+  let d = values::def(op_val(o))
+  return i64(d >= 0 && block_of_inst(d) != k)
+}
+
+# 1 when instruction d of block k is the counter or the counter shifted by a constant
+fn is_index(d: i64, ivid: i64, k: i64) -> i64 {
+  if d < 0 {
+    return 0
+  }
+  if inst_id(d) == ivid {
+    return 1
+  }
+  return is_addr_shl(d, ivid, k)
+}
+
+# 1 when a load or store of block k has value id as its address
+fn is_accessed(k: i64, id: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], k)
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let u = ir::blk_inst(b, j)
+    let op = ir::inst_get(u, IN_OP)
+    if ir::is_live(u) == 1 && (op == O_LOAD || op == O_STORE) {
+      let o = oi_of(u, 0)
+      if op_kind(o) == K_REF && op_val(o) == id {
+        return 1
+      }
+    }
+    j = j + 1
+  }
+  return 0
+}
+
+fn kill_unused(k: i64, id: i64) -> i64 {
+  let ii = find_inst_in(st[S_FI], k, id)
+  if ii >= 0 && ir::is_live(ii) == 1 && has_use(id) == 0 {
+    ir::kill_inst(ii)
+  }
+  return 0
+}
+
+# rewrite the address instruction a of block k when it has one of the two forms; 1 when rewritten
+fn move_offset(a: i64, k: i64, pre: i64) -> i64 {
+  let fi = st[S_FI]
+  let ivid = inst_id(st[S_IV])
+  let aid = inst_id(a)
+  if ir::inst_get(a, IN_OP) != O_ADD || inst_ty(a) != TY_I64 || ir::inst_get(a, IN_NOPS) != 2 || is_accessed(k, aid) == 0 {
+    return 0
+  }
+  var s = 0
+  while s < 2 {
+    let x = oi_of(a, s)
+    let y = body_def(oi_of(a, 1 - s), k)
+    if is_outside(x, k) == 1 && y >= 0 && ir::inst_get(y, IN_NOPS) == 2 && inst_ty(y) == TY_I64 {
+      let op = ir::inst_get(y, IN_OP)
+      if op == O_ADD {
+        # x + (r + index)
+        var t = 0
+        while t < 2 {
+          let r = oi_of(y, t)
+          let idx = body_def(oi_of(y, 1 - t), k)
+          if is_outside(r, k) == 1 && is_index(idx, ivid, k) == 1 {
+            let idx_id = inst_id(idx)
+            let yid = inst_id(y)
+            let nb = mk_before_term(pre, O_ADD, TY_I64)
+            add_clone(nb, x)
+            add_clone(nb, r)
+            let nb_id = inst_id(nb)
+            let ai = find_inst_in(fi, k, aid)
+            clear_ops(ai)
+            add_ref(ai, nb_id)
+            add_ref(ai, idx_id)
+            kill_unused(k, yid)
+            return 1
+          }
+          t = t + 1
+        }
+      } else if op == O_SHL && o_const(oi_of(y, 1)) == 1 {
+        # x + ((iv + r) << c), or (iv - r)
+        let shift = o_int(oi_of(y, 1))
+        let d = body_def(oi_of(y, 0), k)
+        if d >= 0 && (ir::inst_get(d, IN_OP) == O_ADD || ir::inst_get(d, IN_OP) == O_SUB) && inst_ty(d) == TY_I64
+           && ir::inst_get(d, IN_NOPS) == 2 {
+          let dop = ir::inst_get(d, IN_OP)
+          var t = 0
+          while t < 2 {
+            let iv = oi_of(d, t)
+            let r = oi_of(d, 1 - t)
+            if op_kind(iv) == K_REF && op_val(iv) == ivid && (t == 0 || dop == O_ADD) && is_outside(r, k) == 1 {
+              let yid = inst_id(y)
+              let did = inst_id(d)
+              let ks = mk_before_term(pre, O_SHL, TY_I64)
+              add_clone(ks, r)
+              add_const(ks, shift)
+              let ks_id = inst_id(ks)
+              let nb = mk_before_term(pre, dop, TY_I64)
+              add_clone(nb, x)
+              add_ref(nb, ks_id)
+              let nb_id = inst_id(nb)
+              let bi = ir::fn_block(fi, k)
+              var at = 0
+              while at < ir::blk_get(bi, BK_NINSTS) && inst_id(ir::blk_inst(bi, at)) != aid {
+                at = at + 1
+              }
+              let js = ir::insert_inst(fi, bi, at, O_SHL)
+              ir::inst_set(js, IN_TY, TY_I64)
+              add_ref(js, ivid)
+              add_const(js, shift)
+              let js_id = inst_id(js)
+              let ai = find_inst_in(fi, k, aid)
+              clear_ops(ai)
+              add_ref(ai, nb_id)
+              add_ref(ai, js_id)
+              kill_unused(k, yid)
+              kill_unused(k, did)
+              return 1
+            }
+            t = t + 1
+          }
+        }
+      }
+    }
+    s = s + 1
+  }
+  return 0
+}
+
+fn offset_addresses(k: i64) -> i64 {
+  var changed = 0
+  var round = 0
+  var again = 1
+  while again == 1 && round < 64 {
+    again = 0
+    round = round + 1
+    if loop_shape(k) == 1 {
+      let b = ir::fn_block(st[S_FI], k)
+      let pre = st[S_PRE]
+      var j = 0
+      while again == 0 && j < ir::blk_get(b, BK_NINSTS) {
+        let a = ir::blk_inst(b, j)
+        if ir::is_live(a) == 1 && move_offset(a, k, pre) == 1 {
+          edit::compact(st[S_FI], k)
+          values::build_defs(st[S_FI])
+          again = 1
+          changed = 1
+        }
+        j = j + 1
+      }
+    }
+  }
+  return changed
+}
+
 # ---- reversed accesses: Sub(p, iv << s), or base + ((n - iv) << s), with p, base and n invariant
 
 # the operand of inst ii at position m when it is an invariant of the loop k (a number or a value from outside), else -1
@@ -6364,6 +6528,7 @@ entry fn main() -> i64 {
         if widen_counter(k) == 1 {
           values::build_defs(fi)
         }
+        offset_addresses(k)
         let r = match_block(k)
         if r == 1 {
           transform_fill()
