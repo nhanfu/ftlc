@@ -117,7 +117,12 @@ awk -v linked="environ$data" -v twice="${data:+runtime_source prelude_source run
       print line[i]
     }
   }' "$WORK/unit.ir" > "$WORK/unit.def" && mv "$WORK/unit.def" "$WORK/unit.ir" || exit 1
-"$BUILD/ccemit" < "$WORK/unit.ir" > "$WORK/unit.s" || { echo "ftlc-rux-cxx.sh: ccemit refused the IR" >&2; exit 1; }
+# ccemit holds one function at a time: first each function's header and the module's lines, then the functions
+awk 'pass == 2 && FNR == 1 { print "; bodies 1" }
+  pass == 1 && /^;/ { print }
+  pass == 1 && /^func / { print; print "}"; print "" }
+  pass == 2 && !/^;/ { print }' pass=1 "$WORK/unit.ir" pass=2 "$WORK/unit.ir" > "$WORK/unit.parts"
+"$BUILD/ccemit" --stream < "$WORK/unit.parts" > "$WORK/unit.s" || { echo "ftlc-rux-cxx.sh: ccemit refused the IR" >&2; exit 1; }
 RUL_LANG="$RUL_LANG" FTLC_RUX_BUILD="$BUILD" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
   "$WORK/unit.s" "$ROOT/rux/ccxx/rt/rt.c" "$ROOT/rux/ccxx/rt/sync.c" "$ROOT/rux/ccxx/rt/regex.c" "$ROOT/rux/ccxx/rt/posix.c" \
   $(for f in "$WORK"/data/*.bin; do [ -f "$f" ] && printf '%s ' "$f"; done) -o "$OUT"
