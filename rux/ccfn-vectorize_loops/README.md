@@ -53,6 +53,10 @@ A load that can meet the stored bytes keeps the loop scalar.
 
 ## Counters, addresses and directions
 
+`int` counters of floating loops are widened before the floating vectorizer runs,
+and a constant stored to a `float` or `double` element is taken however it is
+written (`d[i] = 0`).
+
 Before matching, as FTLC does:
 
 - a second pointer or counter becomes `start + (counter << s)`;
@@ -76,8 +80,13 @@ signed 16-bit elements.
 An `if`, with or without `else`, around loads and stores of 32 or 64 bit
 elements: the arms' loads and stores become AVX2 masked moves (`VMem`), and
 values joined after the `if` are blended. As in FTLC the condition is a signed
-or equality compare, and reductions, reversed walks and floating lanes are left
-out here.
+or equality compare, and reductions and reversed walks are left out here.
+
+`float` and `double` lanes (the branch a floating compare) go through
+`rux/irvec`: the arms' loads and stores become `vmaskmovps/pd`, a value chosen
+by the branch becomes `vblendvps/pd`, and the `else` arm takes the negated
+compare, so NaN lanes follow the same arm as in the scalar loop. Loads and
+stores in the arms must be of the loop's element type.
 
 ## Not ported
 

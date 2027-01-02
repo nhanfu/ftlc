@@ -169,6 +169,8 @@ const S_FCOND = 96
 const S_MASK1 = 97
 const S_MASK2 = 98
 const S_FEXIT = 99
+# 1 when the flattened loop compares and moves float or double lanes
+const S_FFLOAT = 100
 const S_DIR = 46
 const O_ALLOCA = 3
 const O_CALL = 74
@@ -178,6 +180,10 @@ const O_SDIV = 12
 const O_UDIV = 13
 const O_SREM = 14
 const O_UREM = 15
+const O_FEQ = 53
+const O_FGE = 58
+const TY_F64 = 5
+const TY_F32 = 7
 const O_SYSCALL = 75
 const O_VTOINT = 83
 const O_NEG = 29
@@ -3318,7 +3324,11 @@ fn arm_memory(x: i64, arm: i64) -> i64 {
     let op = ir::inst_get(i, IN_OP)
     if ir::is_live(i) == 1 && (op == O_LOAD || op == O_STORE) {
       let m = ir::inst_get(i, IN_MEM_TY)
-      if (m != TY_I32 && m != TY_I64) || (ptb[0] != 0 && ptb[0] != m) {
+      var ok = i64(m == TY_I32 || m == TY_I64)
+      if st[S_FFLOAT] == 1 {
+        ok = i64(m == TY_F32 || m == TY_F64)
+      }
+      if ok == 0 || (ptb[0] != 0 && ptb[0] != m) {
         return 0
       }
       ptb[0] = m
@@ -3331,6 +3341,19 @@ fn arm_memory(x: i64, arm: i64) -> i64 {
     j = j + 1
   }
   return 1
+}
+
+fn has_double_phi(j: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], j)
+  var n = 0
+  while n < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, n)
+    if ir::is_live(i) == 1 && ir::inst_get(i, IN_OP) == O_PHI && inst_ty(i) == TY_F64 {
+      return 1
+    }
+    n = n + 1
+  }
+  return 0
 }
 
 # finds the arms and join of header k: S_FT, S_FE, S_FJ and S_FCOND
@@ -3346,8 +3369,12 @@ fn branch_shape(k: i64) -> i64 {
   }
   let c = body_def(oi_of(br, 0), k)
   # like FTLC, no unsigned condition
-  if c < 0 || is_cmp_op(ir::inst_get(c, IN_OP)) == 0 || ir::inst_get(c, IN_OP) >= O_ULT || inst_ty(c) != TY_I32
-     || ir::inst_get(c, IN_NOPS) != 2 {
+  if c < 0 || inst_ty(c) != TY_I32 || ir::inst_get(c, IN_NOPS) != 2 {
+    return 0
+  }
+  let cop = ir::inst_get(c, IN_OP)
+  st[S_FFLOAT] = i64(cop >= O_FEQ && cop <= O_FGE)
+  if st[S_FFLOAT] == 0 && (is_cmp_op(cop) == 0 || cop >= O_ULT) {
     return 0
   }
   let s0 = ir::inst_get(br, IN_TARGET0)
@@ -3392,7 +3419,8 @@ fn branch_shape(k: i64) -> i64 {
   if e >= 0 && arm_memory(e, 1) == 0 {
     return 0
   }
-  if ptb[1] == 0 {
+  # a double chosen by the branch is work too
+  if ptb[1] == 0 && (st[S_FFLOAT] == 0 || has_double_phi(j) == 0) {
     return 0
   }
   st[S_FT] = t
@@ -3558,6 +3586,20 @@ fn unflatten_branch(k: i64) -> i64 {
   move_edge(k, hid, jid)
   move_edge(exit, hid, jid)
   st[S_ARMS] = 0
+  return 0
+}
+
+# hand the flattened float loop at block k to irvec.vec with the arm of each of its instructions
+fn float_arms(k: i64) -> i64 {
+  let b = ir::fn_block(st[S_FI], k)
+  vec::arms_begin()
+  var j = 0
+  while j < ir::blk_get(b, BK_NINSTS) {
+    let i = ir::blk_inst(b, j)
+    vec::mark_arm(i, arm_of(i))
+    j = j + 1
+  }
+  vec::flat_loop(st[S_FI], k, st[S_FCOND])
   return 0
 }
 
@@ -4235,37 +4277,41 @@ fn widen_operand(o: i64, pre: i64) -> i64 {
   return 0
 }
 
-fn widen_counter(k: i64) -> i64 {
+# loop of header k and latch l (l = k for a self loop)
+fn widen_loop(k: i64, l: i64) -> i64 {
   let fi = st[S_FI]
   let b = ir::fn_block(fi, k)
   if ir::blk_get(b, BK_NPREDS) != 2 {
     return 0
   }
-  let t = cfg::terminator(fi, k)
+  let t = cfg::terminator(fi, l)
   let id = block_id(k)
-  if t < 0 || ir::inst_get(t, IN_OP) != O_CONDBR || ir::inst_get(t, IN_TARGET0) != id || ir::inst_get(t, IN_TARGET1) == id {
+  let lid = block_id(l)
+  if t < 0 || ir::inst_get(t, IN_OP) != O_CONDBR || ir::inst_get(t, IN_TARGET0) != id || ir::inst_get(t, IN_TARGET1) == id
+     || ir::inst_get(t, IN_TARGET1) == lid {
     return 0
   }
   var pre = pred_at(k, 0)
-  if pre == id {
+  if pre == lid {
     pre = pred_at(k, 1)
   }
-  if pre == id || pre < 0 {
+  if pre == lid || pre < 0 {
     return 0
   }
   let pt = cfg::terminator(fi, pre)
   if pt < 0 || ir::inst_get(pt, IN_OP) != O_BR {
     return 0
   }
-  let cmp = body_def(oi_of(t, 0), k)
+  let cmp = body_def(oi_of(t, 0), l)
   if cmp < 0 || ir::inst_get(cmp, IN_OP) != O_SLT || ir::inst_get(cmp, IN_NOPS) != 2 {
     return 0
   }
-  let next = body_def(oi_of(cmp, 0), k)
+  let next = body_def(oi_of(cmp, 0), l)
   if next < 0 || ir::inst_get(next, IN_OP) != O_ADD || inst_ty(next) != TY_I32 || ir::inst_get(next, IN_NOPS) != 2 {
     return 0
   }
-  if o_const(oi_of(next, 1)) == 0 || o_int(oi_of(next, 1)) != 1 || is_body_value(oi_of(cmp, 1), k) == 1 {
+  if o_const(oi_of(next, 1)) == 0 || o_int(oi_of(next, 1)) != 1 || is_body_value(oi_of(cmp, 1), k) == 1
+     || is_body_value(oi_of(cmp, 1), l) == 1 {
     return 0
   }
   let iv = body_def(oi_of(next, 0), k)
@@ -4274,10 +4320,10 @@ fn widen_counter(k: i64) -> i64 {
   }
   let ob = ir::inst_get(iv, IN_OP_BEGIN)
   var q = 0
-  if ir::op_get(ob + 1, OP_PRED) == id {
+  if ir::op_get(ob + 1, OP_PRED) == lid {
     q = 1
   }
-  if ir::op_get(ob + q, OP_PRED) != id || same_operand_ref(ob + q, next) == 0 {
+  if ir::op_get(ob + q, OP_PRED) != lid || same_operand_ref(ob + q, next) == 0 {
     return 0
   }
   let iv_id = inst_id(iv)
@@ -4305,6 +4351,10 @@ fn widen_counter(k: i64) -> i64 {
   ir::inst_set(next, IN_TY, TY_I64)
   edit::compact(fi, k)
   return 1
+}
+
+fn widen_counter(k: i64) -> i64 {
+  return widen_loop(k, k)
 }
 
 # ---- counter rewrites FTLC makes before vectorizing (merge_second_counters, offset_latch_tests); they stay whether or
@@ -6903,6 +6953,20 @@ entry fn main() -> i64 {
   var fi = 0
   while fi < ir::gl_get(ir::G_NFUNC) {
     st[S_FI] = fi
+    if ir::fn_get(fi, ir::FN_NBLOCKS) > 0 {
+      values::build_defs(fi)
+      var w = 0
+      while w < ir::fn_get(fi, ir::FN_NBLOCKS) {
+        if widen_counter(w) == 1 {
+          values::build_defs(fi)
+        } else if branch_shape(w) == 1 && st[S_FFLOAT] == 1 {
+          if widen_loop(w, st[S_FJ]) == 1 {
+            values::build_defs(fi)
+          }
+        }
+        w = w + 1
+      }
+    }
     vec::floats(fi)
     let nb0 = ir::fn_get(fi, ir::FN_NBLOCKS)
     if nb0 > 0 {
@@ -6939,7 +7003,9 @@ entry fn main() -> i64 {
             values::build_defs(fi)
           } else if flatten_branch(k) == 1 {
             values::build_defs(fi)
-            if match_elem(k) == 1 {
+            if st[S_FFLOAT] == 1 {
+              float_arms(k)
+            } else if match_elem(k) == 1 {
               transform_elem()
             }
             unflatten_branch(k)
