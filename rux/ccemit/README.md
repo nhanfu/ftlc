@@ -40,7 +40,8 @@ parameters. Module dependencies point one way:
 | `meta` | metadata parsing and emission, hex and name helpers | `defs`, `out`, `base` |
 | `liveness` | block-level CFG liveness bitsets | `defs`, `out`, `base` |
 | `regalloc` | linear-scan register allocation | `defs`, `out`, `base`, `liveness` |
-| `scan` | validation, local value numbering, address folding and per-function preprocessing | `defs`, `out`, `base`, `meta`, `regalloc` |
+| `slots` | stack slots: values whose live ranges do not overlap share one | `defs`, `out` |
+| `scan` | validation, local value numbering, address folding and per-function preprocessing | `defs`, `out`, `base`, `meta`, `regalloc`, `slots` |
 | `fp` | floating constants, arithmetic, conversions and comparisons | `defs`, `out`, `base`, `meta` |
 | `ops` | opcode and instruction emission, immediate and peephole helpers | `defs`, `out`, `base`, `fp` |
 | `abi` | System V arguments, calls, returns, function pointers and `va_list` wrapping | `defs`, `out`, `base`, `meta`, `scan`, `fp`, `regalloc` |
