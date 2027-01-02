@@ -7,7 +7,7 @@ Each row of the table below was rerun on its smallest input only, with the four 
 | row | verdict |
 |---|---|
 | `fold_dominated_branches` diff | real, **fixed**: `x < n` now decides `x <= n`. Over all 1846 test inputs: 7380 same, 4 arena (`216_large_globals.c`), 0 diff |
-| `end_noreturn_blocks` diff | real, **open**: `13_putchar_exit.c`, FTLC ends the block with `Unreachable`, the port keeps `Ret 0` |
+| `end_noreturn_blocks` diff | real, **fixed**: a program's own `exit` shared the runtime's name, so the callee record was the wrong one. Over all test inputs: 7384 same, 4 arena (`216_large_globals.c`), 0 diff |
 | `promote_loop_loads`, `widen_sign_extensions` arena | not a pass bug: only the `; mem=T` lane note of `rux/irlib` differed; `pd.py` now ignores it on vector ops |
 | `duplicate_small_joins`, `forward_invariant_locals`, `hoist_loop_invariants`, `if_convert`, `lower_builtin_calls`, `narrow_floats`, `propagate_constant_arguments`, `reassociate_by_height`, `simplify_cfg`, `thread_decided_branches` diff; `fold_constant_branches`, `simplify_cfg`, `widen_sign_extensions` plaindiff | no longer differs on that input |
 | `fold_unwritten_globals`, `hoist_loop_invariants`, `merge_zero_stores`, `ccir-branches`, `ccir-constants`, `ccir-jumpthread`, `ccir-mem2reg`, `ccir-switch` plaindiff | still differs on plain input; not looked at (may be only missing facts) |
