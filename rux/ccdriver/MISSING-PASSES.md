@@ -12,14 +12,15 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 `drop_implied_tests`, `tighten_switches`, `form_switch_tables`,
 `thread_state_machines`, `peel_hot_cases`, `fold_packed_bytes`.
 
-## Nothing to port (2)
+## Nothing to port (3)
 
 | step | why |
 | --- | --- |
 | `realign_locals` | folded into lowering: `ccsema/lower_func.rux` places over-aligned locals |
 | `lower_target_ops` | not run on x86-64, which has all the target operations |
+| `identical_functions` | a compile-time shortcut: identical functions get a copy of the code already made for the first, so the output is the same either way |
 
-## Ported since (5)
+## Ported since (7)
 
 | step | where |
 | --- | --- |
@@ -28,6 +29,8 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `scalarize_small_locals` | `ccfn-scalarize_small_locals`, before `ccfn-inline_calls`; small struct callees are inlined as in FTLC |
 | `reciprocal_invariant_divisions` | `ccfn-reciprocal_invariant_divisions`, after vectorization |
 | `merge_zero_fills` | `ccfn-merge_zero_fills`, at `-O0` |
+| `infer_noreturn` | `ccfn-infer_noreturn`, at `-O1` and up; before it, `if (x) { exit(1); link_error(); }` failed to link |
+| `fold_double_negations` | `ccfn-fold_double_negations`, at `-O0` |
 
 ## Missing, changes what builds (1)
 
@@ -35,15 +38,13 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | --- | --- |
 | `instrument_profile` | `-fprofile-generate` is not supported by the driver |
 
-## Missing, speed only (12)
+## Missing, speed only (9)
 
 | area | steps |
 | --- | --- |
 | loops and vectors | `align_fill_loops`, `collapse_nests`, `vectorize_byte_row`, `vector_from_lane_loads`, `promote_vector_buffers` |
 | branches | `branch_loaded_steps`, `branch_recurrent_selects`, `form_value_tables` |
-| code and memory (`-O0` only) | `fold_double_negations` |
 | code and memory | `reload_constant_loads` |
-| whole program | `infer_noreturn`, `identical_functions` |
 
 `align_fill_loops` and `collapse_nests` are also named as not ported in
 `ccfn-vectorize/README.md`.
