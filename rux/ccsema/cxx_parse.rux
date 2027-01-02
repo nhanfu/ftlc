@@ -11,6 +11,7 @@ use ccsema.cxx_decl as decl
 use ccsema.cxx_static as static_init
 use ccsema.cxx_stmt as stmt
 use ccsema.cxx_ops as ops
+use ccsema.cxx_libc as libc
 use ccsema.cxx_copy as copy
 use ccsema.cxx_over as over
 use ccsema.cxx_virt as virt
@@ -1832,22 +1833,32 @@ fn parse_qualified_def(base: i64) -> i64 {
 }
 
 fn parse_free_fn(base: i64) -> i64 {
+  let name_tok = tok::st_get(tok::S_POS)
   let mo = parse_fn_name()
   let nlen = state::text_len_from(mo)
   typ::params_parse(0, 0)
+  var packs = 0
   if state::g(state::W_VARARG) == 1 {
-    # only the declaration of a C library function: calls go to the library's own
-    if tok::peek_kind() != tok::K_SEMI {
-      state::fail()
+    if libc::is_libc_variadic(tok::tv_get(name_tok), tok::tl_get(name_tok)) == 1 {
+      # the declaration of a C library function: calls go to the library's own
+      if tok::peek_kind() != tok::K_SEMI {
+        state::fail()
+      }
+      tok::advance()
+      return 0
     }
-    tok::advance()
-    return 0
+    # the program's own: the extra arguments of a call arrive packed, behind a last parameter `__ftl_va`
+    packs = 1
+    typ::va_param()
   }
   let fd0 = fn_match_or_new(mo, nlen, -1, state::FK_FREE)
   var fd = fd0
   if fd < 0 {
     state::s(state::W_SH5, base)
     fd = fn_make_here(mo, nlen, -1, state::FK_FREE)
+  }
+  if packs == 1 {
+    state::fnset(fd, state::F_AUX, state::fng(fd, state::F_AUX) | 16385)
   }
   typ::tparams_rename(fd, 0)
   return parse_fn_rest(fd, -1, state::FK_FREE)
@@ -1859,7 +1870,21 @@ fn global_list(ms: i64, ty: i64, si: i64) -> i64 {
     state::fail()
   }
   if state::is_struct(ty) == 1 && ops::class_needs_ctor(ty) == 1 {
-    state::fail()
+    # an aggregate whose members have constructors: built member by member, as a local is
+    if state::has_user_ctor(ty) == 1 || state::g(state::W_PHEAD) >= 0 {
+      state::fail()
+    }
+    let live = state::live_count()
+    let built = expr::aggregate_build(expr::var_node(ms, ty), ty)
+    # a temporary would need a place in the function that runs before main
+    if state::g(state::W_PHEAD) >= 0 || state::live_count() != live {
+      state::fail()
+    }
+    static_init::add_init(built)
+    if ops::class_has_dtor(ty) == 1 {
+      static_init::add_dtor(ops::destroy_object(ty, expr::var_node(ms, ty)))
+    }
+    return 0
   }
   let list = decl::parse_initlist(ty)
   let full = ast::ty(list)
@@ -1942,6 +1967,24 @@ fn parse_global_var(base: i64) -> i64 {
         tok::advance()
       }
       global_list(ms, ty, si)
+      listed = 1
+    } else if tok::peek_kind() == tok::K_ASSIGN && state::is_struct(ty) == 1 && static_init::run_mode() == 1 {
+      # `T x = value;`: the converting constructor, run before main
+      tok::advance()
+      let live = state::live_count()
+      let value = expr::parse_assign()
+      if state::same_type(ast::ty(value), ty) == 1 || state::g(state::W_PHEAD) >= 0 {
+        state::fail()
+      }
+      ast::set_next(value, -1)
+      let built = ops::construct_object(ty, expr::var_node(ms, ty), value)
+      if built < 0 || state::g(state::W_PHEAD) >= 0 || state::live_count() != live {
+        state::fail()
+      }
+      static_init::add_init(built)
+      if ops::class_has_dtor(ty) == 1 {
+        static_init::add_dtor(ops::destroy_object(ty, expr::var_node(ms, ty)))
+      }
       listed = 1
     } else if tok::peek_kind() == tok::K_ASSIGN {
       tok::advance()

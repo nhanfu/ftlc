@@ -227,7 +227,12 @@ fn addr_of(e: i64) -> i64 {
     return choose_address(e)
   }
   if k == model::NK_DEREF {
-    return ast::a(e)
+    let p = ast::a(e)
+    # the pointer a call returning a reference holds: typed as a pointer, so that it matches a pointer parameter
+    if state::is_ref(ast::ty(p)) == 1 {
+      return ast::un(model::NK_CAST, state::ty_ptr(model::ty_base(ast::ty(p))), p)
+    }
+    return p
   }
   if k == model::NK_COMMA {
     let l = ast::a(e)
@@ -2275,7 +2280,7 @@ fn rank_fd(fd: i64, args: i64, hidden: i64) -> i64 {
     argc = wrapping_add(argc, 1)
     p = ast::next(p)
   }
-  let np = state::fng(fd, state::F_PN) - hidden
+  let np = state::fng(fd, state::F_PN) - hidden - packs_varargs(fd)
   let variadic = state::fng(fd, state::F_AUX) % 2
   if variadic == 0 && argc != np {
     if argc > np || state::parg(state::fng(fd, state::F_PFIRST) + hidden + argc, state::P_AUX) == 0 {
@@ -2744,6 +2749,87 @@ fn parse_args() -> i64 {
 }
 
 # build the call node to fd with args converted; obj is -1 for a free call or the object address expression
+# 1 for the program's own variadic function, whose last parameter holds the packed extra arguments
+fn packs_varargs(fd: i64) -> i64 {
+  return (state::fng(fd, state::F_AUX) / 16384) % 2
+}
+
+# the address of byte off of the array of longs in ms, as a pointer to t
+fn pack_slot(ms: i64, arrty: i64, off: i64, t: i64) -> i64 {
+  let bytes = cast_to(addr_of(var_node(ms, arrty)), state::ty_ptr(model::TK_CHAR))
+  let at = ast::bin(model::NK_ADD, state::ty_ptr(model::TK_CHAR), bytes, mk_int(off, model::TK_LONG))
+  return cast_to(at, state::ty_ptr(t))
+}
+
+# the extra arguments of a variadic call (the list p), stored in eight byte slots of a temporary, as the C path
+# packs them; the value is the address of the first slot
+fn pack_varargs(p0: i64) -> i64 {
+  var slots = 0
+  var p = p0
+  while p >= 0 {
+    slots = wrapping_add(slots, vararg_slots(vararg_type(p)))
+    p = ast::next(p)
+  }
+  if slots < 1 {
+    slots = 1
+  }
+  let arrty = state::ty_array(model::TK_LONG, slots)
+  let ms = pending_temp_decl(arrty)
+  var all = -1
+  var slot = 0
+  p = p0
+  while p >= 0 {
+    let nxt = ast::next(p)
+    ast::set_next(p, -1)
+    let t = vararg_type(p)
+    var v = p
+    if state::is_struct(t) == 1 {
+      if state::cls_has_dtor(t) == 1 || state::find_copy_ctor(t) >= 0 || state::find_move_ctor(t) >= 0 {
+        state::fail()
+      }
+    } else {
+      v = cast_to(decay(p), t)
+    }
+    let one = mk_assign(t, ast::un(model::NK_DEREF, t, pack_slot(ms, arrty, slot * 8, t)), v)
+    slot = wrapping_add(slot, vararg_slots(t))
+    if all < 0 {
+      all = one
+    } else {
+      all = ast::bin(model::NK_COMMA, t, all, one)
+    }
+    p = nxt
+  }
+  let first = pack_slot(ms, arrty, 0, model::TK_CHAR)
+  if all < 0 {
+    return first
+  }
+  return ast::bin(model::NK_COMMA, state::ty_ptr(model::TK_CHAR), all, first)
+}
+
+# the type of an extra argument after the default argument promotions
+fn vararg_type(p: i64) -> i64 {
+  var t = ast::ty(p)
+  if state::is_ref(t) == 1 {
+    t = model::ty_base(t)
+  }
+  t = decay_ty(t)
+  if t == model::TK_FLOAT {
+    return model::TK_DOUBLE
+  }
+  if t == model::TK_BOOL || t == model::TK_CHAR || t == model::TK_UCHAR || t == model::TK_SHORT
+      || t == model::TK_USHORT {
+    return model::TK_INT
+  }
+  return t
+}
+
+fn vararg_slots(t: i64) -> i64 {
+  if state::is_struct(t) == 1 && model::ty_size(t) > 8 {
+    return (model::ty_size(t) + 7) / 8
+  }
+  return 1
+}
+
 fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
   state::fn_make_msyms(fd)
   let kind = state::fng(fd, state::F_KIND)
@@ -2760,9 +2846,27 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
   }
   var k = 0
   var p = args
+  let packed = packs_varargs(fd)
+  var extra = -1
+  var extra_last = -1
   while p >= 0 {
     let nxt = ast::next(p)
     var arg = p
+    if packed == 1 && k >= state::fng(fd, state::F_PN) - hidden - 1 {
+      if ast::kind(p) == model::NK_INITLIST {
+        state::fail()
+      }
+      ast::set_next(p, -1)
+      if extra < 0 {
+        extra = p
+      } else {
+        ast::set_next(extra_last, p)
+      }
+      extra_last = p
+      k = wrapping_add(k, 1)
+      p = nxt
+      continue
+    }
     if k < state::fng(fd, state::F_PN) - hidden {
       let pt = state::fn_param_ty(fd, hidden + k)
       var v = p
@@ -2802,7 +2906,7 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
     p = nxt
   }
   # default arguments, parsed where they are written
-  while k < state::fng(fd, state::F_PN) - hidden {
+  while k < state::fng(fd, state::F_PN) - hidden - packed {
     let at = state::parg(state::fng(fd, state::F_PFIRST) + hidden + k, state::P_AUX)
     if at == 0 {
       state::fail()
@@ -2854,6 +2958,16 @@ fn call_fd(fd: i64, args: i64, obj: i64) -> i64 {
     }
     last = e
     k = wrapping_add(k, 1)
+  }
+  if packed == 1 {
+    let e = pack_varargs(extra)
+    ast::set_next(e, -1)
+    if head < 0 {
+      head = e
+    } else {
+      ast::set_next(last, e)
+    }
+    last = e
   }
   let rty = state::fng(fd, state::F_RTY)
   let call = ast::new(model::NK_CALL, rty)
@@ -3788,6 +3902,9 @@ fn only_function_in(ns: i64, toff: i64, tlen: i64) -> i64 {
 
 # the value of function fd: its function id, typed as a pointer to it (the lowering's representation)
 fn func_value(fd: i64) -> i64 {
+  if packs_varargs(fd) == 1 {
+    state::fail()
+  }
   let rty = state::fng(fd, state::F_RTY)
   if state::is_struct(rty) == 1 || state::is_ref(rty) == 1 {
     state::fail()
