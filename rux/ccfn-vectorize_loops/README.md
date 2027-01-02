@@ -80,7 +80,12 @@ signed 16-bit elements.
 An `if`, with or without `else`, around loads and stores of 32 or 64 bit
 elements: the arms' loads and stores become AVX2 masked moves (`VMem`), and
 values joined after the `if` are blended. As in FTLC the condition is a signed
-or equality compare, and reductions and reversed walks are left out here.
+or equality compare. A reduction updated inside the branch works as outside it
+(the masked lanes add zero), and an `int` sum into `long` may sit next to a
+store. Reversed walks are left out, as FTLC does not take them with a branch
+either.
+
+Selects on 64 bit elements compare and blend (`vpcmpgtq`, `vpblendvb`).
 
 `float` and `double` lanes (the branch a floating compare) go through
 `rux/irvec`: the arms' loads and stores become `vmaskmovps/pd`, a value chosen
