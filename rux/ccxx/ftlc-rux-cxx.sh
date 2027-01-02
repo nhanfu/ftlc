@@ -16,12 +16,15 @@ mkdir -p "$BUILD" || exit 2
 OUT=a.out
 SRC=
 OPTS=
+INCS=
 while [ $# -gt 0 ]; do
   case $1 in
     -o) OUT=$2; shift 2 ;;
     --intrinsics) OPTS="$OPTS --intrinsics $2"; shift 2 ;;
-    -I|-D) OPTS="$OPTS $1$2"; shift 2 ;;
-    -I*|-D*) OPTS="$OPTS $1"; shift ;;
+    -I) OPTS="$OPTS $1$2"; INCS="$INCS $2"; shift 2 ;;
+    -D) OPTS="$OPTS $1$2"; shift 2 ;;
+    -I*) OPTS="$OPTS $1"; INCS="$INCS ${1#-I}"; shift ;;
+    -D*) OPTS="$OPTS $1"; shift ;;
     -*) shift ;;
     *) SRC=$1; shift ;;
   esac
@@ -44,7 +47,34 @@ build ccemit "$ROOT/rux/ccemit/ccemit.rux" "$ROOT/rux/ccemit" "$ROOT/rux/irlib"
 WORK=$(mktemp -d "$TMPDIR/ftlc-rux-cxx.XXXXXX") || exit 2
 trap 'rm -rf "$WORK"' EXIT HUP INT TERM
 case $SRC in */*) srcdir=${SRC%/*} ;; *) srcdir=. ;; esac
-"$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-cpp.txt" -I "$srcdir" $OPTS -I "$ROOT/rux/ccxx/inc" -I "$ROOT/rux/ccast/inc" \
+# FTLC keeps its library image and the sources of its runtime in files that mkimage and mkembed write. As source they
+# are more than the front end takes: it reads stubs of the two files, and the driver links the bytes themselves.
+mkdir "$WORK/stub" "$WORK/data" || exit 2
+for d in $INCS; do
+  if [ -f "$d/libimage_embed.cpp" ] && [ -f "$d/libimage.bin" ]; then
+    # what comes before the bytes: the declarations and the size
+    sed '/^#if defined(__has_embed)/,$d' "$d/libimage_embed.cpp" > "$WORK/stub/libimage_embed.cpp" || exit 2
+    cp "$d/libimage.bin" "$WORK/data/lib_image.bin" || exit 2
+  fi
+  if [ -f "$d/runtime_embed.cpp" ] && grep -q '= R"FTLRT($' "$d/runtime_embed.cpp"; then
+    # each `const char* const NAME = R"FTLRT(...)FTLRT";` becomes a pointer to the linked data __ftlc_NAME
+    awk -v dir="$WORK/data" '
+      inside {
+        i = index($0, ")FTLRT\";")
+        if (i) { printf "%s", substr($0, 1, i - 1) > out; close(out); inside = 0 }
+        else print > out
+        next
+      }
+      /^const char\* const [a-z_]+ = R"FTLRT\($/ {
+        print "extern const char __ftlc_" $4 "[];"
+        print "const char* const " $4 " = __ftlc_" $4 ";"
+        out = dir "/__ftlc_" $4 ".bin"; printf "\n" > out; inside = 1
+        next
+      }
+      { print }' "$d/runtime_embed.cpp" > "$WORK/stub/runtime_embed.cpp" || exit 2
+  fi
+done
+"$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-cpp.txt" -I "$WORK/stub" -I "$srcdir" $OPTS -I "$ROOT/rux/ccxx/inc" -I "$ROOT/rux/ccast/inc" \
   -I /usr/include/x86_64-linux-gnu -I /usr/include "$SRC" > "$WORK/unit.ii" || exit $?
 # a call that needs a new instance of a function template ends the front end with status 10 and the request on its
 # output; it runs again with every request in front of the unit
@@ -66,6 +96,28 @@ done
 # the C driver's irfin step is not run: it expects main renamed to __rux_user_main
 # qualified names are not assembler symbols
 awk -f "$ROOT/rux/ccxx/mangle.awk" "$WORK/unit.raw" > "$WORK/unit.ir"
+# The front end makes a definition of every `extern` declaration. Where the data is linked, or is the C library's
+# environ, that definition goes; of a variable the stubs declare and then define, only the last one stays.
+data=
+for f in "$WORK"/data/*.bin; do
+  [ -f "$f" ] || continue
+  f=${f##*/}
+  data="$data ${f%.bin}"
+done
+awk -v linked="environ$data" -v twice="${data:+runtime_source prelude_source runtime_source_size prelude_source_size lib_source_hash lib_image_size}" '
+  BEGIN { split(linked, a, " "); for (i in a) gone[a[i]] = 1; split(twice, b, " "); for (i in b) last[b[i]] = 0 }
+  { line[NR] = $0 }
+  $1 == ";" && $2 == "global" { n = substr($4, 6); name[NR] = n; if (n in last) last[n] = NR }
+  END {
+    for (i = 1; i <= NR; i++) {
+      if (i in name) {
+        n = name[i]
+        if ((n in gone) || ((n in last) && last[n] != i)) sub(/ undef=0 /, " undef=1 ", line[i])
+      }
+      print line[i]
+    }
+  }' "$WORK/unit.ir" > "$WORK/unit.def" && mv "$WORK/unit.def" "$WORK/unit.ir" || exit 1
 "$BUILD/ccemit" < "$WORK/unit.ir" > "$WORK/unit.s" || { echo "ftlc-rux-cxx.sh: ccemit refused the IR" >&2; exit 1; }
 RUL_LANG="$RUL_LANG" FTLC_RUX_BUILD="$BUILD" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
-  "$WORK/unit.s" "$ROOT/rux/ccxx/rt/rt.c" "$ROOT/rux/ccxx/rt/sync.c" "$ROOT/rux/ccxx/rt/regex.c" "$ROOT/rux/ccxx/rt/posix.c" -o "$OUT"
+  "$WORK/unit.s" "$ROOT/rux/ccxx/rt/rt.c" "$ROOT/rux/ccxx/rt/sync.c" "$ROOT/rux/ccxx/rt/regex.c" "$ROOT/rux/ccxx/rt/posix.c" \
+  $(for f in "$WORK"/data/*.bin; do [ -f "$f" ] && printf '%s ' "$f"; done) -o "$OUT"
