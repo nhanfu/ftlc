@@ -234,11 +234,21 @@ without the passes so compilation still succeeds with the `-O0` IR.
   passed in `xmm` registers), and the linker resolves libc `printf`.
   Calls to the other variadic libc functions (`fprintf`, `sprintf`,
   `snprintf`, `scanf`, `fscanf`, `sscanf`, `open`, ...) keep FTLC's packed
-  argument array in the lowered IR; `va.rux` rewrites each one to standard
+  argument array in the lowered IR; `irfin.rux` rewrites each one to standard
   System V arguments by loading the packed slots (using the store type to
   choose integer/pointer versus `double`) and appending them to the call.
   User-defined variadic functions are left on FTLC's packed convention, which
   their lowered definition expects.
+- `long double`. A unit that names the type, or has a constant such as `1.5L`,
+  gets `rux/ccast/inc/ldouble.h` ahead of it (so does any unit that includes
+  `stdlib.h`, which declares `strtold`). The value is a 16-byte struct, ccast
+  turns operators into calls of `__ftl_ld_*`, and `ccemit` writes the x87
+  routines a unit calls. `pf.rux` types a `%Lf` argument of `printf`; for
+  `fprintf`, `sprintf`, `snprintf` and `dprintf` with such a format,
+  `pf -casts` (run ahead of `meta`) calls the function through a pointer of the
+  format's types. Not covered: such a format that is not a literal, forwarding
+  through `vprintf` and friends, and arithmetic in a static initializer
+  (`static long double third = 1.0L / 3.0L;`).
 
 ## Multi-file lowering and symbol visibility
 
@@ -400,9 +410,8 @@ linked directly, as an `ar` archive linked directly, via `-L DIR -lNAME`, as
 `-S` assembly linked later, and with `-E` preprocessing. `rux/cctests/progs` also includes
 six larger differential programs (92-97) for varargs, struct by value, floating
 point, 64-bit/unsigned arithmetic, switch/function pointers and `setjmp`;
-`rux/cctests/reduced` adds listed front-end failures for `long double`, struct
-`va_arg` and libc variadic function pointers (computed goto now passes after
-the front-end update and was removed from `BUGS.md`). Stdout and exit status
+`rux/cctests/reduced` adds programs that once failed in the front end (`long
+double`, struct `va_arg` and libc variadic function pointers among them). Stdout and exit status
 are compared with FTLC at `-O0`, `-O1` and `-O2`.
 
 ## Benchmarks
