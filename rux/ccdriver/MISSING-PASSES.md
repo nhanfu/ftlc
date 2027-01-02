@@ -20,7 +20,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `lower_target_ops` | not run on x86-64, which has all the target operations |
 | `identical_functions` | a compile-time shortcut: identical functions get a copy of the code already made for the first, so the output is the same either way |
 
-## Ported since (7)
+## Ported since (8)
 
 | step | where |
 | --- | --- |
@@ -31,12 +31,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `merge_zero_fills` | `ccfn-merge_zero_fills`, at `-O0` |
 | `infer_noreturn` | `ccfn-infer_noreturn`, at `-O1` and up; before it, `if (x) { exit(1); link_error(); }` failed to link |
 | `fold_double_negations` | `ccfn-fold_double_negations`, at `-O0` |
-
-## Missing, changes what builds (1)
-
-| step | effect |
-| --- | --- |
-| `instrument_profile` | `-fprofile-generate` is not supported by the driver |
+| `instrument_profile` | `ccfn-instrument_profile`, for `-fprofile-generate` |
 
 ## Missing, speed only (9)
 

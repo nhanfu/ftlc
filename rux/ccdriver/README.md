@@ -251,6 +251,10 @@ without the passes so compilation still succeeds with the `-O0` IR.
   covered: such a format that is not a literal, and forwarding through
   `vprintf` and friends.
 
+`-fprofile-generate[=PATH]` builds a program that records how often each block
+runs (`rux/ccfn-instrument_profile`). `-fprofile-use` is accepted and has no
+effect.
+
 ## Multi-file lowering and symbol visibility
 
 `rux/ccsema/lower` requires a `main` definition and only lowers the functions

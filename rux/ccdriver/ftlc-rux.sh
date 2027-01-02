@@ -124,6 +124,7 @@ with_prog() {
     zerofill) "$action" zerofill "$ROOT/rux/ccfn-merge_zero_fills/merge_zero_fills.rux" "$ROOT/rux/ccfn-merge_zero_fills" ;;
     negfold) "$action" negfold "$ROOT/rux/ccfn-fold_double_negations/fold_double_negations.rux" "$ROOT/rux/ccfn-fold_double_negations" ;;
     condfold) "$action" condfold "$ROOT/rux/ccfn-fold_constant_conditions/fold_constant_conditions.rux" "$ROOT/rux/ccfn-fold_constant_conditions" ;;
+    profgen) "$action" profgen "$ROOT/rux/ccfn-instrument_profile/instrument_profile.rux" "$ROOT/rux/ccfn-instrument_profile" ;;
     noreturn) "$action" noreturn "$ROOT/rux/ccfn-infer_noreturn/infer_noreturn.rux" "$ROOT/rux/ccfn-infer_noreturn" "$ROOT/rux/irlib" ;;
     live) "$action" live "$ROOT/rux/ccfn-drop_uncalled_functions/drop_uncalled_functions.rux" "$ROOT/rux/ccfn-drop_uncalled_functions" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
@@ -261,6 +262,8 @@ MODE=link
 OUT=
 OPT_LEVEL=0
 NINPUTS=0
+PROFGEN=0
+PROFPATH=
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -315,6 +318,13 @@ while [ $# -gt 0 ]; do
     -std=*|-ansi) printf '%s\n' "$1" >> "$WORK/pp.opts"; shift ;;
     -g|-w|-pipe|-pedantic|-pedantic-errors|-pthread|-static|-s|-ffreestanding|-fno-builtin|\
     -Wall|-Wextra|-Werror|-W*) shift ;;
+    -fprofile-generate) PROFGEN=1; shift ;;
+    -fprofile-generate=*)
+      PROFGEN=1
+      PROFPATH=${1#-fprofile-generate=}
+      case $PROFPATH in ''|/*) ;; *) PROFPATH=$PWD/$PROFPATH ;; esac
+      shift
+      ;;
     -f*) shift ;;
     --) shift
         while [ $# -gt 0 ]; do
@@ -406,7 +416,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold profgen ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -451,7 +461,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold profgen ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ] && [ -z "${FTLC_RUX_PASSES+x}" ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   else
@@ -763,6 +773,19 @@ compile_to_asm() {
   if [ "$OPT_LEVEL" -eq 0 ]; then
     if "$BUILD/zerofill" < "$U/raw.ir" > "$U/filled.ir"; then mv "$U/filled.ir" "$U/raw.ir" || return 2; fi
     if "$BUILD/negfold" < "$U/raw.ir" > "$U/negated.ir"; then mv "$U/negated.ir" "$U/raw.ir" || return 2; fi
+  fi
+  # FTLC's instrument_profile, ahead of the optimizer
+  if [ "$PROFGEN" -eq 1 ]; then
+    rc=0
+    cat "$U/unit.meta" "$U/raw.ir" | "$BUILD/profgen" "$PROFPATH" > "$U/counted.ir" 2> "$U/newmeta" || rc=$?
+    # status 1: a unit with no functions of its own
+    if [ "$rc" -eq 0 ]; then
+      mv "$U/counted.ir" "$U/raw.ir" || return 2
+      cat "$U/newmeta" >> "$U/unit.meta" || return 2
+    elif [ "$rc" -ne 1 ]; then
+      cat "$U/newmeta" >&2
+      return 2
+    fi
   fi
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
@@ -1083,6 +1106,10 @@ esac
 if [ -z "$OUT" ]; then
   OUT=a.out
 fi
+if [ "$PROFGEN" -eq 1 ] && [ -z "$PROFPATH" ]; then
+  PROFPATH=$OUT.ftlprof
+  case $PROFPATH in /*) ;; *) PROFPATH=$PWD/$PROFPATH ;; esac
+fi
 : > "$WORK/objects"
 ensure_compiler
 n=0
@@ -1129,6 +1156,20 @@ while IFS= read -r a; do
       mv "$BUILD/rt_tls.tmp.$$.o" "$BUILD/rt_tls.o" || exit 2
     fi
     printf '%s\n' "$BUILD/rt_tls.o" >> "$WORK/objects"
+    break
+  fi
+done < "$WORK/objects"
+
+# and the runtime of -fprofile-generate, when an object has counters
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  if grep -q __rux_prof_enter "$a" 2>/dev/null; then
+    if [ ! -f "$BUILD/rt_profile.o" ] || [ "$ROOT/rux/ccdriver/rt/profile.c" -nt "$BUILD/rt_profile.o" ]; then
+      FTLC_RUX_BUILD="$BUILD" RUL_LANG="$RUL_LANG" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
+        -c -O2 "$ROOT/rux/ccdriver/rt/profile.c" -o "$BUILD/rt_profile.tmp.$$.o" || exit 2
+      mv "$BUILD/rt_profile.tmp.$$.o" "$BUILD/rt_profile.o" || exit 2
+    fi
+    printf '%s\n' "$BUILD/rt_profile.o" >> "$WORK/objects"
     break
   fi
 done < "$WORK/objects"
