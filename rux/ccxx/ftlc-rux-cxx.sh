@@ -68,4 +68,4 @@ done
 awk -f "$ROOT/rux/ccxx/mangle.awk" "$WORK/unit.raw" > "$WORK/unit.ir"
 "$BUILD/ccemit" < "$WORK/unit.ir" > "$WORK/unit.s" || { echo "ftlc-rux-cxx.sh: ccemit refused the IR" >&2; exit 1; }
 RUL_LANG="$RUL_LANG" FTLC_RUX_BUILD="$BUILD" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
-  "$WORK/unit.s" "$ROOT/rux/ccxx/rt/rt.c" "$ROOT/rux/ccxx/rt/sync.c" "$ROOT/rux/ccxx/rt/regex.c" -o "$OUT"
+  "$WORK/unit.s" "$ROOT/rux/ccxx/rt/rt.c" "$ROOT/rux/ccxx/rt/sync.c" "$ROOT/rux/ccxx/rt/regex.c" "$ROOT/rux/ccxx/rt/posix.c" -o "$OUT"

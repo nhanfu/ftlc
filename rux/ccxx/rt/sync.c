@@ -1,5 +1,6 @@
 /* The runtime of <thread>, <atomic> and <mutex> in the Rux C++ path: pthreads and the compiler's atomics, which the
    C path has and the C++ front end does not. */
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <stdlib.h>
@@ -78,3 +79,21 @@ long __cxxrt_atomic_xor(void *p, long v, int n) {
   return old;
 }
 void __cxxrt_atomic_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+
+/* a std::condition_variable is the 48 bytes of a pthread_cond_t; all zero is a fresh one */
+long __cxxrt_now_ns(void) {
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
+  return ts.tv_sec * 1000000000L + ts.tv_nsec;
+}
+void __cxxrt_cond_wait(long *c, long *m) { pthread_cond_wait((pthread_cond_t *)c, (pthread_mutex_t *)m); }
+/* 1 when the time ran out */
+int __cxxrt_cond_timedwait(long *c, long *m, long ns) {
+  long at = __cxxrt_now_ns() + (ns > 0 ? ns : 0);
+  struct timespec ts;
+  ts.tv_sec = at / 1000000000L;
+  ts.tv_nsec = at % 1000000000L;
+  return pthread_cond_timedwait((pthread_cond_t *)c, (pthread_mutex_t *)m, &ts) == ETIMEDOUT;
+}
+void __cxxrt_cond_signal(long *c) { pthread_cond_signal((pthread_cond_t *)c); }
+void __cxxrt_cond_broadcast(long *c) { pthread_cond_broadcast((pthread_cond_t *)c); }
