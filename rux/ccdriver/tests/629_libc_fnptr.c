@@ -15,5 +15,7 @@ int main(void) {
     int (*a)(int) = abs;
     printf("%d %d %d\n", a == s.h, s.h(-3), ((int (*)(int))raw[0])(-4));
     gp("%d %d\n", ga("12"), (int)s.len("four"));
+    int (*either)(const char *, ...) = printf != gp ? 0 : printf;
+    printf("%d %d %d\n", printf == gp, printf != either, printf && either);
     return 0;
 }
