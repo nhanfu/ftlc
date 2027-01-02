@@ -1,0 +1,310 @@
+# infer_noreturn: FTLC's infer_noreturn (src/ir/jumpthread.cpp) with the cut end_noreturn_blocks then makes.
+# A function of the module that cannot reach a `Ret` never returns: neither does a call of it, nor a call of the
+# C library's exit and abort family. Each block ends after its first such call, and the blocks then unreachable go.
+#
+#   infer_noreturn < IR.txt > IR.txt        status 1: nothing to cut
+#
+# The IR text does not carry the noreturn attribute, so it is known only of a function whose body is here.
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.cfg
+use irlib.edit
+
+const NFUNC = 4096
+const FMASK = 4095
+const NB = 32768
+const BMASK = 32767
+# type codes of the vector results
+const TY_V2F64 = 6
+const TY_V128 = 8
+
+# noret[f]: 1 when function f never returns
+arena noret: i64 slot 0 len 4096
+arena seen: i64 slot 1 len 32768
+arena work: i64 slot 2 len 32768
+# 0 the walk's stamp
+arena g: i64 slot 3 len 8
+# pos[label]: the position of the block with that label in the function being renumbered
+arena pos: i64 slot 4 len 32768
+
+data d0 {
+  N_EXIT = "exit"
+  N_ABORT = "abort"
+  N_UEXIT = "_Exit"
+  N_XEXIT = "_exit"
+  N_QEXIT = "quick_exit"
+  N_ASSERT = "__assert_fail"
+  N_UNCAUGHT = "__ftl_uncaught"
+  N_FASSERT = "__ftl_assert_fail"
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn is_lit(off: i64, n: i64, loff: i64, llen: i64) -> i64 {
+  if n != llen {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if ir::inb(off + k) != dch(loff + k) {
+      return 0
+    }
+    k += 1
+  }
+  return 1
+}
+
+fn at_label(b: i64) -> i64 {
+  if b < 0 || b >= NB {
+    sys_exit(3)
+  }
+  return pos[b & BMASK]
+}
+
+# The reader takes a block's label for its position, and lowering leaves labels out. Give every block of function
+# fi its position as label, in the preds, the phis and the branches.
+fn renumber(fi: i64) -> i64 {
+  let nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var b = 0
+  var same = 1
+  while b < nb {
+    let id = ir::blk_get(ir::fn_block(fi, b), ir::BK_ID)
+    if id < 0 || id >= NB {
+      sys_exit(3)
+    }
+    pos[id & BMASK] = b
+    same = same & i64(id == b)
+    b += 1
+  }
+  if same == 1 {
+    return 0
+  }
+  b = 0
+  while b < nb {
+    let bi = ir::fn_block(fi, b)
+    let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+    var p = 0
+    while p < ir::blk_get(bi, ir::BK_NPREDS) {
+      ir::pred_set(pb + p, at_label(ir::pred_get(pb + p)))
+      p += 1
+    }
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      renumber_inst(ir::blk_inst(bi, j))
+      j += 1
+    }
+    ir::blk_set(bi, ir::BK_ID, b)
+    b += 1
+  }
+  return 0
+}
+
+fn renumber_inst(i: i64) -> i64 {
+  let op = ir::inst_get(i, ir::IN_OP)
+  if op == ir::O_PHI {
+    let ob = ir::inst_get(i, ir::IN_OP_BEGIN)
+    var m = 0
+    while m < ir::inst_get(i, ir::IN_NOPS) {
+      ir::op_set(ob + m, ir::OP_PRED, at_label(ir::op_get(ob + m, ir::OP_PRED)))
+      m += 1
+    }
+  } else if op == ir::O_BR || op == ir::O_CONDBR {
+    ir::inst_set(i, ir::IN_TARGET0, at_label(ir::inst_get(i, ir::IN_TARGET0)))
+    if op == ir::O_CONDBR {
+      ir::inst_set(i, ir::IN_TARGET1, at_label(ir::inst_get(i, ir::IN_TARGET1)))
+    }
+  } else if op == ir::O_SWITCH {
+    ir::inst_set(i, ir::IN_SW_DEFAULT, at_label(ir::inst_get(i, ir::IN_SW_DEFAULT)))
+    let cb = ir::inst_get(i, ir::IN_SW_BEGIN)
+    var c = 0
+    while c < ir::inst_get(i, ir::IN_NCASE) {
+      ir::case_set(cb + c, ir::CS_SUCC, at_label(ir::case_get(cb + c, ir::CS_SUCC)))
+      c += 1
+    }
+  }
+  return 0
+}
+
+fn exit_name(off: i64, n: i64) -> i64 {
+  if is_lit(off, n, "N_EXIT.off", "N_EXIT.len") == 1 || is_lit(off, n, "N_ABORT.off", "N_ABORT.len") == 1 {
+    return 1
+  }
+  if is_lit(off, n, "N_UEXIT.off", "N_UEXIT.len") == 1 || is_lit(off, n, "N_XEXIT.off", "N_XEXIT.len") == 1 {
+    return 1
+  }
+  if is_lit(off, n, "N_QEXIT.off", "N_QEXIT.len") == 1 || is_lit(off, n, "N_ASSERT.off", "N_ASSERT.len") == 1 {
+    return 1
+  }
+  return i64(is_lit(off, n, "N_UNCAUGHT.off", "N_UNCAUGHT.len") == 1 || is_lit(off, n, "N_FASSERT.off", "N_FASSERT.len") == 1)
+}
+
+# the function with a body that has the name at [off, off + n), or -1
+fn body_named(off: i64, n: i64) -> i64 {
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    if ir::fn_get(f, ir::FN_NAME_LEN) == n && ir::fn_get(f, ir::FN_NBLOCKS) > 0 {
+      let at = ir::fn_get(f, ir::FN_NAME_OFF)
+      var k = 0
+      while k < n && ir::inb(at + k) == ir::inb(off + k) {
+        k += 1
+      }
+      if k == n {
+        return f
+      }
+    }
+    f += 1
+  }
+  return -1
+}
+
+# 1 when instruction i is a call that does not come back
+fn ends(i: i64) -> i64 {
+  if ir::inst_get(i, ir::IN_OP) != ir::O_CALL {
+    return 0
+  }
+  let off = ir::inst_get(i, ir::IN_CALLEE_OFF)
+  let n = ir::inst_get(i, ir::IN_CALLEE_LEN)
+  let f = body_named(off, n)
+  if f >= 0 {
+    return noret[f & FMASK]
+  }
+  return exit_name(off, n)
+}
+
+# the place of the first such call in block b of function fi, or -1
+fn first_end(fi: i64, b: i64) -> i64 {
+  let bi = ir::fn_block(fi, b)
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    if ends(ir::blk_inst(bi, j)) == 1 {
+      return j
+    }
+    j += 1
+  }
+  return -1
+}
+
+# 1 when a Ret of function fi can be reached from its entry
+fn returns(fi: i64) -> i64 {
+  g[0] += 1
+  seen[0] = g[0]
+  work[0] = 0
+  var top = 1
+  while top > 0 {
+    top -= 1
+    let b = work[top & BMASK]
+    let bi = ir::fn_block(fi, b)
+    var j = 0
+    var cut = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) && cut == 0 {
+      let i = ir::blk_inst(bi, j)
+      if ir::inst_get(i, ir::IN_OP) == ir::O_RET {
+        return 1
+      }
+      cut = ends(i)
+      j += 1
+    }
+    if cut == 0 {
+      let n = cfg::succs(fi, b)
+      var k = 0
+      while k < n {
+        let s = cfg::succ_at(k)
+        if s >= 0 && s < NB && seen[s & BMASK] != g[0] && top < NB {
+          seen[s & BMASK] = g[0]
+          work[top & BMASK] = s
+          top += 1
+        }
+        k += 1
+      }
+    }
+  }
+  return 0
+}
+
+fn infer() -> i64 {
+  var changed = 1
+  while changed == 1 {
+    changed = 0
+    var f = 0
+    while f < ir::gl_get(ir::G_NFUNC) {
+      if noret[f & FMASK] == 0 && ir::fn_get(f, ir::FN_NBLOCKS) > 0 && returns(f) == 0 {
+        noret[f & FMASK] = 1
+        changed = 1
+      }
+      f += 1
+    }
+  }
+  return 0
+}
+
+# end block b of function fi after its call at place k; 1 when it changed
+fn cut_block(fi: i64, b: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, b)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  if k + 2 == n && ir::inst_get(ir::blk_inst(bi, k + 1), ir::IN_OP) == ir::O_RET {
+    return 0
+  }
+  # the block ends in a bare `Ret`, as lowering ends one after __builtin_unreachable; a vector result has none
+  let rt = ir::fn_get(fi, ir::FN_RET_TY)
+  if rt == TY_V2F64 || rt >= TY_V128 {
+    return 0
+  }
+  let ns = cfg::succs(fi, b)
+  var s = 0
+  while s < ns {
+    edit::remove_pred(fi, cfg::succ_at(s), b)
+    s += 1
+  }
+  ir::blk_set(bi, ir::BK_NINSTS, k + 1)
+  let u = ir::insert_inst(fi, bi, k + 1, ir::O_RET)
+  ir::inst_set(u, ir::IN_TY, 0 - 1)
+  return 1
+}
+
+fn cut_function(fi: i64) -> i64 {
+  var changed = 0
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let k = first_end(fi, b)
+    if k >= 0 {
+      changed = changed | cut_block(fi, b, k)
+    }
+    b += 1
+  }
+  if changed == 1 {
+    edit::remove_unreachable(fi)
+  }
+  return changed
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  if ir::gl_get(ir::G_NFUNC) > NFUNC {
+    sys_exit(4)
+  }
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    renumber(f)
+    f += 1
+  }
+  infer()
+  var changed = 0
+  f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    changed = changed | cut_function(f)
+    f += 1
+  }
+  # 1: nothing to cut, and the caller keeps its own text
+  if changed == 0 {
+    sys_exit(1)
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
