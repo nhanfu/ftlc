@@ -1,0 +1,787 @@
+# fold_constant_conditions: what FTLC does to constant branches right after
+# lowering. Its
+# fold_constant_conditions (src/ir/pipeline.cpp) and fold_constant_branches turn
+# a branch on a comparison of two constants, or a switch on a constant, into a
+# jump, and its code generator drops the blocks nothing reaches. Without this a
+# call in dead code, such as `if (sizeof(int) != 4) link_error();`, is emitted
+# and fails to link.
+#
+#   fold_constant_conditions < raw.ir > folded.ir
+#
+# A text filter on the plain format: a function it changes loses the dead blocks,
+# and the `; preds` lists and Phi operands of the edges that went. Everything
+# else is copied. Exit 1 means the input is too large: the caller keeps its input.
+cap STDIO|DIVERGE
+
+const SRCMAX = 8388608
+const SRCMASK = 8388607
+const NB = 65536
+const BMASK = 65535
+const NREG = 1048576
+const RMASK = 1048575
+
+# one block: 8 words
+const B_EPOCH = 0
+const B_START = 1
+const B_END = 2
+const B_REACH = 3
+const B_TERM = 4
+const B_GOTO = 5
+
+const S_N = 0
+const S_OUT = 1
+const S_EPOCH = 2
+const S_NORDER = 3
+const S_TOP = 4
+const S_CHANGED = 5
+const S_EDGE = 6
+
+arena src: u8 slot 0 len 8388608
+arena outp: u8 slot 1 len 8388608
+arena blk: i64 slot 2 len 524288
+arena order: i64 slot 3 len 65536
+arena work: i64 slot 4 len 65536
+arena cval: i64 slot 5 len 1048576
+arena ecount: i64 slot 6 len 65536
+arena eepoch: i64 slot 7 len 65536
+arena st: i64 slot 8 len 16
+
+data d0 {
+  D_FUNC = "func "
+  D_BR = "  Br "
+  D_CONDBR = "  CondBr "
+  D_SWITCH = "  Switch "
+  D_RET = "  Ret"
+  D_UNREACH = "  Unreachable"
+  D_DEFAULT = ", default b"
+  D_RANGE = "..."
+  D_EQSIGN = " = "
+  D_PHI = " = Phi "
+  D_PREDS = "  ; preds"
+  D_NEWBR = "  Br b"
+  O_EQ = "Eq "
+  O_NE = "Ne "
+  O_SLT = "Slt "
+  O_SLE = "Sle "
+  O_SGT = "Sgt "
+  O_SGE = "Sge "
+  O_ULT = "Ult "
+  O_ULE = "Ule "
+  O_UGT = "Ugt "
+  O_UGE = "Uge "
+}
+
+fn sget(i: i64) -> i64 {
+  return st[i & 15]
+}
+
+fn sset(i: i64, v: i64) -> i64 {
+  st[i & 15] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i & 255])
+  }
+  return 0
+}
+
+fn ig(i: i64) -> i64 {
+  if 0 <= i && i < SRCMAX && i < sget(S_N) {
+    return i64(src[i & SRCMASK])
+  }
+  return 0
+}
+
+fn bget(b: i64, f: i64) -> i64 {
+  return blk[((b & BMASK) * 8 + f) & 524287]
+}
+
+fn bset(b: i64, f: i64, v: i64) -> i64 {
+  blk[((b & BMASK) * 8 + f) & 524287] = v
+  return 0
+}
+
+fn known(b: i64) -> i64 {
+  return i64(0 <= b && b < NB && bget(b, B_EPOCH) == sget(S_EPOCH))
+}
+
+fn starts(p: i64, off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    if ig(p + i) != dch(off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# the first place of the text in [p, e), or -1
+fn find(p: i64, e: i64, off: i64, n: i64) -> i64 {
+  var i = p
+  while i + n <= e {
+    if starts(i, off, n) == 1 {
+      return i
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn line_end(p: i64) -> i64 {
+  let n = sget(S_N)
+  var e = p
+  while e < n && ig(e) != 10 {
+    e = e + 1
+  }
+  return e
+}
+
+fn is_digit(c: i64) -> i64 {
+  return i64(48 <= c && c <= 57)
+}
+
+fn digits_end(p: i64) -> i64 {
+  var i = p
+  while is_digit(ig(i)) == 1 {
+    i = i + 1
+  }
+  return i
+}
+
+# the bits of the decimal number at p
+fn number(p: i64) -> i64 {
+  var i = p
+  var neg = 0
+  if ig(i) == 45 {
+    neg = 1
+    i = i + 1
+  }
+  var v = 0
+  while is_digit(ig(i)) == 1 {
+    v = v * 10 + ig(i) - 48
+    i = i + 1
+  }
+  if neg == 1 {
+    return 0 - v
+  }
+  return v
+}
+
+# the end of the integer literal at p, or -1
+fn literal_end(p: i64) -> i64 {
+  var i = p
+  if ig(i) == 45 {
+    i = i + 1
+  }
+  if is_digit(ig(i)) == 0 {
+    return -1
+  }
+  return digits_end(i)
+}
+
+fn ule(a: i64, b: i64) -> i64 {
+  let m = 1 << 63
+  return i64((a ^ m) <= (b ^ m))
+}
+
+# the block whose `bN` starts the line, or -1
+fn label_of(p: i64, e: i64) -> i64 {
+  if ig(p) != 98 || is_digit(ig(p + 1)) == 0 {
+    return -1
+  }
+  let q = digits_end(p + 1)
+  if ig(q) != 58 {
+    return -1
+  }
+  return number(p + 1)
+}
+
+fn is_terminator(p: i64) -> i64 {
+  if starts(p, "D_BR.off", "D_BR.len") == 1 || starts(p, "D_CONDBR.off", "D_CONDBR.len") == 1 {
+    return 1
+  }
+  if starts(p, "D_SWITCH.off", "D_SWITCH.len") == 1 || starts(p, "D_RET.off", "D_RET.len") == 1 {
+    return 1
+  }
+  return starts(p, "D_UNREACH.off", "D_UNREACH.len")
+}
+
+# the next ` bN` target of a terminator at or after p: the place of its digits, or -1
+fn target_at(p: i64, e: i64) -> i64 {
+  var i = p
+  while i + 2 < e {
+    if ig(i) == 32 && ig(i + 1) == 98 && is_digit(ig(i + 2)) == 1 {
+      let q = digits_end(i + 2)
+      if q >= e || ig(q) == 44 {
+        return i + 2
+      }
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn compare_op(p: i64) -> i64 {
+  if starts(p, "O_EQ.off", "O_EQ.len") == 1 {
+    return 0
+  }
+  if starts(p, "O_NE.off", "O_NE.len") == 1 {
+    return 1
+  }
+  if starts(p, "O_SLT.off", "O_SLT.len") == 1 {
+    return 2
+  }
+  if starts(p, "O_SLE.off", "O_SLE.len") == 1 {
+    return 3
+  }
+  if starts(p, "O_SGT.off", "O_SGT.len") == 1 {
+    return 4
+  }
+  if starts(p, "O_SGE.off", "O_SGE.len") == 1 {
+    return 5
+  }
+  if starts(p, "O_ULT.off", "O_ULT.len") == 1 {
+    return 6
+  }
+  if starts(p, "O_ULE.off", "O_ULE.len") == 1 {
+    return 7
+  }
+  if starts(p, "O_UGT.off", "O_UGT.len") == 1 {
+    return 8
+  }
+  if starts(p, "O_UGE.off", "O_UGE.len") == 1 {
+    return 9
+  }
+  return -1
+}
+
+# Constants are printed sign-extended from their own type, which keeps both
+# orders, so 64-bit comparisons answer for the narrower types too.
+fn eval(op: i64, a: i64, b: i64) -> i64 {
+  if op == 0 {
+    return i64(a == b)
+  }
+  if op == 1 {
+    return i64(a != b)
+  }
+  if op == 2 {
+    return i64(a < b)
+  }
+  if op == 3 {
+    return i64(a <= b)
+  }
+  if op == 4 {
+    return i64(a > b)
+  }
+  if op == 5 {
+    return i64(a >= b)
+  }
+  if op == 6 {
+    return 1 - ule(b, a)
+  }
+  if op == 7 {
+    return ule(a, b)
+  }
+  if op == 8 {
+    return 1 - ule(a, b)
+  }
+  return ule(b, a)
+}
+
+# remember `%N = <compare> K1, K2`
+fn note_compare(p: i64, e: i64) -> i64 {
+  if ig(p) != 32 || ig(p + 2) != 37 {
+    return 0
+  }
+  let reg = number(p + 3)
+  let q = find(p, e, "D_EQSIGN.off", "D_EQSIGN.len")
+  if q < 0 || reg < 0 || reg >= NREG {
+    return 0
+  }
+  let o = q + 3
+  let op = compare_op(o)
+  if op < 0 {
+    return 0
+  }
+  var a = o + 3
+  if op >= 2 {
+    a = o + 4
+  }
+  let ae = literal_end(a)
+  if ae < 0 || ig(ae) != 44 {
+    return 0
+  }
+  let b = ae + 2
+  let be = literal_end(b)
+  if be < 0 || be != e {
+    return 0
+  }
+  cval[reg & RMASK] = sget(S_EPOCH) * 2 + eval(op, number(a), number(b))
+  return 0
+}
+
+# the value of the branch condition at p: 0, 1, or -1 when unknown
+fn condition(p: i64) -> i64 {
+  if ig(p) == 37 {
+    let reg = number(p + 1)
+    if reg >= 0 && reg < NREG {
+      let v = cval[reg & RMASK]
+      if v / 2 == sget(S_EPOCH) {
+        return v & 1
+      }
+    }
+    return -1
+  }
+  let e = literal_end(p)
+  if e < 0 || ig(e) != 44 {
+    return -1
+  }
+  return i64(number(p) != 0)
+}
+
+# does any case bound of the switch need more than 32 bits
+fn wide_cases(p: i64, e: i64) -> i64 {
+  var i = p
+  while i < e {
+    if is_digit(ig(i)) == 1 && ig(i - 1) != 98 {
+      if ule(number(i), 4294967295) == 0 {
+        return 1
+      }
+      i = digits_end(i)
+    } else {
+      i = i + 1
+    }
+  }
+  return 0
+}
+
+# the target of `Switch K, default bD, lo...hi: bN, v: bM`, or -1
+fn switch_target(p: i64, e: i64) -> i64 {
+  let x = p + "D_SWITCH.len"
+  let xe = literal_end(x)
+  if xe < 0 || starts(xe, "D_DEFAULT.off", "D_DEFAULT.len") == 0 {
+    return -1
+  }
+  let d = xe + "D_DEFAULT.len"
+  var i = digits_end(d)
+  var v = number(x)
+  if v < 0 && wide_cases(i, e) == 0 {
+    v = v & 4294967295
+  }
+  while i < e {
+    if ig(i) != 44 {
+      return -1
+    }
+    let lo = i + 2
+    var q = literal_end(lo)
+    if q < 0 {
+      return -1
+    }
+    var hi = lo
+    if starts(q, "D_RANGE.off", "D_RANGE.len") == 1 {
+      hi = q + "D_RANGE.len"
+      q = literal_end(hi)
+      if q < 0 {
+        return -1
+      }
+    }
+    if ig(q) != 58 || ig(q + 2) != 98 {
+      return -1
+    }
+    let target = q + 3
+    if ule(number(lo), v) == 1 && ule(v, number(hi)) == 1 {
+      return number(target)
+    }
+    i = digits_end(target)
+  }
+  return number(d)
+}
+
+fn visit(b: i64) -> i64 {
+  if known(b) == 0 || bget(b, B_REACH) == 1 {
+    return 0
+  }
+  bset(b, B_REACH, 1)
+  let top = sget(S_TOP)
+  work[top & BMASK] = b
+  sset(S_TOP, top + 1)
+  return 0
+}
+
+# find the blocks of the function in [p, e); 1 when its shape is understood
+fn index_blocks(p: i64, e: i64) -> i64 {
+  var i = p
+  var cur = -1
+  var term = -1
+  var count = 0
+  while i < e {
+    let le = line_end(i)
+    let label = label_of(i, le)
+    if label >= 0 {
+      if cur >= 0 {
+        bset(cur, B_END, i)
+        bset(cur, B_TERM, term)
+        if term < 0 {
+          return 0
+        }
+      }
+      if label >= NB || known(label) == 1 || count >= NB {
+        return 0
+      }
+      cur = label
+      term = -1
+      bset(cur, B_EPOCH, sget(S_EPOCH))
+      bset(cur, B_START, i)
+      bset(cur, B_REACH, 0)
+      bset(cur, B_GOTO, -1)
+      order[count & BMASK] = cur
+      count = count + 1
+    } else if cur >= 0 {
+      note_compare(i, le)
+      term = -1
+      if is_terminator(i) == 1 {
+        term = i
+      }
+    }
+    i = le + 1
+  }
+  sset(S_NORDER, count)
+  if cur < 0 || term < 0 {
+    return 0
+  }
+  bset(cur, B_END, e)
+  bset(cur, B_TERM, term)
+  return 1
+}
+
+# decide the constant branch that ends block b
+fn fold_terminator(b: i64) -> i64 {
+  let t = bget(b, B_TERM)
+  let e = line_end(t)
+  if starts(t, "D_CONDBR.off", "D_CONDBR.len") == 1 {
+    let c = condition(t + "D_CONDBR.len")
+    if c < 0 {
+      return 0
+    }
+    var q = target_at(t, e)
+    if c == 0 && q >= 0 {
+      q = target_at(digits_end(q), e)
+    }
+    if q >= 0 {
+      bset(b, B_GOTO, number(q))
+      sset(S_CHANGED, 1)
+    }
+  } else if starts(t, "D_SWITCH.off", "D_SWITCH.len") == 1 {
+    let to = switch_target(t, e)
+    if to >= 0 {
+      bset(b, B_GOTO, to)
+      sset(S_CHANGED, 1)
+    }
+  }
+  return 0
+}
+
+fn follow(b: i64) -> i64 {
+  let to = bget(b, B_GOTO)
+  if to >= 0 {
+    visit(to)
+    return 0
+  }
+  let t = bget(b, B_TERM)
+  let e = line_end(t)
+  var q = target_at(t, e)
+  while q >= 0 {
+    visit(number(q))
+    q = target_at(digits_end(q), e)
+  }
+  return 0
+}
+
+fn reach_all() -> i64 {
+  var k = 0
+  while k < sget(S_NORDER) {
+    fold_terminator(order[k & BMASK])
+    k = k + 1
+  }
+  sset(S_TOP, 0)
+  visit(order[0])
+  while sget(S_TOP) > 0 {
+    let top = sget(S_TOP) - 1
+    sset(S_TOP, top)
+    follow(work[top & BMASK])
+  }
+  k = 0
+  while k < sget(S_NORDER) {
+    if bget(order[k & BMASK], B_REACH) == 0 {
+      sset(S_CHANGED, 1)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# how many edges lead from block `from` to block `to` now
+fn edges(from: i64, to: i64) -> i64 {
+  if known(from) == 0 || bget(from, B_REACH) == 0 {
+    return 0
+  }
+  let g = bget(from, B_GOTO)
+  if g >= 0 {
+    return i64(g == to)
+  }
+  let t = bget(from, B_TERM)
+  let e = line_end(t)
+  var n = 0
+  var q = target_at(t, e)
+  while q >= 0 {
+    if number(q) == to {
+      n = n + 1
+    }
+    q = target_at(digits_end(q), e)
+  }
+  return n
+}
+
+# count one more mention of predecessor `from`; 1 while an edge is left for it
+fn take_edge(from: i64, to: i64) -> i64 {
+  if from < 0 || from >= NB {
+    return 0
+  }
+  if eepoch[from & BMASK] != sget(S_EDGE) {
+    eepoch[from & BMASK] = sget(S_EDGE)
+    ecount[from & BMASK] = edges(from, to)
+  }
+  if ecount[from & BMASK] <= 0 {
+    return 0
+  }
+  ecount[from & BMASK] = ecount[from & BMASK] - 1
+  return 1
+}
+
+fn put(c: i64) -> i64 {
+  let n = sget(S_OUT)
+  if n < 0 || SRCMAX <= n {
+    sys_exit(1)
+  }
+  outp[n & SRCMASK] = u8(c & 255)
+  sset(S_OUT, n + 1)
+  return 0
+}
+
+fn copy(from: i64, to: i64) -> i64 {
+  var i = from
+  while i < to {
+    put(ig(i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn put_data(off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    put(dch(off + i))
+    i = i + 1
+  }
+  return 0
+}
+
+fn put_num(v: i64) -> i64 {
+  if v >= 10 {
+    put_num(v / 10)
+  }
+  put(48 + v % 10)
+  return 0
+}
+
+# `bN:  ; preds bA bB`
+fn emit_label(b: i64, p: i64, e: i64) -> i64 {
+  let q = find(p, e, "D_PREDS.off", "D_PREDS.len")
+  if q < 0 {
+    copy(p, e)
+    put(10)
+    return 0
+  }
+  copy(p, q)
+  sset(S_EDGE, sget(S_EDGE) + 1)
+  var i = q + "D_PREDS.len"
+  var any = 0
+  while i + 2 < e + 1 {
+    if ig(i) == 32 && ig(i + 1) == 98 {
+      let end = digits_end(i + 2)
+      let from = number(i + 2)
+      if take_edge(from, b) == 1 {
+        if any == 0 {
+          put_data("D_PREDS.off", "D_PREDS.len")
+          any = 1
+        }
+        put(32)
+        put(98)
+        put_num(from)
+      }
+      i = end
+    } else {
+      i = i + 1
+    }
+  }
+  put(10)
+  return 0
+}
+
+# `  %5:i32 = Phi [b0: 0], [b6: %64]`
+fn emit_phi(b: i64, p: i64, e: i64) -> i64 {
+  var i = p
+  while i < e && ig(i) != 91 {
+    i = i + 1
+  }
+  copy(p, i)
+  sset(S_EDGE, sget(S_EDGE) + 1)
+  var any = 0
+  while i < e && ig(i) == 91 {
+    var c = i
+    while c < e && ig(c) != 93 {
+      c = c + 1
+    }
+    if take_edge(number(i + 2), b) == 1 {
+      if any == 1 {
+        put(44)
+        put(32)
+      }
+      copy(i, c + 1)
+      any = 1
+    }
+    i = c + 1
+    if ig(i) == 44 {
+      i = i + 2
+    }
+  }
+  copy(i, e)
+  put(10)
+  return 0
+}
+
+fn emit_block(b: i64) -> i64 {
+  var i = bget(b, B_START)
+  let end = bget(b, B_END)
+  var e = line_end(i)
+  emit_label(b, i, e)
+  i = e + 1
+  while i < end {
+    e = line_end(i)
+    if i == bget(b, B_TERM) && bget(b, B_GOTO) >= 0 {
+      put_data("D_NEWBR.off", "D_NEWBR.len")
+      put_num(bget(b, B_GOTO))
+      put(10)
+    } else if find(i, e, "D_PHI.off", "D_PHI.len") >= 0 {
+      emit_phi(b, i, e)
+    } else {
+      copy(i, e)
+      put(10)
+    }
+    i = e + 1
+  }
+  return 0
+}
+
+# the function from its `func` line at p to its `}` line at close
+fn do_function(p: i64, close: i64) -> i64 {
+  sset(S_EPOCH, sget(S_EPOCH) + 1)
+  sset(S_CHANGED, 0)
+  let body = line_end(p) + 1
+  var ok = 0
+  if body < close {
+    ok = index_blocks(body, close)
+  }
+  if ok == 1 {
+    reach_all()
+  }
+  if ok == 0 || sget(S_CHANGED) == 0 {
+    copy(p, close)
+    return 0
+  }
+  copy(p, body)
+  var k = 0
+  while k < sget(S_NORDER) {
+    let b = order[k & BMASK]
+    if bget(b, B_REACH) == 1 {
+      emit_block(b)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the `}` line that ends the function starting at p, or -1
+fn closing(p: i64) -> i64 {
+  let n = sget(S_N)
+  var i = p
+  while i < n {
+    let e = line_end(i)
+    if e - i == 1 && ig(i) == 125 {
+      return i
+    }
+    i = e + 1
+  }
+  return -1
+}
+
+fn run() -> i64 {
+  let n = sget(S_N)
+  var p = 0
+  while p < n {
+    var close = -1
+    if starts(p, "D_FUNC.off", "D_FUNC.len") == 1 {
+      close = closing(p)
+    }
+    if close >= 0 {
+      do_function(p, close)
+      p = close
+    }
+    let e = line_end(p)
+    copy(p, e)
+    if e < n {
+      put(10)
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+fn read_all() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= SRCMAX - 65536 {
+      let got = sys_read(0, src, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      sys_exit(1)
+    }
+  }
+  sset(S_N, n)
+  return 0
+}
+
+entry fn main() -> i64 {
+  read_all()
+  sset(S_OUT, 0)
+  sset(S_EPOCH, 0)
+  sset(S_EDGE, 0)
+  run()
+  let o = sget(S_OUT)
+  if 0 < o && o <= SRCMAX {
+    let w = sys_write(1, outp, 0, o)
+    if w != o {
+      sys_exit(1)
+    }
+  }
+  sys_exit(0)
+  return 0
+}
