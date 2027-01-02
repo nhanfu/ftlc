@@ -57,3 +57,16 @@ Fixed in `ccasm`: `rip_imm_fix` subtracts the trailing immediate size from the
 RIP-relative reference for the immediate forms of `mov`, `test`, the ALU
 instructions, shifts/rotates and `imul`. The ccasm/ccelf output now matches
 `as`/`ld` on all 246 pipeline programs in the ccelf check.
+
+## Fixed: "out of space" on large programs
+
+`ccelf` held 8192 symbols for a whole link and 8000 for an object, and every
+block label is a symbol, so a few hundred functions passed that. It now holds
+262144, finds a symbol by a hash of its name, and reads objects up to 16 MiB.
+
+## Fixed: a libc function had two addresses
+
+Code that takes the address of a libc function gets its PLT entry, while a
+static initializer such as `int (*p)(const char *) = atoi;` got the address in
+libc, so `p == atoi` was false. `ccelf` now writes the PLT entry into the data
+too. Test: `tests/629_libc_fnptr.c`.
