@@ -56,7 +56,7 @@ fn is_decl_start() -> i64 {
   if k == tok::K_ID {
     let cw = state::word_at(p)
     if cw == state::CW_CLASS || cw == state::CW_CONSTEXPR || cw == state::CW_DECLTYPE
-        || cw == state::CW_CONSTINIT || cw == state::CW_ALIGNAS {
+        || cw == state::CW_CONSTINIT || cw == state::CW_ALIGNAS || cw == state::CW_TLS {
       return 1
     }
     # `A::b` starts a declaration only when it names a type
@@ -742,7 +742,95 @@ fn copy_initialize(ty: i64, obj: i64, value: i64) -> i64 {
 }
 
 # `static T name = constant;` in a function: a global with a name of its own, seen only here
+# a `thread_local` of a block: its image is built like a static local, and each thread works on its own copy
+fn thread_local_here(ms: i64, ty: i64) -> i64 {
+  if state::is_ref(ty) == 1 {
+    state::fail()
+  }
+  let ec = state::elem_class(ty)
+  var dtor = -1
+  var size = 0
+  if ec >= 0 {
+    if ops::constant_construction(ec) == 0 || (state::is_array(ty) == 1 && ops::class_needs_ctor(ec) == 1) {
+      state::fail()
+    }
+    size = state::ty_size(ec)
+    if ops::class_has_dtor(ec) == 1 {
+      dtor = ops::find_user_dtor(ec)
+      if dtor < 0 {
+        dtor = ops::ensure_dtor(ec)
+      }
+    }
+  }
+  return state::tls_add(ms, dtor, size)
+}
+
+# 1 when the braced list or string at token p (behind an optional '=') holds only literals, `&name` and nullptr
+fn literal_list(p0: i64) -> i64 {
+  var p = p0
+  if tok::tk_get(p) == tok::K_ASSIGN {
+    p = p + 1
+  }
+  if tok::tk_get(p) == tok::K_STR {
+    return 1
+  }
+  var d = 0
+  var more = 1
+  while more == 1 {
+    let k = tok::tk_get(p)
+    if k == tok::K_EOF {
+      return 0
+    }
+    if k == tok::K_LBRACE {
+      d = d + 1
+    } else if k == tok::K_RBRACE {
+      d = d - 1
+      more = i64(d > 0)
+    } else if k == tok::K_LP || (k == tok::K_ID && tok::tk_get(p - 1) != tok::K_AMP && state::word_at(p) != state::CW_NULLPTR) {
+      return 0
+    }
+    p = p + 1
+  }
+  return 1
+}
+
+# the value a block's `thread_local` starts from, made before main so that no thread can copy it half made
+fn thread_local_value(ms: i64, ty: i64, si: i64) -> i64 {
+  if static_init::run_mode() != 1 {
+    state::fail()
+  }
+  if static_list_here(ty) == 1 {
+    if literal_list(tok::st_get(tok::S_POS)) == 0 {
+      state::fail()
+    }
+    if tok::peek_kind() == tok::K_ASSIGN {
+      tok::advance()
+    }
+    let list = decl::parse_initlist(ty)
+    let full = ast::ty(list)
+    model::sy_set(ms, model::SY_TY, full)
+    state::syset(si, state::S_TY, full)
+    static_init::add_init(ast::bin(model::NK_ASSIGN, full, expr::var_node(ms, full), list))
+  } else if state::is_struct(ty) == 1 {
+    # only `x` and `x{}`: arguments could differ from thread to thread
+    if tok::peek_kind() == tok::K_LBRACE && tok::tk_get(tok::st_get(tok::S_POS) + 1) == tok::K_RBRACE {
+      tok::advance()
+      tok::advance()
+    }
+    if ops::class_needs_ctor(ty) == 1 {
+      static_init::add_init(ops::construct_object(ty, expr::var_node(ms, ty), -1))
+    }
+  } else if tok::peek_kind() == tok::K_ASSIGN {
+    tok::advance()
+    if state::keep_initializer(ms, ty, expr::parse_assign()) == 0 {
+      state::fail()
+    }
+  }
+  return 0
+}
+
 fn parse_static_local(base: i64) -> i64 {
+  let tls = state::g(state::W_SPEC_TLS)
   var more = 1
   var runs = -1
   while more == 1 {
@@ -773,7 +861,10 @@ fn parse_static_local(base: i64) -> i64 {
     let mo = state::mcopy_tok(noff, nlen)
     let si = state::sym_add(mo, nlen, ms, ty)
     state::syset(si, state::S_SCOPE, state::depth())
-    if static_list_here(ty) == 1 {
+    if tls == 1 {
+      thread_local_here(ms, ty)
+      thread_local_value(ms, ty, si)
+    } else if static_list_here(ty) == 1 {
       # `static T a[] = {...}`: the values are stored the first time control passes here
       if static_init::run_mode() != 1 {
         state::fail()
@@ -827,7 +918,8 @@ fn parse_local_decl() -> i64 {
   if state::g(state::W_SPEC_EXTERN) == 1 || state::g(state::W_SPEC_ALIGN) > 0 {
     state::fail()
   }
-  if state::g(state::W_SPEC_STATIC) == 1 {
+  # `thread_local` in a block has static storage, said or not
+  if state::g(state::W_SPEC_STATIC) == 1 || state::g(state::W_SPEC_TLS) == 1 {
     return parse_static_local(base)
   }
   let blk = stmt_new(model::NK_BLOCK)
