@@ -628,8 +628,13 @@ ccfn-narrow_floats
 ccfn-form_fp_abs
 ccfn-eliminate_dead_code
 ccfn-order_blocks
+ccfn-form_value_tables
+ccfn-simplify
+ccfn-eliminate_dead_code
 ccfn-duplicate_small_joins
 ccfn-merge_select_diamonds
+ccfn-branch_loaded_steps
+ccfn-branch_recurrent_selects
 ccfn-prefetch_tree_descents
 ccfn-prefetch_search_probes
 ccfn-order_blocks
@@ -644,6 +649,8 @@ ccfn-fold_known_compares
 ccfn-simplify
 ccfn-fold_constant_branches
 ccfn-simplify_cfg
+ccfn-eliminate_dead_code
+ccfn-reload_constant_loads
 ccfn-eliminate_dead_code
 ccfn-sink_into_arms
 ccfn-drop_stores_of_loaded_values
@@ -838,7 +845,7 @@ compile_to_asm() {
       [ "$run" -eq 1 ] || continue
       [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
       rc=0
-      if [ "$p" = ccfn-constant_local_tables ] || [ "$p" = ccfn-slp ]; then
+      if [ "$p" = ccfn-constant_local_tables ] || [ "$p" = ccfn-slp ] || [ "$p" = ccfn-form_value_tables ]; then
         # the new constants it makes come on stderr as metadata lines
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" 2> "$U/newglobs" || rc=$?
         if [ "$rc" -eq 0 ]; then cat "$U/newglobs" >> "$U/unit.meta"; fi

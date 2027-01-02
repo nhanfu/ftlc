@@ -20,7 +20,7 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `lower_target_ops` | not run on x86-64, which has all the target operations |
 | `identical_functions` | a compile-time shortcut: identical functions get a copy of the code already made for the first, so the output is the same either way |
 
-## Ported since (8)
+## Ported since (12)
 
 | step | where |
 | --- | --- |
@@ -31,15 +31,17 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `merge_zero_fills` | `ccfn-merge_zero_fills`, at `-O0` |
 | `infer_noreturn` | `ccfn-infer_noreturn`, at `-O1` and up; before it, `if (x) { exit(1); link_error(); }` failed to link |
 | `fold_double_negations` | `ccfn-fold_double_negations`, at `-O0` |
+| `form_value_tables` | `ccfn-form_value_tables`, before `ccfn-duplicate_small_joins` |
+| `branch_loaded_steps` | `ccfn-branch_loaded_steps`, after `ccfn-merge_select_diamonds` |
+| `branch_recurrent_selects` | `ccfn-branch_recurrent_selects`, after it; the port has no cold blocks |
+| `reload_constant_loads` | `ccfn-reload_constant_loads`, before `ccfn-sink_into_arms`; only read-only and static globals, as the driver records no written globals |
 | `instrument_profile` | `ccfn-instrument_profile`, for `-fprofile-generate` |
 
-## Missing, speed only (9)
+## Missing, speed only (5)
 
 | area | steps |
 | --- | --- |
 | loops and vectors | `align_fill_loops`, `collapse_nests`, `vectorize_byte_row`, `vector_from_lane_loads`, `promote_vector_buffers` |
-| branches | `branch_loaded_steps`, `branch_recurrent_selects`, `form_value_tables` |
-| code and memory | `reload_constant_loads` |
 
 `align_fill_loops` and `collapse_nests` are also named as not ported in
 `ccfn-vectorize/README.md`.
