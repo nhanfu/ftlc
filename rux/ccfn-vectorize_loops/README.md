@@ -1,38 +1,47 @@
 # ccfn-vectorize_loops: FTLC `vectorize_loops`
 
 Port of part of `vectorize_loops` from FTLC 0.4.28 `src/ir/vectorize.cpp` on
-`rux/irlib`. This is the pass `rux/ccdriver/ftlc-rux.sh` runs (x86-64, AVX2
-vectors only, no AVX-512). `rux/ccfn-vectorize/` is an older copy with only
-part of it.
+`rux/irlib`, the pass `rux/ccdriver/ftlc-rux.sh` runs (x86-64, AVX2 vectors
+only, no AVX-512). `rux/ccfn-vectorize/` is an older copy with only part of it.
 
-```sh
-"$RUL_LANG/rux/build/ruxc" --lib="$PWD/rux" rux/ccfn-vectorize_loops/vectorize_loops.rux OUT
-```
+Float and double loops are `FloatVectorizer` in `rux/irvec/vec.rux`. The
+integer shapes are in `vectorize_loops.rux`.
 
-## Ported
+## Element-wise loops
 
-A loop is one block that counts an `i64` up by 1 to an invariant bound. It may
-be entered by a branch or by a guard (`if (n > 0)` before the loop).
+Handled: copy, add, sub, mul (16 and 32 bit), and, or, xor and shifts by a
+constant (32 and 64 bit) over 8, 16, 32 and 64 bit lanes, with invariant
+operands and overlap guards for pointer operands.  Byte and word invariants are
+splatted as their 32-bit repeat, as FTLC does.
 
-- Float and double loops: `FloatVectorizer`, in `rux/irvec/vec.rux`
-  (elementwise, in-order sums, match counts, `i32` conversions, sqrt, fma, abs,
-  neg).
-- Fill: `a[i] = v` for 32- and 64-bit elements.
-- Elementwise: `i32`/`i64` loads and stores with add, sub, and, or, xor, and
-  `i32` mul, with invariant operands and the overlap guard.
-- Integer reductions: one `i32` or `i64` accumulator (add, and, or, xor) over
-  `i32` or `i64` elements, including `i32` elements widened into an `i64` sum,
-  with add, sub, and, or, xor, `i32` mul and constant shifts in the terms.
+Fills of 8, 16 and 64 bit lanes go through the same form.  Sum, and, or and
+xor reductions over 32 and 64 bit lanes are carried in one accumulator per
+unrolled copy and folded after the vector loop.
+
+Over 32 bit lanes, compares and selects (with absolute value, min and max
+forms), signed and unsigned min and max reductions, conditional sums and counts
+are handled too.
+
+## Reductions and search loops
+
+At the end of the file, for the loops the form above leaves alone:
+
+- sums of 32-bit elements into a 64-bit accumulator;
+- sums and counts over 8 and 16-bit elements, and unsigned byte sums
+  (`vpsadbw`);
+- counts with unsigned compares, and counts of 64-bit elements or into a
+  64-bit accumulator;
+- signed 64-bit min and max;
+- search loops (`if (a[i] == key)` or `!=`) over 16 and 32-bit elements;
+- loops entered from a guard (`if (n > 0)`) instead of a preheader.
 
 ## Not ported
 
-- Integer reductions: min, max, counting and compares, byte and 16-bit
-  elements, sums of absolute differences.
-- Search loops, interleaved arrays, permutations, reversed and strided loads.
-- Down-counting loops, `int` counters, steps other than 1, loops of more than
-  one block.
-- `collapse_nests`, `align_fill_loops` and the rewrites FTLC runs before
-  vectorizing.
+Loops with branches left in the body (masked loads and stores), unsigned
+element-wise compares, unsigned 64-bit min and max, inductions stored as
+values, 64-bit multiply, and FTLC's other vectorizers (16-bit dot, sum of
+absolute differences of two arrays, interleave, byte rows, fill alignment,
+nest collapsing).
 
 The output matches FTLC's shape, not its bytes: value numbers differ.
 
@@ -42,5 +51,5 @@ The output matches FTLC's shape, not its bytes: value numbers differ.
 FTLC, and compare what they print.
 
 ```sh
-FTLC_RUX_STRICT=1 sh rux/ccdriver/ftlc-rux.sh rux/ccfn-vectorize_loops/tests/02_reductions.c -O1 -o OUT
+FTLC_RUX_STRICT=1 sh rux/ccdriver/ftlc-rux.sh rux/ccfn-vectorize_loops/tests/06_search.c -O1 -o OUT
 ```

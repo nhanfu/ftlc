@@ -1,4 +1,35 @@
-# IR pass mismatches against irpass-ref 0.4.28: NOT triaged
+# IR pass mismatches against irpass-ref 0.4.28
+
+## Triage, Jan 2 2027 (base f165e311)
+
+Each row of the table below was rerun on its smallest input only, with the four preps of `pd.py`.
+
+| row | verdict |
+|---|---|
+| `fold_dominated_branches` diff | real, **fixed**: `x < n` now decides `x <= n`. Over all 1846 test inputs: 7380 same, 4 arena (`216_large_globals.c`), 0 diff |
+| `end_noreturn_blocks` diff | real, **fixed**: a program's own `exit` shared the runtime's name, so the callee record was the wrong one. Over all test inputs: 7384 same, 4 arena (`216_large_globals.c`), 0 diff |
+| `promote_loop_loads`, `widen_sign_extensions` arena | not a pass bug: only the `; mem=T` lane note of `rux/irlib` differed; `pd.py` now ignores it on vector ops |
+| `duplicate_small_joins`, `forward_invariant_locals`, `hoist_loop_invariants`, `if_convert`, `lower_builtin_calls`, `narrow_floats`, `propagate_constant_arguments`, `reassociate_by_height`, `simplify_cfg`, `thread_decided_branches` diff; `fold_constant_branches`, `simplify_cfg`, `widen_sign_extensions` plaindiff | no longer differs on that input |
+| `fold_unwritten_globals`, `hoist_loop_invariants`, `merge_zero_stores`, `ccir-branches`, `ccir-constants`, `ccir-jumpthread`, `ccir-mem2reg`, `ccir-switch` plaindiff | still differs on plain input; not looked at (may be only missing facts) |
+
+Not in the table, not triaged: a partial wider run at `8bd1686` (28000 of 199260 jobs) also reported differences in
+`inline_calls` (1036, not checked whether it is the harness), `constant_local_tables`, `unroll_loops`, `vectorize`.
+Some of its `diff` counts may be the lane note above.
+
+## Callee lookup by name
+
+`calls::callee` (`rux/irlib`) took the first function with the call's name; it now agrees with the call's runtime flag,
+then picks the closest signature. On the 48 test inputs with shared names: `return_in_registers` 4 diffs to 0,
+`register_args` 4 fewer plaindiffs, the other users unchanged.
+
+The other four passes with their own lookup follow the same rule. Records that fit a call equally well (const and
+non-const overloads print alike) are `calls::ties`: such a call gives no constant argument and proves no argument
+uncaptured unless every tied record does. `propagate_constant_arguments` on 51 inputs with shared names: 76 diffs to 24,
+all of them constants FTLC propagates and the port does not (6 inputs). `combine_sincos`, `hoist_loop_invariants` and
+`eliminate_dead_stores` give the same results as before there; `eliminate_dead_stores` refuses 196 of those 204 runs,
+so its change is hardly exercised.
+
+## First run (older code)
 
 Run stopped at 28000 of 37800 jobs; the counts are a lower bound and nobody has looked at them yet.
 `diff` = the port's output differs on the full-format input (likelier a real bug). `plaindiff` = differs on plain

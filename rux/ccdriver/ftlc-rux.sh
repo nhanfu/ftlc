@@ -529,7 +529,9 @@ ccfn-eliminate_dead_code
 ccfn-combine_byte_loads
 ccfn-combine_byte_stores
 ccfn-merge_loop_entries
+ccfn-hoist_loop_invariants
 ccfn-retire_narrow_counters
+ccfn-local_value_numbering
 ccfn-order_blocks
 ccfn-promote_loop_loads
 ccfn-order_blocks
@@ -542,6 +544,10 @@ ccfn-fold_constant_branches
 ccfn-simplify_cfg
 ccfn-eliminate_dead_code
 ccfn-fold_loop_bound_compares
+ccfn-recognize_bit_loops
+ccfn-simplify
+ccfn-simplify_cfg
+ccfn-eliminate_dead_code
 ccfn-merge_equality_chains
 ccfn-fold_branch_conditions
 ccfn-fold_branch_conditions_one_bit
@@ -747,6 +753,9 @@ compile_to_asm() {
         # the new constants it makes come on stderr as metadata lines
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" 2> "$U/newglobs" || rc=$?
         if [ "$rc" -eq 0 ]; then cat "$U/newglobs" >> "$U/unit.meta"; fi
+      elif [ "$p" = ccfn-hoist_loop_invariants ]; then
+        # the driver has no alias or callee facts: say so, and the pass moves only what needs none
+        { cat "$U/unit.meta"; printf '; facts none\n'; cat "$IR"; } | "$BUILD/p_$p" > "$IRN" || rc=$?
       elif [ "$tag" = full ]; then
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" || rc=$?
       else

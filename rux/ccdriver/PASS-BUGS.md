@@ -1,17 +1,18 @@
 # Pass problems found while wiring `-O1`/`-O2`
 
-## Wrong pass: `ccfn-hoist_loop_invariants` needs full-format facts
+## Wired without facts: `ccfn-hoist_loop_invariants`
 
 The port reads the full-format memory/alias summary, callee attributes and
 block facts. The driver supplies only `meta.rux` module/global/string lines
 with plain lowering IR, so absent facts default to "readonly call" and
-"nothing written". The pass then hoists calls and loads out of loops.
-With it added at its FTLC position (`merge_loop_entries`), the driver tests
-failed at `-O1`/`-O2`: `rux/ccdriver/tests/interp` (wrong exit status; `parse_args`
-hoisted `parse_expr` and loads out of its loop), `lz` (stdout differs), and
-`rux/ccdriver/tests/97_static_locals_deep.c` (exit 74 instead of 4). It was
-removed again and is omitted from `opt_passes` in `ftlc-rux.sh` until those
-full-format facts are available to the driver.
+"nothing written", and with them the pass hoisted calls and loads out of loops
+(`tests/interp`, `tests/lz`, `97_static_locals_deep.c` failed at `-O1`/`-O2`).
+
+The driver now runs it after `ccfn-merge_loop_entries` with a `; facts none`
+line. In that mode only addresses and arithmetic move: no load, call, division
+or vector operation, no reassociation and no hoisting into a guard. Loops whose
+invariant operand is a load from a global therefore stay scalar until the
+driver can supply the facts.
 
 ## Wrong pass: `ccfn-fold_unwritten_globals` changes test results
 
