@@ -773,6 +773,43 @@ env.isinf = (x) => (!Number.isNaN(x) && !Number.isFinite(x)) ? 1 : 0;
 env.isfinite = (x) => Number.isFinite(x) ? 1 : 0;
 env.signbit = (x) => (x < 0 || Object.is(x, -0)) ? 1 : 0;
 
+env.llabs = env.labs;
+env.lround = (x) => I64(env.round(x)); env.lroundf = env.lround; env.llround = env.lround; env.llroundf = env.lround;
+env.htonl = (x) => { const v = P(x) >>> 0; return ((v << 24) | ((v & 0xff00) << 8) | ((v >>> 8) & 0xff00) | (v >>> 24)) | 0; };
+env.ntohl = env.htonl;
+env.htons = (x) => { const v = P(x) & 0xffff; return ((v << 8) | (v >>> 8)) & 0xffff; };
+env.ntohs = env.htons;
+env.strdup = (s) => { const t = rdstr(s); const at = jsMalloc(t.length + 1); wrstr(at, t); return I64(at); };
+// wchar_t is a 4-byte int
+env.wcslen = (s) => { let a = P(s), n = 0; const d = dv(); while (d.getInt32(a + 4 * n, true) !== 0) n++; return I64(n); };
+env.wcscpy = (d, s) => {
+  const n = Number(env.wcslen(s));
+  mem().copyWithin(P(d), P(s), P(s) + 4 * (n + 1));
+  return I64(P(d));
+};
+
+env.__memcpy_chk = (d, s, n) => { mem().copyWithin(P(d), P(s), P(s) + Number(n)); return I64(P(d)); };
+env.strnlen = (s, max) => { const m = mem(), a = P(s), k = Number(max); let n = 0; while (n < k && m[a + n] !== 0) n++; return I64(n); };
+env.strcasecmp = (a, b) => {
+  const x = rdstr(a).toLowerCase(), y = rdstr(b).toLowerCase();
+  return x < y ? -1 : x > y ? 1 : 0;
+};
+env.wcscmp = (a, b) => {
+  const d = dv();
+  for (let i = P(a), j = P(b); ; i += 4, j += 4) {
+    const x = d.getInt32(i, true), y = d.getInt32(j, true);
+    if (x !== y) return x < y ? -1 : 1;
+    if (x === 0) return 0;
+  }
+};
+// struct in_addr arrives as the address of a copy; the result is one static buffer, as in libc
+env.inet_ntoa = (p) => {
+  const a = P(p);
+  if (state.ntoa === undefined) state.ntoa = jsMalloc(16);
+  wrstr(state.ntoa, Array.from(mem().slice(a, a + 4)).join('.'));
+  return I64(state.ntoa);
+};
+
 const envProxy = new Proxy(env, {
   get(target, prop) {
     if (prop in target) return target[prop];
