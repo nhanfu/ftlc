@@ -6,6 +6,7 @@
 C sources -> rux/pp -> minify.rux -> rux/ccdriver/meta.rux (data model + synth.c)
           -> rux/ccdriver/pf.rux + rux/ccsema/lower/lower.rux
           -> rux/ccfn-fold_constant_conditions -> rux/ccfn-drop_uncalled_functions
+          -> (-O0: rux/ccfn-merge_zero_fills)
           -> (-O1: irprep.rux, IR passes, inline.rux) -> irfin.rux
           -> (-O1: rux/ccfn-drop_uncalled_functions again)
           -> rux/ccemit -> rux/ccasm -> rux/ccelf

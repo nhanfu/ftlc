@@ -19,12 +19,15 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | `realign_locals` | folded into lowering: `ccsema/lower_func.rux` places over-aligned locals |
 | `lower_target_ops` | not run on x86-64, which has all the target operations |
 
-## Ported now (2)
+## Ported since (5)
 
 | step | where |
 | --- | --- |
 | `drop_uncalled_functions` | `ccfn-drop_uncalled_functions`; before it, an unused static function calling an undefined one failed to link at every level |
 | `fold_constant_conditions` | `ccfn-fold_constant_conditions`; before it, `if (sizeof(int) != 4) link_error();` failed to link at `-O0` |
+| `scalarize_small_locals` | `ccfn-scalarize_small_locals`, before `ccfn-inline_calls`; small struct callees are inlined as in FTLC |
+| `reciprocal_invariant_divisions` | `ccfn-reciprocal_invariant_divisions`, after vectorization |
+| `merge_zero_fills` | `ccfn-merge_zero_fills`, at `-O0` |
 
 ## Missing, changes what builds (1)
 
@@ -32,14 +35,14 @@ Only in the newer `src/` of this repository, so outside the port's reference:
 | --- | --- |
 | `instrument_profile` | `-fprofile-generate` is not supported by the driver |
 
-## Missing, speed only (15)
+## Missing, speed only (12)
 
 | area | steps |
 | --- | --- |
 | loops and vectors | `align_fill_loops`, `collapse_nests`, `vectorize_byte_row`, `vector_from_lane_loads`, `promote_vector_buffers` |
 | branches | `branch_loaded_steps`, `branch_recurrent_selects`, `form_value_tables` |
-| code and memory (`-O0` only) | `fold_double_negations`, `merge_zero_fills` |
-| code and memory | `scalarize_small_locals`, `reciprocal_invariant_divisions`, `reload_constant_loads` |
+| code and memory (`-O0` only) | `fold_double_negations` |
+| code and memory | `reload_constant_loads` |
 | whole program | `infer_noreturn`, `identical_functions` |
 
 `align_fill_loops` and `collapse_nests` are also named as not ported in

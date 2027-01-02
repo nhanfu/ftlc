@@ -66,11 +66,10 @@ printed it back as `0`, so `double z = -0.0` became `+0.0` at `-O1` while
 `-O0` preserved the sign. It now keeps the original `-0` token for that printed
 constant. `rux/ccdriver/tests/60_float_prec.c` covers the `-O0`/`-O1` match.
 
-## Open pass fault: constant 64-bit switch with a negative case
+## Fixed pass fault: 64-bit literals typed as 32-bit
 
-`ccfn-thread_decided_branches` takes `Switch -3, default bD,
+`ccfn-thread_decided_branches` took `Switch -3, default bD,
 18446744073709551613: bC` to the default, so at `-O1`
-`switch ((x, -3LL)) { case -3: ... }` ran the default. `condfold`
-(`ccfn-fold_constant_conditions`) now folds a switch on a literal right after
-lowering, which covers source constants; a constant that only optimization
-exposes would still reach the pass.
+`switch ((x, -3LL)) { case -3: ... }` ran the default, and it took
+`Eq -1, 4294967295` to be true. Fixed in b9c07fbc; its `BUGS.md` records the
+one case still guessed. Test: `ccfn-thread_decided_branches/tests/st_33_switch_long_negative.c`.
