@@ -163,6 +163,27 @@ for f in rux/ccemit/tests/*.c; do
   done
 done
 
+# tests/ir/*.ir: IR that the C tests cannot produce; each program exits 0 when the code is right
+for f in rux/ccemit/tests/ir/*.ir; do
+  [ -e "$f" ] || continue
+  base=$(basename "$f" .ir)
+  for opt in -O0 -O1; do
+    name="ir-$base$opt"
+    flag=""
+    [ "$opt" = "-O1" ] && flag="--regalloc"
+    if "$WORK/ccemit" $flag < "$f" > "$WORK/$name.s" 2>"$WORK/$name.emit.err" &&
+       as -o "$WORK/$name.o" "$WORK/$name.s" 2>"$WORK/$name.as.err" &&
+       ld -dynamic-linker /lib64/ld-linux-x86-64.so.2 -o "$WORK/$name" "$WORK/start.o" "$WORK/$name.o" -lc 2>"$WORK/$name.ld.err" &&
+       "$WORK/$name" > "$WORK/$name.got" 2>&1; then
+      passed=$((passed + 1))
+      echo "ok $name"
+    else
+      failed=$((failed + 1))
+      echo "FAIL $name"
+    fi
+  done
+done
+
 echo "ccemit: $passed passed, $failed failed"
 [ "$failed" -eq 0 ] || exit 1
 exit 0
