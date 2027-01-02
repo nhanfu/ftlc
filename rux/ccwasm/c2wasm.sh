@@ -43,8 +43,9 @@ build_prog() {
 build_prog ccwasm "$ROOT/rux/ccwasm/ccwasm.rux" "$ROOT/rux/ccwasm/ccwasm.rux" \
   "$ROOT"/rux/ccwasm/parts/*.rux "$ROOT/rux/irlib/ir.rux"
 build_prog pp "$ROOT/rux/pp/pp.rux" "$ROOT"/rux/pp/*.rux "$ROOT"/rux/pp/parts/*.rux
+build_prog minify "$ROOT/rux/ccdriver/minify.rux" "$ROOT/rux/ccdriver/minify.rux"
 build_prog pf "$ROOT/rux/ccdriver/pf.rux" "$ROOT/rux/ccdriver/pf.rux"
-build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/meta.rux" "$ROOT"/rux/ccdriver/parts/*.rux
+build_prog meta "$ROOT/rux/ccdriver/meta.rux" "$ROOT/rux/ccdriver/meta.rux" "$ROOT"/rux/ccdriver/parts/*.rux "$ROOT"/rux/ccast/*.rux
 build_prog lower "$ROOT/rux/ccsema/lower/lower.rux" "$ROOT"/rux/ccsema/lower/*.rux \
   "$ROOT"/rux/ccsema/*.rux "$ROOT"/rux/ccast/*.rux
 
@@ -83,7 +84,32 @@ INCDIR=$(dirname "$SRC")
   -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
   -I /usr/include/x86_64-linux-gnu -I /usr/include \
   "$WORK/src.c" > "$WORK/unit.i" || exit $?
-sed '/^#/d' "$WORK/unit.i" > "$WORK/unit.c" || exit 2
+# front FILE.i OUT.c CTORS: what ftlc-rux.sh does between the preprocessor and meta: the __int128 and _Complex preludes,
+# then minify, which also writes the constructors and destructors of the unit on standard error
+front() {
+  if grep -qwE '__int128|__int128_t|__uint128_t' "$1"; then
+    { cat "$ROOT/rux/ccdriver/rt/int128.h" && awk -f "$ROOT/rux/ccdriver/int128.awk" "$1"; } > "$1.w" || return 2
+    mv "$1.w" "$1" || return 2
+  fi
+  if grep -qwE '_Complex|__complex__' "$1"; then
+    { cat "$ROOT/rux/ccdriver/rt/complex_types.h" "$ROOT/rux/ccdriver/rt/complex.h" &&
+      awk -f "$ROOT/rux/ccdriver/complex.awk" "$1"; } > "$1.w" || return 2
+    mv "$1.w" "$1" || return 2
+  fi
+  "$BUILD/minify" < "$1" > "$2" 2> "$3" || { cat "$3" >&2; return 2; }
+  # ccwasm's start code calls each __rux_ctor_<i> before main
+  n=0
+  if grep -q '^[cd] ' "$3"; then echo "int atexit(void (*)(void));" >> "$2"; fi
+  while read -r kind name; do
+    n=$((n + 1))
+    case $kind in
+      c) echo "void __rux_ctor_$n(void) { $name(); }" >> "$2" ;;
+      d) echo "void __rux_ctor_$n(void) { atexit($name); }" >> "$2" ;;
+    esac
+  done < "$3"
+  return 0
+}
+front "$WORK/unit.i" "$WORK/unit.c" "$WORK/ctors" || exit $?
 
 "$BUILD/pf" < "$WORK/unit.c" > "$WORK/unit.pf.c" || exit $?
 
@@ -163,7 +189,7 @@ cat "$WORK/unit.wrap.c" "$WORK/wrappers.c" > "$WORK/all.c" || exit 2
   -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
   -I /usr/include/x86_64-linux-gnu -I /usr/include \
   "$SRC" > "$WORK/user.i" || exit $?
-sed '/^#/d' "$WORK/user.i" > "$WORK/user.c" || exit 2
+front "$WORK/user.i" "$WORK/user.c" "$WORK/user.ctors" || exit $?
 "$BUILD/pf" < "$WORK/user.c" > "$WORK/user.pf.c" || exit $?
 "$BUILD/meta" < "$WORK/user.pf.c" > "$WORK/user.meta" || exit $?
 tr ' ' '\n' < "$WORK/user.meta" | sed -n 's/^fndef=//p' > "$WORK/fndefs" || exit 2

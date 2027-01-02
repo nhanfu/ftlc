@@ -448,8 +448,8 @@ static void __rux_fmt_float_f(struct __rux_sink *s, double v, int prec, int flag
   int lead = 0;
   if (keep <= 0) {
     int up = 0;
-    if (src[0] > '5') up = 1;
-    else if (src[0] == '5' && nd > 1) up = 1;
+    if (keep == 0 && src[0] > '5') up = 1;
+    else if (keep == 0 && src[0] == '5' && nd > 1) up = 1;
     if (up == 0) {
       out[o] = '0';
       o = o + 1;
@@ -741,6 +741,8 @@ int __rux_vformat(struct __rux_sink *sk, const char *fmt, char **app) {
       __rux_fmt_int(sk, v, 0, base, up, flags, width, prec);
     } else if (c == 'c') {
       int v = (int)__rux_va_long(&ap);
+      /* a wide character the C locale cannot write fails the whole call */
+      if (len == 3 && (unsigned int)v > 127) return -1;
       int pad = width > 1 ? width - 1 : 0;
       if ((flags & 1) == 0) __rux_spaces(sk, pad, ' ');
       __rux_sputc(sk, v);
@@ -797,6 +799,26 @@ int __rux_vformat(struct __rux_sink *sk, const char *fmt, char **app) {
   return (int)sk->pos;
 }
 
+/* glibc writes nothing of a call that fails, so a format with %lc is tried on an empty buffer first */
+static int __rux_emit(struct __rux_sink *sk, const char *fmt, char **app) {
+  int i = 0;
+  while (fmt[i] != 0) {
+    if (fmt[i] == 'l' && fmt[i + 1] == 'c') {
+      char none[1];
+      struct __rux_sink dry;
+      char *p = *app;
+      dry.buf = none;
+      dry.cap = 1;
+      dry.pos = 0;
+      dry.fd = 0;
+      if (__rux_vformat(&dry, fmt, &p) < 0) return -1;
+      break;
+    }
+    i = i + 1;
+  }
+  return __rux_vformat(sk, fmt, app);
+}
+
 int __rux_printf(const char *fmt, ...) {
   va_list ap;
   va_start(ap, fmt);
@@ -806,7 +828,7 @@ int __rux_printf(const char *fmt, ...) {
   sk.cap = 0;
   sk.pos = 0;
   sk.fd = 1;
-  return __rux_vformat(&sk, fmt, &p);
+  return __rux_emit(&sk, fmt, &p);
 }
 
 int vprintf(const char *fmt, va_list ap) {
@@ -816,7 +838,7 @@ int vprintf(const char *fmt, va_list ap) {
   sk.cap = 0;
   sk.pos = 0;
   sk.fd = 1;
-  return __rux_vformat(&sk, fmt, &p);
+  return __rux_emit(&sk, fmt, &p);
 }
 
 int vfprintf(FILE *fp, const char *fmt, va_list ap) {
@@ -827,7 +849,7 @@ int vfprintf(FILE *fp, const char *fmt, va_list ap) {
   sk.pos = 0;
   sk.fd = (int)(long)fp - 1;
   if (sk.fd == 3) return 0;
-  return __rux_vformat(&sk, fmt, &p);
+  return __rux_emit(&sk, fmt, &p);
 }
 
 int fprintf(FILE *fp, const char *fmt, ...) {
@@ -840,7 +862,7 @@ int fprintf(FILE *fp, const char *fmt, ...) {
   sk.pos = 0;
   sk.fd = (int)(long)fp - 1;
   if (sk.fd == 3) return 0;
-  return __rux_vformat(&sk, fmt, &p);
+  return __rux_emit(&sk, fmt, &p);
 }
 
 int vsnprintf(char *buf, unsigned long cap, const char *fmt, va_list ap) {
