@@ -1,0 +1,511 @@
+# rux/ccfn-branch_loaded_steps: FTLC's branch_loaded_steps (src/ir/ifconvert.cpp) on irlib.ir.
+#   branch_loaded_steps < IR.txt > IR.txt
+#
+# A select whose condition depends on a value that an earlier round of the same select led to load (the next node of a
+# search, the next state of an automaton) becomes a branch again, so that the next load does not wait for the compare.
+# The blocks b | t, e | j take the place of b; the other selects on the same condition become phis of j with it.
+#
+# Exit status: 0 done; 3 the input is not IR in the supported format; 4 an arena is too small.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.cfg
+use irlib.values
+
+const O_CONST = 0
+const O_FCONST = 1
+const O_LOAD = 6
+const O_STORE = 7
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_SHR = 21
+const O_NEG = 29
+const O_NOT = 30
+const O_SEXT = 59
+const O_ZEXT16 = 65
+const O_SELECT = 73
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const TY_I32 = 3
+const TY_I64 = 4
+
+# the loop depth of each block position
+arena depth: i64 slot 0 len 32768
+# the instructions a walk has to visit, and for on_loaded_chain whether each is behind a load
+arena work: i64 slot 1 len 32
+arena behind: i64 slot 2 len 32
+# 1 + k when value id is defined at or after position k of the block being split
+arena moved: i64 slot 3 len 262144
+# 0 work length, 1 depths computed, 2 rescan once, 3 stamp of moved
+arena st: i64 slot 4 len 8
+
+fn is_compare(op: i64) -> i64 {
+  return i64(31 <= op && op <= 40)
+}
+
+# FTLC's is_int_alu, or Mul
+fn chain_op(op: i64) -> i64 {
+  if is_compare(op) == 1 || op == O_ADD || op == O_SUB || op == O_MUL || op == O_NEG || op == O_NOT {
+    return 1
+  }
+  if O_AND <= op && op <= O_SHR {
+    return 1
+  }
+  return i64(O_SEXT <= op && op <= O_ZEXT16)
+}
+
+fn opnd(ii: i64, m: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+}
+
+# 1 when operand record oi names a value: a reference, or a constant that an instruction defines
+fn names_value(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  return i64(k == ir::K_REF || (k == ir::K_NUM && ir::op_get(oi, ir::OP_CST) == 1))
+}
+
+# the defining instruction of operand m of ii, or -1
+fn def_of(ii: i64, m: i64) -> i64 {
+  let oi = opnd(ii, m)
+  if names_value(oi) == 1 {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+# 1 when operand m of ii is a constant
+fn is_const(ii: i64, m: i64) -> i64 {
+  let oi = opnd(ii, m)
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 1
+  }
+  let d = values::def(ir::op_get(oi, ir::OP_VAL))
+  if d < 0 {
+    return 1
+  }
+  let op = ir::inst_get(d, ir::IN_OP)
+  return i64(op == O_CONST || op == O_FCONST)
+}
+
+# add x to the walk of at most lim entries; with dedup, only when it is not there yet
+fn push(x: i64, lim: i64, dedup: i64) -> i64 {
+  let n = st[0]
+  if x < 0 || n >= lim || n < 0 || 32 <= n {
+    return 0
+  }
+  if dedup == 1 {
+    var k = 0
+    while k < n {
+      if work[k & 31] == x {
+        return 0
+      }
+      k += 1
+    }
+  }
+  work[n] = x
+  st[0] = n + 1
+  return 0
+}
+
+fn push_operands(x: i64, lim: i64, dedup: i64) -> i64 {
+  var m = 0
+  while m < ir::inst_get(x, ir::IN_NOPS) {
+    if is_const(x, m) == 0 {
+      push(def_of(x, m), lim, dedup)
+    }
+    m += 1
+  }
+  return 0
+}
+
+# 1 when s can be reached from `from` through integer operations, selects and phis
+fn reaches(from: i64, s: i64) -> i64 {
+  st[0] = 0
+  push(from, 32, 1)
+  var seen = 0
+  while seen < st[0] {
+    let x = work[seen & 31]
+    seen += 1
+    if x == s {
+      return 1
+    }
+    let op = ir::inst_get(x, ir::IN_OP)
+    if chain_op(op) == 1 || op == O_SELECT || op == O_PHI {
+      push_operands(x, 32, 1)
+    }
+  }
+  return 0
+}
+
+# 1 when a load feeds the condition c through integer operations
+fn loaded(c: i64) -> i64 {
+  st[0] = 0
+  push(c, 16, 0)
+  var seen = 0
+  while seen < st[0] {
+    let x = work[seen & 31]
+    seen += 1
+    let op = ir::inst_get(x, ir::IN_OP)
+    if op == O_LOAD {
+      return 1
+    }
+    if chain_op(op) == 1 {
+      push_operands(x, 16, 0)
+    }
+  }
+  return 0
+}
+
+# 1 when the address `from` is computed from the phi p through integer operations and loads
+fn walks_from(from: i64, p: i64) -> i64 {
+  st[0] = 0
+  push(from, 16, 0)
+  var seen = 0
+  while seen < st[0] {
+    let x = work[seen & 31]
+    seen += 1
+    if x == p {
+      return 1
+    }
+    let op = ir::inst_get(x, ir::IN_OP)
+    if chain_op(op) == 1 || op == O_LOAD {
+      push_operands(x, 16, 0)
+    }
+  }
+  return 0
+}
+
+# one arm of the select loads from an address that comes from the other arm, a phi
+fn chased(s: i64) -> i64 {
+  var k = 1
+  while k <= 2 {
+    let l = def_of(s, k)
+    let p = def_of(s, 3 - k)
+    if l >= 0 && p >= 0 && ir::inst_get(l, ir::IN_OP) == O_LOAD && ir::inst_get(p, ir::IN_OP) == O_PHI {
+      if walks_from(def_of(l, 0), p) == 1 {
+        return 1
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+# 1 when a store to address a writes a value that comes from s
+fn stored_from(fi: i64, a: i64, s: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::inst_get(ii, ir::IN_OP) == O_STORE && def_of(ii, 0) == a && a >= 0 {
+        if reaches_apart(def_of(ii, 1), s) == 1 {
+          return 1
+        }
+      }
+      j += 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+# reaches() for the callers that are in the middle of the walk of on_loaded_chain, which uses work and st[0]
+arena saved: i64 slot 5 len 64
+
+fn reaches_apart(from: i64, s: i64) -> i64 {
+  let n = st[0]
+  var k = 0
+  while k < 32 {
+    saved[k & 63] = work[k & 31]
+    k += 1
+  }
+  let r = reaches(from, s)
+  k = 0
+  while k < 32 {
+    work[k & 31] = saved[k & 63]
+    k += 1
+  }
+  st[0] = n
+  return r
+}
+
+# add (x, load) to the walk of on_loaded_chain
+fn push_chain(x: i64, load: i64) -> i64 {
+  let n = st[0]
+  if x < 0 || n < 0 || 32 <= n {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if work[k & 31] == x && behind[k & 31] == load {
+      return 0
+    }
+    k += 1
+  }
+  work[n] = x
+  behind[n] = load
+  st[0] = n + 1
+  return 0
+}
+
+# 1: the condition c of s depends, through a load, on a phi that s feeds; 2: through a load of a place that is stored
+# from s; 0: neither
+fn on_loaded_chain(fi: i64, c: i64, s: i64) -> i64 {
+  st[0] = 0
+  push_chain(c, 0)
+  var seen = 0
+  while seen < st[0] {
+    let x = work[seen & 31]
+    let was = behind[seen & 31]
+    seen += 1
+    let op = ir::inst_get(x, ir::IN_OP)
+    if op == O_PHI {
+      if was == 1 {
+        var m = 0
+        while m < ir::inst_get(x, ir::IN_NOPS) {
+          if is_const(x, m) == 0 && reaches_apart(def_of(x, m), s) == 1 {
+            return 1
+          }
+          m += 1
+        }
+      }
+    } else {
+      let load = i64(op == O_LOAD)
+      if load == 1 && was == 1 && stored_from(fi, def_of(x, 0), s) == 1 {
+        return 2
+      }
+      if load == 1 || chain_op(op) == 1 {
+        var m = 0
+        while m < ir::inst_get(x, ir::IN_NOPS) {
+          if is_const(x, m) == 0 {
+            var l = was
+            if load == 1 {
+              l = 1
+            }
+            push_chain(def_of(x, m), l)
+          }
+          m += 1
+        }
+      }
+    }
+  }
+  return 0
+}
+
+fn candidate(ii: i64) -> i64 {
+  if ir::is_live(ii) != 1 || ir::inst_get(ii, ir::IN_OP) != O_SELECT || ir::inst_get(ii, ir::IN_NOPS) != 3 {
+    return 0
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if ty != TY_I32 && ty != TY_I64 {
+    return 0
+  }
+  let c = def_of(ii, 0)
+  if c < 0 || is_compare(ir::inst_get(c, ir::IN_OP)) == 0 {
+    return 0
+  }
+  if is_const(ii, 1) == 1 && is_const(ii, 2) == 1 {
+    return 1
+  }
+  return chased(ii)
+}
+
+# make the select record ii a phi of its two arms, coming from blocks t and e
+fn to_phi(ii: i64, t: i64, e: i64) -> i64 {
+  let x = opnd(ii, 1)
+  let y = opnd(ii, 2)
+  edit::ops_begin(ii)
+  let a = edit::op_add_copy(ii, x)
+  ir::op_set(a, ir::OP_PRED, t)
+  let b = edit::op_add_copy(ii, y)
+  ir::op_set(b, ir::OP_PRED, e)
+  ir::inst_set(ii, ir::IN_OP, O_PHI)
+  return 0
+}
+
+# 1 when operand m of ii is not defined at or after the split point
+fn from_above(ii: i64, m: i64) -> i64 {
+  let oi = opnd(ii, m)
+  if names_value(oi) == 0 {
+    return 1
+  }
+  return i64(moved[ir::op_get(oi, ir::OP_VAL) & 262143] != st[3])
+}
+
+# 1 when the instruction of position q (> k) of the split block is another select on condition cv that joins it
+fn joins(ii: i64, cv: i64) -> i64 {
+  if ir::is_live(ii) != 1 || ir::inst_get(ii, ir::IN_OP) != O_SELECT || ir::inst_get(ii, ir::IN_NOPS) != 3 {
+    return 0
+  }
+  let c = opnd(ii, 0)
+  if ir::op_get(c, ir::OP_KIND) != ir::K_REF || ir::op_get(c, ir::OP_VAL) != cv {
+    return 0
+  }
+  if from_above(ii, 1) == 1 && from_above(ii, 2) == 1 {
+    return 1
+  }
+  return 0
+}
+
+# split block b before its select at position k
+fn split(fi: i64, b: i64, k: i64) -> i64 {
+  let t = edit::new_block(fi)
+  let e = edit::new_block(fi)
+  let j = edit::new_block(fi)
+  let bi = ir::fn_block(fi, b)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let s = b0 + k
+  let cond = opnd(s, 0)
+  let cv = ir::op_get(cond, ir::OP_VAL)
+  st[3] = st[3] + 1
+  var q = k
+  while q < n {
+    if ir::inst_get(b0 + q, ir::IN_TY) >= 0 {
+      moved[ir::inst_get(b0 + q, ir::IN_ID) & 262143] = st[3]
+    }
+    q += 1
+  }
+  let ns = cfg::succs(fi, b)
+  # j: the selects that become phis, then the rest in order
+  edit::run_begin()
+  let first = edit::run_copy(s)
+  q = k + 1
+  while q < n {
+    if joins(b0 + q, cv) == 1 {
+      edit::run_copy(b0 + q)
+    }
+    q += 1
+  }
+  let phis = ir::gl_get(ir::G_NINST) - first
+  q = k + 1
+  while q < n {
+    if joins(b0 + q, cv) == 0 {
+      edit::run_copy(b0 + q)
+    }
+    q += 1
+  }
+  edit::run_end(fi, j)
+  var p = 0
+  while p < phis {
+    to_phi(first + p, t, e)
+    p += 1
+  }
+  # b: up to the select, then the branch
+  edit::run_begin()
+  q = 0
+  while q < k {
+    edit::run_copy(b0 + q)
+    q += 1
+  }
+  ir::new_id(fi)
+  let br = edit::run_new(fi, O_CONDBR, 0 - 1)
+  edit::op_add_copy(br, cond)
+  ir::inst_set(br, ir::IN_TARGET0, t)
+  ir::inst_set(br, ir::IN_TARGET1, e)
+  edit::run_end(fi, b)
+  # the successors of the old block follow j now
+  var i = 0
+  while i < ns {
+    let to = cfg::succ_at(i)
+    var turns = 0
+    while edit::pred_index(fi, to, b) >= 0 && turns < 32768 {
+      edit::replace_pred(fi, to, edit::pair(b, j))
+      turns += 1
+    }
+    i += 1
+  }
+  ir::new_id(fi)
+  edit::add_br(fi, t, j)
+  ir::new_id(fi)
+  edit::add_br(fi, e, j)
+  edit::preds_begin(fi, t)
+  edit::pred_push(fi, t, b)
+  edit::preds_begin(fi, e)
+  edit::pred_push(fi, e, b)
+  edit::preds_begin(fi, j)
+  edit::pred_push(fi, j, t)
+  edit::pred_push(fi, j, e)
+  if 0 <= t && t < 32768 && 0 <= e && e < 32768 && 0 <= j && j < 32768 {
+    let d = depth[b & 32767]
+    depth[t] = d
+    depth[e] = d
+    depth[j] = d
+  }
+  values::build_defs(fi)
+  return 0
+}
+
+fn depths(fi: i64) -> i64 {
+  cfg::loop_depths(fi)
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    depth[k & 32767] = cfg::loop_depth(k)
+    k += 1
+  }
+  st[1] = 1
+  st[2] = 1
+  return 0
+}
+
+# split block b at its first select that qualifies
+fn block(fi: i64, b: i64) -> i64 {
+  var k = 0
+  while k < ir::blk_get(ir::fn_block(fi, b), ir::BK_NINSTS) {
+    let s = ir::blk_inst(ir::fn_block(fi, b), k)
+    if candidate(s) == 1 {
+      let c = def_of(s, 0)
+      if loaded(c) == 1 {
+        let chain = on_loaded_chain(fi, c, s)
+        var go = i64(chain == 1 || (chain == 2 && is_const(s, 1) == 1))
+        if go == 1 && chain == 2 {
+          if st[1] == 0 {
+            depths(fi)
+          }
+          go = i64(depth[b & 32767] != 0)
+        }
+        if go == 1 {
+          split(fi, b, k)
+          return 0
+        }
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn function(fi: i64) -> i64 {
+  st[1] = 0
+  st[2] = 0
+  values::build_defs(fi)
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    block(fi, b)
+    b += 1
+    if st[2] == 1 {
+      st[2] = 0
+      b = 0
+    }
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

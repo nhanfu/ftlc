@@ -1,0 +1,476 @@
+# rux/ccfn-reload_constant_loads: FTLC's reload_constant_loads (src/ir/constants.cpp) on irlib.ir.
+#   reload_constant_loads < IR.txt > IR.txt        (run eliminate_dead_code after it, as FTLC does)
+#
+# A value loaded from memory that nothing writes, and used only by the branch compare and in one rarely taken arm, is
+# loaded again in the arm, so that it does not stay in a register across the loop.
+#
+# The driver's metadata does not say which globals are written, so a global counts as unwritten here when it is
+# read-only, or static (local=1), not thread-local, named by no relocation, and its address in this unit is only used
+# to load from it. FTLC also reloads from external globals that no unit writes; this port leaves those alone. The port
+# has no cold blocks, so an arm qualifies only by the loop shape.
+#
+# Exit status: 0 done; 3 the input is not IR in the supported format; 4 an arena is too small.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.cfg
+use irlib.values
+
+const O_GLOBALADDR = 4
+const O_LOAD = 6
+const O_ADD = 9
+const O_EQ = 31
+const O_UGE = 40
+const O_PHI = 76
+const O_CONDBR = 90
+
+# 1 when the global is written or its address escapes, per global
+arena written: i64 slot 0 len 8192
+# stamp of the values that are addresses into a global, and which global
+arena dstamp: i64 slot 1 len 262144
+arena dglob: i64 slot 2 len 262144
+# the instructions that use a load in the arm being filled
+arena uses: i64 slot 3 len 4096
+# 0 stamp, 1 number of uses, 2 here, 3 behind, 4 all
+arena st: i64 slot 4 len 8
+
+fn opnd(ii: i64, m: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+}
+
+fn def_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+fn gidx(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_IMM)
+}
+
+# ---- which globals are written
+
+# 1 when the text at off of length n is the two-letter key "to"
+fn is_to(off: i64, n: i64) -> i64 {
+  return i64(n == 2 && ir::inb(off) == 116 && ir::inb(off + 1) == 111)
+}
+
+fn is_local_key(off: i64, n: i64) -> i64 {
+  return i64(n == 5 && ir::inb(off) == 108 && ir::inb(off + 1) == 111 && ir::inb(off + 2) == 99 && ir::inb(off + 3) == 97 && ir::inb(off + 4) == 108)
+}
+
+fn set_written(g: i64) -> i64 {
+  if 0 <= g && g < 8192 {
+    written[g] = 1
+  }
+  return 0
+}
+
+# a global is unwritten only when static; one a relocation points to may be written through that pointer
+fn base_written() -> i64 {
+  var g = 0
+  while g < ir::gl_get(ir::G_NGLOB) && g < 8192 {
+    var local = 0
+    var k = ir::glob_get(g, ir::GB_KEY_BEGIN)
+    let end = k + ir::glob_get(g, ir::GB_NKEYS)
+    while k < end {
+      if is_local_key(ir::key_get(k, ir::KY_KOFF), ir::key_get(k, ir::KY_KLEN)) == 1 {
+        local = i64(ir::key_get(k, ir::KY_VLEN) == 1 && ir::inb(ir::key_get(k, ir::KY_VOFF)) == 49)
+      }
+      k += 1
+    }
+    written[g] = i64(local == 0)
+    g += 1
+  }
+  var ki = 0
+  while ki < ir::gl_get(ir::G_NKEY) {
+    if ir::key_get(ki, ir::KY_OWNER) == ir::OW_RELOC && is_to(ir::key_get(ki, ir::KY_KOFF), ir::key_get(ki, ir::KY_KLEN)) == 1 {
+      let v = ir::key_get(ki, ir::KY_VOFF)
+      let n = ir::key_get(ki, ir::KY_VLEN)
+      if n > 1 && ir::inb(v) == 103 {
+        set_written(ir::span_int(v + 1, n - 1))
+      }
+    }
+    ki += 1
+  }
+  return 0
+}
+
+# the global that value id v points into, or -1
+fn into(v: i64) -> i64 {
+  if dstamp[v & 262143] == st[0] {
+    return dglob[v & 262143]
+  }
+  return 0 - 1
+}
+
+fn mark_into(v: i64, g: i64) -> i64 {
+  dstamp[v & 262143] = st[0]
+  dglob[v & 262143] = g
+  return 0
+}
+
+# one round over function fi: mark the addresses derived from globals; returns 1 when a new one was found
+fn derive(fi: i64) -> i64 {
+  var grew = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let op = ir::inst_get(ii, ir::IN_OP)
+      if ir::inst_get(ii, ir::IN_TY) >= 0 && into(ir::inst_get(ii, ir::IN_ID)) < 0 {
+        if op == O_GLOBALADDR {
+          if gidx(ii) >= 0 {
+            mark_into(ir::inst_get(ii, ir::IN_ID), gidx(ii))
+            grew = 1
+          }
+        } else if op == O_ADD {
+          var m = 0
+          while m < ir::inst_get(ii, ir::IN_NOPS) {
+            let o = opnd(ii, m)
+            if ir::op_get(o, ir::OP_KIND) == ir::K_REF && into(ir::op_get(o, ir::OP_VAL)) >= 0 {
+              if into(ir::inst_get(ii, ir::IN_ID)) < 0 {
+                mark_into(ir::inst_get(ii, ir::IN_ID), into(ir::op_get(o, ir::OP_VAL)))
+                grew = 1
+              }
+            }
+            m += 1
+          }
+        }
+      }
+      j += 1
+    }
+    k += 1
+  }
+  return grew
+}
+
+# any use of an address other than loading from it or adding to it means the global may be written
+fn escapes(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let op = ir::inst_get(ii, ir::IN_OP)
+      var held = 0
+      var m = 0
+      while m < ir::inst_get(ii, ir::IN_NOPS) {
+        let o = opnd(ii, m)
+        if ir::op_get(o, ir::OP_KIND) == ir::K_REF {
+          let g = into(ir::op_get(o, ir::OP_VAL))
+          if g >= 0 {
+            held += 1
+            if !(op == O_LOAD && m == 0) && op != O_ADD {
+              set_written(g)
+            }
+          }
+        }
+        m += 1
+      }
+      # two addresses added: neither stays a known one
+      if op == O_ADD && held > 1 {
+        m = 0
+        while m < ir::inst_get(ii, ir::IN_NOPS) {
+          let o = opnd(ii, m)
+          if ir::op_get(o, ir::OP_KIND) == ir::K_REF {
+            set_written(into(ir::op_get(o, ir::OP_VAL)))
+          }
+          m += 1
+        }
+      }
+      j += 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+fn scan_writes() -> i64 {
+  base_written()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    values::build_defs(f)
+    st[0] = st[0] + 1
+    var rounds = 0
+    while rounds < 64 && derive(f) == 1 {
+      rounds += 1
+    }
+    escapes(f)
+    f += 1
+  }
+  return 0
+}
+
+# 1 when the address of operand oi is in a global that nothing writes
+fn unwritten(oi: i64) -> i64 {
+  var a = def_op(oi)
+  var d = 0
+  while d < 4 && a >= 0 && ir::inst_get(a, ir::IN_OP) == O_ADD {
+    let x = def_op(opnd(a, 0))
+    if x >= 0 && (ir::inst_get(x, ir::IN_OP) == O_GLOBALADDR || ir::inst_get(x, ir::IN_OP) == O_ADD) {
+      a = x
+    } else {
+      a = def_op(opnd(a, 1))
+    }
+    d += 1
+  }
+  if a < 0 || ir::inst_get(a, ir::IN_OP) != O_GLOBALADDR {
+    return 0
+  }
+  let g = gidx(a)
+  if g < 0 || ir::gl_get(ir::G_NGLOB) <= g || 8192 <= g {
+    return 0
+  }
+  if ir::glob_get(g, ir::GB_TLS) != 0 {
+    return 0
+  }
+  return i64(ir::glob_get(g, ir::GB_READONLY) == 1 || written[g] == 0)
+}
+
+# ---- the rewrite
+
+# 1 when the block at position k ends in a two-way branch
+fn branch(fi: i64, k: i64) -> i64 {
+  let t = cfg::terminator(fi, k)
+  if t < 0 || ir::inst_get(t, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  return i64(ir::inst_get(t, ir::IN_TARGET0) != ir::inst_get(t, ir::IN_TARGET1))
+}
+
+fn candidate(ii: i64) -> i64 {
+  return i64(ir::is_live(ii) == 1 && ir::inst_get(ii, ir::IN_OP) == O_LOAD && ir::inst_get(ii, ir::IN_NOPS) == 1 && unwritten(opnd(ii, 0)) == 1)
+}
+
+fn any_candidate(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    if branch(fi, k) == 1 {
+      let bi = ir::fn_block(fi, k)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        if candidate(ir::blk_inst(bi, j)) == 1 {
+          return 1
+        }
+        j += 1
+      }
+    }
+    k += 1
+  }
+  return 0
+}
+
+# 1 when successor s of block b is an arm that the loop takes rarely: its other way out leads back to a dominator of b
+fn arm(fi: i64, b: i64, s: i64) -> i64 {
+  if ir::blk_get(ir::fn_block(fi, s), ir::BK_NPREDS) != 1 || s == b {
+    return 0
+  }
+  let t = cfg::terminator(fi, b)
+  var o = ir::inst_get(t, ir::IN_TARGET0)
+  if o == s {
+    o = ir::inst_get(t, ir::IN_TARGET1)
+  }
+  if cfg::dominates(o, b) == 1 {
+    return 1
+  }
+  let n = cfg::succs(fi, o)
+  var i = 0
+  while i < n {
+    if cfg::dominates(cfg::succ_at(i), b) == 1 {
+      return 1
+    }
+    i += 1
+  }
+  return 0
+}
+
+# count the uses of value v, loaded in block b: st[2] in b (a use that is not the branch compare counts twice),
+# st[3] in the arms of b (once for each arm that dominates it), st[4] all
+fn count(fi: i64, b: i64, v: i64) -> i64 {
+  st[2] = 0
+  st[3] = 0
+  st[4] = 0
+  let t = cfg::terminator(fi, b)
+  let c = opnd(t, 0)
+  let t0 = ir::inst_get(t, ir::IN_TARGET0)
+  let t1 = ir::inst_get(t, ir::IN_TARGET1)
+  let a0 = arm(fi, b, t0)
+  let a1 = arm(fi, b, t1)
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(fi, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      let op = ir::inst_get(ii, ir::IN_OP)
+      var m = 0
+      while m < ir::inst_get(ii, ir::IN_NOPS) && ir::is_live(ii) == 1 {
+        let o = opnd(ii, m)
+        if ir::op_get(o, ir::OP_KIND) == ir::K_REF && ir::op_get(o, ir::OP_VAL) == v {
+          st[4] = st[4] + 1
+          if k == b && op != O_PHI {
+            var extra = 1
+            if ir::op_get(c, ir::OP_KIND) == ir::K_REF && ir::inst_get(ii, ir::IN_TY) >= 0 && ir::inst_get(ii, ir::IN_ID) == ir::op_get(c, ir::OP_VAL) && O_EQ <= op && op <= O_UGE {
+              extra = 0
+            }
+            st[2] = st[2] + 1 + extra
+          }
+          if op != O_PHI {
+            if a0 == 1 && cfg::dominates(t0, k) == 1 {
+              st[3] = st[3] + 1
+            }
+            if a1 == 1 && cfg::dominates(t1, k) == 1 {
+              st[3] = st[3] + 1
+            }
+          }
+        }
+        m += 1
+      }
+      j += 1
+    }
+    k += 1
+  }
+  return 0
+}
+
+# gather the users of value v outside b that s dominates; returns their number
+fn gather(fi: i64, b: i64, s: i64, v: i64) -> i64 {
+  var n = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    if k != b && cfg::dominates(s, k) == 1 {
+      let bi = ir::fn_block(fi, k)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, j)
+        if ir::inst_get(ii, ir::IN_OP) != O_PHI && ir::is_live(ii) == 1 {
+          var m = 0
+          var hit = 0
+          while m < ir::inst_get(ii, ir::IN_NOPS) {
+            let o = opnd(ii, m)
+            if ir::op_get(o, ir::OP_KIND) == ir::K_REF && ir::op_get(o, ir::OP_VAL) == v {
+              hit = 1
+            }
+            m += 1
+          }
+          if hit == 1 {
+            if n < 0 || 4096 <= n {
+              sys_exit(4)
+            }
+            uses[n & 4095] = ii
+            n += 1
+          }
+        }
+        j += 1
+      }
+    }
+    k += 1
+  }
+  return n
+}
+
+# load v again after the phis of block s and let the gathered users read it
+fn reload(fi: i64, s: i64, ld: i64, n: i64) -> i64 {
+  let v = ir::inst_get(ld, ir::IN_ID)
+  let id = ir::new_id(fi)
+  # the operand records are changed before the block is rebuilt: the copies share them
+  var u = 0
+  while u < n && u < 4096 {
+    let ii = uses[u & 4095]
+    var m = 0
+    while m < ir::inst_get(ii, ir::IN_NOPS) {
+      let o = opnd(ii, m)
+      if ir::op_get(o, ir::OP_KIND) == ir::K_REF && ir::op_get(o, ir::OP_VAL) == v {
+        ir::op_set(o, ir::OP_VAL, id)
+        ir::op_set(o, ir::OP_DEF, 0 - 1)
+      }
+      m += 1
+    }
+    u += 1
+  }
+  let bi = ir::fn_block(fi, s)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let cnt = ir::blk_get(bi, ir::BK_NINSTS)
+  var lead = 0
+  while lead < cnt && ir::inst_get(b0 + lead, ir::IN_OP) == O_PHI {
+    lead += 1
+  }
+  edit::run_begin()
+  var j = 0
+  while j <= cnt {
+    if j == lead {
+      let c = edit::run_copy(ld)
+      ir::inst_set(c, ir::IN_ID, id)
+    }
+    if j < cnt {
+      edit::run_copy(b0 + j)
+    }
+    j += 1
+  }
+  edit::run_end(fi, s)
+  values::build_defs(fi)
+  return 0
+}
+
+fn function(fi: i64) -> i64 {
+  values::build_defs(fi)
+  if any_candidate(fi) == 0 {
+    return 0
+  }
+  cfg::dominators(fi)
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    if branch(fi, b) == 1 {
+      var k = 0
+      while k < ir::blk_get(ir::fn_block(fi, b), ir::BK_NINSTS) {
+        let ld = ir::blk_inst(ir::fn_block(fi, b), k)
+        if candidate(ld) == 1 {
+          let v = ir::inst_get(ld, ir::IN_ID)
+          count(fi, b, v)
+          if st[3] != 0 && st[2] <= 1 && st[2] + st[3] == st[4] {
+            let t = cfg::terminator(fi, b)
+            let t0 = ir::inst_get(t, ir::IN_TARGET0)
+            let t1 = ir::inst_get(t, ir::IN_TARGET1)
+            var side = 0
+            while side < 2 {
+              var s = t0
+              if side == 1 {
+                s = t1
+              }
+              if arm(fi, b, s) == 1 {
+                let n = gather(fi, b, s, v)
+                if n > 0 {
+                  reload(fi, s, ld, n)
+                }
+              }
+              side += 1
+            }
+          }
+        }
+        k += 1
+      }
+    }
+    b += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  scan_writes()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}

@@ -98,6 +98,18 @@ EOF
 }
 
 
+# a name that neither the objects nor the C library define fails the link, as with ld
+undefined_test() {
+  printf '.text\n.globl _start\n_start:\n  call missing_thing\n' > "$WORK/u.s"
+  as -o "$WORK/u.o" "$WORK/u.s" || return 1
+  if "$WORK/ccelf" -o "$WORK/u.exe" "$WORK/u.o" -lc -lm 2> "$WORK/u.err"; then
+    echo "FAIL undefined: the link succeeded"
+    return 1
+  fi
+  grep -q 'undefined symbol missing_thing' "$WORK/u.err" || { echo "FAIL undefined: $(cat "$WORK/u.err")"; return 1; }
+  return 0
+}
+
 static_multi_test() {
   cat > "$WORK/m1.s" <<'EOF'
 .text
@@ -340,6 +352,13 @@ fi
 if ccasm_input_test; then
   pass=$((pass + 1))
   echo "ok ccasm input"
+else
+  fail=$((fail + 1))
+fi
+
+if undefined_test; then
+  pass=$((pass + 1))
+  echo "ok undefined symbol"
 else
   fail=$((fail + 1))
 fi

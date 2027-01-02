@@ -231,8 +231,8 @@ fn fold_base_sym_ok(meta_gl: arena i64, vdefii: arena i64, base_id: i64) -> i64 
     return 0
   }
   let b = gi * defs::MGS
-  if meta_gl[(b + defs::MG_UNDEF) & 131071] != 0 || meta_gl[(b + defs::MG_TLS) & 131071] != 0
-      || meta_gl[(b + defs::MG_LAZY) & 131071] != 0 || meta_gl[(b + defs::MG_NAME_LEN) & 131071] <= 0 {
+  if meta_gl[(b + defs::MG_UNDEF) & 1048575] != 0 || meta_gl[(b + defs::MG_TLS) & 1048575] != 0
+      || meta_gl[(b + defs::MG_LAZY) & 1048575] != 0 || meta_gl[(b + defs::MG_NAME_LEN) & 1048575] <= 0 {
     return 0
   }
   return 1
@@ -258,6 +258,147 @@ fn do_disp_load(outb: arena u8, gs: arena i64, disp: i64, reg: i64) -> i64 {
   return 0
 }
 
+# the byte of the buffered output at i, 0 outside it
+fn ob_at(outb: arena u8, gs: arena i64, i: i64) -> i64 {
+  if 0 <= i && i < gs[defs::GS_OUT] && i < defs::OUTMAX {
+    return i64(outb[i])
+  }
+  return 0
+}
+
+# where the buffered line that ends with the newline at e starts, -1 when its start is no longer buffered
+fn ob_line_start(outb: arena u8, gs: arena i64, e: i64) -> i64 {
+  var i = e - 1
+  while 0 <= i {
+    if ob_at(outb, gs, i) == 10 {
+      return i + 1
+    }
+    i = i - 1
+  }
+  return 0 - 1
+}
+
+# whether the line that ends before e1 ends with the n bytes at r, after a space; with wide, the second byte is an r
+fn ob_ends_reg(outb: arena u8, gs: arena i64, e1: i64, r: i64, n: i64, wide: i64) -> i64 {
+  if n < 3 || ob_at(outb, gs, e1 - n - 1) != 32 {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    var want = ob_at(outb, gs, r + k)
+    if wide == 1 && k == 1 {
+      want = 114
+    }
+    if ob_at(outb, gs, e1 - n + k) != want {
+      return 0
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# The line just written is `movl %R, %R`, which only clears the upper half of %R. It is removed again when the line
+# before it wrote %R in a way that cleared it already: a 32-bit instruction, or a byte or word load that zero extends.
+fn drop_self_extend(outb: arena u8, gs: arena i64) -> i64 {
+  let end = gs[defs::GS_OUT] - 1
+  let s2 = ob_line_start(outb, gs, end)
+  if s2 < 1 {
+    return 0
+  }
+  let s1 = ob_line_start(outb, gs, s2 - 1)
+  if s1 < 0 {
+    return 0
+  }
+  # the register of the movl: from after its ", " to the newline
+  var c = s2
+  while c < end && ob_at(outb, gs, c) != 44 {
+    c = c + 1
+  }
+  let r = c + 2
+  var n = end - r
+  while n > 0 && ob_at(outb, gs, r + n - 1) == 32 {
+    n = n - 1
+  }
+  # the source operand, after "\tmovl ", must be that register too
+  var q = 0
+  while q < c - s2 - 6 || q < n {
+    if q >= n && ob_at(outb, gs, s2 + 6 + q) != 32 {
+      return 0
+    }
+    if q < n && (q >= c - s2 - 6 || ob_at(outb, gs, s2 + 6 + q) != ob_at(outb, gs, r + q)) {
+      return 0
+    }
+    q = q + 1
+  }
+  var e1 = s2 - 1
+  while e1 > s1 && ob_at(outb, gs, e1 - 1) == 32 {
+    e1 = e1 - 1
+  }
+  if n < 4 || e1 - n - 1 <= s1 || ob_at(outb, gs, s1) != 9 {
+    return 0
+  }
+  # whether the line before ends with that register, or with its 64-bit name (%r8d: %r8, %eax: %rax)
+  var same = 0
+  if ob_ends_reg(outb, gs, e1, r, n, 0) == 1 {
+    same = 32
+  } else if ob_at(outb, gs, r + n - 1) == 100 && ob_ends_reg(outb, gs, e1, r, n - 1, 0) == 1 {
+    same = 64
+  } else if ob_at(outb, gs, r + 1) == 101 && ob_ends_reg(outb, gs, e1, r, n, 1) == 1 {
+    same = 64
+  }
+  if same == 0 {
+    return 0
+  }
+  # the mnemonic, as its first four letters, and its last letter
+  var m = s1 + 1
+  var head = 0
+  var len = 0
+  var last = 0
+  while m < e1 && ob_at(outb, gs, m) != 32 {
+    last = ob_at(outb, gs, m)
+    if len < 4 {
+      head = head * 256 + last
+    }
+    len = len + 1
+    m = m + 1
+  }
+  # a shift by %cl or by 0 may leave the register as it was
+  var x = m
+  while x < e1 {
+    if ob_at(outb, gs, x) == 99 && ob_at(outb, gs, x + 1) == 108 && ob_at(outb, gs, x - 1) == 37 {
+      return 0
+    }
+    if ob_at(outb, gs, x) == 36 && ob_at(outb, gs, x + 1) == 48 && ob_at(outb, gs, x + 2) == 44 {
+      return 0
+    }
+    x = x + 1
+  }
+  # andl addl subl xorl movl imul(l) leal shrl sarl shll negl notl, movzbl movzwl, and "orl"; with the 64-bit name,
+  # movzbq movzwq, and andq of a number that is not negative
+  var clears = 0
+  if same == 32 {
+    let word = len == 4 && last == 108
+    let named = head == 1634624620 || head == 1633969260 || head == 1937072748 || head == 2020569708 || head == 1836021356 || head == 1818583404 || head == 1936224876 || head == 1935766124 || head == 1936223340 || head == 1852139372 || head == 1852798060
+    let imul = len == 5 && head == 1768781164 && last == 108
+    let orl = len == 3 && head == 7303788
+    let movz = len == 6 && head == 1836021370 && last == 108
+    if (word && named) || imul || orl || movz {
+      clears = 1
+    }
+  } else {
+    if len == 6 && head == 1836021370 && last == 113 {
+      clears = 1
+    }
+    if len == 4 && head == 1634624625 && ob_at(outb, gs, m + 1) == 36 && ob_at(outb, gs, m + 2) != 45 {
+      clears = 1
+    }
+  }
+  if clears == 1 {
+    gs[defs::GS_OUT] = s2
+  }
+  return 0
+}
+
 fn zero_extend_bits(outb: arena u8, gs: arena i64, reg: i64, bits: i64) -> i64 {
   if bits == 8 {
     out::str_num(outb, gs, "S_ANDQ_IMM.off", "S_ANDQ_IMM.len", 255)
@@ -271,6 +412,7 @@ fn zero_extend_bits(outb: arena u8, gs: arena i64, reg: i64, bits: i64) -> i64 {
     out::str_dreg(outb, gs, "S_MOVL.off", "S_MOVL.len", reg)
     out::str_dreg(outb, gs, "S_COMMA.off", "S_COMMA.len", reg)
     out::ob_str(outb, gs, "S_NL.off", "S_NL.len")
+    drop_self_extend(outb, gs)
   }
   return 0
 }

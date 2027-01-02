@@ -124,6 +124,7 @@ with_prog() {
     zerofill) "$action" zerofill "$ROOT/rux/ccfn-merge_zero_fills/merge_zero_fills.rux" "$ROOT/rux/ccfn-merge_zero_fills" ;;
     negfold) "$action" negfold "$ROOT/rux/ccfn-fold_double_negations/fold_double_negations.rux" "$ROOT/rux/ccfn-fold_double_negations" ;;
     condfold) "$action" condfold "$ROOT/rux/ccfn-fold_constant_conditions/fold_constant_conditions.rux" "$ROOT/rux/ccfn-fold_constant_conditions" ;;
+    profgen) "$action" profgen "$ROOT/rux/ccfn-instrument_profile/instrument_profile.rux" "$ROOT/rux/ccfn-instrument_profile" ;;
     noreturn) "$action" noreturn "$ROOT/rux/ccfn-infer_noreturn/infer_noreturn.rux" "$ROOT/rux/ccfn-infer_noreturn" "$ROOT/rux/irlib" ;;
     live) "$action" live "$ROOT/rux/ccfn-drop_uncalled_functions/drop_uncalled_functions.rux" "$ROOT/rux/ccfn-drop_uncalled_functions" ;;
     inline) "$action" inline "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/ccdriver/inline.rux" "$ROOT/rux/irlib" ;;
@@ -261,6 +262,8 @@ MODE=link
 OUT=
 OPT_LEVEL=0
 NINPUTS=0
+PROFGEN=0
+PROFPATH=
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -315,6 +318,13 @@ while [ $# -gt 0 ]; do
     -std=*|-ansi) printf '%s\n' "$1" >> "$WORK/pp.opts"; shift ;;
     -g|-w|-pipe|-pedantic|-pedantic-errors|-pthread|-static|-s|-ffreestanding|-fno-builtin|\
     -Wall|-Wextra|-Werror|-W*) shift ;;
+    -fprofile-generate) PROFGEN=1; shift ;;
+    -fprofile-generate=*)
+      PROFGEN=1
+      PROFPATH=${1#-fprofile-generate=}
+      case $PROFPATH in ''|/*) ;; *) PROFPATH=$PWD/$PROFPATH ;; esac
+      shift
+      ;;
     -f*) shift ;;
     --) shift
         while [ $# -gt 0 ]; do
@@ -406,7 +416,7 @@ ensure_compiler() {
   fi
   b=fresh
   [ -f "$BUILD/.compiler.stamp" ] || b=stale
-  for p in pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold ccasm ccelf; do
+  for p in pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold profgen ccasm ccelf; do
     [ -x "$BUILD/$p" ] || { b=stale; break; }
   done
   if [ "$b" = fresh ] && [ "$OPT_LEVEL" -ge 1 ]; then
@@ -451,7 +461,7 @@ ensure_compiler() {
       esac
     done < "$WORK/pass.names"
   fi
-  build_parallel pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold ccasm ccelf $extra
+  build_parallel pp pf lower ccemit meta minify irprep irfin condfold noreturn live zerofill negfold profgen ccasm ccelf $extra
   if [ "$OPT_LEVEL" -ge 1 ] && [ -z "${FTLC_RUX_PASSES+x}" ]; then
     cp "$WORK/passes" "$BUILD/pass.tags" || exit 2
   else
@@ -588,6 +598,8 @@ ccfn-vectorize_loops
 ccfn-simplify
 ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
+ccfn-align_fill_loops
+ccfn-simplify
 ccfn-reciprocal_invariant_divisions
 ccfn-simplify
 ccfn-eliminate_dead_code
@@ -618,8 +630,13 @@ ccfn-narrow_floats
 ccfn-form_fp_abs
 ccfn-eliminate_dead_code
 ccfn-order_blocks
+ccfn-form_value_tables
+ccfn-simplify
+ccfn-eliminate_dead_code
 ccfn-duplicate_small_joins
 ccfn-merge_select_diamonds
+ccfn-branch_loaded_steps
+ccfn-branch_recurrent_selects
 ccfn-prefetch_tree_descents
 ccfn-prefetch_search_probes
 ccfn-order_blocks
@@ -634,6 +651,8 @@ ccfn-fold_known_compares
 ccfn-simplify
 ccfn-fold_constant_branches
 ccfn-simplify_cfg
+ccfn-eliminate_dead_code
+ccfn-reload_constant_loads
 ccfn-eliminate_dead_code
 ccfn-sink_into_arms
 ccfn-drop_stores_of_loaded_values
@@ -665,7 +684,9 @@ run_pp() {
   if [ "$rename" = 1 ]; then
     set -- "$@" "-Dmain=__rux_user_main"
   fi
-  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" \
+  # pp asks for FTLC's intrinsic macros when an x86 header is named anywhere, even in a branch that is not taken. The
+  # port has no intrinsics, so it gets an empty file: a unit that really includes one fails on the missing header
+  "$BUILD/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" --intrinsics /dev/null \
     -I "$srcdir" "$@" \
     -I "$ROOT/rux/ccast/inc" -I "$ROOT/rux/ccdriver/inc" \
     -I /usr/include/x86_64-linux-gnu -I /usr/include \
@@ -720,9 +741,25 @@ compile_to_asm() {
     mv "$U/unit.w.i" "$U/unit.i" || return 2
   fi
 
+  long_double=0
+  # one that uses long double, by name or by a constant such as 1.5L, gets the struct that stands for it and the
+  # functions its operators call; ccemit gives a unit its own copies of those it calls
+  if grep -qwE 'long[[:space:]]+double|double[[:space:]]+long' "$U/unit.i" ||
+     grep -qE '(^|[^A-Za-z0-9_])([0-9]+\.[0-9]*|\.[0-9]+|[0-9]+[eE][-+]?[0-9]+)([eE][-+]?[0-9]+)?[lL]([^A-Za-z0-9_]|$)' "$U/unit.i"; then
+    cat "$ROOT/rux/ccast/inc/ldouble.h" "$U/unit.i" > "$U/unit.w.i" || return 2
+    mv "$U/unit.w.i" "$U/unit.i" || return 2
+    long_double=1
+  fi
+
   "$BUILD/minify" < "$U/unit.i" > "$U/unit.c" 2> "$U/ctors" || { cat "$U/ctors" >&2; return 2; }
   : > "$U/weak"
   if [ -s "$U/ctors" ]; then add_ctors "$src" "$U/ctors" "$U/unit.c" "$U/weak"; fi
+  # the back end types the arguments of printf only: fprintf and the others that print a long double are called
+  # through a pointer of their format's types
+  if [ "$long_double" -eq 1 ]; then
+    "$BUILD/pf" -casts < "$U/unit.c" > "$U/unit.w.c" || return 2
+    mv "$U/unit.w.c" "$U/unit.c" || return 2
+  fi
   # meta also writes the functions of the unit's inline assembly on standard error
   "$BUILD/meta" "$U/synth.c" < "$U/unit.c" > "$U/unit.meta" 2> "$U/asm.s" || {
     rc=$?
@@ -748,9 +785,30 @@ compile_to_asm() {
     if "$BUILD/zerofill" < "$U/raw.ir" > "$U/filled.ir"; then mv "$U/filled.ir" "$U/raw.ir" || return 2; fi
     if "$BUILD/negfold" < "$U/raw.ir" > "$U/negated.ir"; then mv "$U/negated.ir" "$U/raw.ir" || return 2; fi
   fi
+  # FTLC's instrument_profile, ahead of the optimizer
+  if [ "$PROFGEN" -eq 1 ]; then
+    rc=0
+    cat "$U/unit.meta" "$U/raw.ir" | "$BUILD/profgen" "$PROFPATH" > "$U/counted.ir" 2> "$U/newmeta" || rc=$?
+    # status 1: a unit with no functions of its own
+    if [ "$rc" -eq 0 ]; then
+      mv "$U/counted.ir" "$U/raw.ir" || return 2
+      cat "$U/newmeta" >> "$U/unit.meta" || return 2
+    elif [ "$rc" -ne 1 ]; then
+      cat "$U/newmeta" >&2
+      return 2
+    fi
+  fi
+  # the optimisation passes' per-instruction tables are sized for smaller units than irlib now reads: a unit this
+  # large is compiled as at -O0, and its registers are still allocated (the code is a third the size, and ccasm
+  # reads at most 16M of it)
+  local unit_opt=$OPT_LEVEL big=0
+  if [ "$(wc -l < "$U/raw.ir")" -gt 100000 ]; then
+    big=1
+    unit_opt=0
+  fi
   unreach=0; alloca=0; hasor=0; byteload=0; hassext=0; haszext=0
   hasphi=0; smallstore=0; hassar=0; selfcall=0; hasconst=0
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ]; then
     "$BUILD/irprep" < "$U/raw.ir" > "$U/unit.ir" 2> "$U/irflags" || return 2
     cp "$U/unit.ir" "$U/unit.orig.ir" || return 2
     IR="$U/unit.ir"
@@ -777,7 +835,7 @@ compile_to_asm() {
   fi
   IRN="$U/unit.next.ir"
 
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ]; then
     vector=0
     while read -r p tag; do
       [ -n "$p" ] || continue
@@ -799,7 +857,7 @@ compile_to_asm() {
       [ "$run" -eq 1 ] || continue
       [ -x "$BUILD/p_$p" ] || build_pass "$p" || return $?
       rc=0
-      if [ "$p" = ccfn-constant_local_tables ] || [ "$p" = ccfn-slp ]; then
+      if [ "$p" = ccfn-constant_local_tables ] || [ "$p" = ccfn-slp ] || [ "$p" = ccfn-form_value_tables ]; then
         # the new constants it makes come on stderr as metadata lines
         cat "$U/unit.meta" "$IR" | "$BUILD/p_$p" > "$IRN" 2> "$U/newglobs" || rc=$?
         if [ "$rc" -eq 0 ]; then cat "$U/newglobs" >> "$U/unit.meta"; fi
@@ -831,7 +889,7 @@ compile_to_asm() {
     done < "$WORK/passes"
   fi
 
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ]; then
     if "$BUILD/inline" < "$IR" > "$IRN"; then
       tmp=$IR
       IR=$IRN
@@ -840,7 +898,7 @@ compile_to_asm() {
   fi
 
   CEMIT_FLAGS=
-  if [ "$OPT_LEVEL" -ge 1 ]; then
+  if [ "$unit_opt" -ge 1 ] || [ "$big" -eq 1 ]; then
     CEMIT_FLAGS=--regalloc
   fi
   : > "$U/unit.ftypes" || return 2
@@ -852,7 +910,7 @@ compile_to_asm() {
       echo "ftlc-rux: ccemit refused the optimized IR" >&2
       return 1
     fi
-    if [ "$OPT_LEVEL" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
+    if [ "$unit_opt" -ge 1 ] && ! cmp -s "$IR" "$U/unit.orig.ir"; then
       : > "$U/unit.ftypes" || return 2
       "$BUILD/irfin" "$U/unit.meta" "$U/unit.ftypes" < "$U/unit.orig.ir" > "$U/unit.fin.ir" || return $?
       drop_uncalled fin || return $?
@@ -1067,6 +1125,10 @@ esac
 if [ -z "$OUT" ]; then
   OUT=a.out
 fi
+if [ "$PROFGEN" -eq 1 ] && [ -z "$PROFPATH" ]; then
+  PROFPATH=$OUT.ftlprof
+  case $PROFPATH in /*) ;; *) PROFPATH=$PWD/$PROFPATH ;; esac
+fi
 : > "$WORK/objects"
 ensure_compiler
 n=0
@@ -1113,6 +1175,20 @@ while IFS= read -r a; do
       mv "$BUILD/rt_tls.tmp.$$.o" "$BUILD/rt_tls.o" || exit 2
     fi
     printf '%s\n' "$BUILD/rt_tls.o" >> "$WORK/objects"
+    break
+  fi
+done < "$WORK/objects"
+
+# and the runtime of -fprofile-generate, when an object has counters
+while IFS= read -r a; do
+  [ -n "$a" ] || continue
+  if grep -q __rux_prof_enter "$a" 2>/dev/null; then
+    if [ ! -f "$BUILD/rt_profile.o" ] || [ "$ROOT/rux/ccdriver/rt/profile.c" -nt "$BUILD/rt_profile.o" ]; then
+      FTLC_RUX_BUILD="$BUILD" RUL_LANG="$RUL_LANG" sh "$ROOT/rux/ccdriver/ftlc-rux.sh" \
+        -c -O2 "$ROOT/rux/ccdriver/rt/profile.c" -o "$BUILD/rt_profile.tmp.$$.o" || exit 2
+      mv "$BUILD/rt_profile.tmp.$$.o" "$BUILD/rt_profile.o" || exit 2
+    fi
+    printf '%s\n' "$BUILD/rt_profile.o" >> "$WORK/objects"
     break
   fi
 done < "$WORK/objects"
