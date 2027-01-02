@@ -20,8 +20,14 @@ Some of its `diff` counts may be the lane note above.
 
 `calls::callee` (`rux/irlib`) took the first function with the call's name; it now agrees with the call's runtime flag,
 then picks the closest signature. On the 48 test inputs with shared names: `return_in_registers` 4 diffs to 0,
-`register_args` 4 fewer plaindiffs, the other users unchanged. Still looking a callee up by name on their own (not
-changed): `hoist_loop_invariants`, `propagate_constant_arguments`, `eliminate_dead_stores`, `combine_sincos`.
+`register_args` 4 fewer plaindiffs, the other users unchanged.
+
+The other four passes with their own lookup follow the same rule. Records that fit a call equally well (const and
+non-const overloads print alike) are `calls::ties`: such a call gives no constant argument and proves no argument
+uncaptured unless every tied record does. `propagate_constant_arguments` on 51 inputs with shared names: 76 diffs to 24,
+all of them constants FTLC propagates and the port does not (6 inputs). `combine_sincos`, `hoist_loop_invariants` and
+`eliminate_dead_stores` give the same results as before there; `eliminate_dead_stores` refuses 196 of those 204 runs,
+so its change is hardly exercised.
 
 ## First run (older code)
 
