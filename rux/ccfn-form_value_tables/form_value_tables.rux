@@ -1,0 +1,1284 @@
+# rux/ccfn-form_value_tables: FTLC's form_value_tables (src/ir/constants.cpp) on irlib.ir.
+#   form_value_tables < IR.txt > IR.txt        (new constants come on stderr as "; global"/"; data" lines)
+#
+# A tree of compares of one small-range value (a byte, or x & mask) whose leaves only pick constants or simple
+# results for the same join becomes loads from constant tables indexed by the value.
+#
+# Exit status: 0 done; 3 the input is not IR in the supported format; 4 an arena is too small.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.cfg
+use irlib.values
+
+data d0 {
+  L_LCV = ".LCV"
+  M_GLOBAL = "; global "
+  M_NAME = " name=__ftl_lcv"
+  M_SIZE = " size="
+  M_ALIGN = " align="
+  M_TAIL = " zero=0 tls=0 lazy_guard=0 readonly=1 written=? taken=? undef=0 local=1\n; data "
+  M_HEX = " hex="
+}
+
+const O_CONST = 0
+const O_FCONST = 1
+const O_GLOBALADDR = 4
+const O_LOAD = 6
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_OR = 17
+const O_XOR = 18
+const O_SHL = 19
+const O_SAR = 20
+const O_SHR = 21
+const O_EQ = 31
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_TRUNC = 61
+const O_SEXT8 = 62
+const O_ZEXT8 = 63
+const O_SEXT16 = 64
+const O_ZEXT16 = 65
+const O_SELECT = 73
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const TY_I8 = 1
+const TY_I16 = 2
+const TY_I32 = 3
+const TY_I64 = 4
+const MAXPLAN = 64
+const MAXNEW = 1024
+const VALMAX = 65536
+
+# 1 a tree node, 2 a leaf, by block position
+arena mark: i64 slot 0 len 32768
+# the nodes and leaves, and the work stack of the walk
+arena tree: i64 slot 1 len 128
+arena work: i64 slot 2 len 256
+# memos of pure and eval by value id: stamp, and result
+arena pure_at: i64 slot 3 len 262144
+arena pure_memo: i64 slot 4 len 262144
+arena eval_at: i64 slot 5 len 262144
+arena eval_memo: i64 slot 6 len 262144
+# the phis of the join: instruction, 1 when every tree edge brings the same operand, that operand, and what replaces it
+arena pphi: i64 slot 7 len 64
+arena psame: i64 slot 8 len 64
+arena pload: i64 slot 9 len 64
+# the evaluated values, 1024 per phi
+arena vals: i64 slot 10 len 65536
+# bytes of the tables made, and of the one in progress
+arena pimg: i64 slot 11 len 524288
+arena created_off: i64 slot 12 len 1024
+arena created_sz: i64 slot 13 len 1024
+arena metab: u8 slot 14 len 1048576
+arena st: i64 slot 15 len 24
+# st: 0 pure stamp, 1 eval stamp, 2 value id of v, 3 x, 4 lo, 5 hi, 6 nodes+leaves, 7 created, 8 image top,
+# 9 metadata length, 10 eval failed, 11 number of plans, 12 the join, 13 the root
+
+fn opnd(ii: i64, m: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+}
+
+fn is_number(oi: i64) -> i64 {
+  return i64(ir::op_get(oi, ir::OP_KIND) == ir::K_NUM)
+}
+
+# the integer value of the number operand oi (any i64)
+fn number(oi: i64) -> i64 {
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  var neg = 0
+  if n > 0 && ir::inb(off) == 45 {
+    neg = 1
+    i = 1
+  }
+  var v = 0
+  while i < n {
+    v = wrapping_add(wrapping_mul(v, 10), ir::inb(off + i) - 48)
+    i += 1
+  }
+  if neg == 1 {
+    return wrapping_sub(0, v)
+  }
+  return v
+}
+
+# 1 when the number operand is a plain integer
+fn is_integer(oi: i64) -> i64 {
+  let off = ir::op_get(oi, ir::OP_OFF)
+  let n = ir::op_get(oi, ir::OP_LEN)
+  var i = 0
+  if n > 0 && ir::inb(off) == 45 {
+    i = 1
+  }
+  if i >= n {
+    return 0
+  }
+  while i < n {
+    let c = ir::inb(off + i)
+    if c < 48 || c > 57 {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# the defining instruction of operand oi, or -1
+fn def_op(oi: i64) -> i64 {
+  if ir::op_get(oi, ir::OP_KIND) == ir::K_REF {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+fn ty_of(oi: i64) -> i64 {
+  let d = def_op(oi)
+  if d < 0 {
+    return 0 - 1
+  }
+  return ir::inst_get(d, ir::IN_TY)
+}
+
+fn block_of(x: i64) -> i64 {
+  return ir::blk_get(ir::inst_get(x, ir::IN_BLK), ir::BK_ID)
+}
+
+fn marked(k: i64) -> i64 {
+  if 0 <= k && k < 32768 {
+    return mark[k]
+  }
+  return 0
+}
+
+fn int_ty(t: i64) -> i64 {
+  return i64(t == TY_I32 || t == TY_I64)
+}
+
+fn is_icmp(op: i64) -> i64 {
+  return i64(31 <= op && op <= 40)
+}
+
+fn unary(op: i64) -> i64 {
+  return i64(O_SEXT <= op && op <= O_ZEXT16)
+}
+
+fn binary(op: i64) -> i64 {
+  return i64(op == O_ADD || op == O_SUB || op == O_MUL || (O_AND <= op && op <= O_SHR) || is_icmp(op) == 1)
+}
+
+# 1 when operand oi is computed from v and constants only, by operations the tables can hold
+fn pure(oi: i64, depth: i64) -> i64 {
+  if is_number(oi) == 1 {
+    return is_integer(oi)
+  }
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 0
+  }
+  let id = ir::op_get(oi, ir::OP_VAL)
+  if id == st[2] {
+    return 1
+  }
+  let d = values::def(id)
+  if d < 0 {
+    return 0
+  }
+  return pure_inst(d, depth)
+}
+
+fn pure_inst(ii: i64, depth: i64) -> i64 {
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if op == O_CONST {
+    return 1
+  }
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if ty < 0 {
+    return 0
+  }
+  let id = ir::inst_get(ii, ir::IN_ID) & 262143
+  if id == st[2] {
+    return 1
+  }
+  if pure_at[id] == st[0] {
+    return pure_memo[id]
+  }
+  var r = 0
+  if depth <= 12 && int_ty(ty) == 1 && (op == O_SELECT || unary(op) == 1 || binary(op) == 1) {
+    r = 1
+    var m = 0
+    while r == 1 && m < ir::inst_get(ii, ir::IN_NOPS) {
+      r = pure(opnd(ii, m), depth + 1)
+      m += 1
+    }
+  }
+  pure_at[id] = st[0]
+  pure_memo[id] = r
+  return r
+}
+
+# FTLC's wrap_to
+fn wrap_to(ty: i64, v: i64) -> i64 {
+  var bits = 64
+  if ty == TY_I32 {
+    bits = 32
+  } else if ty == TY_I16 {
+    bits = 16
+  } else if ty == TY_I8 {
+    bits = 8
+  }
+  if bits == 32 {
+    return sext(v, 2147483648)
+  }
+  if bits == 16 {
+    return sext(v, 32768)
+  }
+  if bits == 8 {
+    return sext(v, 128)
+  }
+  return v
+}
+
+# v cut to the width whose sign bit is half, sign-extended
+fn sext(v: i64, half: i64) -> i64 {
+  let low = v & (half * 2 - 1)
+  if low >= half {
+    return low - half * 2
+  }
+  return low
+}
+
+fn ult(a: i64, b: i64) -> i64 {
+  let top = 0 - 9223372036854775807 - 1
+  return i64((a ^ top) < (b ^ top))
+}
+
+fn compare(op: i64, x: i64, y: i64, wide: i64) -> i64 {
+  var a = x
+  var b = y
+  if wide == 0 {
+    a = sext(x, 2147483648)
+    b = sext(y, 2147483648)
+  }
+  var ua = x
+  var ub = y
+  if wide == 0 {
+    ua = x & 4294967295
+    ub = y & 4294967295
+  }
+  let k = op - O_EQ
+  if k == 0 {
+    return i64(a == b)
+  }
+  if k == 1 {
+    return i64(a != b)
+  }
+  if k == 2 {
+    return i64(a < b)
+  }
+  if k == 3 {
+    return i64(a <= b)
+  }
+  if k == 4 {
+    return i64(a > b)
+  }
+  if k == 5 {
+    return i64(a >= b)
+  }
+  if k == 6 {
+    return ult(ua, ub)
+  }
+  if k == 7 {
+    return i64(ult(ub, ua) == 0)
+  }
+  if k == 8 {
+    return ult(ub, ua)
+  }
+  return i64(ult(ua, ub) == 0)
+}
+
+fn pow2(n: i64) -> i64 {
+  var r = 1
+  var k = 0
+  while k < n {
+    r = wrapping_add(r, r)
+    k += 1
+  }
+  return r
+}
+
+fn binary_fold(op: i64, x: i64, y: i64, wide: i64) -> i64 {
+  var ux = x
+  var uy = y
+  var width = 64
+  if wide == 0 {
+    ux = x & 4294967295
+    uy = y & 4294967295
+    width = 32
+  }
+  let sh = y & (width - 1)
+  if op == O_ADD {
+    return wrapping_add(ux, uy)
+  }
+  if op == O_SUB {
+    return wrapping_sub(ux, uy)
+  }
+  if op == O_MUL {
+    return wrapping_mul(ux, uy)
+  }
+  if op == O_AND {
+    return x & y
+  }
+  if op == O_OR {
+    return x | y
+  }
+  if op == O_XOR {
+    return x ^ y
+  }
+  if op == O_SHL {
+    return wrapping_mul(ux, pow2(sh))
+  }
+  if op == O_SHR {
+    if sh == 0 {
+      return ux
+    }
+    return (ux >> sh) & wrapping_sub(pow2(64 - sh), 1)
+  }
+  if op == O_SAR {
+    return x >> sh
+  }
+  return compare(op, x, y, wide)
+}
+
+# the value of operand oi when v is x; st[10] is set when it cannot be computed
+fn eval(oi: i64, depth: i64) -> i64 {
+  if is_number(oi) == 1 {
+    if is_integer(oi) == 0 {
+      st[10] = 1
+      return 0
+    }
+    return number(oi)
+  }
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    st[10] = 1
+    return 0
+  }
+  let id = ir::op_get(oi, ir::OP_VAL) & 262143
+  if id == st[2] {
+    return st[3]
+  }
+  let d = values::def(id)
+  if d < 0 {
+    st[10] = 1
+    return 0
+  }
+  if eval_at[id] == st[1] {
+    return eval_memo[id]
+  }
+  let r = eval_inst(d, depth)
+  if st[10] == 0 {
+    eval_at[id] = st[1]
+    eval_memo[id] = r
+  }
+  return r
+}
+
+fn eval_inst(ii: i64, depth: i64) -> i64 {
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  let op = ir::inst_get(ii, ir::IN_OP)
+  if depth > 12 || int_ty(ty) == 0 {
+    st[10] = 1
+    return 0
+  }
+  if op == O_SELECT {
+    let c = eval(opnd(ii, 0), depth + 1)
+    if st[10] == 1 {
+      return 0
+    }
+    var m = 2
+    if c != 0 {
+      m = 1
+    }
+    return eval(opnd(ii, m), depth + 1)
+  }
+  if unary(op) == 1 {
+    let a = eval(opnd(ii, 0), depth + 1)
+    var r = a
+    if op == O_ZEXT {
+      r = a & 4294967295
+    } else if op == O_SEXT8 {
+      r = sext(a, 128)
+    } else if op == O_ZEXT8 {
+      r = a & 255
+    } else if op == O_SEXT16 {
+      r = sext(a, 32768)
+    } else if op == O_ZEXT16 {
+      r = a & 65535
+    }
+    return wrap_to(ty, r)
+  }
+  if binary(op) == 0 || ir::inst_get(ii, ir::IN_NOPS) != 2 {
+    st[10] = 1
+    return 0
+  }
+  let a = eval(opnd(ii, 0), depth + 1)
+  let b = eval(opnd(ii, 1), depth + 1)
+  if st[10] == 1 {
+    return 0
+  }
+  # the width of the first operand
+  var wt = ty_of(opnd(ii, 0))
+  if wt < 0 {
+    if is_icmp(op) == 1 {
+      wt = ty_of(opnd(ii, 1))
+    } else {
+      wt = ty
+    }
+  }
+  return wrap_to(ty, binary_fold(op, a, b, i64(wt == TY_I64)))
+}
+
+# 1 when v has few values: a byte or x & mask; st[4] and st[5] get the range
+fn small_domain(ii: i64) -> i64 {
+  let ty = ir::inst_get(ii, ir::IN_TY)
+  if int_ty(ty) == 0 {
+    return 0
+  }
+  let op = ir::inst_get(ii, ir::IN_OP)
+  let loads = i64(op == O_LOAD && ir::inst_get(ii, ir::IN_MEM_TY) == TY_I8)
+  if loads == 1 || op == O_ZEXT8 || op == O_SEXT8 {
+    if op == O_SEXT8 || (op == O_LOAD && ir::inst_get(ii, ir::IN_MEM_SIGNED) == 1) {
+      st[4] = 0 - 128
+      st[5] = 127
+    } else {
+      st[4] = 0
+      st[5] = 255
+    }
+    return 1
+  }
+  if op == O_AND && ir::inst_get(ii, ir::IN_NOPS) == 2 && is_number(opnd(ii, 1)) == 1 && is_integer(opnd(ii, 1)) == 1 {
+    let k = number(opnd(ii, 1))
+    if 0 <= k && k < 1024 {
+      st[4] = 0
+      st[5] = k
+      return 1
+    }
+  }
+  return 0
+}
+
+# the value that the compare in cond tests, or -1
+fn tested(cond: i64) -> i64 {
+  if ir::inst_get(cond, ir::IN_NOPS) < 1 {
+    return 0 - 1
+  }
+  var a = def_op(opnd(cond, 0))
+  var d = 0
+  while d < 3 && a >= 0 && ir::inst_get(a, ir::IN_OP) != O_PHI {
+    if small_domain(a) == 1 {
+      return a
+    }
+    if ir::inst_get(a, ir::IN_NOPS) > 0 && ir::inst_get(a, ir::IN_OP) != O_LOAD {
+      a = def_op(opnd(a, 0))
+    }
+    d += 1
+  }
+  return 0 - 1
+}
+
+fn first_op(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  if ir::blk_get(bi, ir::BK_NINSTS) == 0 {
+    return 0 - 1
+  }
+  return ir::inst_get(ir::blk_inst(bi, 0), ir::IN_OP)
+}
+
+# 1 when every instruction of block k but the last is pure
+fn pure_block(fi: i64, k: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  var j = 0
+  while j + 1 < ir::blk_get(bi, ir::BK_NINSTS) {
+    if pure_inst(ir::blk_inst(bi, j), 0) == 0 {
+      return 0
+    }
+    j += 1
+  }
+  return 1
+}
+
+fn add_tree(k: i64, kind: i64) -> i64 {
+  let n = st[6]
+  if 0 <= k && k < 32768 && 0 <= n && n < 128 {
+    mark[k] = kind
+    tree[n] = k
+    st[6] = n + 1
+    return 0
+  }
+  fail(4)
+  return 0
+}
+
+fn push_succs(fi: i64, k: i64, top: i64) -> i64 {
+  let t = cfg::terminator(fi, k)
+  var n = top
+  if 0 <= n && n < 254 {
+    work[n] = ir::inst_get(t, ir::IN_TARGET0)
+    n += 1
+    if ir::inst_get(t, ir::IN_OP) == O_CONDBR {
+      work[n] = ir::inst_get(t, ir::IN_TARGET1)
+      n += 1
+    }
+    return n
+  }
+  fail(4)
+  return 0
+}
+
+fn preds_in_tree(fi: i64, k: i64, root: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let pb = ir::blk_get(bi, ir::BK_PRED_BEGIN)
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NPREDS) {
+    let p = ir::pred_get(pb + j)
+    if p != root && marked(p) != 1 {
+      return 0
+    }
+    j += 1
+  }
+  return 1
+}
+
+# collect the tree below root; returns the join block, or -1
+fn grow(fi: i64, root: i64) -> i64 {
+  var top = push_succs(fi, root, 0)
+  var join = 0 - 1
+  var nodes = 1
+  var ok = 1
+  while ok == 1 && top > 0 && top <= 256 {
+    top -= 1
+    let b = work[top & 255]
+    if b == root {
+      ok = 0
+    } else if marked(b) == 0 {
+      if first_op(fi, b) == O_PHI {
+        if join >= 0 && join != b {
+          ok = 0
+        }
+        join = b
+      } else {
+        let bt = cfg::terminator(fi, b)
+        if bt < 0 || st[6] > 96 || pure_block(fi, b) == 0 {
+          ok = 0
+        } else {
+          let op = ir::inst_get(bt, ir::IN_OP)
+          if op == O_CONDBR && pure(opnd(bt, 0), 0) == 1 {
+            add_tree(b, 1)
+            nodes += 1
+            top = push_succs(fi, b, top)
+          } else if op == O_BR {
+            add_tree(b, 2)
+            top = push_succs(fi, b, top)
+          } else {
+            ok = 0
+          }
+        }
+      }
+    }
+  }
+  var k = 0
+  while ok == 1 && k < st[6] && k < 128 {
+    ok = preds_in_tree(fi, tree[k & 127], root)
+    k += 1
+  }
+  if ok == 0 || join < 0 || join == root || nodes < 4 {
+    return 0 - 1
+  }
+  return join
+}
+
+# 1 when pred p of the join comes from the tree
+fn from_tree(p: i64, root: i64) -> i64 {
+  return i64(p == root || marked(p) != 0)
+}
+
+fn pred_at(fi: i64, k: i64, j: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  return ir::pred_get(ir::blk_get(bi, ir::BK_PRED_BEGIN) + j)
+}
+
+fn npreds(fi: i64, k: i64) -> i64 {
+  return ir::blk_get(ir::fn_block(fi, k), ir::BK_NPREDS)
+}
+
+# 1 when the join takes one edge from each tree block that reaches it, and at least four
+fn check_edges(fi: i64, root: i64, join: i64) -> i64 {
+  var count = 0
+  var j = 0
+  while j < npreds(fi, join) {
+    let p = pred_at(fi, join, j)
+    if from_tree(p, root) == 1 {
+      var same = 0
+      var m = 0
+      while m < npreds(fi, join) {
+        if pred_at(fi, join, m) == p {
+          same += 1
+        }
+        m += 1
+      }
+      if same != 1 {
+        return 0
+      }
+      count += 1
+    }
+    j += 1
+  }
+  var k = 0
+  while k < st[6] && k < 128 {
+    let l = tree[k & 127]
+    if marked(l) == 2 {
+      if ir::inst_get(cfg::terminator(fi, l), ir::IN_TARGET0) != join {
+        return 0
+      }
+    }
+    k += 1
+  }
+  return i64(count >= 4)
+}
+
+# 1 when nothing outside the tree reads its values but the join's phis on tree edges
+fn check_uses(fi: i64, root: i64, join: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    if marked(k) == 0 {
+      let bi = ir::fn_block(fi, k)
+      var j = 0
+      while j < ir::blk_get(bi, ir::BK_NINSTS) {
+        let ii = ir::blk_inst(bi, j)
+        var m = 0
+        while m < ir::inst_get(ii, ir::IN_NOPS) {
+          let o = def_op(opnd(ii, m))
+          if o >= 0 && ir::inst_get(o, ir::IN_OP) != O_CONST {
+            let ob = block_of(o)
+            if ob != root && marked(ob) != 0 {
+              if k != join || ir::inst_get(ii, ir::IN_OP) != O_PHI || from_tree(pred_at(fi, join, m), root) == 0 {
+                return 0
+              }
+            }
+          }
+          m += 1
+        }
+        j += 1
+      }
+    }
+    k += 1
+  }
+  return 1
+}
+
+# 1 when the two operands are the same value or the same number
+fn same_operand(a: i64, b: i64) -> i64 {
+  let ka = ir::op_get(a, ir::OP_KIND)
+  if ka != ir::op_get(b, ir::OP_KIND) {
+    return 0
+  }
+  if ka == ir::K_REF {
+    return i64(ir::op_get(a, ir::OP_VAL) == ir::op_get(b, ir::OP_VAL))
+  }
+  let n = ir::op_get(a, ir::OP_LEN)
+  if n != ir::op_get(b, ir::OP_LEN) {
+    return 0
+  }
+  var i = 0
+  while i < n {
+    if ir::inb(ir::op_get(a, ir::OP_OFF) + i) != ir::inb(ir::op_get(b, ir::OP_OFF) + i) {
+      return 0
+    }
+    i += 1
+  }
+  return 1
+}
+
+# plan each phi of the join; 0 when one cannot be a table
+fn plan(fi: i64, root: i64, join: i64) -> i64 {
+  let bi = ir::fn_block(fi, join)
+  var j = 0
+  st[11] = 0
+  var tables = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) && ir::inst_get(ir::blk_inst(bi, j), ir::IN_OP) == O_PHI {
+    let phi = ir::blk_inst(bi, j)
+    let n = st[11]
+    if n < 0 || MAXPLAN <= n || ir::inst_get(phi, ir::IN_NOPS) != npreds(fi, join) {
+      return 0
+    }
+    var first = 0 - 1
+    var same = 1
+    var all_pure = int_ty(ir::inst_get(phi, ir::IN_TY))
+    var k = 0
+    while k < npreds(fi, join) {
+      if from_tree(pred_at(fi, join, k), root) == 1 {
+        let o = opnd(phi, k)
+        if first < 0 {
+          first = o
+        }
+        if same_operand(o, first) == 0 {
+          same = 0
+        }
+        if all_pure == 1 {
+          all_pure = pure(o, 0)
+        }
+      }
+      k += 1
+    }
+    if same == 0 && all_pure == 0 {
+      return 0
+    }
+    pphi[n & 63] = phi
+    psame[n & 63] = same
+    pload[n & 63] = first
+    st[11] = n + 1
+    if same == 0 {
+      tables += 1
+    }
+    j += 1
+  }
+  return i64(tables > 0)
+}
+
+# run the tree for every x in range, recording what each table phi receives
+fn evaluate(fi: i64, root: i64, join: i64) -> i64 {
+  var x = st[4]
+  while x <= st[5] {
+    st[3] = x
+    st[1] = st[1] + 1
+    var b = root
+    var steps = 0
+    while steps < 200 && b != join {
+      let bt = cfg::terminator(fi, b)
+      var next = ir::inst_get(bt, ir::IN_TARGET0)
+      if ir::inst_get(bt, ir::IN_OP) == O_CONDBR {
+        st[10] = 0
+        let c = eval(opnd(bt, 0), 0)
+        if st[10] == 1 {
+          return 0
+        }
+        if c == 0 {
+          next = ir::inst_get(bt, ir::IN_TARGET1)
+        }
+      }
+      if next == join {
+        let k = edit::pred_index(fi, join, b)
+        var p = 0
+        while p < st[11] && p < MAXPLAN {
+          if psame[p & 63] == 0 {
+            st[10] = 0
+            let r = eval(opnd(pphi[p & 63], k), 0)
+            if st[10] == 1 {
+              return 0
+            }
+            vals[(p * 1024 + (x - st[4])) & 65535] = r
+          }
+          p += 1
+        }
+      }
+      b = next
+      steps += 1
+    }
+    if b != join {
+      return 0
+    }
+    x += 1
+  }
+  return 1
+}
+
+# ---- constants
+
+fn fail(code: i64) -> i64 {
+  sys_exit(code)
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i])
+  }
+  return 0
+}
+
+fn pimg_get(i: i64) -> i64 {
+  if 0 <= i && i < 524288 {
+    return pimg[i]
+  }
+  fail(4)
+  return 0
+}
+
+fn pimg_put(i: i64, v: i64) -> i64 {
+  if 0 <= i && i < 524288 {
+    pimg[i] = v
+  } else {
+    fail(4)
+  }
+  return 0
+}
+
+fn hexdig(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  return 0 - 1
+}
+
+# 1 when global gi is a pooled constant with the sz bytes at img
+fn glob_matches(gi: i64, img: i64, sz: i64) -> i64 {
+  if ir::glob_get(gi, ir::GB_NAME_LEN) != 4 || ir::glob_get(gi, ir::GB_SIZE) != sz || ir::glob_get(gi, ir::GB_HAS_DATA) != 1 {
+    return 0
+  }
+  let off = ir::glob_get(gi, ir::GB_NAME_OFF)
+  var k = 0
+  while k < 4 {
+    if ir::inb(off + k) != dch("L_LCV.off" + k) {
+      return 0
+    }
+    k += 1
+  }
+  let hex = ir::glob_get(gi, ir::GB_DATA_HEX_OFF)
+  if ir::glob_get(gi, ir::GB_DATA_HEX_LEN) < sz * 2 {
+    return 0
+  }
+  k = 0
+  while k < sz {
+    let a = hexdig(ir::inb(hex + k * 2))
+    let b = hexdig(ir::inb(hex + k * 2 + 1))
+    if a < 0 || b < 0 || a * 16 + b != pimg_get(img + k) {
+      return 0
+    }
+    k += 1
+  }
+  return 1
+}
+
+fn bytes_equal(a: i64, b: i64, sz: i64) -> i64 {
+  var k = 0
+  while k < sz {
+    if pimg_get(a + k) != pimg_get(b + k) {
+      return 0
+    }
+    k += 1
+  }
+  return 1
+}
+
+# the global holding the sz bytes at the top of the image: one of the pool, one made before, or a new one
+fn pool(sz: i64) -> i64 {
+  let img = st[8]
+  var gi = 0
+  while gi < ir::gl_get(ir::G_NGLOB) {
+    if glob_matches(gi, img, sz) == 1 {
+      return gi
+    }
+    gi += 1
+  }
+  let nc = st[7]
+  var k = 0
+  while k < nc && k < MAXNEW {
+    if created_sz[k & 1023] == sz && bytes_equal(created_off[k & 1023], img, sz) == 1 {
+      return ir::gl_get(ir::G_NGLOB) + k
+    }
+    k += 1
+  }
+  if nc < 0 || MAXNEW <= nc {
+    fail(4)
+  }
+  created_off[nc & 1023] = img
+  created_sz[nc & 1023] = sz
+  st[7] = nc + 1
+  st[8] = img + sz
+  return ir::gl_get(ir::G_NGLOB) + nc
+}
+
+fn mput(c: i64) -> i64 {
+  let n = st[9]
+  if n < 0 || 1048576 <= n {
+    fail(4)
+  }
+  metab[n & 1048575] = truncate_u8(c)
+  st[9] = n + 1
+  return 0
+}
+
+fn mlit(off: i64, len: i64) -> i64 {
+  var i = 0
+  while i < len {
+    mput(dch(off + i))
+    i += 1
+  }
+  return 0
+}
+
+fn mnum(v: i64) -> i64 {
+  if v >= 10 {
+    mnum(v / 10)
+  }
+  return mput(48 + v % 10)
+}
+
+fn mhex(d: i64) -> i64 {
+  if d < 10 {
+    return mput(48 + d)
+  }
+  return mput(87 + d)
+}
+
+# FTLC's alignment of a pooled constant
+fn alignment(sz: i64) -> i64 {
+  if sz <= 64 && (sz & (sz - 1)) == 0 {
+    return sz
+  }
+  return 8
+}
+
+# the "; global" and "; data" lines of the tables made: the driver appends them to the module's metadata
+fn write_new_constants() -> i64 {
+  var k = 0
+  while k < st[7] && k < MAXNEW {
+    let gi = ir::gl_get(ir::G_NGLOB) + k
+    let sz = created_sz[k & 1023]
+    let img = created_off[k & 1023]
+    mlit("M_GLOBAL.off", "M_GLOBAL.len")
+    mnum(gi)
+    mlit("M_NAME.off", "M_NAME.len")
+    mnum(gi)
+    mlit("M_SIZE.off", "M_SIZE.len")
+    mnum(sz)
+    mlit("M_ALIGN.off", "M_ALIGN.len")
+    mnum(alignment(sz))
+    mlit("M_TAIL.off", "M_TAIL.len")
+    mnum(gi)
+    mlit("M_SIZE.off", "M_SIZE.len")
+    mnum(sz)
+    mlit("M_HEX.off", "M_HEX.len")
+    var j = 0
+    while j < sz {
+      let v = pimg_get(img + j) & 255
+      mhex(v / 16)
+      mhex(v % 16)
+      j += 1
+    }
+    mput(10)
+    k += 1
+  }
+  let n = st[9]
+  if 0 < n && n <= 1048576 {
+    if sys_write(2, metab, 0, n) < 0 {
+      sys_exit(1)
+    }
+  }
+  return 0
+}
+
+# ---- the rewrite
+
+# 1 when every value phi p receives fits in bits bits, signed (sgn) or not
+fn fits(p: i64, bits: i64, sgn: i64, wide: i64) -> i64 {
+  var e = 0
+  while e <= st[5] - st[4] {
+    var r = vals[(p * 1024 + e) & 65535]
+    var u = r
+    if wide == 0 {
+      r = sext(r, 2147483648)
+      u = r & 4294967295
+    }
+    if sgn == 1 {
+      let half = pow2(bits - 1)
+      if r < 0 - half || r >= half {
+        return 0
+      }
+    } else if u < 0 || u >= pow2(bits) {
+      return 0
+    }
+    e += 1
+  }
+  return 1
+}
+
+# a new instruction of the run with a value number, and the number of a constant FTLC would place before it
+fn emit(fi: i64, op: i64, ty: i64) -> i64 {
+  return edit::run_new(fi, op, ty)
+}
+
+fn value_of(ii: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_ID)
+}
+
+# the index v - lo as i64, emitted into the open run; returns its value id
+fn emit_index(fi: i64, v: i64) -> i64 {
+  var idx = st[2]
+  let ty = ir::inst_get(v, ir::IN_TY)
+  if st[4] != 0 {
+    ir::new_id(fi)
+    let a = emit(fi, O_ADD, ty)
+    ir::op_add_ref(a, idx)
+    values::op_add_int(a, 0 - st[4])
+    idx = value_of(a)
+  }
+  if ty == TY_I32 {
+    let z = emit(fi, O_ZEXT, TY_I64)
+    ir::op_add_ref(z, idx)
+    idx = value_of(z)
+  }
+  return idx
+}
+
+# the load that replaces phi p, emitted into the open run; returns the load instruction
+fn emit_table(fi: i64, p: i64, idx: i64) -> i64 {
+  let phi = pphi[p & 63]
+  let pty = ir::inst_get(phi, ir::IN_TY)
+  let wide = i64(pty == TY_I64)
+  var bytes = 8
+  var sgn = 0
+  var found = 0
+  var b = 1
+  var full = 4
+  if wide == 1 {
+    full = 8
+  }
+  while found == 0 && b < full {
+    if fits(p, 8 * b, 0, wide) == 1 {
+      bytes = b
+      found = 1
+    } else if fits(p, 8 * b, 1, wide) == 1 {
+      bytes = b
+      sgn = 1
+      found = 1
+    }
+    b = b * 2
+  }
+  if bytes == 8 && wide == 0 {
+    bytes = 4
+  }
+  let n = st[5] - st[4] + 1
+  var e = 0
+  while e < n {
+    var v = vals[(p * 1024 + e) & 65535]
+    var j = 0
+    while j < bytes {
+      pimg_put(st[8] + e * bytes + j, v & 255)
+      v = v >> 8
+      j += 1
+    }
+    e += 1
+  }
+  let ga = emit(fi, O_GLOBALADDR, TY_I64)
+  ir::inst_imm(ga, pool(n * bytes))
+  let base = value_of(ga)
+  var off = idx
+  if bytes != 1 {
+    var log = 1
+    if bytes == 4 {
+      log = 2
+    }
+    if bytes == 8 {
+      log = 3
+    }
+    ir::new_id(fi)
+    let s = emit(fi, O_SHL, TY_I64)
+    ir::op_add_ref(s, idx)
+    values::op_add_int(s, log)
+    off = value_of(s)
+  }
+  let add = emit(fi, O_ADD, TY_I64)
+  ir::op_add_ref(add, base)
+  ir::op_add_ref(add, off)
+  let addr = value_of(add)
+  var mem = TY_I64
+  if bytes == 1 {
+    mem = TY_I8
+  }
+  if bytes == 2 {
+    mem = TY_I16
+  }
+  if bytes == 4 {
+    mem = TY_I32
+  }
+  let load = emit(fi, O_LOAD, pty)
+  ir::op_add_ref(load, addr)
+  ir::inst_mem(load, mem, sgn, 0)
+  return load
+}
+
+fn rewrite(fi: i64, v: i64, root: i64, join: i64) -> i64 {
+  let bi = ir::fn_block(fi, root)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let term = b0 + n - 1
+  var other0 = ir::inst_get(term, ir::IN_TARGET0)
+  var other1 = ir::inst_get(term, ir::IN_TARGET1)
+  edit::run_begin()
+  var j = 0
+  while j + 1 < n {
+    edit::run_copy(b0 + j)
+    j += 1
+  }
+  let idx = emit_index(fi, v)
+  var p = 0
+  while p < st[11] && p < MAXPLAN {
+    if psame[p & 63] == 0 {
+      let load = emit_table(fi, p, idx)
+      pload[p & 63] = 0 - 1 - value_of(load)
+    }
+    p += 1
+  }
+  let br = edit::run_copy(term)
+  ir::inst_set(br, ir::IN_OP, O_BR)
+  ir::inst_set(br, ir::IN_NOPS, 0)
+  ir::inst_set(br, ir::IN_TARGET0, join)
+  edit::run_end(fi, root)
+  # give the join's phis the loads on the edge from root
+  var rk = edit::pred_index(fi, join, root)
+  let added = i64(rk < 0)
+  if added == 1 {
+    let old = npreds(fi, join)
+    let bj = ir::fn_block(fi, join)
+    let pb = ir::blk_get(bj, ir::BK_PRED_BEGIN)
+    edit::preds_begin(fi, join)
+    j = 0
+    while j < old {
+      edit::pred_push(fi, join, ir::pred_get(pb + j))
+      j += 1
+    }
+    edit::pred_push(fi, join, root)
+    rk = old
+  }
+  p = 0
+  while p < st[11] && p < MAXPLAN {
+    let phi = pphi[p & 63]
+    let ob = ir::inst_get(phi, ir::IN_OP_BEGIN)
+    let no = ir::inst_get(phi, ir::IN_NOPS)
+    let src = pload[p & 63]
+    edit::ops_begin(phi)
+    var total = no
+    if added == 1 {
+      total = no + 1
+    }
+    var m = 0
+    while m < total {
+      if m == rk {
+        var at = 0
+        if src < 0 {
+          at = ir::op_add_ref(phi, 0 - 1 - src)
+        } else {
+          at = edit::op_add_copy(phi, src)
+        }
+        ir::op_set(at, ir::OP_PRED, root)
+      } else {
+        edit::op_add_copy(phi, ob + m)
+      }
+      m += 1
+    }
+    p += 1
+  }
+  if other0 != join {
+    edit::remove_pred(fi, other0, root)
+  }
+  if other1 != join {
+    edit::remove_pred(fi, other1, root)
+  }
+  edit::remove_unreachable(fi)
+  return 0
+}
+
+# 1 when the tree under block root was replaced
+fn attempt(fi: i64, root: i64) -> i64 {
+  let term = cfg::terminator(fi, root)
+  if term < 0 || ir::inst_get(term, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  let cond = def_op(opnd(term, 0))
+  if cond < 0 || is_icmp(ir::inst_get(cond, ir::IN_OP)) == 0 {
+    return 0
+  }
+  let v = tested(cond)
+  if v < 0 {
+    return 0
+  }
+  st[2] = ir::inst_get(v, ir::IN_ID)
+  st[0] = st[0] + 1
+  if pure(opnd(term, 0), 0) == 0 {
+    return 0
+  }
+  var k = 0
+  while k < st[6] && k < 128 {
+    let b = tree[k & 127]
+    if 0 <= b && b < 32768 {
+      mark[b] = 0
+    }
+    k += 1
+  }
+  st[6] = 0
+  let join = grow(fi, root)
+  if join < 0 {
+    return 0
+  }
+  if check_edges(fi, root, join) == 0 || check_uses(fi, root, join) == 0 || plan(fi, root, join) == 0 {
+    return 0
+  }
+  if st[5] - st[4] >= 1024 || evaluate(fi, root, join) == 0 {
+    return 0
+  }
+  rewrite(fi, v, root, join)
+  return 1
+}
+
+fn clear_marks(fi: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    mark[k & 32767] = 0
+    k += 1
+  }
+  st[6] = 0
+  return 0
+}
+
+fn function(fi: i64) -> i64 {
+  values::build_defs(fi)
+  clear_marks(fi)
+  var nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+  var ri = 0
+  var rounds = 0
+  while ri < nb {
+    if rounds < 4096 && attempt(fi, ri) == 1 {
+      rounds += 1
+      values::build_defs(fi)
+      clear_marks(fi)
+      nb = ir::fn_get(fi, ir::FN_NBLOCKS)
+      ri = 0
+    } else {
+      ri += 1
+    }
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  write_new_constants()
+  sys_exit(0)
+  return 0
+}

@@ -5,6 +5,9 @@
 #   ldouble::from_double(bits)                  the value of a double (given as its bits)
 #   ldouble::from_int(v, uns)                   the value of a 64-bit integer
 #   ldouble::mant(), ldouble::sexp()            the 64 mantissa bits and the sign and exponent word of that value
+#   ldouble::first(am, ase), then for the other operand
+#   ldouble::arith(op, bm, bse)                 a + b, a - b, a * b or a / b (op 0 to 3), rounded half to even
+#   ldouble::compare(bm, bse)                   0 equal, 1 greater, 2 less, 3 unordered, as __ftl_ld_cmp
 #
 # The decimal text is kept in a big integer of 32-bit limbs and rounded once. A negative power of ten is divided
 # out with enough extra bits (and a sticky bit for the remainders), which gives the same rounding as the exact value.
@@ -19,6 +22,8 @@ const L_M = 1        # the mantissa of the last value
 const L_SE = 2       # its sign and exponent word
 const L_LEN = 3      # the length of the spelling
 const L_STICKY = 4   # 1 when a division left a remainder
+const L_AM = 5       # the first operand of arith and compare
+const L_ASE = 6
 const LOW32 = 4294967295
 const LIMBS = 1000   # 32000 bits: 10^4933 needs 16389, a quotient for 10^-4951 needs 16530
 
@@ -466,4 +471,307 @@ fn from_double(b: i64) -> i64 {
     ex = 1 - sh
   }
   return put(one | wrapping_mul(frac & 4503599627370495, 2048), sign + ex - 1023 + 16383)
+}
+
+# ---- arithmetic on constants: the exact result in the big integer, rounded once
+
+const TOP = -9223372036854775807 - 1
+const NAN_M = -4611686018427387904    # the two top mantissa bits: a quiet NaN
+
+# the big integer becomes the unsigned 64-bit value m
+fn load(m: i64) -> i64 {
+  lb[0] = m & LOW32
+  lb[1] = (m >> 32) & LOW32
+  lb[L_W + L_STICKY] = 0
+  var n = 2
+  if lb[1] == 0 {
+    n = 1
+    if lb[0] == 0 {
+      n = 0
+    }
+  }
+  lb[L_W + L_N] = n
+  return 0
+}
+
+fn trim() -> i64 {
+  var left = LIMBS
+  while left > 0 && lb[L_W + L_N] > 0 && lb[(lb[L_W + L_N] - 1) & 1023] == 0 @bound(1000) {
+    lb[L_W + L_N] = lb[L_W + L_N] - 1
+    left += -1
+  }
+  return 0
+}
+
+# adds the unsigned m to the big integer, or takes it away (the number is then at least m)
+fn add_wide(m: i64, sub: i64) -> i64 {
+  var carry = 0
+  var i = 0
+  while i < LIMBS && (i < 2 || i < lb[L_W + L_N] || carry != 0) @bound(1000) {
+    var part = 0
+    if i == 0 {
+      part = m & LOW32
+    } else if i == 1 {
+      part = (m >> 32) & LOW32
+    }
+    var cur = 0
+    if i < lb[L_W + L_N] {
+      cur = lb[i & 1023]
+    }
+    var v = 0
+    if sub == 1 {
+      v = wrapping_sub(wrapping_sub(cur, part), carry)
+      carry = i64(v < 0)
+    } else {
+      v = wrapping_add(wrapping_add(cur, part), carry)
+      carry = v >> 32
+    }
+    lb[i & 1023] = v & LOW32
+    if i >= lb[L_W + L_N] {
+      lb[L_W + L_N] = wrapping_add(i, 1)
+    }
+    i += 1
+  }
+  trim()
+  return 0
+}
+
+# the big integer becomes the 128-bit product of the unsigned a and b
+fn load_product(a: i64, b: i64) -> i64 {
+  var carry = 0
+  var low = 0
+  var k = 0
+  while k < 8 @bound(8) {
+    var col = carry
+    var i = 0
+    while i < 4 @bound(4) {
+      let j = k - i
+      if 0 <= j && j < 4 {
+        col = wrapping_add(col, wrapping_mul((a >> ((16 * i) & 63)) & 65535, (b >> ((16 * j) & 63)) & 65535))
+      }
+      i += 1
+    }
+    carry = col >> 16
+    if (k & 1) == 0 {
+      low = col & 65535
+    } else {
+      lb[(k >> 1) & 1023] = low | wrapping_mul(col & 65535, 65536)
+    }
+    k += 1
+  }
+  lb[L_W + L_STICKY] = 0
+  lb[L_W + L_N] = 4
+  trim()
+  return 0
+}
+
+# 1 when a < b as unsigned numbers
+fn ult(a: i64, b: i64) -> i64 {
+  return i64(wrapping_add(a, TOP) < wrapping_add(b, TOP))
+}
+
+# the exponent of the value (m, se) once its mantissa has the top bit set (m not 0)
+fn norm_exp(m: i64, se: i64) -> i64 {
+  var x = se & 32767
+  if x == 0 {
+    x = 1
+  }
+  var v = m
+  var n = 0
+  while v > 0 && n < 63 @bound(63) {
+    v = wrapping_add(v, v)
+    n += 1
+  }
+  return x - n
+}
+
+fn norm_mant(m: i64) -> i64 {
+  var v = m
+  var n = 0
+  while v > 0 && n < 63 @bound(63) {
+    v = wrapping_add(v, v)
+    n += 1
+  }
+  return v
+}
+
+fn with_sign(sign: i64) -> i64 {
+  lb[L_W + L_SE] = lb[L_W + L_SE] | sign
+  return 0
+}
+
+fn first(m: i64, se: i64) -> i64 {
+  lb[L_W + L_AM] = m
+  lb[L_W + L_ASE] = se
+  return 0
+}
+
+fn arith(op: i64, bm: i64, bse: i64) -> i64 {
+  let am = lb[L_W + L_AM]
+  let ase = lb[L_W + L_ASE]
+  let ax = ase & 32767
+  let bx = bse & 32767
+  let an = i64(ax == 32767 && wrapping_add(am, am) != 0)
+  let bn = i64(bx == 32767 && wrapping_add(bm, bm) != 0)
+  if an == 1 {
+    return put(am | NAN_M, ase)
+  }
+  if bn == 1 {
+    return put(bm | NAN_M, bse)
+  }
+  var sa = ase & 32768
+  var sb = bse & 32768
+  if op == 1 {
+    sb = sb ^ 32768
+  }
+  let prod = sa ^ sb
+  let ai = i64(ax == 32767)
+  let bi = i64(bx == 32767)
+  let az = i64(am == 0 && ai == 0)
+  let bz = i64(bm == 0 && bi == 0)
+  if op <= 1 {
+    if ai == 1 || bi == 1 {
+      if ai == 1 && bi == 1 && sa != sb {
+        return put(NAN_M, 32767)
+      }
+      if ai == 1 {
+        return put(TOP, sa | 32767)
+      }
+      return put(TOP, sb | 32767)
+    }
+    if az == 1 {
+      if bz == 1 && sa != sb {
+        return put(0, 0)
+      }
+      return put(bm, sb | bx)
+    }
+    if bz == 1 {
+      return put(am, sa | ax)
+    }
+    var xa = norm_exp(am, ase)
+    var xb = norm_exp(bm, bse)
+    var ma = norm_mant(am)
+    var mb = norm_mant(bm)
+    if xa < xb || (xa == xb && ult(ma, mb) == 1) {
+      let tm = ma
+      ma = mb
+      mb = tm
+      let tx = xa
+      xa = xb
+      xb = tx
+      let ts = sa
+      sa = sb
+      sb = ts
+    }
+    var d = xa - xb
+    if d > 200 {
+      # far below half a unit: only its presence matters
+      xb = xa - 200
+      d = 200
+    }
+    load(ma)
+    mul_pow2(d)
+    add_wide(mb, i64(sa != sb))
+    if lb[L_W + L_N] == 0 {
+      return put(0, 0)
+    }
+    round_to_x87(xb - 16446)
+    return with_sign(sa)
+  }
+  if op == 2 {
+    if ai == 1 || bi == 1 {
+      if az == 1 || bz == 1 {
+        return put(NAN_M, prod | 32767)
+      }
+      return put(TOP, prod | 32767)
+    }
+    if az == 1 || bz == 1 {
+      return put(0, prod)
+    }
+    load_product(am, bm)
+    var ea = ax
+    if ea == 0 {
+      ea = 1
+    }
+    var eb = bx
+    if eb == 0 {
+      eb = 1
+    }
+    round_to_x87(ea + eb - 32892)
+    return with_sign(prod)
+  }
+  if (ai == 1 && bi == 1) || (az == 1 && bz == 1) {
+    return put(NAN_M, prod | 32767)
+  }
+  if ai == 1 || bz == 1 {
+    return put(TOP, prod | 32767)
+  }
+  if az == 1 || bi == 1 {
+    return put(0, prod)
+  }
+  let e = norm_exp(am, ase) - norm_exp(bm, bse)
+  let mb = norm_mant(bm)
+  var r = norm_mant(am)
+  # the quotient of the mantissas, one bit a step: 1 whole bit and 66 fraction bits, then the remainder as sticky
+  load(0)
+  var i = 0
+  var carry = 0
+  while i < 67 @bound(67) {
+    var bit = 0
+    if carry == 1 || ult(r, mb) == 0 {
+      r = wrapping_sub(r, mb)
+      bit = 1
+    }
+    mul_add(2, bit)
+    carry = i64(r < 0)
+    r = wrapping_add(r, r)
+    i += 1
+  }
+  lb[L_W + L_STICKY] = i64(r != 0 || carry == 1)
+  round_to_x87(e - 66)
+  return with_sign(prod)
+}
+
+fn compare(bm: i64, bse: i64) -> i64 {
+  let am = lb[L_W + L_AM]
+  let ase = lb[L_W + L_ASE]
+  let ax = ase & 32767
+  let bx = bse & 32767
+  if (ax == 32767 && wrapping_add(am, am) != 0) || (bx == 32767 && wrapping_add(bm, bm) != 0) {
+    return 3
+  }
+  let az = i64(am == 0 && ax == 0)
+  let bz = i64(bm == 0 && bx == 0)
+  if az == 1 && bz == 1 {
+    return 0
+  }
+  var sa = 1
+  if az == 1 {
+    sa = 0
+  } else if (ase & 32768) != 0 {
+    sa = -1
+  }
+  var sb = 1
+  if bz == 1 {
+    sb = 0
+  } else if (bse & 32768) != 0 {
+    sb = -1
+  }
+  if sa != sb {
+    if sa < sb {
+      return 2
+    }
+    return 1
+  }
+  if ax == bx && am == bm {
+    return 0
+  }
+  var less = i64(ax < bx || (ax == bx && ult(am, bm) == 1))
+  if sa < 0 {
+    less = 1 - less
+  }
+  if less == 1 {
+    return 2
+  }
+  return 1
 }
