@@ -35,6 +35,18 @@ if ! "$RUXC" --lib="$ROOT/rux" rux/ccdriver/meta.rux "$WORK/meta"; then
   exit 1
 fi
 
+if ! "$RUXC" --lib="$ROOT/rux" rux/ccdriver/pf.rux "$WORK/pf"; then
+  echo "ccemit: pf build failed"
+  echo "ccemit: 0 passed, 1 failed"
+  exit 1
+fi
+
+if ! "$RUXC" --lib="$ROOT/rux" rux/ccsema/lower/lower.rux "$WORK/lower"; then
+  echo "ccemit: lower build failed"
+  echo "ccemit: 0 passed, 1 failed"
+  exit 1
+fi
+
 if ! as -o "$WORK/start.o" rux/ccemit/start.s; then
   echo "ccemit: start.s failed to assemble"
   echo "ccemit: 0 passed, 1 failed"
@@ -64,7 +76,17 @@ for f in rux/ccemit/tests/*.c; do
     if [ "$ok" -eq 1 ]; then
       if "$WORK/pp" --predef "$ROOT/rux/ccast/inc/predef-c.txt" -I "$(dirname "$f")" -I "$ROOT/rux/ccast/inc" -I /usr/include/x86_64-linux-gnu -I /usr/include "$f" > "$WORK/$base.i" 2>"$WORK/$name.pp.err" &&
          sed '/^#/d' "$WORK/$base.i" > "$WORK/$base.c" 2>"$WORK/$name.sed.err" &&
-         "$WORK/meta" < "$WORK/$base.c" > "$WORK/$name.meta" 2>"$WORK/$name.meta.err"; then
+         "$WORK/meta" "$WORK/$name.synth.c" < "$WORK/$base.c" > "$WORK/$name.meta" 2>"$WORK/$name.meta.err"; then
+        # A call through a function pointer holds an id, and meta.rux names the
+        # ids the Rux front end gives, not lower-ref's: lower such a program with
+        # the front end the metadata comes from.
+        if grep -q '__ftl_fnptr_call<' "$WORK/$name.ir"; then
+          if ! "$WORK/pf" "$WORK/$name.synth.c" < "$WORK/$base.c" 2>"$WORK/$name.pf.err" |
+               "$WORK/lower" > "$WORK/$name.ir" 2>"$WORK/$name.lower.err"; then
+            ok=0
+            why="rux lower failed"
+          fi
+        fi
         cat "$WORK/$name.meta" "$WORK/$name.ir" > "$WORK/$name.comb.ir"
       else
         IRREF_FULL=1 "$FULL" lvn "$f" --before > "$WORK/$name.full" 2>"$WORK/$name.full.err"
@@ -78,7 +100,7 @@ for f in rux/ccemit/tests/*.c; do
       fi
       "$WORK/ccemit" $flag < "$WORK/$name.comb.ir" > "$WORK/$name.s" 2>"$WORK/$name.emit.err"
       rc=$?
-      if [ "$rc" -ne 0 ]; then
+      if [ "$ok" -eq 1 ] && [ "$rc" -ne 0 ]; then
         ok=0
         why="ccemit exited $rc"
       fi

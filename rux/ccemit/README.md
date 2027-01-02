@@ -69,7 +69,10 @@ at `-O0` and with `--regalloc` (`-O1`), assembles with `as`, links with `ld`,
 stdout with the program built by the FTLC reference binary. The metadata for
 the full format (globals, strings and function-pointer ids) comes from
 `rux/pp` and `rux/ccdriver/meta.rux` on the same source; if that parse fails it
-falls back to the metadata lines of `irpass-ref --before`:
+falls back to the metadata lines of `irpass-ref --before`. A program that calls
+through a function pointer is lowered by the Rux front end (`ccdriver/pf.rux`
+and `ccsema/lower`) in place of `lower-ref`, because the ids such a pointer
+holds must be the ones that metadata names:
 
 ```sh
 RUL_LANG=/home/nhanjs/projects/rul-wt/ruxc-fast \
