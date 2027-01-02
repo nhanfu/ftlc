@@ -5,7 +5,9 @@
 ```
 C sources -> rux/pp -> minify.rux -> rux/ccdriver/meta.rux (data model + synth.c)
           -> rux/ccdriver/pf.rux + rux/ccsema/lower/lower.rux
+          -> rux/ccfn-drop_uncalled_functions
           -> (-O1: irprep.rux, IR passes, inline.rux) -> irfin.rux
+          -> (-O1: rux/ccfn-drop_uncalled_functions again)
           -> rux/ccemit -> rux/ccasm -> rux/ccelf
 ```
 
@@ -80,6 +82,10 @@ about 2 s, and the `-O1` pass programs are built in the same parallel batch
 count as a rolling window: when the window is full the driver waits only for
 the oldest job, not for the whole batch. The compiler stamp also depends on
 `ftlc-rux.sh` itself, so changing the pass list refreshes `pass.tags`.
+
+Static functions that nothing reaches are dropped
+(`rux/ccfn-drop_uncalled_functions`). `MISSING-PASSES.md` records which FTLC
+steps still have no Rux port.
 
 ## Optimisation passes at `-O1` and `-O2`
 

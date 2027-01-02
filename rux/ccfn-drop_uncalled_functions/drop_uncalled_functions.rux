@@ -1,0 +1,644 @@
+# drop_uncalled_functions: leave out of the IR the static functions that no
+# kept code can reach. FTLC's drop_uncalled_functions / mark_reachable
+# (src/ir/inline.cpp), for a driver that compiles one unit at a time.
+#
+#   cat unit.meta raw.ir | drop_uncalled_functions raw asm.s   > meta-and-ir
+#   drop_uncalled_functions fin asm.s < unit.fin.ir             > unit.live.ir
+#
+# `raw` runs on what lowering printed: the synthetic main is not a root, a
+# function id (the value of a static function's address) keeps its function, and
+# the `fnid=` entries of dropped functions leave the module line. The output has
+# as many metadata lines as the input. `fin` runs after inlining and keeps every
+# function that still has an id, because folding may have turned one id into an
+# offset from another. Exit 1 means the input is too large: the caller keeps its
+# input.
+cap STDIO|FS_READ|DIVERGE
+
+const SRCMAX = 8388608
+const SRCMASK = 8388607
+const ASMMAX = 1048576
+const ASMMASK = 1048575
+const MAXFN = 16384
+const HMASK = 65535
+const FID_BASE = 2136604672
+const N_ID = 262144
+const GMASK = 65535
+
+# one static function: 8 words
+const F_OFF = 0
+const F_LEN = 1
+const F_SEEN = 2
+const F_BODY = 3
+const F_END = 4
+
+const S_N = 0
+const S_FNS = 1
+const S_TOP = 2
+const S_ASM = 3
+const S_RAW = 4
+const S_FROM = 5
+
+arena src: u8 slot 0 len 8388608
+arena asmb: u8 slot 1 len 1048576
+arena fns: i64 slot 2 len 131072
+arena tab: i64 slot 3 len 65536
+arena gmap: i64 slot 4 len 65536
+arena work: i64 slot 5 len 16384
+arena st: i64 slot 6 len 16
+arena pathb: u8 slot 7 len 512
+arena idmap: i64 slot 8 len 262144
+arena hexb: u8 slot 9 len 4096
+
+data d0 {
+  D_MODULE = "; module "
+  D_FNDEF = "fndef="
+  D_GLOBAL = "; global "
+  D_NAME = " name="
+  D_RELOC = "; reloc "
+  D_TO = " to=g"
+  D_FUNC = "func "
+  D_GADDR = "GlobalAddr #"
+  D_FNID = "fnid="
+  D_DATA = "; data "
+  D_HEX = " hex="
+  D_MAIN = "main("
+}
+
+fn sget(i: i64) -> i64 {
+  return st[i & 15]
+}
+
+fn sset(i: i64, v: i64) -> i64 {
+  st[i & 15] = v
+  return 0
+}
+
+fn dch(i: i64) -> i64 {
+  if 0 <= i && i < len(d0) {
+    return i64(d0[i & 255])
+  }
+  return 0
+}
+
+fn ig(i: i64) -> i64 {
+  if 0 <= i && i < SRCMAX && i < sget(S_N) {
+    return i64(src[i & SRCMASK])
+  }
+  return 0
+}
+
+fn fget(k: i64, f: i64) -> i64 {
+  return fns[(k * 8 + f) & 131071]
+}
+
+fn fset(k: i64, f: i64, v: i64) -> i64 {
+  fns[(k * 8 + f) & 131071] = v
+  return 0
+}
+
+fn starts(p: i64, off: i64, n: i64) -> i64 {
+  var i = 0
+  while i < n {
+    if ig(p + i) != dch(off + i) {
+      return 0
+    }
+    i = i + 1
+  }
+  return 1
+}
+
+# the first place of the text in [p, e), or -1
+fn find(p: i64, e: i64, off: i64, n: i64) -> i64 {
+  var i = p
+  while i + n <= e {
+    if starts(i, off, n) == 1 {
+      return i
+    }
+    i = i + 1
+  }
+  return -1
+}
+
+fn line_end(p: i64) -> i64 {
+  let n = sget(S_N)
+  var e = p
+  while e < n && ig(e) != 10 {
+    e = e + 1
+  }
+  return e
+}
+
+fn is_ident(c: i64) -> i64 {
+  return i64((97 <= c && c <= 122) || (65 <= c && c <= 90) || (48 <= c && c <= 57) || c == 95 || c == 36 || c == 46)
+}
+
+fn ident_end(p: i64) -> i64 {
+  var e = p
+  while is_ident(ig(e)) == 1 {
+    e = e + 1
+  }
+  return e
+}
+
+fn number(p: i64) -> i64 {
+  var v = 0
+  var i = p
+  while 48 <= ig(i) && ig(i) <= 57 && v < 100000000000000 {
+    v = v * 10 + ig(i) - 48
+    i = i + 1
+  }
+  return v
+}
+
+fn hash_src(p: i64, n: i64) -> i64 {
+  var h = 2166136261
+  var i = 0
+  while i < n {
+    h = ((h ^ ig(p + i)) * 16777619) & 4294967295
+    i = i + 1
+  }
+  return h
+}
+
+# the static function named by src[p, p+n), or -1
+fn lookup(p: i64, n: i64) -> i64 {
+  var slot = hash_src(p, n) & HMASK
+  var tries = 0
+  while tries <= HMASK {
+    let v = tab[slot & HMASK]
+    if v == 0 {
+      return -1
+    }
+    let k = v - 1
+    if fget(k, F_LEN) == n {
+      let off = fget(k, F_OFF)
+      var i = 0
+      while i < n && ig(off + i) == ig(p + i) {
+        i = i + 1
+      }
+      if i == n {
+        return k
+      }
+    }
+    slot = (slot + 1) & HMASK
+    tries = tries + 1
+  }
+  return -1
+}
+
+fn add_static(p: i64, n: i64) -> i64 {
+  if lookup(p, n) >= 0 {
+    return 0
+  }
+  let k = sget(S_FNS)
+  if k >= MAXFN {
+    sys_exit(1)
+  }
+  fset(k, F_OFF, p)
+  fset(k, F_LEN, n)
+  fset(k, F_SEEN, 0)
+  fset(k, F_BODY, -1)
+  fset(k, F_END, -1)
+  sset(S_FNS, k + 1)
+  var slot = hash_src(p, n) & HMASK
+  while tab[slot & HMASK] != 0 {
+    slot = (slot + 1) & HMASK
+  }
+  tab[slot & HMASK] = k + 1
+  return 0
+}
+
+fn mark(k: i64) -> i64 {
+  if k < 0 || fget(k, F_SEEN) == 1 {
+    return 0
+  }
+  fset(k, F_SEEN, 1)
+  let top = sget(S_TOP)
+  if 0 <= top && top < MAXFN {
+    work[top & 16383] = k
+    sset(S_TOP, top + 1)
+  }
+  return 0
+}
+
+fn hexval(c: i64) -> i64 {
+  if 48 <= c && c <= 57 {
+    return c - 48
+  }
+  if 97 <= c && c <= 102 {
+    return c - 87
+  }
+  return -1
+}
+
+# the static function whose name is written in hex at [p, e), or -1
+fn lookup_hex(p: i64, e: i64) -> i64 {
+  let n = (e - p) / 2
+  if n <= 0 || n > 4096 {
+    return -1
+  }
+  var i = 0
+  var h = 2166136261
+  while i < n {
+    let c = hexval(ig(p + i * 2)) * 16 + hexval(ig(p + i * 2 + 1))
+    hexb[i & 4095] = u8(c & 255)
+    h = ((h ^ (c & 255)) * 16777619) & 4294967295
+    i = i + 1
+  }
+  var slot = h & HMASK
+  var tries = 0
+  while tries <= HMASK {
+    let v = tab[slot & HMASK]
+    if v == 0 {
+      return -1
+    }
+    let k = v - 1
+    if fget(k, F_LEN) == n {
+      let off = fget(k, F_OFF)
+      var j = 0
+      while j < n && ig(off + j) == i64(hexb[j & 4095]) {
+        j = j + 1
+      }
+      if j == n {
+        return k
+      }
+    }
+    slot = (slot + 1) & HMASK
+    tries = tries + 1
+  }
+  return -1
+}
+
+# the function of the `fnid=<id>:<hex name>:<signature>` token at q, or -1
+fn fnid_func(q: i64) -> i64 {
+  var r = q + "D_FNID.len"
+  while ig(r) != 58 && ig(r) != 32 && ig(r) != 10 && ig(r) != 0 {
+    r = r + 1
+  }
+  if ig(r) != 58 {
+    return -1
+  }
+  let name = r + 1
+  var end = name
+  while hexval(ig(end)) >= 0 {
+    end = end + 1
+  }
+  return lookup_hex(name, end)
+}
+
+fn mark_id(v: i64) -> i64 {
+  if FID_BASE <= v && v < FID_BASE + N_ID {
+    mark(idmap[(v - FID_BASE) & (N_ID - 1)] - 1)
+  }
+  return 0
+}
+
+# `; module ... fnid=<id>:<hex>:<sig> ... fndef=<params>:<static>:<name> ...`
+fn read_module(p: i64, e: i64) -> i64 {
+  var q = find(p, e, "D_FNDEF.off", "D_FNDEF.len")
+  while q >= 0 {
+    var i = q + "D_FNDEF.len"
+    while i < e && ig(i) != 58 {
+      i = i + 1
+    }
+    let static_fn = ig(i + 1)
+    let name = i + 3
+    let end = ident_end(name)
+    if static_fn == 49 && end > name {
+      add_static(name, end - name)
+    }
+    q = find(end, e, "D_FNDEF.off", "D_FNDEF.len")
+  }
+  q = find(p, e, "D_FNID.off", "D_FNID.len")
+  while q >= 0 {
+    let k = fnid_func(q)
+    let id = number(q + "D_FNID.len")
+    if k >= 0 && FID_BASE <= id && id < FID_BASE + N_ID {
+      idmap[(id - FID_BASE) & (N_ID - 1)] = k + 1
+    }
+    q = find(q + 1, e, "D_FNID.off", "D_FNID.len")
+  }
+  return 0
+}
+
+# a function id that reached a data blob, little endian
+fn scan_data(p: i64, e: i64) -> i64 {
+  let q = find(p, e, "D_HEX.off", "D_HEX.len")
+  if q < 0 {
+    return 0
+  }
+  var i = q + "D_HEX.len"
+  while i + 8 <= e {
+    var v = 0
+    var k = 3
+    while k >= 0 {
+      v = v * 256 + hexval(ig(i + k * 2)) * 16 + hexval(ig(i + k * 2 + 1))
+      k = k - 1
+    }
+    mark_id(v)
+    i = i + 2
+  }
+  return 0
+}
+
+fn read_global(p: i64, e: i64) -> i64 {
+  let index = number(p + "D_GLOBAL.len")
+  let q = find(p, e, "D_NAME.off", "D_NAME.len")
+  if q >= 0 {
+    let name = q + "D_NAME.len"
+    let k = lookup(name, ident_end(name) - name)
+    if k >= 0 {
+      gmap[index & GMASK] = k + 1
+    }
+  }
+  return 0
+}
+
+fn mark_global(g: i64) -> i64 {
+  mark(gmap[g & GMASK] - 1)
+  return 0
+}
+
+# every function named in [p, e)
+fn scan_refs(p: i64, e: i64) -> i64 {
+  var i = p
+  while i < e {
+    let c = ig(i)
+    if c == 64 {
+      let end = ident_end(i + 1)
+      mark(lookup(i + 1, end - i - 1))
+      i = end
+    } else if c == 71 && starts(i, "D_GADDR.off", "D_GADDR.len") == 1 {
+      mark_global(number(i + "D_GADDR.len"))
+      i = i + "D_GADDR.len"
+    } else if 48 <= c && c <= 57 {
+      mark_id(number(i))
+      while 48 <= ig(i) && ig(i) <= 57 {
+        i = i + 1
+      }
+    } else {
+      i = i + 1
+    }
+  }
+  return 0
+}
+
+# after folding, a function that still has an id is kept
+fn mark_listed() -> i64 {
+  var i = 0
+  while i < N_ID {
+    mark(idmap[i & (N_ID - 1)] - 1)
+    i = i + 1
+  }
+  return 0
+}
+
+fn fn_of_line(p: i64) -> i64 {
+  let name = p + "D_FUNC.len"
+  return lookup(name, ident_end(name) - name)
+}
+
+fn is_close(p: i64, e: i64) -> i64 {
+  return i64(e - p == 1 && ig(p) == 125)
+}
+
+fn pass_globals() -> i64 {
+  let n = sget(S_N)
+  var p = 0
+  while p < n {
+    let e = line_end(p)
+    if ig(p) == 59 {
+      if starts(p, "D_MODULE.off", "D_MODULE.len") == 1 {
+        read_module(p, e)
+      } else if starts(p, "D_GLOBAL.off", "D_GLOBAL.len") == 1 {
+        read_global(p, e)
+      }
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+# the roots: data relocations and the bodies of functions that are not static
+fn pass_roots() -> i64 {
+  let n = sget(S_N)
+  var p = 0
+  var inside = 0
+  var cur = -1
+  while p < n {
+    let e = line_end(p)
+    if inside == 0 {
+      if starts(p, "D_FUNC.off", "D_FUNC.len") == 1 {
+        inside = 1
+        cur = fn_of_line(p)
+        if cur >= 0 {
+          fset(cur, F_BODY, p)
+        } else if sget(S_RAW) == 1 && starts(p + "D_FUNC.len", "D_MAIN.off", "D_MAIN.len") == 1 {
+          cur = -2
+        }
+      } else if ig(p) == 59 && starts(p, "D_DATA.off", "D_DATA.len") == 1 {
+        scan_data(p, e)
+      } else if ig(p) == 59 && starts(p, "D_RELOC.off", "D_RELOC.len") == 1 {
+        let q = find(p, e, "D_TO.off", "D_TO.len")
+        if q >= 0 {
+          mark_global(number(q + "D_TO.len"))
+        }
+      }
+    } else if is_close(p, e) == 1 {
+      inside = 0
+      if cur >= 0 {
+        fset(cur, F_END, e)
+      }
+    } else if cur == -1 {
+      scan_refs(p, e)
+    }
+    p = e + 1
+  }
+  return 0
+}
+
+# a name that inline or top-level assembly mentions stays
+fn read_asm() -> i64 {
+  sset(S_ASM, 0)
+  sset(S_RAW, 0)
+  if sys_argc() <= 0 {
+    return 0
+  }
+  let mn = sys_argv(0, pathb, 0, 512)
+  if mn > 0 && i64(pathb[0]) == 114 {
+    sset(S_RAW, 1)
+  }
+  if sys_argc() <= 1 {
+    return 0
+  }
+  let pn = sys_argv(1, pathb, 0, 512)
+  if pn <= 0 || pn >= 512 {
+    sys_exit(2)
+  }
+  let fd = sys_open_at(-100, pathb, 0, pn, 0, 0)
+  if fd < 0 {
+    sys_exit(2)
+  }
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= ASMMAX - 65536 {
+      let got = sys_read(fd, asmb, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      sys_exit(1)
+    }
+  }
+  sset(S_ASM, n)
+  return 0
+}
+
+fn ag(i: i64) -> i64 {
+  if 0 <= i && i < ASMMAX && i < sget(S_ASM) {
+    return i64(asmb[i & ASMMASK])
+  }
+  return 0
+}
+
+fn asm_mentions(k: i64) -> i64 {
+  let off = fget(k, F_OFF)
+  let n = fget(k, F_LEN)
+  let total = sget(S_ASM)
+  var p = 0
+  while p + n <= total {
+    var i = 0
+    while i < n && ag(p + i) == ig(off + i) {
+      i = i + 1
+    }
+    if i == n && is_ident(ag(p + n)) == 0 && (p == 0 || is_ident(ag(p - 1)) == 0) {
+      return 1
+    }
+    p = p + 1
+  }
+  return 0
+}
+
+fn pass_asm() -> i64 {
+  if sget(S_ASM) == 0 {
+    return 0
+  }
+  var k = 0
+  while k < sget(S_FNS) {
+    if asm_mentions(k) == 1 {
+      mark(k)
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+fn close_over() -> i64 {
+  while sget(S_TOP) > 0 {
+    let top = sget(S_TOP) - 1
+    sset(S_TOP, top)
+    let k = work[top & 16383]
+    let body = fget(k, F_BODY)
+    if body >= 0 {
+      scan_refs(line_end(body) + 1, fget(k, F_END))
+    }
+  }
+  return 0
+}
+
+fn put_src(from: i64, to: i64) -> i64 {
+  if 0 <= from && from < to && to <= SRCMAX {
+    let w = sys_write(1, src, from, to - from)
+    if w != to - from {
+      sys_exit(2)
+    }
+  }
+  return 0
+}
+
+fn dropped(k: i64) -> i64 {
+  return i64(k >= 0 && fget(k, F_SEEN) == 0 && fget(k, F_BODY) >= 0)
+}
+
+# the module line without the ids of dropped functions
+fn emit_module(p: i64, e: i64) -> i64 {
+  var q = find(p, e, "D_FNID.off", "D_FNID.len")
+  while q >= 0 {
+    var end = q
+    while end < e && ig(end) != 32 {
+      end = end + 1
+    }
+    if dropped(fnid_func(q)) == 1 {
+      put_src(sget(S_FROM), q - 1)
+      sset(S_FROM, end)
+    }
+    q = find(end, e, "D_FNID.off", "D_FNID.len")
+  }
+  return 0
+}
+
+# everything but the bodies of the functions nothing reaches
+fn emit() -> i64 {
+  let n = sget(S_N)
+  sset(S_FROM, 0)
+  var p = 0
+  while p < n {
+    let e = line_end(p)
+    var next = e + 1
+    if starts(p, "D_FUNC.off", "D_FUNC.len") == 1 {
+      let cur = fn_of_line(p)
+      if dropped(cur) == 1 && fget(cur, F_BODY) == p && fget(cur, F_END) >= 0 {
+        put_src(sget(S_FROM), p)
+        next = fget(cur, F_END) + 1
+        if next < n && ig(next) == 10 {
+          next = next + 1
+        }
+        sset(S_FROM, next)
+      }
+    } else if sget(S_RAW) == 1 && starts(p, "D_MODULE.off", "D_MODULE.len") == 1 {
+      emit_module(p, e)
+    }
+    p = next
+  }
+  put_src(sget(S_FROM), n)
+  return 0
+}
+
+fn read_all() -> i64 {
+  var n = 0
+  var more = 1
+  while more == 1 {
+    if 0 <= n && n <= SRCMAX - 65536 {
+      let got = sys_read(0, src, n, 65536)
+      if got <= 0 {
+        more = 0
+      } else {
+        n = n + got
+      }
+    } else {
+      sys_exit(1)
+    }
+  }
+  sset(S_N, n)
+  return 0
+}
+
+entry fn main() -> i64 {
+  read_all()
+  sset(S_FNS, 0)
+  sset(S_TOP, 0)
+  read_asm()
+  pass_globals()
+  if sget(S_RAW) == 0 {
+    mark_listed()
+  }
+  pass_roots()
+  pass_asm()
+  close_over()
+  emit()
+  sys_exit(0)
+  return 0
+}
