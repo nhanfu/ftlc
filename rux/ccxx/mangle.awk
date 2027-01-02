@@ -9,6 +9,12 @@ function sym(s) {
   gsub(/\)/, ".rp", s); gsub(/\[/, ".lb", s); gsub(/\]/, ".rb", s); gsub(/,/, ".cm", s); gsub(/ /, ".sp", s)
   return s
 }
+# a function whose address is taken (a destructor handed to the runtime) has its name in its global line too
+/^; global / && / undef=1 / {
+  if (match($0, / name=.* size=/))
+    $0 = substr($0, 1, RSTART + 5) sym(substr($0, RSTART + 6, RLENGTH - 12)) substr($0, RSTART + RLENGTH - 6)
+  print; next
+}
 /^;/ { print; next }
 /^func / {
   head = $0; sub(/ -> [^>]*$/, "", head); tail = substr($0, length(head) + 1)

@@ -1387,8 +1387,13 @@ fn parse_class_member(cls: i64) -> i64 {
   # `constexpr` or `inline` in front of a constructor or destructor adds nothing
   if ((k == tok::K_ID && state::word_at(p) == state::CW_CONSTEXPR) || (k == tok::K_KW && tok::tv_get(p) == 28))
       && starts_ctor_or_dtor(cls, p + 1) == 1 {
+    if k == tok::K_ID {
+      state::s(state::W_CEXPR_CTOR, 1)
+    }
     tok::advance()
-    return parse_class_member(cls)
+    let done = parse_class_member(cls)
+    state::s(state::W_CEXPR_CTOR, 0)
+    return done
   }
   # an `explicit` constructor never converts by itself
   if k == tok::K_ID && state::word_at(p) == state::CW_EXPLICIT {
@@ -1524,6 +1529,10 @@ fn parse_class_member(cls: i64) -> i64 {
           state::fnset(fd, state::F_AUX, state::fng(fd, state::F_AUX) | 128)
           state::s(state::W_EXPL, 0)
         }
+        if state::g(state::W_CEXPR_CTOR) == 1 {
+          state::fnset(fd, state::F_AUX, state::fng(fd, state::F_AUX) | 32768)
+          state::s(state::W_CEXPR_CTOR, 0)
+        }
         typ::tparams_rename(fd, 0)
         return parse_fn_rest(fd, cls, state::FK_CTOR)
       }
@@ -1653,15 +1662,59 @@ fn static_symbol(cls: i64, noff: i64, nlen: i64, ty: i64) -> i64 {
   return state::sym_add(mo, nlen, ms, ty)
 }
 
+# make the object ms of type t one per thread; it may be built once and copied, so its construction has to be a
+# matter of its bytes alone
+fn thread_object(ms: i64, t: i64) -> i64 {
+  if state::is_ref(t) == 1 {
+    state::fail()
+  }
+  let ec = state::elem_class(t)
+  var dtor = -1
+  var size = 0
+  if state::tls_find(ms) >= 0 {
+    return 0
+  }
+  if ec >= 0 {
+    if ops::constant_construction(ec) == 0 {
+      state::fail()
+    }
+    size = state::ty_size(ec)
+    if ops::class_has_dtor(ec) == 1 {
+      dtor = ops::find_user_dtor(ec)
+      if dtor < 0 {
+        dtor = ops::ensure_dtor(ec)
+      }
+    }
+  }
+  return state::tls_add(ms, dtor, size)
+}
+
 fn parse_static_data(cls: i64, base: i64) -> i64 {
   let isconst = state::g(state::W_SPEC_CONST)
+  let tls = state::g(state::W_SPEC_TLS)
   var more = 1
   while more == 1 {
     let ty = typ::declarator(base, 0)
-    if state::is_struct(ty) == 1 || state::is_ref(ty) == 1 {
+    if (state::is_struct(ty) == 1 && tls == 0) || state::is_ref(ty) == 1 {
       state::fail()
     }
     let si = static_symbol(cls, state::g(state::W_DNAME_OFF), state::g(state::W_DNAME_LEN), ty)
+    if tls == 1 {
+      let ms = state::syg(si, state::S_MSYM)
+      thread_object(ms, ty)
+      # the initial value every thread starts from is built before main
+      let ec = state::elem_class(ty)
+      if ec >= 0 && ops::class_needs_ctor(ec) == 1 {
+        if static_init::run_mode() != 1 || tok::peek_kind() == tok::K_ASSIGN {
+          state::fail()
+        }
+        if state::is_struct(ty) == 1 {
+          static_init::add_init(ops::construct_object(ty, expr::var_node(ms, ty), -1))
+        } else {
+          static_init::add_init(stmt::construct_array(ms, ty))
+        }
+      }
+    }
     if tok::peek_kind() == tok::K_ASSIGN {
       tok::advance()
       let ms = state::syg(si, state::S_MSYM)
@@ -1931,27 +1984,46 @@ fn scalar_initializer(ms: i64, ty: i64, e: i64) -> i64 {
 fn parse_global_var(base: i64) -> i64 {
   # read before an initializer can reset it
   let spec_align = state::g(state::W_SPEC_ALIGN)
+  let tls = state::g(state::W_SPEC_TLS)
   var more = 1
   while more == 1 {
     let ty = typ::declarator(base, 0)
     let noff = state::g(state::W_DNAME_OFF)
     let nlen = state::g(state::W_DNAME_LEN)
     let mo = state::mcopy_tok(noff, nlen)
-    let ms = state::msym_new(mo, nlen, model::SYK_VAR, ty)
-    model::sy_set(ms, model::SY_GLOBAL, 1)
-    model::sy_set(ms, model::SY_GID, state::glob_next())
+    # `extern T x;` and the definition of x are one object
+    var si = expr::find_var_qualified(state::g(state::W_CURNS), noff, nlen)
+    var ms = -1
+    if si >= 0 && state::syg(si, state::S_SCOPE) == 0 {
+      ms = state::syg(si, state::S_MSYM)
+      model::sy_set(ms, model::SY_TY, ty)
+      state::syset(si, state::S_TY, ty)
+    } else {
+      ms = state::msym_new(mo, nlen, model::SYK_VAR, ty)
+      model::sy_set(ms, model::SY_GLOBAL, 1)
+      model::sy_set(ms, model::SY_GID, state::glob_next())
+      si = state::sym_add(mo, nlen, ms, ty)
+      state::syset(si, state::S_SCOPE, 0)
+    }
     if spec_align > 0 {
       state::galign_add(ms, spec_align)
     }
-    let si = state::sym_add(mo, nlen, ms, ty)
-    state::syset(si, state::S_SCOPE, 0)
     if state::g(state::W_SPEC_CONST) == 1 && state::const_matters(ty) == 1 {
       state::const_obj_mark(ms)
     }
     var ctorfd = -1
     var dtorfd = -1
     var needstat = 0
-    if state::is_struct(ty) == 1 {
+    # what runs before main for a thread_local object may only be its constant construction
+    var init_mark = 0
+    if tls == 1 {
+      if static_init::run_mode() != 1 {
+        state::fail()
+      }
+      thread_object(ms, ty)
+      init_mark = static_init::init_mark()
+    }
+    if state::is_struct(ty) == 1 && tls == 0 {
       if ops::class_has_dtor(ty) == 1 {
         needstat = 1
         dtorfd = ops::find_user_dtor(ty)
@@ -1972,6 +2044,9 @@ fn parse_global_var(base: i64) -> i64 {
     }
     var args = -1
     var listed = 0
+    # a list of literals is written into the image before main like any global's
+    let literals = i64(tls == 1 && (tok::peek_kind() == tok::K_ASSIGN || tok::peek_kind() == tok::K_LBRACE)
+        && stmt::literal_list(tok::st_get(tok::S_POS)) == 1)
     if static_init::run_mode() == 1 && stmt::is_object_array(ty) == 1 && stmt::at_array_init() == 1 {
       # an array of objects is built before main and destroyed after it
       static_init::add_init(stmt::construct_array(ms, ty))
@@ -2040,6 +2115,9 @@ fn parse_global_var(base: i64) -> i64 {
         scalar_initializer(ms, ty, args)
       }
     }
+    if tls == 1 && ((literals == 0 && static_init::init_mark() != init_mark) || (args >= 0 && state::elem_class(ty) >= 0)) {
+      state::fail()
+    }
     if static_init::run_mode() == 1 && listed == 0 {
       if model::ty_kind(ty) == model::TK_ARRAY && state::is_struct(model::ty_base(ty)) == 1 {
         state::fail()
@@ -2049,7 +2127,9 @@ fn parse_global_var(base: i64) -> i64 {
         if args >= 0 || ops::class_needs_ctor(ty) == 1 || ops::find_user_ctor(ty) >= 0 {
           static_init::add_init(ops::construct_object(ty, obj, args))
         }
-        static_init::add_dtor(ops::destroy_object(ty, expr::var_node(ms, ty)))
+        if tls == 0 {
+          static_init::add_dtor(ops::destroy_object(ty, expr::var_node(ms, ty)))
+        }
       }
     }
     if tok::peek_kind() == tok::K_COMMA {
