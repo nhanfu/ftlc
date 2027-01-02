@@ -1,0 +1,744 @@
+# rux/ccfn-branch_recurrent_selects: FTLC's branch_recurrent_selects (src/ir/ifconvert.cpp) on irlib.ir.
+#   branch_recurrent_selects < IR.txt > IR.txt
+#
+# In a one-block counted loop, a select that carries a value from one round to the next and whose condition takes
+# longer than that value becomes a branch to the rarely taken side, so the next round does not wait for the compare.
+# The block b becomes b -> (t ->) j; the selects on the same condition become phis of j, and a count bumped by the
+# condition is bumped in t.
+#
+# Exit status: 0 done; 3 the input is not IR in the supported format; 4 an arena is too small.
+
+cap STDIO|DIVERGE
+
+use irlib.ir
+use irlib.edit
+use irlib.cfg
+use irlib.values
+
+const O_CONST = 0
+const O_FCONST = 1
+const O_LOAD = 6
+const O_ADD = 9
+const O_SUB = 10
+const O_MUL = 11
+const O_AND = 16
+const O_SHR = 21
+const O_NEG = 29
+const O_NOT = 30
+const O_EQ = 31
+const O_NE = 32
+const O_SEXT = 59
+const O_ZEXT = 60
+const O_ZEXT16 = 65
+const O_SELECT = 73
+const O_PHI = 76
+const O_BR = 89
+const O_CONDBR = 90
+const TY_I32 = 3
+const TY_I64 = 4
+const NONE = -100
+
+# 1 for the block positions that are counted loops, and the joins split off them
+arena eligible: i64 slot 0 len 32768
+# the walk of rare_side over the condition, and the walk of reaches
+arena outer: i64 slot 1 len 16
+arena work: i64 slot 2 len 32
+# the walk stamp of the values defined at or after the split point
+arena moved: i64 slot 3 len 262144
+# the selects that became phis
+arena phi: i64 slot 4 len 4096
+# 0 work length, 1 stamp of moved, 2 uses counted, 3 outer length, 4 the rare side found
+arena st: i64 slot 5 len 8
+
+fn is_icmp(op: i64) -> i64 {
+  return i64(31 <= op && op <= 40)
+}
+
+fn is_compare(op: i64) -> i64 {
+  return i64(is_icmp(op) == 1 || (53 <= op && op <= 58))
+}
+
+# FTLC's is_int_alu, or Mul
+fn chain_op(op: i64) -> i64 {
+  if is_icmp(op) == 1 || op == O_ADD || op == O_SUB || op == O_MUL || op == O_NEG || op == O_NOT {
+    return 1
+  }
+  if O_AND <= op && op <= O_SHR {
+    return 1
+  }
+  return i64(O_SEXT <= op && op <= O_ZEXT16)
+}
+
+fn opnd(ii: i64, m: i64) -> i64 {
+  return ir::inst_get(ii, ir::IN_OP_BEGIN) + m
+}
+
+# 1 when operand record oi names a value: a reference, or a constant that an instruction defines
+fn names_value(oi: i64) -> i64 {
+  let k = ir::op_get(oi, ir::OP_KIND)
+  return i64(k == ir::K_REF || (k == ir::K_NUM && ir::op_get(oi, ir::OP_CST) == 1))
+}
+
+fn def_of(ii: i64, m: i64) -> i64 {
+  let oi = opnd(ii, m)
+  if names_value(oi) == 1 {
+    return values::def(ir::op_get(oi, ir::OP_VAL))
+  }
+  return 0 - 1
+}
+
+fn is_const(ii: i64, m: i64) -> i64 {
+  let oi = opnd(ii, m)
+  if ir::op_get(oi, ir::OP_KIND) != ir::K_REF {
+    return 1
+  }
+  let d = values::def(ir::op_get(oi, ir::OP_VAL))
+  if d < 0 {
+    return 1
+  }
+  let op = ir::inst_get(d, ir::IN_OP)
+  return i64(op == O_CONST || op == O_FCONST)
+}
+
+# the position of the block of instruction x
+fn block_of(x: i64) -> i64 {
+  return ir::blk_get(ir::inst_get(x, ir::IN_BLK), ir::BK_ID)
+}
+
+fn in_loop(k: i64) -> i64 {
+  if 0 <= k && k < 32768 {
+    return eligible[k]
+  }
+  return 0
+}
+
+# 1 when operand m of ii reads value v
+fn reads_op(ii: i64, m: i64, v: i64) -> i64 {
+  let oi = opnd(ii, m)
+  return i64(names_value(oi) == 1 && ir::op_get(oi, ir::OP_VAL) == v)
+}
+
+fn reads(ii: i64, v: i64) -> i64 {
+  var m = 0
+  while m < ir::inst_get(ii, ir::IN_NOPS) {
+    if reads_op(ii, m, v) == 1 {
+      return 1
+    }
+    m += 1
+  }
+  return 0
+}
+
+# ---- walks
+
+fn push(x: i64) -> i64 {
+  let n = st[0]
+  if x < 0 || n < 0 || 32 <= n {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if work[k & 31] == x {
+      return 0
+    }
+    k += 1
+  }
+  work[n] = x
+  st[0] = n + 1
+  return 0
+}
+
+# 1 when s can be reached from `from` through integer operations, selects and phis
+fn reaches(from: i64, s: i64) -> i64 {
+  st[0] = 0
+  push(from)
+  var seen = 0
+  while seen < st[0] {
+    let x = work[seen & 31]
+    seen += 1
+    if x == s {
+      return 1
+    }
+    let op = ir::inst_get(x, ir::IN_OP)
+    if chain_op(op) == 1 || op == O_SELECT || op == O_PHI {
+      var m = 0
+      while m < ir::inst_get(x, ir::IN_NOPS) {
+        if is_const(x, m) == 0 {
+          push(def_of(x, m))
+        }
+        m += 1
+      }
+    }
+  }
+  return 0
+}
+
+# the length of the dependence from phi p to x inside block b (a multiply counts 3), or NONE
+fn depth(x: i64, p: i64, b: i64, budget: i64) -> i64 {
+  if x == p {
+    return 0
+  }
+  if x < 0 || block_of(x) != b || budget == 0 {
+    return NONE
+  }
+  let op = ir::inst_get(x, ir::IN_OP)
+  if op != O_SELECT && chain_op(op) == 0 {
+    return NONE
+  }
+  var d = NONE
+  var m = 0
+  while m < ir::inst_get(x, ir::IN_NOPS) {
+    var c = NONE
+    if is_const(x, m) == 0 {
+      c = depth(def_of(x, m), p, b, budget - 1)
+    }
+    if c > d {
+      d = c
+    }
+    m += 1
+  }
+  if d == NONE {
+    return NONE
+  }
+  if op == O_MUL {
+    return d + 3
+  }
+  return d + 1
+}
+
+fn push_outer(x: i64) -> i64 {
+  let n = st[3]
+  if x < 0 || n < 0 || 16 <= n {
+    return 0
+  }
+  var k = 0
+  while k < n {
+    if outer[k & 15] == x {
+      return 0
+    }
+    k += 1
+  }
+  outer[n] = x
+  st[3] = n + 1
+  return 0
+}
+
+# the condition c of select s reads the loop phi x: 1 when s is the select to branch on (st[4] gets its rare side)
+fn phi_case(s: i64, c: i64, x: i64) -> i64 {
+  let b = block_of(s)
+  let dc = depth(c, x, b, 6)
+  let d1 = depth(def_of(s, 1), x, b, 6)
+  let d2 = depth(def_of(s, 2), x, b, 6)
+  var arm = 1
+  if d1 == NONE {
+    arm = 2
+  }
+  var threshold = 0
+  var m = 0
+  while m < ir::inst_get(c, ir::IN_NOPS) {
+    if is_const(c, m) == 1 {
+      threshold = 1
+    } else {
+      let o = def_of(c, m)
+      if block_of(o) != b && in_loop(block_of(o)) == 0 {
+        threshold = 1
+      }
+    }
+    m += 1
+  }
+  var top = d1
+  if d2 > top {
+    top = d2
+  }
+  var most = dc
+  if top > most {
+    most = top
+  }
+  if i64(d1 == NONE) == i64(d2 == NONE) || dc == NONE || most + 1 - top < 2 {
+    return 0
+  }
+  if def_of(s, arm) != x && threshold == 0 {
+    return 0
+  }
+  m = 0
+  while m < ir::inst_get(x, ir::IN_NOPS) {
+    let o = def_of(x, m)
+    if o >= 0 && reaches(o, s) == 1 {
+      var side = 0
+      if d1 == NONE {
+        side = 1
+      }
+      st[4] = side
+      return 1
+    }
+    m += 1
+  }
+  return 0
+}
+
+# the rarely taken side (0 or 1) of the select s worth a branch, or -1
+fn rare_side(s: i64) -> i64 {
+  let b = block_of(s)
+  if in_loop(b) == 0 {
+    return 0 - 1
+  }
+  if ir::is_live(s) != 1 || ir::inst_get(s, ir::IN_OP) != O_SELECT || ir::inst_get(s, ir::IN_NOPS) != 3 {
+    return 0 - 1
+  }
+  let ty = ir::inst_get(s, ir::IN_TY)
+  if ty != TY_I32 && ty != TY_I64 {
+    return 0 - 1
+  }
+  let c = def_of(s, 0)
+  if c < 0 {
+    return 0 - 1
+  }
+  let cop = ir::inst_get(c, ir::IN_OP)
+  if is_icmp(cop) == 0 || cop == O_EQ || cop == O_NE || block_of(c) != b {
+    return 0 - 1
+  }
+  st[3] = 0
+  push_outer(c)
+  var seen = 0
+  while seen < st[3] {
+    let x = outer[seen & 15]
+    seen += 1
+    let op = ir::inst_get(x, ir::IN_OP)
+    var expand = 0
+    if op == O_PHI && in_loop(block_of(x)) == 1 {
+      if phi_case(s, c, x) == 1 {
+        return st[4]
+      }
+    } else if block_of(x) == b && (chain_op(op) == 1 || op == O_SELECT) {
+      expand = 1
+    }
+    if expand == 1 {
+      var m = 0
+      while m < ir::inst_get(x, ir::IN_NOPS) {
+        if is_const(x, m) == 0 {
+          push_outer(def_of(x, m))
+        }
+        m += 1
+      }
+    }
+  }
+  return 0 - 1
+}
+
+# 1 when the block at position k ends in a branch back to itself on a compare of a stepped phi with an invariant
+fn counted_loop(fi: i64, k: i64) -> i64 {
+  let br = cfg::terminator(fi, k)
+  if br < 0 || ir::inst_get(br, ir::IN_OP) != O_CONDBR {
+    return 0
+  }
+  if ir::inst_get(br, ir::IN_TARGET0) != k && ir::inst_get(br, ir::IN_TARGET1) != k {
+    return 0
+  }
+  let c = def_of(br, 0)
+  if c < 0 || is_icmp(ir::inst_get(c, ir::IN_OP)) == 0 {
+    return 0
+  }
+  var side = 0
+  while side < 2 {
+    var bound_varies = 0
+    if is_const(c, 1 - side) == 0 {
+      bound_varies = i64(block_of(def_of(c, 1 - side)) == k)
+    }
+    if bound_varies == 0 && is_const(c, side) == 0 {
+      let x = def_of(c, side)
+      if ir::inst_get(x, ir::IN_OP) == O_ADD && block_of(x) == k && is_const(x, 1) == 1 && is_const(x, 0) == 0 {
+        let p = def_of(x, 0)
+        if ir::inst_get(p, ir::IN_OP) == O_PHI && block_of(p) == k {
+          return 1
+        }
+      }
+    }
+    side += 1
+  }
+  return 0
+}
+
+# ---- the split
+
+# make the select record ii a phi of x from block t and y from block b
+fn to_phi(ii: i64, rare: i64, from: i64) -> i64 {
+  let t = from / 65536
+  let b = from % 65536
+  var xm = 2
+  var ym = 1
+  if rare == 1 {
+    xm = 1
+    ym = 2
+  }
+  let x = opnd(ii, xm)
+  let y = opnd(ii, ym)
+  edit::ops_begin(ii)
+  let a = edit::op_add_copy(ii, x)
+  ir::op_set(a, ir::OP_PRED, t)
+  let c = edit::op_add_copy(ii, y)
+  ir::op_set(c, ir::OP_PRED, b)
+  ir::inst_set(ii, ir::IN_OP, O_PHI)
+  return 0
+}
+
+# 1 when operand m of ii is not defined at or after the split point
+fn from_above(ii: i64, m: i64) -> i64 {
+  let oi = opnd(ii, m)
+  if names_value(oi) == 0 {
+    return 1
+  }
+  return i64(moved[ir::op_get(oi, ir::OP_VAL) & 262143] != st[1])
+}
+
+# 1 when ii is a select on value cv whose arms are both from above
+fn joins(ii: i64, cv: i64) -> i64 {
+  if ir::is_live(ii) != 1 || ir::inst_get(ii, ir::IN_OP) != O_SELECT || ir::inst_get(ii, ir::IN_NOPS) != 3 {
+    return 0
+  }
+  if reads_op(ii, 0, cv) == 0 {
+    return 0
+  }
+  return i64(from_above(ii, 1) == 1 && from_above(ii, 2) == 1)
+}
+
+# the position of the instruction record ii in the block at position k, or -1
+fn place(fi: i64, k: i64, ii: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    if ir::blk_inst(bi, j) == ii {
+      return j
+    }
+    j += 1
+  }
+  return 0 - 1
+}
+
+# rebuild block k without the instruction at position at
+fn erase_at(fi: i64, k: i64, at: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  edit::run_begin()
+  var j = 0
+  while j < n {
+    if j != at {
+      edit::run_copy(b0 + j)
+    }
+    j += 1
+  }
+  return edit::run_end(fi, k)
+}
+
+# rebuild block k with a copy of instruction x at position at
+fn insert_copy(fi: i64, k: i64, at: i64, x: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  edit::run_begin()
+  var j = 0
+  while j <= n {
+    if j == at {
+      edit::run_copy(x)
+    }
+    if j < n {
+      edit::run_copy(b0 + j)
+    }
+    j += 1
+  }
+  return edit::run_end(fi, k)
+}
+
+# 1 when an instruction of block k from position at on reads value v
+fn read_in(fi: i64, k: i64, at: i64, v: i64) -> i64 {
+  let bi = ir::fn_block(fi, k)
+  var j = at
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    if reads(ir::blk_inst(bi, j), v) == 1 {
+      return 1
+    }
+    j += 1
+  }
+  return 0
+}
+
+# bump the count at position q of block b in t instead: t gets a + 1, and j's phi takes it from t, a from b
+fn sink_count(fi: i64, b: i64, q: i64, tj: i64) -> i64 {
+  let t = tj / 65536
+  let j = tj % 65536
+  let i = ir::blk_inst(ir::fn_block(fi, b), q)
+  let iv = ir::inst_get(i, ir::IN_ID)
+  let ty = ir::inst_get(i, ir::IN_TY)
+  let a = opnd(i, 0)
+  # the const 1 that FTLC places takes a value number
+  ir::new_id(fi)
+  erase_at(fi, b, q)
+  let bt = ir::fn_block(fi, t)
+  let t0 = ir::blk_get(bt, ir::BK_INST_BEGIN)
+  let tn = ir::blk_get(bt, ir::BK_NINSTS)
+  edit::run_begin()
+  var k = 0
+  while k + 1 < tn {
+    edit::run_copy(t0 + k)
+    k += 1
+  }
+  let x1 = edit::run_new(fi, O_ADD, ty)
+  edit::op_add_copy(x1, a)
+  values::op_add_int(x1, 1)
+  edit::run_copy(t0 + tn - 1)
+  edit::run_end(fi, t)
+  let xv = ir::inst_get(x1, ir::IN_ID)
+  edit::ops_begin(i)
+  let first = ir::op_add_ref(i, xv)
+  ir::op_set(first, ir::OP_PRED, t)
+  let second = edit::op_add_copy(i, a)
+  ir::op_set(second, ir::OP_PRED, b)
+  ir::inst_set(i, ir::IN_OP, O_PHI)
+  let bj = ir::fn_block(fi, j)
+  k = 0
+  while k < ir::blk_get(bj, ir::BK_NINSTS) {
+    let p = ir::blk_inst(bj, k)
+    if ir::inst_get(p, ir::IN_OP) == O_PHI {
+      var e = 0
+      while e < 2 && e < ir::inst_get(p, ir::IN_NOPS) {
+        if reads_op(p, e, iv) == 1 {
+          let o = opnd(p, e)
+          let pred = ir::op_get(o, ir::OP_PRED)
+          if e == 0 {
+            ir::op_set(o, ir::OP_KIND, ir::K_REF)
+            ir::op_set(o, ir::OP_VAL, xv)
+            ir::op_set(o, ir::OP_DEF, 0 - 1)
+          } else {
+            values::op_assign(o, a)
+          }
+          ir::op_set(o, ir::OP_PRED, pred)
+        }
+        e += 1
+      }
+    }
+    k += 1
+  }
+  insert_copy(fi, j, 0, i)
+  values::build_defs(fi)
+  return 0
+}
+
+# bump counts that add the condition cv in t
+fn sink_counts(fi: i64, b: i64, cv: i64, tj: i64) -> i64 {
+  let t = tj / 65536
+  var q = 0
+  var turns = 0
+  while q < ir::blk_get(ir::fn_block(fi, b), ir::BK_NINSTS) {
+    let i = ir::blk_inst(ir::fn_block(fi, b), q)
+    var done = 0
+    if ir::is_live(i) == 1 && ir::inst_get(i, ir::IN_OP) == O_ADD && reads_op(i, 0, cv) == 0 && turns < 4096 {
+      let bit = def_of(i, 1)
+      var zx = 0
+      if bit >= 0 && ir::inst_get(bit, ir::IN_OP) == O_ZEXT {
+        zx = reads_op(bit, 0, cv)
+      }
+      let iv = ir::inst_get(i, ir::IN_ID)
+      if (reads_op(i, 1, cv) == 1 || zx == 1) && read_in(fi, b, q + 1, iv) == 0 && read_in(fi, t, 0, iv) == 0 {
+        var zv = 0 - 1
+        if zx == 1 {
+          zv = ir::inst_get(bit, ir::IN_ID)
+        }
+        sink_count(fi, b, q, tj)
+        if zv >= 0 && values::uses(zv) == 1 {
+          let at = values::def(zv)
+          if at >= 0 && block_of(at) == b {
+            let pos = place(fi, b, at)
+            if pos >= 0 {
+              erase_at(fi, b, pos)
+              values::build_defs(fi)
+            }
+          }
+        }
+        done = 1
+        turns += 1
+      }
+    }
+    if done == 1 {
+      q = 0
+    } else {
+      q += 1
+    }
+  }
+  return 0
+}
+
+# move the values that only the rare side's phis read from b into t
+fn sink_values(fi: i64, b: i64, t: i64, count: i64) -> i64 {
+  var n = 0
+  while n < count && n < 4096 {
+    let p = phi[n & 4095]
+    let x = def_of(p, 0)
+    if x >= 0 && block_of(x) == b && ir::inst_get(x, ir::IN_TY) >= 0 {
+      let op = ir::inst_get(x, ir::IN_OP)
+      if values::uses(ir::inst_get(x, ir::IN_ID)) == 1 && is_compare(op) == 0 && chain_op(op) == 1 {
+        let pos = place(fi, b, x)
+        if pos >= 0 {
+          insert_copy(fi, t, 0, x)
+          erase_at(fi, b, pos)
+          values::build_defs(fi)
+        }
+      }
+    }
+    n += 1
+  }
+  return 0
+}
+
+# split block b before its first select on value cv
+fn split(fi: i64, b: i64, how: i64) -> i64 {
+  let rare = how % 2
+  let cv = how / 2
+  var k = 0
+  var found = 0
+  while found == 0 && k < ir::blk_get(ir::fn_block(fi, b), ir::BK_NINSTS) {
+    let i = ir::blk_inst(ir::fn_block(fi, b), k)
+    if ir::inst_get(i, ir::IN_OP) == O_SELECT && reads_op(i, 0, cv) == 1 {
+      found = 1
+    } else {
+      k += 1
+    }
+  }
+  if found == 0 {
+    return 0
+  }
+  let t = edit::new_block(fi)
+  let j = edit::new_block(fi)
+  let bi = ir::fn_block(fi, b)
+  let b0 = ir::blk_get(bi, ir::BK_INST_BEGIN)
+  let n = ir::blk_get(bi, ir::BK_NINSTS)
+  let cond = opnd(b0 + k, 0)
+  let ns = cfg::succs(fi, b)
+  st[1] = st[1] + 1
+  var q = k
+  while q < n {
+    if ir::inst_get(b0 + q, ir::IN_TY) >= 0 {
+      moved[ir::inst_get(b0 + q, ir::IN_ID) & 262143] = st[1]
+    }
+    q += 1
+  }
+  # j: the selects that become phis, then the rest in order. A value that has moved is in j, not above.
+  edit::run_begin()
+  let first = ir::gl_get(ir::G_NINST)
+  q = k
+  while q < n {
+    if joins(b0 + q, cv) == 1 {
+      edit::run_copy(b0 + q)
+    }
+    q += 1
+  }
+  let phis = ir::gl_get(ir::G_NINST) - first
+  q = k
+  while q < n {
+    if joins(b0 + q, cv) == 0 {
+      edit::run_copy(b0 + q)
+    }
+    q += 1
+  }
+  edit::run_end(fi, j)
+  var p = 0
+  while p < phis && p < 4096 {
+    phi[p & 4095] = first + p
+    to_phi(first + p, rare, t * 65536 + b)
+    p += 1
+  }
+  edit::run_begin()
+  q = 0
+  while q < k {
+    edit::run_copy(b0 + q)
+    q += 1
+  }
+  ir::new_id(fi)
+  let br = edit::run_new(fi, O_CONDBR, 0 - 1)
+  edit::op_add_copy(br, cond)
+  var yes = j
+  var no = t
+  if rare == 1 {
+    yes = t
+    no = j
+  }
+  ir::inst_set(br, ir::IN_TARGET0, yes)
+  ir::inst_set(br, ir::IN_TARGET1, no)
+  edit::run_end(fi, b)
+  var i = 0
+  while i < ns {
+    let to = cfg::succ_at(i)
+    var turns = 0
+    while edit::pred_index(fi, to, b) >= 0 && turns < 32768 {
+      edit::replace_pred(fi, to, edit::pair(b, j))
+      turns += 1
+    }
+    i += 1
+  }
+  ir::new_id(fi)
+  edit::add_br(fi, t, j)
+  edit::preds_begin(fi, t)
+  edit::pred_push(fi, t, b)
+  edit::preds_begin(fi, j)
+  edit::pred_push(fi, j, t)
+  edit::pred_push(fi, j, b)
+  if 0 <= t && t < 32768 && 0 <= j && j < 32768 {
+    eligible[t] = 0
+    eligible[j] = 1
+  }
+  values::build_defs(fi)
+  if st[2] == 0 {
+    values::count_uses(fi)
+    st[2] = 1
+  }
+  sink_values(fi, b, t, phis)
+  if rare == 1 {
+    sink_counts(fi, b, cv, t * 65536 + j)
+  }
+  return 0
+}
+
+fn function(fi: i64) -> i64 {
+  st[2] = 0
+  values::build_defs(fi)
+  var any = 0
+  var k = 0
+  while k < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    let c = counted_loop(fi, k)
+    eligible[k & 32767] = c
+    any = any | c
+    k += 1
+  }
+  if any == 0 {
+    return 0
+  }
+  var b = 0
+  while b < ir::fn_get(fi, ir::FN_NBLOCKS) {
+    var j = 0
+    var how = 0 - 1
+    while how < 0 && j < ir::blk_get(ir::fn_block(fi, b), ir::BK_NINSTS) {
+      let i = ir::blk_inst(ir::fn_block(fi, b), j)
+      let rare = rare_side(i)
+      if rare >= 0 {
+        how = ir::op_get(opnd(i, 0), ir::OP_VAL) * 2 + rare
+      }
+      j += 1
+    }
+    if how >= 0 {
+      split(fi, b, how)
+    }
+    b += 1
+  }
+  return 0
+}
+
+entry fn main() -> i64 {
+  ir::read_all()
+  var f = 0
+  while f < ir::gl_get(ir::G_NFUNC) {
+    function(f)
+    f += 1
+  }
+  ir::print_all()
+  sys_exit(0)
+  return 0
+}
