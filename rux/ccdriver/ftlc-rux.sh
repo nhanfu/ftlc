@@ -585,6 +585,10 @@ ccfn-vectorize_loops
 ccfn-simplify
 ccfn-fold_constant_branches
 ccfn-eliminate_dead_code
+ccfn-reciprocal_invariant_divisions
+ccfn-simplify
+ccfn-eliminate_dead_code
+ccfn-order_blocks
 ccfn-full_unroll
 ccfn-unroll_loops
 ccfn-simplify
