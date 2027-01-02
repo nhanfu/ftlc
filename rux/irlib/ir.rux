@@ -234,6 +234,9 @@ const G_MOD0 = 17
 const G_MODN = 18
 # 1 while print_all_consts prints: Const and FConst lines, and value@%id operands
 const G_CONSTS = 19
+# the slots open_slots made: the first record and how many are still free
+const G_SLOT_AT = 40
+const G_SLOT_LEFT = 41
 
 # the op numbers of FTLC's enum class Op (the order of FTL_IR_OPS in src/ir/ir.h)
 const O_CONST = 0
@@ -2688,56 +2691,94 @@ fn kill_inst(ii: i64) -> i64 {
   return 0
 }
 
-# insert a new instruction with operation op at position pos of block bi of function fi. It has no operands and a
-# fresh id (IN_ID from new_id(fi)), and its type is -1 (no value): a caller that makes a value sets IN_TY.
-# The block's instructions are moved to the end of the instruction arena, with the new one at pos (that keeps
-# every run contiguous). Operands that name instructions by index (ops DEF) are not updated. Returns the new index.
-fn insert_inst(fi: i64, bi: i64, pos: i64, op: i64) -> i64 {
+# Move block bi's instructions to the end of the instruction arena with gap blank records at position pos (that
+# keeps every run contiguous). The old records stay as they were, so an index a pass holds still reads the same
+# instruction. Returns the index of the first blank record.
+fn move_with_gap(bi: i64, pos: i64, gap: i64) -> i64 {
   let n = blk_get(bi, BK_NINSTS)
   let b0 = blk_get(bi, BK_INST_BEGIN)
   let nb = irsmall[(RS_GL) + (G_NINST)]
-  if 0 <= pos && pos <= n && 0 <= n && 0 <= nb && nb + n + 1 <= NINST {
+  if 0 <= pos && pos <= n && 0 <= n && 0 <= nb && 0 <= gap && gap <= NINST && nb + n + gap <= NINST {
     var k = 0
     while k < n {
       let src = b0 + k
-      var dst = nb + k
+      var at = k
       if k >= pos {
-        dst = nb + k + 1
+        at = k + gap
       }
+      let dst = nb + at
       var f = 0
       while f < 32 {
         inst_set(dst, f, inst_get(src, f))
         f = wrapping_add(f, 1)
       }
-      inst_set(dst, IN_POS, k)
-      if k >= pos {
-        inst_set(dst, IN_POS, k + 1)
-      }
+      inst_set(dst, IN_POS, at)
       k = wrapping_add(k, 1)
     }
-    let ii = nb + pos
-    var f = 0
-    while f < 32 {
-      inst_set(ii, f, 0)
-      f = wrapping_add(f, 1)
+    k = 0
+    while k < gap {
+      let ii = nb + pos + k
+      var f = 0
+      while f < 32 {
+        inst_set(ii, f, 0)
+        f = wrapping_add(f, 1)
+      }
+      inst_set(ii, IN_ID, 0 - 1)
+      inst_set(ii, IN_TY, 0 - 1)
+      inst_set(ii, IN_OP_BEGIN, irsmall[(RS_GL) + (G_NOPS)])
+      inst_set(ii, IN_BLK, bi)
+      inst_set(ii, IN_POS, pos + k)
+      inst_set(ii, IN_CALLEE_ATTRS, 0 - 1)
+      inst_set(ii, IN_CALLEE_RET, 0 - 1)
+      inst_set(ii, IN_TABLE, 0 - 1)
+      k = wrapping_add(k, 1)
     }
-    inst_set(ii, IN_ID, new_id(fi))
-    inst_set(ii, IN_TY, 0 - 1)
-    inst_set(ii, IN_OP, op)
-    inst_set(ii, IN_OP_BEGIN, irsmall[(RS_GL) + (G_NOPS)])
-    inst_set(ii, IN_NOPS, 0)
-    inst_set(ii, IN_BLK, bi)
-    inst_set(ii, IN_POS, pos)
-    inst_set(ii, IN_CALLEE_ATTRS, 0 - 1)
-    inst_set(ii, IN_CALLEE_RET, 0 - 1)
-    inst_set(ii, IN_TABLE, 0 - 1)
     blk_set(bi, BK_INST_BEGIN, nb)
-    blk_set(bi, BK_NINSTS, n + 1)
-    irsmall[(RS_GL) + (G_NINST)] = nb + n + 1
-    return ii
+    blk_set(bi, BK_NINSTS, n + gap)
+    irsmall[(RS_GL) + (G_NINST)] = nb + n + gap
+    return nb + pos
   }
   fail(4)
   return 0
+}
+
+# insert a new instruction with operation op at position pos of block bi of function fi. It has no operands and a
+# fresh id (IN_ID from new_id(fi)), and its type is -1 (no value): a caller that makes a value sets IN_TY.
+# The block moves (move_with_gap), so this copies the whole block each time: a pass that puts many instructions at
+# one place opens the slots for all of them at once (open_slots). Operands that name instructions by index (ops DEF)
+# are not updated. Returns the new index.
+fn insert_inst(fi: i64, bi: i64, pos: i64, op: i64) -> i64 {
+  let ii = move_with_gap(bi, pos, 1)
+  inst_set(ii, IN_ID, new_id(fi))
+  inst_set(ii, IN_OP, op)
+  return ii
+}
+
+# count blank instructions at position pos of block bi, to be taken one at a time with take_slot. The printed result
+# is that of count calls of insert_inst at pos, and the block is copied once.
+fn open_slots(bi: i64, pos: i64, count: i64) -> i64 {
+  if count > 0 {
+    let at = move_with_gap(bi, pos, count)
+    irsmall[(RS_GL) + (G_SLOT_AT)] = at
+    irsmall[(RS_GL) + (G_SLOT_LEFT)] = count
+  } else {
+    irsmall[(RS_GL) + (G_SLOT_LEFT)] = 0
+  }
+  return 0
+}
+
+# the next open slot, the last one first (so a later take stands before an earlier one, as repeated inserts at one
+# position do), with operation op and a fresh id of function fi
+fn take_slot(fi: i64, op: i64) -> i64 {
+  let left = irsmall[(RS_GL) + (G_SLOT_LEFT)]
+  if left <= 0 {
+    fail(3)
+  }
+  let ii = irsmall[(RS_GL) + (G_SLOT_AT)] + left - 1
+  irsmall[(RS_GL) + (G_SLOT_LEFT)] = left - 1
+  inst_set(ii, IN_ID, new_id(fi))
+  inst_set(ii, IN_OP, op)
+  return ii
 }
 
 # replace every use of value id old by new in the instructions of function fi (operands of kind %id only)

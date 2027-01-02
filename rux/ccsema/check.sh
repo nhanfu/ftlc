@@ -88,6 +88,25 @@ for src in "$here"/ldouble/*.c; do
   fi
 done
 
+# an initializer of a struct of more than 1024 members stores the last one at its own offset
+awk 'BEGIN { printf "struct s {"; for (i = 0; i < 1500; i++) printf " int m%d;", i; printf " };\nint main(void) { struct s g = {";
+             for (i = 0; i < 1500; i++) printf " %d,", i + 5; print " }; return g.m1499; }" }' > "$scratch/big.c"
+if timeout 60 "$scratch/lower" < "$scratch/big.c" > "$scratch/big.ir" 2> "$scratch/err" &&
+   grep -A1 'Add %[0-9]*, 5996$' "$scratch/big.ir" | grep -q 'Store.i32 %[0-9]*, 1504$'; then
+  ok=$((ok + 1))
+else
+  bad=$((bad + 1)); echo "FAIL initializer of a large struct"; head -3 "$scratch/err"
+fi
+
+# more derived types and struct types than the old tables held (1024 and 63) lower
+awk 'BEGIN { for (i = 0; i < 1000; i++) printf "struct s%d { int a; struct s%d *next; }; static int (*f%d)(struct s%d *, const struct s%d *);\n", i, i, i, i, i
+             print "int main(void) { struct s999 v = { 1, &v }; return (int)sizeof(struct s999 *) + v.next->a; }" }' > "$scratch/types.c"
+if timeout 300 "$scratch/lower" < "$scratch/types.c" > "$scratch/types.ir" 2> "$scratch/err"; then
+  ok=$((ok + 1))
+else
+  bad=$((bad + 1)); echo "FAIL many types"; head -3 "$scratch/err"
+fi
+
 # a unit with thousands of struct members (more than fit the old member tables) lowers
 awk 'BEGIN { for (s = 0; s < 4; s++) { printf "struct s%d {", s; for (i = 0; i < 1900; i++) printf " int m%d;", i; printf " } v%d;\n", s }
              print "int main(void) { v3.m1899 = 1; return v0.m0 + v3.m1899; }" }' > "$scratch/many.c"
@@ -97,5 +116,5 @@ else
   bad=$((bad + 1)); echo "FAIL many struct members"; head -3 "$scratch/err"; head -20 "$scratch/many.ir"
 fi
 
-echo "ccsema: $ok passed (corpus trees, a second run, selftest, long double IR, many members), $rejected inputs rejected, $unsupported corpus files unsupported (status 3), $bad failed"
+echo "ccsema: $ok passed (corpus trees, a second run, selftest, long double IR, large units), $rejected inputs rejected, $unsupported corpus files unsupported (status 3), $bad failed"
 [ "$bad" -eq 0 ]
