@@ -40,12 +40,23 @@ At the end of the file, for the loops the form above leaves alone:
 - search loops (`if (a[i] == key)` or `!=`) over 16 and 32-bit elements;
 - loops entered from a guard (`if (n > 0)`) instead of a preheader.
 
+## Converting loops
+
+One store per iteration, for what the element-wise form leaves alone:
+
+- widening from 8, 16 or 32-bit elements, and narrowing a 32-bit value into 8
+  or 16-bit elements (`vpackusdw`, `vpackuswb`; FTLC uses a byte shuffle);
+- 64-bit multiply (`vpmuludq` parts);
+- unsigned compares stored as 0 or 1.
+
+A load that can meet the stored bytes keeps the loop scalar.
+
 ## Not ported
 
 Loops with branches left in the body (masked loads and stores), unsigned
-element-wise compares, inductions stored as values, 64-bit multiply, widening
-and narrowing element-wise loops, and FTLC's other vectorizers (16-bit dot,
-interleave, byte rows, fill alignment, nest collapsing).
+compares that feed a select, narrowing from 64-bit elements, inductions stored
+as values, and FTLC's other vectorizers (16-bit dot, interleave, byte rows,
+fill alignment, nest collapsing).
 
 The output matches FTLC's shape, not its bytes: value numbers differ.
 
