@@ -16,6 +16,13 @@ Not in the table, not triaged: a partial wider run at `8bd1686` (28000 of 199260
 `inline_calls` (1036, not checked whether it is the harness), `constant_local_tables`, `unroll_loops`, `vectorize`.
 Some of its `diff` counts may be the lane note above.
 
+## Callee lookup by name
+
+`calls::callee` (`rux/irlib`) took the first function with the call's name; it now agrees with the call's runtime flag,
+then picks the closest signature. On the 48 test inputs with shared names: `return_in_registers` 4 diffs to 0,
+`register_args` 4 fewer plaindiffs, the other users unchanged. Still looking a callee up by name on their own (not
+changed): `hoist_loop_invariants`, `propagate_constant_arguments`, `eliminate_dead_stores`, `combine_sincos`.
+
 ## First run (older code)
 
 Run stopped at 28000 of 37800 jobs; the counts are a lower bound and nobody has looked at them yet.

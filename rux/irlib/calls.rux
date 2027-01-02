@@ -16,6 +16,7 @@ data names {
   N_WRITES = "writes_other"
   N_CW = "callee_writes_other"
   N_CP = "callee_written_params"
+  N_CRT = "callee_is_runtime"
 }
 
 # 1 when the n bytes of the input at off are the n bytes of this module's data at lo
@@ -66,31 +67,100 @@ fn num_or(ki: i64, dflt: i64) -> i64 {
 
 # ---- lookup
 
-# the function named by the n bytes at off of the input or text area, or -1
+# 1 when function fi is named by the n bytes at off of the input or text area
+fn named(fi: i64, off: i64, n: i64) -> i64 {
+  if ir::fn_get(fi, ir::FN_NAME_LEN) != n {
+    return 0
+  }
+  let at = ir::fn_get(fi, ir::FN_NAME_OFF)
+  var i = 0
+  while i < n && ir::inb(at + i) == ir::inb(off + i) {
+    i = wrapping_add(i, 1)
+  }
+  return i64(i >= n)
+}
+
+# the first function with that name, or -1
 fn find_fn(off: i64, n: i64) -> i64 {
   var fi = 0
   while fi < ir::gl_get(ir::G_NFUNC) {
-    if ir::fn_get(fi, ir::FN_NAME_LEN) == n {
-      let at = ir::fn_get(fi, ir::FN_NAME_OFF)
-      var i = 0
-      while i < n && ir::inb(at + i) == ir::inb(off + i) {
-        i = wrapping_add(i, 1)
-      }
-      if i >= n {
-        return fi
-      }
+    if named(fi, off, n) == 1 {
+      return fi
     }
     fi = wrapping_add(fi, 1)
   }
   return 0 - 1
 }
 
-# the function a Call instruction names, or -1
+# 1 when every operand of the call ii whose definition is known has the type of fi's parameter in that place
+fn args_match(ii: i64, fi: i64) -> i64 {
+  var k = 0
+  while k < ir::inst_get(ii, ir::IN_NOPS) {
+    let def = ir::op_get(ir::inst_get(ii, ir::IN_OP_BEGIN) + k, ir::OP_DEF)
+    if def >= 0 {
+      if ir::inst_get(def, ir::IN_TY) != ir::param_get(ir::fn_get(fi, ir::FN_PARAM_BEGIN) + k) {
+        return 0
+      }
+    }
+    k = wrapping_add(k, 1)
+  }
+  return 1
+}
+
+# how well the signature of fi fits the call ii, whose callee returns ret
+fn likeness(ii: i64, fi: i64, ret: i64) -> i64 {
+  var score = 0
+  if ir::fn_get(fi, ir::FN_NPARAMS) == ir::inst_get(ii, ir::IN_NOPS) {
+    score = 4
+    if args_match(ii, fi) == 1 {
+      score = 6
+    }
+  }
+  if ir::fn_get(fi, ir::FN_RET_TY) == ret {
+    score = wrapping_add(score, 1)
+  }
+  return score
+}
+
+# the function a Call instruction names, or -1. A name can be shared (a program's own `exit` beside the runtime's,
+# C++ overloads). With call facts the record must have the callee's runtime flag, else it is some other function of
+# that name (a callee that is only declared has no record). A single record left is the answer: a pass may already
+# have rewritten its signature. Among several, one with as many parameters as the call has operands is preferred, then
+# one whose parameter types are the operands', then one with the return type of the call; the first wins a tie.
 fn callee(ii: i64) -> i64 {
   if ir::inst_get(ii, ir::IN_OP) != ir::O_CALL {
     return 0 - 1
   }
-  return find_fn(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN))
+  let off = ir::inst_get(ii, ir::IN_CALLEE_OFF)
+  let n = ir::inst_get(ii, ir::IN_CALLEE_LEN)
+  let facts = i64(ir::inst_get(ii, ir::IN_CALLEE_ATTRS) >= 0)
+  var rt = 0
+  var ret = ir::inst_get(ii, ir::IN_TY)
+  if facts == 1 {
+    rt = i64(find(inst_range(ii), "N_CRT.off", "N_CRT.len") >= 0)
+    ret = ir::inst_get(ii, ir::IN_CALLEE_RET)
+  }
+  var best = 0 - 1
+  var best_score = 0 - 1
+  var fi = 0
+  while fi < ir::gl_get(ir::G_NFUNC) {
+    if named(fi, off, n) == 1 && (facts == 0 || is_runtime(fi) == rt) {
+      if best < 0 {
+        best = fi
+      } else {
+        if best_score < 0 {
+          best_score = likeness(ii, best, ret)
+        }
+        let score = likeness(ii, fi, ret)
+        if score > best_score {
+          best = fi
+          best_score = score
+        }
+      }
+    }
+    fi = wrapping_add(fi, 1)
+  }
+  return best
 }
 
 # ---- function facts
