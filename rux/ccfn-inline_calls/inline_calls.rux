@@ -1,5 +1,6 @@
 # ccfn-inline_calls: replaces calls of small functions of the module, and of functions called from one place, by their
-# bodies (the common part of FTLC's src/ir/inline.cpp: its size limits, without its profile and loop heuristics).
+# bodies (the common part of FTLC's src/ir/inline.cpp: its size limits and size measure, without its profile and loop
+# heuristics).
 # Each caller's own calls are inlined once; the copied bodies are not looked into again.
 #
 #   inline_calls < in.ir > out.ir
@@ -10,6 +11,8 @@ use irlib.ir
 use irlib.edit
 use irlib.cfg
 
+const OP_CONST = 0
+const OP_FCONST = 1
 const OP_ARG = 2
 const OP_ALLOCA = 3
 const OP_CALL = 74
@@ -18,6 +21,7 @@ const OP_BR = 89
 const OP_CONDBR = 90
 const OP_SWITCH = 91
 const OP_RET = 92
+const OP_UNREACHABLE = 93
 
 # FTLC's limits, in instructions
 const SMALL_LIMIT = 60
@@ -102,11 +106,66 @@ fn returns_twice(ii: i64) -> i64 {
   return 0
 }
 
-# the live instructions of f when its body can be copied, else BAD
-fn body_size(f: i64) -> i64 {
+# 1 when f has a return
+fn has_ret(f: i64) -> i64 {
+  var k = 0
+  while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+    let bi = ir::fn_block(f, k)
+    var j = 0
+    while j < ir::blk_get(bi, ir::BK_NINSTS) {
+      let ii = ir::blk_inst(bi, j)
+      if ir::is_live(ii) == 1 && ir::inst_get(ii, ir::IN_OP) == OP_RET {
+        return 1
+      }
+      j = j + 1
+    }
+    k = k + 1
+  }
+  return 0
+}
+
+# the size of block bi as FTLC's size_walk counts it: constants, Arg, Alloca and Phi are free, a call costs one more
+# for each argument, and in a function that returns, a block that calls and ends in Unreachable costs 2
+fn block_size(bi: i64, returns: i64) -> i64 {
   var total = 0
-  var ret = 0
-  var bad = 0
+  var calls = 0
+  var dead_end = 0
+  var j = 0
+  while j < ir::blk_get(bi, ir::BK_NINSTS) {
+    let ii = ir::blk_inst(bi, j)
+    if ir::is_live(ii) == 1 {
+      let op = ir::inst_get(ii, ir::IN_OP)
+      if op == OP_CALL {
+        total = total + ir::inst_get(ii, ir::IN_NOPS) + 1
+        calls = 1
+      } else if op != OP_CONST && op != OP_FCONST && op != OP_ARG && op != OP_ALLOCA && op != OP_PHI {
+        total = total + 1
+      }
+      if op == OP_UNREACHABLE {
+        dead_end = 1
+      }
+    }
+    j = j + 1
+  }
+  if returns == 1 && calls == 1 && dead_end == 1 {
+    return 2
+  }
+  return total
+}
+
+fn code_size(f: i64) -> i64 {
+  let returns = has_ret(f)
+  var total = 0
+  var k = 0
+  while k < ir::fn_get(f, ir::FN_NBLOCKS) {
+    total = total + block_size(ir::fn_block(f, k), returns)
+    k = k + 1
+  }
+  return total
+}
+
+# 1 when the body of f cannot be copied
+fn no_copy(f: i64) -> i64 {
   var k = 0
   while k < ir::fn_get(f, ir::FN_NBLOCKS) {
     let bi = ir::fn_block(f, k)
@@ -114,20 +173,16 @@ fn body_size(f: i64) -> i64 {
     while j < ir::blk_get(bi, ir::BK_NINSTS) {
       let ii = ir::blk_inst(bi, j)
       if ir::is_live(ii) == 1 {
-        total = total + 1
         let op = ir::inst_get(ii, ir::IN_OP)
-        if op == OP_RET {
-          ret = 1
-        }
         if op == OP_ALLOCA && ir::inst_get(ii, ir::IN_NOPS) != 0 {
-          bad = 1
+          return 1
         }
         if op == OP_CALL {
           if callee_of(ii) == f || returns_twice(ii) == 1 {
-            bad = 1
+            return 1
           }
           if name_has(ir::inst_get(ii, ir::IN_CALLEE_OFF), ir::inst_get(ii, ir::IN_CALLEE_LEN), 1) == 1 {
-            bad = 1
+            return 1
           }
         }
       }
@@ -135,10 +190,15 @@ fn body_size(f: i64) -> i64 {
     }
     k = k + 1
   }
-  if bad == 1 || ret == 0 {
+  return 0
+}
+
+# the size of f when its body can be copied, else BAD
+fn body_size(f: i64) -> i64 {
+  if no_copy(f) == 1 || has_ret(f) == 0 {
     return BAD
   }
-  return total
+  return code_size(f)
 }
 
 # 1 when the module header records function f as weak (fndef=<params>:2:<name>): another definition may replace it
@@ -517,7 +577,6 @@ fn scan_block(k0: i64) -> i64 {
 
 fn caller(f: i64) -> i64 {
   st[0] = f
-  var total = 0
   var twice = 0
   var k = 0
   while k < ir::fn_get(f, ir::FN_NBLOCKS) {
@@ -525,7 +584,6 @@ fn caller(f: i64) -> i64 {
     var j = 0
     while j < ir::blk_get(bi, ir::BK_NINSTS) {
       let ii = ir::blk_inst(bi, j)
-      total = total + 1
       if ir::is_live(ii) == 1 && ir::inst_get(ii, ir::IN_OP) == OP_CALL {
         if returns_twice(ii) == 1 {
           twice = 1
@@ -535,7 +593,7 @@ fn caller(f: i64) -> i64 {
     }
     k = k + 1
   }
-  st[6] = total
+  st[6] = code_size(f)
   if twice == 1 {
     return 0
   }
