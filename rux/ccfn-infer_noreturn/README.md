@@ -15,9 +15,6 @@ in a bare `Ret`, as lowering writes the end after `__builtin_unreachable`
 `ccfn-end_noreturn_blocks` needs facts the driver's IR does not carry, and
 changes nothing there.
 
-`irlib`'s reader takes a block's label for its position, and lowering leaves
-labels out, so the pass first numbers the blocks by position.
-
 Status 1 means there was nothing to cut; the driver then keeps its own text.
 
 `irpass-ref` has no output to compare with: FTLC's pass only marks functions.
