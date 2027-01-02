@@ -13,15 +13,18 @@ cap STDIO|FS_READ|FS_WRITE|DIVERGE
 const ARGMAX = 65536
 const ARGSLOT = 512
 const NARGMAX = 64
-const OBJMAX = 4194304
-const TXTMAX = 4194304
-const RODMAX = 4194304
-const DATMAX = 4194304
-const NAMEMAX = 2097152
+const OBJMAX = 16777216
+const TXTMAX = 16777216
+const RODMAX = 16777216
+const DATMAX = 16777216
+const NAMEMAX = 16777216
 const OBM = 65536
 const DSTRMAX = 131072
-const NSYMMAX = 8192
-const NRELMAX = 16384
+# symbols of the whole link (the block labels of every object are local symbols) and of one object
+const NSYMMAX = 262144
+const NOBJSYM = 262144
+const NRELMAX = 524288
+const HMASK = 262143
 const NSECMAX = 1024
 const NGOTMAX = 4096
 const NPLTMAX = 1024
@@ -39,9 +42,9 @@ arena names: u8 slot 5 len NAMEMAX
 arena ob: u8 slot 6 len OBM
 arena eb: u8 slot 7 len 512
 arena dstrb: u8 slot 9 len DSTRMAX
-arena symf: i64 slot 10 len 131072
-arena relf: i64 slot 11 len 81920
-arena symmap: i64 slot 12 len 16384
+arena symf: i64 slot 10 len 3145728
+arena relf: i64 slot 11 len 2621440
+arena symmap: i64 slot 12 len 262144
 arena secmap: i64 slot 13 len 2048
 arena argoff: i64 slot 14 len 64
 arena arglen: i64 slot 15 len 64
@@ -56,6 +59,10 @@ arena drelf: i64 slot 23 len 24576
 arena shoff_a: i64 slot 24 len 64
 arena tmpf: i64 slot 25 len 32
 arena pathb: u8 slot 26 len 4096
+# the symbols by name: for each hash the first and last symbol (index + 1), and each symbol's next
+arena hhead: i64 slot 27 len 262144
+arena htail: i64 slot 28 len 262144
+arena hnext: i64 slot 29 len 262144
 
 # data strings (all literals in one table, addressed by compile-time offsets)
 data tbl {
@@ -746,6 +753,67 @@ fn place_section(kind: i64, src_off: i64, size: i64, align: i64) -> i64 {
   return at
 }
 
+fn name_hash(noff: i64, nlen: i64) -> i64 {
+  var h = 0
+  var k = 0
+  while k < nlen {
+    h = (h * 31 + get8(names, noff + k)) & HMASK
+    k += 1
+  }
+  return h
+}
+
+fn name_is(i: i64, noff: i64, nlen: i64) -> i64 {
+  if sym_get(i, SF_NLEN) != nlen {
+    return 0
+  }
+  let o = sym_get(i, SF_NOFF)
+  var k = 0
+  while k < nlen {
+    if get8(names, o + k) != get8(names, noff + k) {
+      return 0
+    }
+    k += 1
+  }
+  return 1
+}
+
+# enter symbol i under its name; the symbols of a name stay in the order they were made
+fn hash_add(i: i64) -> i64 {
+  let h = name_hash(sym_get(i, SF_NOFF), sym_get(i, SF_NLEN))
+  if 0 <= i && i < NSYMMAX && 0 <= h && h <= HMASK {
+    let t = htail[h]
+    if t <= 0 {
+      hhead[h] = i + 1
+    } else if t <= NSYMMAX {
+      hnext[t - 1] = i + 1
+    }
+    htail[h] = i + 1
+  }
+  return 0
+}
+
+# the next symbol with the name after symbol prev, or the first one when prev is -1; -1 when there is none
+fn next_named(prev: i64, noff: i64, nlen: i64) -> i64 {
+  var c = 0
+  if prev < 0 {
+    let h = name_hash(noff, nlen)
+    if 0 <= h && h <= HMASK {
+      c = hhead[h]
+    }
+  } else if prev < NSYMMAX {
+    c = hnext[prev]
+  }
+  while 0 < c && c <= NSYMMAX {
+    let i = c - 1
+    if name_is(i, noff, nlen) == 1 {
+      return i
+    }
+    c = hnext[i]
+  }
+  return 0 - 1
+}
+
 # create a new symbol record and return its index
 fn sym_new_tmp() -> i64 {
   let idx = st[ST_NSYM]
@@ -765,6 +833,7 @@ fn sym_new_tmp() -> i64 {
   sym_set(idx, SF_DYN, 0)
   sym_set(idx, SF_PLTI, 0 - 1)
   sym_set(idx, SF_GOTI, 0 - 1)
+  hash_add(idx)
   return idx
 }
 
@@ -785,24 +854,12 @@ fn sym_make4b(size: i64, glob: i64, typ: i64, weak: i64) -> i64 {
 }
 
 fn find_global(noff: i64, nlen: i64) -> i64 {
-  var i = 0
-  let n = st[ST_NSYM]
-  while i < n {
-    if sym_get(i, SF_GLOBAL) == 1 && sym_get(i, SF_NLEN) == nlen {
-      var k = 0
-      var same = 1
-      let o = sym_get(i, SF_NOFF)
-      while k < nlen {
-        if get8(names, o + k) != get8(names, noff + k) {
-          same = 0
-        }
-        k += 1
-      }
-      if same == 1 {
-        return i
-      }
+  var i = next_named(0 - 1, noff, nlen)
+  while i >= 0 {
+    if sym_get(i, SF_GLOBAL) == 1 {
+      return i
     }
-    i += 1
+    i = next_named(i, noff, nlen)
   }
   return 0 - 1
 }
@@ -889,7 +946,7 @@ fn parse_symbols(shoff: i64, shent: i64, shnum: i64, symsec: i64) -> i64 {
   let str_off = ld64(objb, stp + 24)
   let str_size = ld64(objb, stp + 32)
   let count = ssize / 24
-  if count > 8000 {
+  if count > NOBJSYM {
     die_t("M_SPACE.off", "M_SPACE.len", 4)
   }
   var i = 0
@@ -1043,7 +1100,7 @@ fn parse_relocs(shoff: i64, shent: i64, shnum: i64) -> i64 {
         let symi = r_info >> 32
         let rtype = r_info & 4294967295
         if rtype != 0 && kind != 0 {
-          if symi < 0 || symi > 8000 {
+          if symi < 0 || symi >= NOBJSYM {
             die_t("M_BADOBJ.off", "M_BADOBJ.len", 1)
           }
           let gs = sm_get(symi)
@@ -1162,95 +1219,33 @@ fn ccasm_name_copy(src: i64, nlen: i64) -> i64 {
 }
 
 fn ccasm_find_name(noff: i64, nlen: i64) -> i64 {
-  var i = 0
-  let n = st[ST_NSYM]
-  while i < n {
-    if sym_get(i, SF_NLEN) == nlen {
-      var k = 0
-      var same = 1
-      let o = sym_get(i, SF_NOFF)
-      while k < nlen {
-        if get8(names, o + k) != get8(names, noff + k) {
-          same = 0
-        }
-        k += 1
-      }
-      if same == 1 {
-        return i
-      }
-    }
-    i += 1
-  }
-  return 0 - 1
+  return next_named(0 - 1, noff, nlen)
 }
 
 fn ccasm_find_defined_name(noff: i64, nlen: i64) -> i64 {
-  var i = 0
-  let n = st[ST_NSYM]
-  while i < n {
-    if sym_get(i, SF_NLEN) == nlen && sym_get(i, SF_KIND) != K_UNDEF {
-      var k = 0
-      var same = 1
-      let o = sym_get(i, SF_NOFF)
-      while k < nlen {
-        if get8(names, o + k) != get8(names, noff + k) {
-          same = 0
-        }
-        k += 1
-      }
-      if same == 1 {
-        return i
-      }
+  var i = next_named(0 - 1, noff, nlen)
+  while i >= 0 {
+    if sym_get(i, SF_KIND) != K_UNDEF {
+      return i
     }
-    i += 1
+    i = next_named(i, noff, nlen)
   }
   return 0 - 1
 }
 
 fn ccasm_find_name_from(base: i64, noff: i64, nlen: i64) -> i64 {
-  var i = base
-  let n = st[ST_NSYM]
-  while i < n {
-    if sym_get(i, SF_NLEN) == nlen {
-      var k = 0
-      var same = 1
-      let o = sym_get(i, SF_NOFF)
-      while k < nlen {
-        if get8(names, o + k) != get8(names, noff + k) {
-          same = 0
-        }
-        k += 1
-      }
-      if same == 1 {
-        return i
-      }
+  var i = next_named(0 - 1, noff, nlen)
+  while i >= 0 {
+    if i >= base {
+      return i
     }
-    i += 1
+    i = next_named(i, noff, nlen)
   }
   return 0 - 1
 }
 
 fn ccasm_find_global(noff: i64, nlen: i64) -> i64 {
-  var i = 0
-  let n = st[ST_NSYM]
-  while i < n {
-    if sym_get(i, SF_GLOBAL) == 1 && sym_get(i, SF_NLEN) == nlen {
-      var k = 0
-      var same = 1
-      let o = sym_get(i, SF_NOFF)
-      while k < nlen {
-        if get8(names, o + k) != get8(names, noff + k) {
-          same = 0
-        }
-        k += 1
-      }
-      if same == 1 {
-        return i
-      }
-    }
-    i += 1
-  }
-  return 0 - 1
+  return find_global(noff, nlen)
 }
 
 fn ccasm_symbol(ls: i64, le: i64, symbase: i64) -> i64 {
