@@ -30,10 +30,15 @@ def run(cmd, data=None, full=False, prep="", timeout=20):
     except subprocess.TimeoutExpired:
         return 124, b""
 
+VECTOR_OP = re.compile(rb"= (Splat|VLane|VPack|VToInt|VConst) ")
+LANE_NOTE = re.compile(rb"  ; mem=\S+$")
+
 def norm(t):
     out, ids = [], {}
     for line in t.split(b"\n"):
         if line.startswith(b"func "): ids = {}
+        # rux/irlib notes the lane type of these on purpose (the code generator needs it); FTLC's printer does not
+        if VECTOR_OP.search(line): line = LANE_NOTE.sub(b"", line)
         out.append(re.sub(rb"%(\d+)", lambda m: b"%%v%d" % ids.setdefault(m.group(1), len(ids)), line))
     return b"\n".join(out)
 

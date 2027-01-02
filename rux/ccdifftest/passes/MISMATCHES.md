@@ -1,4 +1,22 @@
-# IR pass mismatches against irpass-ref 0.4.28: NOT triaged
+# IR pass mismatches against irpass-ref 0.4.28
+
+## Triage, Jan 2 2027 (base f165e311)
+
+Each row of the table below was rerun on its smallest input only, with the four preps of `pd.py`.
+
+| row | verdict |
+|---|---|
+| `fold_dominated_branches` diff | real, **fixed**: `x < n` now decides `x <= n`. Over all 1846 test inputs: 7380 same, 4 arena (`216_large_globals.c`), 0 diff |
+| `end_noreturn_blocks` diff | real, **open**: `13_putchar_exit.c`, FTLC ends the block with `Unreachable`, the port keeps `Ret 0` |
+| `promote_loop_loads`, `widen_sign_extensions` arena | not a pass bug: only the `; mem=T` lane note of `rux/irlib` differed; `pd.py` now ignores it on vector ops |
+| `duplicate_small_joins`, `forward_invariant_locals`, `hoist_loop_invariants`, `if_convert`, `lower_builtin_calls`, `narrow_floats`, `propagate_constant_arguments`, `reassociate_by_height`, `simplify_cfg`, `thread_decided_branches` diff; `fold_constant_branches`, `simplify_cfg`, `widen_sign_extensions` plaindiff | no longer differs on that input |
+| `fold_unwritten_globals`, `hoist_loop_invariants`, `merge_zero_stores`, `ccir-branches`, `ccir-constants`, `ccir-jumpthread`, `ccir-mem2reg`, `ccir-switch` plaindiff | still differs on plain input; not looked at (may be only missing facts) |
+
+Not in the table, not triaged: a partial wider run at `8bd1686` (28000 of 199260 jobs) also reported differences in
+`inline_calls` (1036, not checked whether it is the harness), `constant_local_tables`, `unroll_loops`, `vectorize`.
+Some of its `diff` counts may be the lane note above.
+
+## First run (older code)
 
 Run stopped at 28000 of 37800 jobs; the counts are a lower bound and nobody has looked at them yet.
 `diff` = the port's output differs on the full-format input (likelier a real bug). `plaindiff` = differs on plain
