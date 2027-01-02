@@ -1475,6 +1475,25 @@ fn loop_shape(k: i64) -> i64 {
   return 1
 }
 
+# the type of the values a loop over `lane` elements computes with
+fn op_type(lane: i64) -> i64 {
+  if lane == TY_I8 || lane == TY_I16 {
+    return TY_I32
+  }
+  return lane
+}
+
+# SExt8 and ZExt8 for i8 lanes, SExt16 and ZExt16 for i16 lanes
+fn lane_ext(op: i64, lane: i64) -> i64 {
+  if lane == TY_I8 {
+    return i64(op == 62 || op == 63)
+  }
+  if lane == TY_I16 {
+    return i64(op == 64 || op == 65)
+  }
+  return 0
+}
+
 fn match_elem(k: i64) -> i64 {
   if loop_shape(k) != 1 {
     return 0
@@ -1499,10 +1518,11 @@ fn match_elem(k: i64) -> i64 {
       }
       if ir::inst_get(i, IN_OP) == 6 || ir::inst_get(i, IN_OP) == 7 {
         let mty = ir::inst_get(i, IN_MEM_TY)
-        if mty != TY_I32 && mty != TY_I64 {
+        if mty != TY_I8 && mty != TY_I16 && mty != TY_I32 && mty != TY_I64 {
           return 0
         }
-        if ir::inst_get(i, IN_OP) == 6 && inst_ty(i) != mty {
+        # a narrow load gives an i32 value
+        if ir::inst_get(i, IN_OP) == 6 && inst_ty(i) != op_type(mty) {
           return 0
         }
         if lane < 0 {
@@ -1520,10 +1540,16 @@ fn match_elem(k: i64) -> i64 {
   st[S_LANE] = lane
   st[S_LSHIFT] = lane_shift_of(lane)
   st[S_VT] = TY_V256
-  st[S_LANES] = 32 / (4)
+  st[S_LANES] = 8
   if lane == TY_I64 {
     st[S_LANES] = 4
+  } else if lane == TY_I16 {
+    st[S_LANES] = 16
+  } else if lane == TY_I8 {
+    st[S_LANES] = 32
   }
+  # narrow lanes compute in i32: only ops whose low bits depend on the low bits of the operands
+  let opty = op_type(lane)
   # classify instructions and operands
   let gen = st[S_GEN] + 1
   st[S_GEN] = gen
@@ -1543,7 +1569,7 @@ fn match_elem(k: i64) -> i64 {
           return 0
         }
       } else if op == 6 && ir::inst_get(i, IN_NOPS) == 1 {
-        if ir::inst_get(i, IN_MEM_TY) != lane || inst_ty(i) != lane {
+        if ir::inst_get(i, IN_MEM_TY) != lane || inst_ty(i) != opty {
           return 0
         }
         let ai = oi_of(i, 0)
@@ -1589,15 +1615,23 @@ fn match_elem(k: i64) -> i64 {
             if cgen[op_val(v) & 262143] != gen {
               return 0
             }
-          } else if inst_ty(vd) != lane {
+          } else if inst_ty(vd) != opty {
             return 0
           }
         } else {
           return 0
         }
         nstores = nstores + 1
+      } else if lane_ext(op, lane) == 1 && ir::inst_get(i, IN_NOPS) == 1 {
+        # extending the low bits a narrow lane already holds
+        let d = body_def(oi_of(i, 0), k)
+        if d < 0 || cgen[op_val(oi_of(i, 0)) & 262143] != gen {
+          return 0
+        }
+        cgen[iid & 262143] = gen
+        cmap[iid & 262143] = 2
       } else if (op == O_ADD || op == O_SUB || op == O_MUL || op == O_AND || op == O_OR || op == O_XOR)
-                 && inst_ty(i) == lane && ir::inst_get(i, IN_NOPS) == 2 {
+                 && inst_ty(i) == opty && ir::inst_get(i, IN_NOPS) == 2 {
         if op == O_MUL && lane != TY_I32 {
           return 0
         }
@@ -1617,7 +1651,7 @@ fn match_elem(k: i64) -> i64 {
               if cgen[op_val(o) & 262143] != gen {
                 return 0
               }
-            } else if inst_ty(vd) != lane {
+            } else if inst_ty(vd) != opty {
               return 0
             }
           } else {
@@ -1699,7 +1733,7 @@ fn transform_elem() -> i64 {
         rest = 1
       }
     }
-    if span0 >= 8 * lanes && rest == 0 {
+    if (lane == TY_I32 || lane == TY_I64) && span0 >= 8 * lanes && rest == 0 {
       copies = 2
     }
   }
@@ -1789,14 +1823,7 @@ fn transform_elem() -> i64 {
     ok_id = 0 - 1
   }
   # alias guards in g
-  let span = step * (4)
-  if lane == TY_I64 {
-    # span = step * 8
-  }
-  var spansz = step * 4
-  if lane == TY_I64 {
-    spansz = step * 8
-  }
+  let spansz = step * elem_size(lane)
   si = 0
   while si < st[S_SBN] {
     let s = bases[(2048 + si) & 4095]
@@ -1886,6 +1913,9 @@ fn transform_elem() -> i64 {
             set_mem(stv, vt)
             add_ref(stv, addr)
             add_ref(stv, vv)
+          } else if lane_ext(op, lane) == 1 {
+            cgen[iid & 262143] = cg
+            cmap[iid & 262143] = get_vec(g, body, oi_of(i, 0), cg)
           } else {
             # pure op
             let a = oi_of(i, 0)
