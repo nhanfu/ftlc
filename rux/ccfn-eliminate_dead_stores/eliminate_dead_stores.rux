@@ -276,6 +276,8 @@ data d0 {
   KN_ATTRS = "attrs"
   KN_CALLEE_ATTRS = "callee_attrs"
   KN_CALLEE_RET = "callee_ret"
+  KN_IS_RUNTIME = "is_runtime"
+  KN_CALLEE_IS_RUNTIME = "callee_is_runtime"
   KN_NO_CAPTURE = "no_capture"
   KN_TABLE = "table"
   KN_NAME = "name"
@@ -2549,18 +2551,95 @@ fn op_cls(g: i64, k: i64) -> i64 {
   return cls_at(val_inst(op_v(g, k)))
 }
 
-fn find_fn_span(off: i64, n: i64) -> i64 {
+# 1 when every operand of the call g whose definition is known has the type of fi's parameter in that place
+fn args_match(g: i64, fi: i64) -> i64 {
+  var k = 0
+  while k < insts[(g & 131071) * 32 + IN_NOPS] {
+    let oi = insts[(g & 131071) * 32 + IN_OP_BEGIN] + k
+    let def = ops[(oi & 262143) * 8 + OP_DEF]
+    if def >= 0 {
+      if insts[(def & 131071) * 32 + IN_TY] != params[(fns[(fi & 4095) * 16 + FN_PARAM_BEGIN] + k) & 32767] {
+        return 0
+      }
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# how well the signature of fi fits the call g, whose callee returns ret
+fn likeness(g: i64, fi: i64, ret: i64) -> i64 {
+  var score = 0
+  if fns[(fi & 4095) * 16 + FN_NPARAMS] == insts[(g & 131071) * 32 + IN_NOPS] {
+    score = 4
+    if args_match(g, fi) == 1 {
+      score = 6
+    }
+  }
+  if fns[(fi & 4095) * 16 + FN_RET_TY] == ret {
+    score = score + 1
+  }
+  return score
+}
+
+# 1 when fi is another record that fits the call g as well as its callee c does (calls::ties)
+fn ties(g: i64, c: i64, fi: i64) -> i64 {
+  if c < 0 || fi == c {
+    return 0
+  }
+  let off = insts[(g & 131071) * 32 + IN_CALLEE_OFF]
+  let n = insts[(g & 131071) * 32 + IN_CALLEE_LEN]
+  if same_span(fns[(fi & 4095) * 16 + FN_NAME_OFF], fns[(fi & 4095) * 16 + FN_NAME_LEN], off, n) == 0 {
+    return 0
+  }
+  var ret = insts[(g & 131071) * 32 + IN_TY]
+  if insts[(g & 131071) * 32 + IN_CALLEE_ATTRS] >= 0 {
+    ret = insts[(g & 131071) * 32 + IN_CALLEE_RET]
+    if i64(fn_key(fi, "KN_IS_RUNTIME.off", "KN_IS_RUNTIME.len") >= 0)
+      != i64(fn_key(c, "KN_IS_RUNTIME.off", "KN_IS_RUNTIME.len") >= 0) {
+      return 0
+    }
+  }
+  return i64(likeness(g, fi, ret) == likeness(g, c, ret))
+}
+
+# the function a Call names, or -1, by the rule of calls::callee (rux/irlib/calls.rux): a name can be shared, so with
+# call facts the record must have the call's runtime flag, and among several the closest signature wins
+fn callee_of(g: i64) -> i64 {
+  let off = insts[(g & 131071) * 32 + IN_CALLEE_OFF]
+  let n = insts[(g & 131071) * 32 + IN_CALLEE_LEN]
   if n <= 0 {
     return 0 - 1
   }
+  let facts = insts[(g & 131071) * 32 + IN_CALLEE_ATTRS] >= 0
+  var ret = insts[(g & 131071) * 32 + IN_TY]
+  var rt = 0
+  if facts {
+    ret = insts[(g & 131071) * 32 + IN_CALLEE_RET]
+    rt = i64(inst_key(g, "KN_CALLEE_IS_RUNTIME.off", "KN_CALLEE_IS_RUNTIME.len") >= 0)
+  }
+  var best = 0 - 1
+  var best_score = 0 - 1
   var fi = 0
   while fi < gl[G_NFUNC] {
-    if same_span(fns[(fi & 4095) * 16 + FN_NAME_OFF], fns[(fi & 4095) * 16 + FN_NAME_LEN], off, n) == 1 {
-      return fi
+    if same_span(fns[(fi & 4095) * 16 + FN_NAME_OFF], fns[(fi & 4095) * 16 + FN_NAME_LEN], off, n) == 1
+      && (!facts || i64(fn_key(fi, "KN_IS_RUNTIME.off", "KN_IS_RUNTIME.len") >= 0) == rt) {
+      if best < 0 {
+        best = fi
+      } else {
+        if best_score < 0 {
+          best_score = likeness(g, best, ret)
+        }
+        let score = likeness(g, fi, ret)
+        if score > best_score {
+          best = fi
+          best_score = score
+        }
+      }
     }
     fi = fi + 1
   }
-  return 0 - 1
+  return best
 }
 
 # the number of elements of a list value [a,b,c]
@@ -2612,10 +2691,25 @@ fn list_at(off: i64, n: i64, k: i64) -> i64 {
 # the no_capture flag of argument k of the callee of call g: 1 only when the callee's function group prints a list
 # with a 1 at k; a null callee, or one without the list, takes no argument without capturing it
 fn callee_nocap(g: i64, k: i64) -> i64 {
-  let fi = find_fn_span(insts[(g & 131071) * 32 + IN_CALLEE_OFF], insts[(g & 131071) * 32 + IN_CALLEE_LEN])
-  if fi < 0 {
+  let c = callee_of(g)
+  if c < 0 {
     return 0
   }
+  if record_nocap(c, k) == 0 {
+    return 0
+  }
+  # the text cannot say which of the tied records is meant: all of them must leave the argument alone
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    if ties(g, c, fi) == 1 && record_nocap(fi, k) == 0 {
+      return 0
+    }
+    fi = fi + 1
+  }
+  return 1
+}
+
+fn record_nocap(fi: i64, k: i64) -> i64 {
   let ki = fn_key(fi, "KN_NO_CAPTURE.off", "KN_NO_CAPTURE.len")
   if ki < 0 {
     return 0

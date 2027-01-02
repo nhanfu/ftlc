@@ -2653,6 +2653,7 @@ const FL_EXTENT = 16
 const FL_CGROWS = 32
 const FL_CRUNTIME = 64
 const FL_CREG_RET = 128
+const FL_TIED = 1024
 
 # the memory summary fields (mwS at instance * 16 + field)
 const MW_UNK = 0
@@ -2957,15 +2958,98 @@ fn same_span(off: i64, n: i64, off2: i64, n2: i64) -> i64 {
 }
 
 # the function whose name is the n bytes at off (in the input), or -1
-fn find_fn(off: i64, n: i64) -> i64 {
+# 1 when every operand of the call ii whose definition is known has the type of fi's parameter in that place
+fn args_match(ii: i64, fi: i64) -> i64 {
+  var k = 0
+  while k < ig(ii, IN_NOPS) {
+    let def = og(ig(ii, IN_OP_BEGIN) + k, OP_DEF)
+    if def >= 0 {
+      if ig(def, IN_TY) != params[(fg(fi, FN_PARAM_BEGIN) + k) & 32767] {
+        return 0
+      }
+    }
+    k = k + 1
+  }
+  return 1
+}
+
+# how well the signature of fi fits the call ii, whose callee returns ret
+fn likeness(ii: i64, fi: i64, ret: i64) -> i64 {
+  var score = 0
+  if fg(fi, FN_NPARAMS) == ig(ii, IN_NOPS) {
+    score = 4
+    if args_match(ii, fi) == 1 {
+      score = 6
+    }
+  }
+  if fg(fi, FN_RET_TY) == ret {
+    score = score + 1
+  }
+  return score
+}
+
+# the function a Call names, or -1, by the rule of calls::callee (rux/irlib/calls.rux): a name can be shared, so with
+# call facts the record must have the call's runtime flag, and among several the closest signature wins
+fn callee_of(ii: i64, rt: i64) -> i64 {
+  let off = ig(ii, IN_CALLEE_OFF)
+  let n = ig(ii, IN_CALLEE_LEN)
+  let facts = ig(ii, IN_CALLEE_ATTRS) >= 0
+  var ret = ig(ii, IN_TY)
+  if facts {
+    ret = ig(ii, IN_CALLEE_RET)
+  }
+  var best = 0 - 1
+  var best_score = 0 - 1
   var fi = 0
   while fi < gl[G_NFUNC] {
-    if same_span(fg(fi, FN_NAME_OFF), fg(fi, FN_NAME_LEN), off, n) == 1 {
-      return fi
+    if same_span(fg(fi, FN_NAME_OFF), fg(fi, FN_NAME_LEN), off, n) == 1
+      && (!facts || i64(fkf(fi, "KN_IS_RUNTIME.off", "KN_IS_RUNTIME.len") == 1) == rt) {
+      if best < 0 {
+        best = fi
+      } else {
+        if best_score < 0 {
+          best_score = likeness(ii, best, ret)
+        }
+        let score = likeness(ii, fi, ret)
+        if score > best_score {
+          best = fi
+          best_score = score
+        }
+      }
     }
     fi = fi + 1
   }
-  return 0 - 1
+  return best
+}
+
+# 1 when fi is another record that fits the call ii as well as its callee g does (calls::ties)
+fn ties(ii: i64, g: i64, fi: i64) -> i64 {
+  if g < 0 || fi == g {
+    return 0
+  }
+  if same_span(fg(fi, FN_NAME_OFF), fg(fi, FN_NAME_LEN), ig(ii, IN_CALLEE_OFF), ig(ii, IN_CALLEE_LEN)) == 0 {
+    return 0
+  }
+  var ret = ig(ii, IN_TY)
+  if ig(ii, IN_CALLEE_ATTRS) >= 0 {
+    ret = ig(ii, IN_CALLEE_RET)
+    if fkf(fi, "KN_IS_RUNTIME.off", "KN_IS_RUNTIME.len") != fkf(g, "KN_IS_RUNTIME.off", "KN_IS_RUNTIME.len") {
+      return 0
+    }
+  }
+  return i64(likeness(ii, fi, ret) == likeness(ii, g, ret))
+}
+
+# 1 when some other record ties with the callee of ii
+fn tied(ii: i64) -> i64 {
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    if ties(ii, cfi_of(ii), fi) == 1 {
+      return 1
+    }
+    fi = fi + 1
+  }
+  return 0
 }
 
 # the key of instruction ii named by the literal, as a flag: 1 when it is printed with the value 1
@@ -3086,7 +3170,10 @@ fn init_insts(fi: i64) -> i64 {
       if ikf(ii, "KN_CALLEE_IS_RUNTIME.off", "KN_CALLEE_IS_RUNTIME.len") == 1 { fl = fl | FL_CRUNTIME }
       if ikf(ii, "KN_CALLEE_REG_RET.off", "KN_CALLEE_REG_RET.len") == 1 { fl = fl | FL_CREG_RET }
       if ig(ii, IN_CALLEE_LEN) > 0 {
-        iset(ii, IN_CFI, find_fn(ig(ii, IN_CALLEE_OFF), ig(ii, IN_CALLEE_LEN)))
+        iset(ii, IN_CFI, callee_of(ii, i64((fl & FL_CRUNTIME) != 0)))
+        if tied(ii) == 1 {
+          fl = fl | FL_TIED
+        }
       }
     }
     iset(ii, IN_FLAGS, fl)
@@ -3161,6 +3248,23 @@ fn callee_no_capture(ii: i64, k: i64) -> i64 {
   if g < 0 {
     return 0
   }
+  if i_has_flag(ii, FL_TIED) == 0 {
+    return record_no_capture(g, k)
+  }
+  # the text cannot say which of the tied records is meant: all of them must leave the argument alone
+  var fi = 0
+  while fi < gl[G_NFUNC] {
+    if fi == g || ties(ii, g, fi) == 1 {
+      if record_no_capture(fi, k) == 0 {
+        return 0
+      }
+    }
+    fi = fi + 1
+  }
+  return 1
+}
+
+fn record_no_capture(g: i64, k: i64) -> i64 {
   let nlen = fn_list_len(g, "KN_NO_CAPTURE.off", "KN_NO_CAPTURE.len")
   if k < nlen {
     return fn_list_at(g, "KN_NO_CAPTURE.off", "KN_NO_CAPTURE.len", k)
@@ -5609,7 +5713,7 @@ fn reuse_guard_call(pre: i64, i: i64) -> i64 {
     var stop = 0
     while k >= 0 && same < 0 && stop == 0 {
       let x = lst_at(b, k)
-      if ig(x, IN_OP) == O_CALL && cfi_of(x) == cfi_of(i) && ig(x, IN_TY) == ig(i, IN_TY) && same_ops(x, i) == 1 {
+      if ig(x, IN_OP) == O_CALL && cfi_of(x) == cfi_of(i) && i_has_flag(i, FL_TIED) == 0 && ig(x, IN_TY) == ig(i, IN_TY) && same_ops(x, i) == 1 {
         same = x
       } else if may_write_i(x) == 1 {
         return 0
