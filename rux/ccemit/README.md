@@ -216,7 +216,7 @@ that same source. Last run: 86 passed, 0 failed.
 - Globals with `tls` or `lazy_guard`, and `GlobalAddr`/`StrAddr` when the input
   does not declare the referenced global/string (plain IR without metadata is
   refused, never guessed).
-- `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `Clz`, `Ctz`, `Popcnt`, non-volatile `Syscall`s, and all other
+- `Unreachable`, `Ovf`, `GOp`, `Bitcast`, `Popcnt`, non-volatile `Syscall`s, and all other
   unlisted ops.
 - `Alloca` with a non-positive size.
 - `Null` operands.
